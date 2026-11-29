@@ -320,7 +320,14 @@ func runAdaptive(args []string) {
 	omu.Lock()
 	syncAds()
 	omu.Unlock()
-	capt, err := adaptive.OpenCapture(f.lan)
+	openCapture := func() (dnsCapture, error) {
+		capture, err := adaptive.OpenCapture(f.lan)
+		if err != nil {
+			return nil, err
+		}
+		return capture, nil
+	}
+	capt, err := openCapture()
 	if err != nil {
 		log.put("CAPTURE_FAILED", f.lan, err.Error())
 		os.Exit(1)
@@ -329,17 +336,14 @@ func runAdaptive(args []string) {
 	defer stop()
 
 	names := make(chan string, 512)
+	captureDone := make(chan struct{})
 	go func() {
-		buf := make([]byte, 65536)
+		defer close(captureDone)
 		recent := map[string]time.Time{}
 		last := time.Now()
-		for ctx.Err() == nil {
-			n, err := capt.Next(buf)
-			if err != nil {
-				log.put("CAPTURE_FAILED", f.lan, err.Error())
-				stop()
-				return
-			}
+		err := readCapture(ctx, capt, openCapture, 5*time.Second, func(event, detail string) {
+			log.put(event, f.lan, detail)
+		}, func(n string) {
 			now := time.Now()
 			if now.Sub(last) > time.Minute {
 				for h, t := range recent {
@@ -349,14 +353,17 @@ func runAdaptive(args []string) {
 				}
 				last = now
 			}
-			if n == "" || now.Sub(recent[n]) < 30*time.Second {
-				continue
+			if now.Sub(recent[n]) < 30*time.Second {
+				return
 			}
 			recent[n] = now
 			select {
 			case names <- n:
 			default: // a burst: the name comes again with its next query
 			}
+		})
+		if err != nil {
+			stop()
 		}
 	}()
 
@@ -595,6 +602,7 @@ func runAdaptive(args []string) {
 	for {
 		select {
 		case <-ctx.Done():
+			<-captureDone
 			wg.Wait()
 			summary()
 			omu.Lock()
