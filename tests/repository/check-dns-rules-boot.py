@@ -86,7 +86,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (t / "config").write_text(CONFIG)
     (t / "ndmc").write_text(f'#!/bin/sh\necho "$2" >> {t}/ndmc.log\n')
     (t / "ndmc").chmod(0o755)
-    (t / "nslookup").write_text("#!/bin/sh\nprintf 'Server: 127.0.0.1\\n\\nName: %s\\nAddress 1: 157.240.0.35\\n' \"$1\"\n")
+    (t / "nslookup").write_text(f"#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$2\" >> '{t}/nslookup.log'\n"
+                                "printf 'Server: 127.0.0.1\\n\\nName: %s\\nAddress 1: 157.240.0.35\\n' \"$1\"\n")
     (t / "nslookup").chmod(0o755)
 
     def run(uptime: int = 900, conf: str | None = "", rebuild: bool = False) -> tuple[str, list[str], str]:
@@ -154,6 +155,8 @@ vward_running_config() {{ {replace_live} cat "{t}/config"; }}
         fail(f"16 of 16: ok and nothing done: {state!r} {ndmc}")
     if "DNS_RULES result=ok config=16 live=16 tries=1 resolves=yes" not in log:
         fail(f"ok logged: {log!r}")
+    if (t / "nslookup.log").read_text().splitlines() != ["youtube.com 127.0.0.1"]:
+        fail("the checker must probe only the first configured domain through the local resolver")
     # A stable live snapshot must not redo work. The same boot can lose rules again.
     state, ndmc, unchanged_log = run()
     if ndmc or unchanged_log != log:
@@ -228,6 +231,24 @@ vward_running_config() {{ {replace_live} cat "{t}/config"; }}
     state, ndmc, _ = run()
     if ndmc or "RESULT=unknown" not in state:
         fail(f"0 of 16 live: nothing done: {state!r}")
+
+    # No tunnel DNS rules means no test target. Do not report a successful lookup.
+    (t / "state").unlink()
+    (t / "nslookup.log").unlink()
+    (t / "config").write_text("ip name-server 192.168.1.1:5353 ai.example on ISP\n")
+    state, ndmc, log = run()
+    if ndmc or (t / "nslookup.log").exists() or "RESULT=ok\nCONFIG=0\nLIVE=0\nTRIES=0\nRESOLVES=skipped\n" not in state:
+        fail(f"0 configured: no DNS probe and no writes: {state!r} {ndmc}")
+    if "DNS_RULES result=ok config=0 live=0 tries=0 resolves=skipped" not in log:
+        fail("DNS journal must say that the probe was skipped")
+    (t / "config").write_text(CONFIG)
+
+    (t / "state").unlink()
+    (t / "ndnproxymain.conf").write_text(live(RULES))
+    (t / "nslookup").write_text("#!/bin/sh\nexit 1\n")
+    state, ndmc, log = run()
+    if ndmc or "RESOLVES=no\n" not in state or "DNS_RULES result=ok config=16 live=16 tries=0 resolves=no" not in log:
+        fail("a failed DNS lookup is still distinct from a skipped lookup")
 
     # Turned off.
     (t / "state").unlink(missing_ok=True)
