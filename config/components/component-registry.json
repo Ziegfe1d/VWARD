@@ -196,6 +196,8 @@
         "/opt/etc/init.d/S89vward-update-recovery",
         "/opt/bin/vward-housekeeping.sh",
         "/opt/bin/vward-cron-supervisor.sh",
+        "/opt/bin/vward-dns-media.sh",
+        "/opt/share/vward/dns-media/domains.txt",
         "/opt/bin/vward-sentinel.sh",
         "/opt/bin/vward-sentinel-act.sh",
         "/opt/bin/vward-off.sh",

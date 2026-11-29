@@ -458,6 +458,19 @@ dns_rules_tick()
     ( $UNNICE "$DNS_RULES_BIN" dns-rules </dev/null >/dev/null 2>&1 & )
 }
 
+DNS_MEDIA_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
+DNS_MEDIA_BIN=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
+dns_media_tick()
+{
+    [ -e "$DNS_MEDIA_STATE/media-owned" ] || [ -e "$DNS_MEDIA_STATE/media-enabled" ] || return 0
+    [ -x "$DNS_MEDIA_BIN" ] || return 0
+    # The helper shares the existing route lock. When VWARD is switched off,
+    # finish removing any owned bindings left by an interrupted operation.
+    DMT_ACTION=media-reconcile
+    [ ! -e "$OFF_FLAG" ] || DMT_ACTION=media-disable
+    ( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )
+}
+
 keep_route_engine()
 {
     RE_P=
@@ -941,6 +954,7 @@ while :; do
     # Once a minute, not on the first round: at boot S93 starts the Panel just after.
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick
+    [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_media_tick
 
     # Until the next round; what another agent asks is done at once, the rounds keep their time.
     if [ "$WAIT_PIPE" = 1 ]; then

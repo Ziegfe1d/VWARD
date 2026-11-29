@@ -2381,12 +2381,21 @@ const RENDER = {
     const svcName = id => { const x = ((S.services && S.services.services) || []).find(c => c.id === id); return (x && x.title) || id; };
     const nAd = (ad.names || []).length || (S.config ? (cfgRoute().adaptive || []).length : num(ad.count) || 0);
     const auto = cfgRoute().adaptive_enabled !== false;
+    const mediaDns = (r.media_dns || {}).state;
+    const mediaDnsLabel = {
+      ready: 'Подключён',
+      waiting_vpn: 'Ожидает VPN',
+      recovering: 'Проверяется',
+      recovery_required: 'Требуется восстановление',
+      unverified: 'Состояние не подтверждено'
+    }[mediaDns];
     return loadError(['route']) + sitePanel() +
       panel('Домены через VPN', kv([
         ['Доменные списки', lists ? fmtInt(lists.length) + ' ' + plural(lists.length, 'список', 'списка', 'списков') : '—', '', 'lists', '', lists ? fmtInt(doms) + ' ' + plural(doms, 'домен', 'домена', 'доменов') : ''],
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',
           svc && svc.length ? svc.slice(0, 2).map(e => svcName(e.id || e)).join(', ') + (svc.length > 2 ? ' и другие' : '') : 'YouTube, ChatGPT и другие'],
         ['Автоподбор доменов', auto ? countText(nAd) : 'выключен', auto ? '' : 'warn', 'd-adaptive', '', ''],
+        mediaDnsLabel ? ['DNS YouTube и Instagram', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
         routeSourcesRow(r)
       ])) +
       panel('Подсети через VPN', kv([
