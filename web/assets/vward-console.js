@@ -924,6 +924,11 @@ function logEntry(raw) {
     let text = 'Не удалось подтвердить активные правила DNS через VPN', level = 'warn';
     switch (fields.result) {
       case 'ok':
+        if (fields.config === '0' && fields.live === '0') {
+          text = 'Правил DNS через VPN нет. Контрольный запрос не выполнялся';
+          level = 'info';
+          break;
+        }
         text = active;
         if (fields.resolves === 'no') text += '. Контрольный запрос не вернул IPv4-адрес';
         else level = 'ok';
