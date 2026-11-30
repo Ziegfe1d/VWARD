@@ -35,6 +35,26 @@ func TestPilotScope(t *testing.T) {
 	}
 }
 
+func TestPathProbeClassifiesRemoteAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		rc   int
+	}{
+		{"network timeout", context.DeadlineExceeded, 1},
+		{"local error", errors.New("bind denied"), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &tunnelUpstream{address: "8.8.8.8:53", dial: func(context.Context, string, string) (net.Conn, error) {
+				return nil, tc.err
+			}}
+			if got := checkDNSPath(u); got != tc.rc {
+				t.Fatalf("got %d, want %d", got, tc.rc)
+			}
+		})
+	}
+}
+
 func TestPilotExchange(t *testing.T) {
 	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -81,6 +101,9 @@ func TestPilotExchange(t *testing.T) {
 	}
 	if len(networks) != 2 || networks[0] != "udp4" || networks[1] != "tcp4" {
 		t.Fatalf("both transports must use the supplied VPN dialer: %v", networks)
+	}
+	if got := checkDNSPath(bound); got != 0 {
+		t.Fatalf("the matching remote DNS answer must prove the path: %d", got)
 	}
 }
 

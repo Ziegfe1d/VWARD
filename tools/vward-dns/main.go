@@ -187,7 +187,10 @@ func tunnelDialer(device string) (dialContext, error) {
 	if iface.Flags&net.FlagPointToPoint == 0 || iface.Flags&net.FlagLoopback != 0 {
 		return nil, fmt.Errorf("%s is not a point-to-point tunnel", device)
 	}
+	return interfaceDialer(device), nil
+}
 
+func interfaceDialer(device string) dialContext {
 	dialer := &net.Dialer{Control: func(_, _ string, socket syscall.RawConn) error {
 		var bindErr error
 		err := socket.Control(func(fd uintptr) {
@@ -197,7 +200,42 @@ func tunnelDialer(device string) (dialContext, error) {
 		return errors.Join(err, bindErr)
 	}}
 
-	return dialer.DialContext, nil
+	return dialer.DialContext
+}
+
+// checkDNSPath proves a remote DNS response without the system resolver.
+// Exit 1 means a network error. Local errors and ambiguous replies return 2.
+func checkDNSPath(u *tunnelUpstream) int {
+	query := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	response, err := u.Exchange(query)
+	if err != nil {
+		var netErr net.Error
+		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, syscall.ENETUNREACH) ||
+			errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ECONNREFUSED) {
+			return 1
+		}
+		return 2
+	}
+	if response.Rcode == dns.RcodeSuccess {
+		for _, answer := range response.Answer {
+			if a, ok := answer.(*dns.A); ok && strings.EqualFold(a.Hdr.Name, query.Question[0].Name) &&
+				a.A.IsGlobalUnicast() && !a.A.IsPrivate() {
+				return 0
+			}
+		}
+	}
+	return 2
+}
+
+func dnsPathCommand(args []string) int {
+	if len(args) != 1 {
+		return 2
+	}
+	iface, err := net.InterfaceByName(args[0])
+	if err != nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		return 2
+	}
+	return checkDNSPath(&tunnelUpstream{address: "8.8.8.8:53", dial: interfaceDialer(iface.Name)})
 }
 
 func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string) (*proxy.Proxy, error) {
@@ -386,6 +424,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "check-path" {
+		os.Exit(dnsPathCommand(os.Args[2:]))
+	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

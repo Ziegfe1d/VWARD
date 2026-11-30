@@ -44,8 +44,15 @@ OPKGTUN_MAX=9
 # Through HTTP: whether pages pass needs no TLS, and Entware's OpenSSL 3.5.5 crashes on some
 # routers («Illegal instruction», a Viva, 2026-10-11): every check through it said «dead».
 CHECK_URL=${VWARD_VLESS_CHECK_URL:-http://1.1.1.1/cdn-cgi/trace}
-SECONDARY_CHECK_URL=http://1.0.0.1/cdn-cgi/trace
-[ "$CHECK_URL" != "$SECONDARY_CHECK_URL" ] || SECONDARY_CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+primary_check_path=${CHECK_URL#*://}
+PRIMARY_CHECK_HOST=${primary_check_path%%[/:?#]*}
+SECONDARY_CHECK_URL=http://connectivitycheck.gstatic.com/generate_204
+SECONDARY_CHECK_HTTP=204
+case "$PRIMARY_CHECK_HOST" in
+    8.8.8.8|8.8.4.4|dns.google|google.com|*.google.com|gstatic.com|*.gstatic.com)
+        SECONDARY_CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+        SECONDARY_CHECK_HTTP=200 ;;
+esac
 
 XRAY_VERSION=26.9.9
 XRAY_URL=${VWARD_XRAY_URL:-https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION}
@@ -571,7 +578,7 @@ pid_of() {
 start_one() {
     mkdir -p "$ENGINE_RUN" || return 1
     [ -z "$(pid_of "$1")" ] || return 0
-    rm -f "$ENGINE_RUN/v$1.down"
+    rm -f "$ENGINE_RUN/v$1.down" "$ENGINE_RUN/v$1.restart-probe" "$ENGINE_RUN/v$1.fallback-ok"
     (
         # Two threads, as the tunnel engine: the router keeps the rest.
         GOMAXPROCS=${VWARD_VLESS_THREADS:-2} GOGC=50 GODEBUG=madvdontneed=1
@@ -643,12 +650,85 @@ stop_one() {
     [ -z "$pf" ] || [ "$(cat "${VWARD_PROC:-/proc}/$pf/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-xray}" ] || pf=
     ps_=$( { [ -z "$pf" ] || echo "$pf"; procs_of "$1"; } | sort -u | tr '\n' ' ')
     [ -z "$ps_" ] || { kill $ps_ 2>/dev/null; sleep 1; kill -9 $ps_ 2>/dev/null; }
-    rm -f "$ENGINE_RUN/v$1.pid"
+    rm -f "$ENGINE_RUN/v$1.pid" "$ENGINE_RUN/v$1.restart-probe" "$ENGINE_RUN/v$1.fallback-ok"
 }
 
-# connected NAME [URL]: a page opened through the tunnel's adapter (no VLESS handshake to read).
+# connected NAME: a page opened through the tunnel's adapter (no VLESS handshake to read).
 connected() {
-    "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$(adapter_of "$1")" --connect-timeout 5 --max-time 8 "${2:-$CHECK_URL}" </dev/null 2>/dev/null
+    http_probe "$(adapter_of "$1")" "$CHECK_URL"
+}
+
+http_probe() {
+    probe_device=$1
+    shift
+    "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$probe_device" --connect-timeout 5 --max-time 8 "$@" </dev/null 2>/dev/null
+}
+
+lookup_completed() {
+    probe_lookup=${1#* }
+    case "$probe_lookup" in ''|*[!0-9.]*) return 1 ;; *[1-9]*) return 0 ;; esac
+    return 1
+}
+
+primary_probe() {
+    primary_rc=0
+    primary_reply=$(http_probe "$1" -w '%{http_code} %{time_namelookup}' "$CHECK_URL") || primary_rc=$?
+    primary_http=${primary_reply%% *}
+    case "$primary_http" in [0-9][0-9][0-9]) ;; *) primary_http=unknown; return 2 ;; esac
+    case "$primary_rc:$primary_http" in
+        0:200) return 0 ;;
+        0:2??) [ "$CHECK_URL" = http://1.1.1.1/cdn-cgi/trace ] || return 0 ;;
+        7:000|52:000|55:000|56:000) return 1 ;;
+        28:000)
+            case "$PRIMARY_CHECK_HOST" in
+                ''|*[!0-9.]*) lookup_completed "$primary_reply" && return 1 ;;
+                *) return 1 ;;
+            esac ;;
+    esac
+    return 2
+}
+
+secondary_dns_probe() {
+    dns_probe_bin=${VWARD_VLESS_DNS_PROBE_BIN:-}
+    if [ -z "$dns_probe_bin" ]; then
+        dns_probe_arch=$(engine_arch) || return 2
+        dns_probe_bin=${VWARD_ROOT_PREFIX:-}/opt/share/vward/dns-media/vward-dns-linux-$dns_probe_arch
+    fi
+    [ -x "$dns_probe_bin" ] || return 2
+    "$dns_probe_bin" check-path "$1" </dev/null >/dev/null 2>&1
+    case $? in 0) secondary_dns=0; return 0 ;; 1) secondary_dns=1; return 1 ;; esac
+    return 2
+}
+
+# Xray's TUN can complete TCP locally before contacting the VLESS server.
+# Require a real HTTP reply. If system DNS is unavailable, query the backup
+# provider by IP through the same device. A captive-portal redirect is unknown.
+secondary_probe() {
+    secondary_rc=0
+    secondary_dns=
+    probe_reply=$(http_probe "$1" -w '%{http_code} %{time_namelookup}' "$SECONDARY_CHECK_URL") || secondary_rc=$?
+    secondary_http=${probe_reply%% *}
+    case "$secondary_http" in [0-9][0-9][0-9]) ;; *) secondary_http=unknown; return 2 ;; esac
+    [ "$secondary_rc" != 0 ] || { [ "$secondary_http" = "$SECONDARY_CHECK_HTTP" ] && return 0; return 2; }
+    [ "$secondary_http" = 000 ] || return 2
+    case "$secondary_rc" in
+        7|52|55|56) return 1 ;;
+        28) if [ "$SECONDARY_CHECK_HTTP" = 200 ] || lookup_completed "$probe_reply"; then return 1; fi ;;
+        6) [ "$SECONDARY_CHECK_HTTP" = 204 ] || return 2 ;;
+        *) return 2 ;;
+    esac
+    secondary_dns=unknown
+    secondary_dns_probe "$1"
+}
+
+supervise_start() {
+    start_one "$1" || return 1
+    : > "$ENGINE_RUN/v$1.restart-probe" || :
+}
+
+supervise_recovered() {
+    if [ -e "$ENGINE_RUN/v$1.restart-probe" ]; then log "restart_recovered $2|probe=$3"; fi
+    rm -f "$ENGINE_RUN/v$1.miss" "$ENGINE_RUN/v$1.fails" "$ENGINE_RUN/v$1.restart-probe"
 }
 
 step() { { printf 'step=%s\n' "$1" >&3; } 2>/dev/null || :; }
@@ -760,10 +840,11 @@ op_supervise() {
         ! failover_busy "$n" || continue
         if [ -z "$(pid_of "$n")" ]; then
             restart_due "$n" "$name" || continue
-            start_one "$n" && started=$((started + 1)) && log "restart_attempted $name"
+            supervise_start "$n" && started=$((started + 1)) && log "restart_attempted $name"
             continue
         fi
-        link_up "$(adapter_of "$name")"
+        adapter=$(adapter_of "$name")
+        link_up "$adapter"
         case $? in
             1) : > "$ENGINE_RUN/v$n.down"; continue ;;
             2) continue ;;
@@ -771,16 +852,51 @@ op_supervise() {
         if recent "$n"; then rm -f "$ENGINE_RUN/v$n.down" "$ENGINE_RUN/v$n.miss"; continue; fi
         restart_reason=adapter_cycle
         if [ ! -e "$ENGINE_RUN/v$n.down" ]; then
-            connected "$name" </dev/null && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            primary_result=0
+            primary_probe "$adapter" || primary_result=$?
+            if [ "$primary_result" = 0 ]; then
+                supervise_recovered "$n" "$name" primary
+                [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ] || rm -f "$ENGINE_RUN/v$n.fallback-ok"
+                continue
+            fi
             # Not this module's decision (one decision, one agent): VWARD's tunnel for routes
-            # under the tunnel guard (it restarts, changes the server, takes the reserve
-            # channel), or no internet at the provider (a restart or another server would not
-            # help and could leave a working server).
-            if guard_owns "$name" || ! wan_alive; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
+            # under the tunnel guard (it restarts, changes the server, takes the reserve channel).
+            if guard_owns "$name"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
+            if [ "$primary_result" = 2 ]; then
+                rm -f "$ENGINE_RUN/v$n.miss"
+                log "probe_primary_unverified $name|primary_rc=$primary_rc|primary_http=$primary_http"
+                continue
+            fi
+            # No internet at the provider: restarting would not help.
+            if ! wan_alive; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
             # Confirm a repeated primary failure against the other health-check address
             # on the same adapter before a restart or automatic server switch.
-            [ -e "$ENGINE_RUN/v$n.miss" ] || { : > "$ENGINE_RUN/v$n.miss"; continue; }
-            connected "$name" "$SECONDARY_CHECK_URL" && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            if [ ! -e "$ENGINE_RUN/v$n.miss" ]; then
+                : > "$ENGINE_RUN/v$n.miss"
+                if [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ]; then log "probe_primary_failed $name|primary_rc=$primary_rc"; fi
+                continue
+            fi
+            secondary_result=0
+            secondary_probe "$adapter" || secondary_result=$?
+            secondary_details="primary_rc=$primary_rc|secondary_rc=$secondary_rc|secondary_http=$secondary_http"
+            [ -z "$secondary_dns" ] || secondary_details="$secondary_details|secondary_dns=$secondary_dns"
+            case "$secondary_result" in
+                0)  fallback_event=probe_fallback_ok
+                    [ -z "$secondary_dns" ] || fallback_event=probe_fallback_dns_ok
+                    previous_fallback=
+                    [ ! -r "$ENGINE_RUN/v$n.fallback-ok" ] || read -r previous_fallback < "$ENGINE_RUN/v$n.fallback-ok"
+                    if [ "$previous_fallback" != "$fallback_event" ]; then
+                        printf '%s\n' "$fallback_event" > "$ENGINE_RUN/v$n.fallback-ok"
+                        log "$fallback_event $name|$secondary_details"
+                    fi
+                    if [ -z "$secondary_dns" ]; then supervise_recovered "$n" "$name" secondary
+                    else rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; fi
+                    continue ;;
+                2)  log "probe_unverified $name|$secondary_details"
+                    continue ;;
+            esac
+            rm -f "$ENGINE_RUN/v$n.fallback-ok"
+            log "probe_failed $name|$secondary_details"
             restart_reason=both_probes_failed
         fi
         rm -f "$ENGINE_RUN/v$n.miss"
@@ -798,7 +914,7 @@ op_supervise() {
         restart_due "$n" "$name" || continue
         echo $((fails + 1)) > "$ENGINE_RUN/v$n.fails"
         stop_one "$n"
-        start_one "$n" && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
+        supervise_start "$n" && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
     done < "$TUNNELS"
     [ "$started" = 0 ] && echo "result=unchanged" || echo "result=changed"
 }
@@ -822,14 +938,11 @@ guard_owns() {
 }
 
 # wan_alive: a page opens through the provider's device (unknown device: yes, as before).
-wan_alive() {
+wan_alive() (
     profile
     vward_valid_ifname "${VWARD_WAN_DEVICE:-}" 2>/dev/null || return 0
-    for wu in "$CHECK_URL" http://1.0.0.1/cdn-cgi/trace; do
-        "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$VWARD_WAN_DEVICE" --connect-timeout 5 --max-time 8 "$wu" </dev/null 2>/dev/null && return 0
-    done
-    return 1
-}
+    primary_probe "$VWARD_WAN_DEVICE" || secondary_probe "$VWARD_WAN_DEVICE"
+)
 
 # kick NAME: a restart unless the program has just been (re)started (the guard's own
 # attempt when the server stops answering).
