@@ -195,6 +195,27 @@ const LOADERS = {listd: () => {
   assert.equal(await third, null);
   assert.equal(S.loadedAt.listd, betaTimestamp);
   assert.deepEqual(calls, ['l-alpha', 'l-beta', 'l-gamma']);
+  current = 'l-beta';
+  const background = load('listd', true);
+  const beforeWrite = replies['l-beta'];
+  const afterWrite = load('listd', true, true);
+  assert.equal(calls.filter(target => target === 'l-beta').length, 3);
+  replies['l-beta'].done({name: 'beta', revision: 2});
+  await afterWrite;
+  beforeWrite.done({name: 'beta', revision: 1});
+  await background;
+  assert.equal(resourceData('listd').revision, 2);
+  const old = load('listd', true);
+  const oldReply = replies['l-beta'];
+  const replacement = load('listd', true, true);
+  oldReply.fail(new Error('stale transport error'));
+  await old;
+  assert.equal(S.errors.listd, null);
+  const sameReplacement = load('listd', true);
+  assert.equal(calls.filter(target => target === 'l-beta').length, 5);
+  replies['l-beta'].done({name: 'beta', revision: 3});
+  await Promise.all([replacement, sameReplacement]);
+  assert.equal(resourceData('listd').revision, 3);
 })();
 """
 r = subprocess.run(["node", "-e", program], capture_output=True, text=True)

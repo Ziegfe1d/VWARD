@@ -694,14 +694,16 @@ function resourceData(key) {
   return !scopedResources.has(key) || resourceTargets[key] === resourceRequestKey(key) ? S[key] : null;
 }
 const freshResource = key => resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
-async function load(key, force) {
+async function load(key, force, afterWrite) {
   const requestKey = resourceRequestKey(key);
-  if (inflight[requestKey]) return inflight[requestKey];
-  if (!force && freshResource(key)) return S[key];
-  inflight[requestKey] = (async () => {
+  if (!afterWrite && inflight[requestKey]) return inflight[requestKey].promise;
+  if (!force && !afterWrite && freshResource(key)) return S[key];
+  const flight = inflight[requestKey] = {};
+  const applies = () => inflight[requestKey] === flight && resourceRequestKey(key) === requestKey;
+  flight.promise = (async () => {
     try {
       const value = await LOADERS[key]();
-      if (resourceRequestKey(key) !== requestKey) return value;
+      if (!applies()) return value;
       S[key] = value;
       if (scopedResources.has(key)) resourceTargets[key] = requestKey;
       S.errors[key] = null;
@@ -709,16 +711,16 @@ async function load(key, force) {
       cacheWrite(key);
       if (key === 'status') panelVerWatch();
     } catch (e) {
-      if (resourceRequestKey(key) === requestKey) S.errors[key] = e.message;
+      if (applies()) S.errors[key] = e.message;
     } finally {
-      if (resourceRequestKey(key) === requestKey && (!scopedResources.has(key) || resourceTargets[key] === requestKey)) {
+      if (applies() && (!scopedResources.has(key) || resourceTargets[key] === requestKey)) {
         S.loadedAt[key] = Date.now();
       }
-      delete inflight[requestKey];
+      if (inflight[requestKey] === flight) delete inflight[requestKey];
     }
     return resourceData(key);
   })();
-  return inflight[requestKey];
+  return flight.promise;
 }
 const st = () => S.status || {};
 // The router got a new VWARD while this tab was open: its scripts are the old ones. Say so once,
@@ -5469,14 +5471,16 @@ const CONFIRMED = {
   'wifi-bind': c => { const op = c.op, mac = current.slice(2), token = { 'bind-2g': 'WIFI_BIND_2G', 'bind-5g': 'WIFI_BIND_5G', auto: 'WIFI_BAND_AUTO' }[op]; return runAction('wifi', 'wifi-control', { op: op, mac: mac, confirm: token }, 'Диапазон изменён').then(() => load('wifi', true)).then(render); }
 };
 async function cfgSet(fields, okMsg, reload) {
+  let changed = false;
   try {
     const x = await apiPost('config', fields);
+    changed = x.ok && x.result !== 'unchanged';
     toast(x.ok ? (x.result === 'unchanged' ? 'Уже сохранено' : okMsg) : 'Не сохранено: ' + errText(x), null, actKey(fields));
     return x;
   } catch (e) { toast('Ошибка: ' + e.message); return null; }
   finally {
     const keys = fields.op === 'journal' ? reload || [] : ['config'].concat(reload || []);
-    await Promise.all([...new Set(keys)].map(k => load(k, true))); render();
+    await Promise.all([...new Set(keys)].map(k => load(k, true, changed))); render();
   }
 }
 const WAN_ERRORS = {
