@@ -492,9 +492,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 3c4e9238a84a5617171254d93e1e1eb9f52ba3da104157dd4f0915f0bd169a12 ;;
-        mips) echo 0dcf977805fe2d5bb1afd8748cd7d71a6337ebe764c090d8114d72266144e6f3 ;;
-        arm64) echo 7f96989da75507eab28742735e50cfb7729d79182836f40d619d35aa5c825f11 ;;
+        mipsle) echo c133afce02fe4cf2b8677ac9c59b932db2ea029e481a8177783fd6bb6c2117d1 ;;
+        mips) echo d0fa3377de0e2ee82f36c9cc8d3a0cadf4b25dbf8684de692c397fbf8e5b00a2 ;;
+        arm64) echo 7a4b2d7f967b2647450f3505d633c32c9db601f9546424a639322b6d1a2b3cfe ;;
         *) return 1 ;;
     esac
 }
@@ -626,7 +626,8 @@ core_start()
         # The pinned build reads the Panel's switches itself, while it runs.
         [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=
         set -- --observe-if "$CORE_ETC/adaptive.disabled" --ads-sandbox-if "$CORE_ETC/ads.sandbox" --ads-on-if "$CORE_ETC/ads.on" \
-            --dnsblock-off-if "$CORE_ETC/dnsblock.off"
+            --dnsblock-off-if "$CORE_ETC/dnsblock.off" \
+            --dns-auto-state "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" --dns-auto-off-if "$CORE_ETC/dns-auto.off"
     else
         # An older build knows only the options of its own release.
         [ ! -e "$CORE_ETC/adaptive.disabled" ] && [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=

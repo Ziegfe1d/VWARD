@@ -54,6 +54,7 @@ type Config struct {
 	// address for is asked through the tunnel and checked through the VPN; the result is only told
 	// (Result.DNSBlock), nothing changes. nil: off.
 	DNSBlock func() bool
+	DNSAuto  bool // allow DNS-only discovery for names already routed to this VPN
 }
 
 func DefaultConfig() Config {
@@ -84,6 +85,7 @@ type Result struct {
 	// DNSBlock (sandbox): the router's DNS has no address, the tunnel's has and the site opens through the
 	// VPN - what would be done, «DOMAIN|why»; the outcome stays PROBE_UNKNOWN.
 	DNSBlock string
+	DNSAuto  bool // verified negative resolver answer in addition to the VPN checks
 }
 
 type memo struct {
@@ -96,20 +98,22 @@ type Engine struct {
 	p   Prober
 	Now func() time.Time
 
-	mu       sync.Mutex
-	seen     map[string]memo
-	group    map[string]bool // the names of cfg.Group
-	other    map[string]string
-	smart    map[string]bool
-	skip     map[string]bool
-	hints    map[string]bool // the names of the domain sources (Hints)
-	ctrl     memo
-	ctrlBusy chan struct{}
+	mu          sync.Mutex
+	seen        map[string]memo
+	group       map[string]bool // the names of cfg.Group
+	other       map[string]string
+	smart       map[string]bool
+	skip        map[string]bool
+	hints       map[string]bool // the names of the domain sources (Hints)
+	ctrl        memo
+	ctrlBusy    chan struct{}
+	dnsPolicy   dnsAutoPolicy
+	dnsObserved map[string]dnsObservation
 }
 
 func New(cfg Config, p Prober) *Engine {
 	e := &Engine{cfg: cfg, p: p, Now: time.Now, seen: map[string]memo{}, group: map[string]bool{},
-		other: map[string]string{}, smart: map[string]bool{}, skip: map[string]bool{}, ctrlBusy: make(chan struct{}, 1)}
+		other: map[string]string{}, smart: map[string]bool{}, skip: map[string]bool{}, ctrlBusy: make(chan struct{}, 1), dnsObserved: map[string]dnsObservation{}}
 	for _, s := range cfg.Skip {
 		if n := normalizeName(s); n != "" {
 			e.skip[n] = true
@@ -135,7 +139,17 @@ func (e *Engine) SetConfig(m *ndm.Model) {
 			smart[r.Domain] = true
 		}
 	}
+	var dnsPolicy dnsAutoPolicy
+	if e.cfg.DNSAuto {
+		dnsPolicy = readDNSAutoPolicy(m, e.cfg.TunnelDev)
+	}
 	e.mu.Lock()
+	for name := range e.dnsObserved {
+		if !dnsPolicy.allows(name) {
+			delete(e.dnsObserved, name)
+		}
+	}
+	e.dnsPolicy = dnsPolicy
 	e.group, e.other, e.smart = group, other, smart
 	e.mu.Unlock()
 }
@@ -163,7 +177,10 @@ func (e *Engine) remember(r Result, d time.Duration) Result {
 
 // Refuse: a name the owner took out of the group is not put back for d.
 func (e *Engine) Refuse(host string, d time.Duration) {
-	e.remember(Result{Host: host, Outcome: Skip, Why: "taken out by the owner"}, d)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.seen[host] = memo{until: e.Now().Add(d), res: Result{Host: host, Outcome: Skip, Why: "taken out by the owner"}}
+	delete(e.dnsObserved, host)
 }
 
 // Forget a name (after a write that failed: it is checked again later).
@@ -359,6 +376,7 @@ func (e *Engine) dnsBlocked(ctx context.Context, r Result, d ProbeResult) Result
 		return r
 	}
 	r.DNSBlock = strings.TrimPrefix(r.Host, "www.") + "|the router's DNS has no address; through the tunnel " + ips[0].String() + "; vpn: " + v.Why
+	r.DNSAuto = confirmedMissing(ctx, e.p, r.Host)
 	return r
 }
 

@@ -471,6 +471,18 @@ dns_media_tick()
     ( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )
 }
 
+dns_auto_tick()
+{
+    [ -x "$DNS_MEDIA_BIN" ] || return 0
+    if [ ! -e "$DNS_MEDIA_STATE/auto/media-owned" ] && [ ! -e "$DNS_MEDIA_STATE/auto/media-enabled" ]; then
+        [ ! -e "$OFF_FLAG" ] && [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}/dns-auto.off" ] || return 0
+        [ -r "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" ] || return 0
+        { IFS= read -r DMT_HEADER && IFS= read -r DMT_OWNER && IFS= read -r DMT_OBSERVED && IFS= read -r DMT_NAME; } < "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" || return 0
+        [ -n "$DMT_NAME" ] || return 0
+    fi
+    ( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )
+}
+
 keep_route_engine()
 {
     RE_P=
@@ -954,7 +966,10 @@ while :; do
     # Once a minute, not on the first round: at boot S93 starts the Panel just after.
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick
-    [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_media_tick
+    if [ $((TICK % WATCH_EVERY)) -eq 0 ]; then
+        dns_media_tick
+        dns_auto_tick
+    fi
 
     # Until the next round; what another agent asks is done at once, the rounds keep their time.
     if [ "$WAIT_PIPE" = 1 ]; then
