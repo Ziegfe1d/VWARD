@@ -144,6 +144,25 @@ func (p *NetProber) Probe(ctx context.Context, host, dev string) ProbeResult {
 	return p.probeAt(ctx, host, dev, ips)
 }
 
+// NameMissing distinguishes a negative DNS answer from a timeout or
+// transport failure. Keep the older "no address" probe text for diagnostics.
+func (p *NetProber) NameMissing(ctx context.Context, host string) bool {
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	_, err := p.Lookup(ctx, host)
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
+type nameMissingProber interface {
+	NameMissing(context.Context, string) bool
+}
+
+func confirmedMissing(ctx context.Context, p Prober, host string) bool {
+	check, ok := p.(nameMissingProber)
+	return ok && check.NameMissing(ctx, host)
+}
+
 // TunnelDNS: the resolvers asked through the tunnel when the router's DNS has no address for a name (the
 // provider's DNS blocks by name: «имени нет» for www.instagram.com, rutracker.org, owner 16.11.2026). Inside
 // the tunnel the provider cannot answer for them.

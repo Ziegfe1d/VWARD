@@ -2427,12 +2427,15 @@ const RENDER = {
       unverified: 'Состояние не подтверждено'
     }[mediaDns];
     return loadError(['route']) + sitePanel() +
+      panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
+        cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
+        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>') +
       panel('Домены через VPN', kv([
         ['Доменные списки', lists ? fmtInt(lists.length) + ' ' + plural(lists.length, 'список', 'списка', 'списков') : '—', '', 'lists', '', lists ? fmtInt(doms) + ' ' + plural(doms, 'домен', 'домена', 'доменов') : ''],
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',
           svc && svc.length ? svc.slice(0, 2).map(e => svcName(e.id || e)).join(', ') + (svc.length > 2 ? ' и другие' : '') : 'YouTube, ChatGPT и другие'],
         ['Автоподбор доменов', auto ? countText(nAd) : 'выключен', auto ? '' : 'warn', 'd-adaptive', '', ''],
-        mediaDnsLabel ? ['DNS через VPN для выбранных зон', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
+        mediaDnsLabel ? ['Ручные DNS-зоны', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
         routeSourcesRow(r)
       ])) +
       panel('Подсети через VPN', kv([

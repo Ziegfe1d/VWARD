@@ -94,7 +94,7 @@ func (l *eventLog) put(event, host, why string) {
 type adaptiveFlags struct {
 	rciAddr, lan, wan, tunDev, group, jdir, logPath, dns      string
 	ownedPath, shellPersist, observeIf, adsIf, adsOnIf, hints string
-	dnsBlockOff                                               string
+	dnsBlockOff, dnsAutoPath, dnsAutoOff                      string
 	apply, reconcile                                          bool
 	workers, limit                                            int
 	batch, saveEvery, refresh, timeout, reconcileTick         time.Duration
@@ -116,6 +116,8 @@ func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
 	fs.StringVar(&f.adsIf, "ads-sandbox-if", "", "file: while it exists adverts and counters are named in the journal (sandbox, nothing changes)")
 	fs.StringVar(&f.adsOnIf, "ads-on-if", "", "file: while it exists adverts and counters are not sent to the VPN (the owner's «Вкл»; names already in the group stay)")
 	fs.StringVar(&f.dnsBlockOff, "dnsblock-off-if", "", "file: while it exists the sandbox of «blocked by name» is off (default: on - a name the router's DNS has no address for is asked through the tunnel and checked through the VPN, only told)")
+	fs.StringVar(&f.dnsAutoPath, "dns-auto-state", "", "atomic list of confirmed DNS-through-VPN names")
+	fs.StringVar(&f.dnsAutoOff, "dns-auto-off-if", "", "file disabling automatic DNS through VPN")
 	fs.StringVar(&f.hints, "hints", "/opt/etc/vward/route-engine/hints-catalog.tsv", "the domain sources of blocked sites (itdog, Re:filter, antifilter; v2fly left out); empty: none")
 	fs.BoolVar(&f.reconcile, "reconcile", true, "take names out again once they open directly (3 checks in a row)")
 	fs.StringVar(&f.ownedPath, "owned", "/opt/var/lib/vward/core-adaptive/owned.json", "the names Autopodbor added itself")
@@ -181,7 +183,13 @@ func runAdaptive(args []string) {
 	j := &journal.Journal{Dir: f.jdir}
 	cfg := adaptive.DefaultConfig()
 	cfg.Group, cfg.WanDev, cfg.TunnelDev = f.group, f.wan, f.tunDev
-	cfg.DNSBlock = func() bool { return f.dnsBlockOff == "" || !anyExists([]string{f.dnsBlockOff}) }
+	cfg.DNSAuto = f.dnsAutoPath != "" && f.apply && adaptive.IsDNSAutoTunnel(f.tunDev)
+	autoDNSOn := func() bool {
+		return cfg.DNSAuto && (f.dnsAutoOff == "" || !anyExists([]string{f.dnsAutoOff}))
+	}
+	cfg.DNSBlock = func() bool {
+		return autoDNSOn() || f.dnsBlockOff == "" || !anyExists([]string{f.dnsBlockOff})
+	}
 	e := adaptive.New(cfg, adaptive.NewProber(f.timeout, f.dns))
 	w := &adaptive.Writer{R: r, J: j, Group: f.group, Limit: f.limit, Observe: !f.apply, SaveEvery: f.saveEvery, KeepOps: 50}
 	// The Panel's switch (adaptive.disabled) is a file: looked at with every batch, so «выкл» stops
@@ -208,6 +216,7 @@ func runAdaptive(args []string) {
 		log.put("OWNED_UNREAD", f.ownedPath, err.Error()+" (starting an empty list)")
 	}
 	var omu sync.Mutex // owned, the writer and the mode: one change at a time
+	var applyOn atomic.Bool
 	// syncMode (omu held): the switch file read again.
 	syncMode := func() {
 		if p := f.apply && anyExists(observeIf); p != paused {
@@ -219,6 +228,7 @@ func runAdaptive(args []string) {
 			}
 		}
 		w.Observe = modeOf() == "observe"
+		applyOn.Store(!w.Observe)
 	}
 	// «Реклама и счётчики» in the sandbox (owner 13.11.2026; the rule «сначала песочница»): the
 	// names of ads.txt are only named - what would not be sent to the VPN and what would be
@@ -275,9 +285,15 @@ func runAdaptive(args []string) {
 		}
 	}
 	reloadHints()
+	var refreshMu sync.Mutex
 	refresh := func() bool {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
 		m, err := r.Read([]string{"groups", "routes", "doh"})
 		if err != nil {
+			if f.dnsAutoPath != "" {
+				_ = os.Remove(f.dnsAutoPath)
+			}
 			log.put("ROUTER_UNREAD", "-", err.Error())
 			return false
 		}
@@ -289,6 +305,14 @@ func runAdaptive(args []string) {
 				e.Refuse(h, adaptive.RefuseFor)
 			}
 			owned.Save()
+		}
+		syncMode()
+		var dnsTargets []string
+		if autoDNSOn() && modeOf() == "apply" {
+			dnsTargets = e.DNSAutoTargets(owned)
+		}
+		if err := adaptive.SaveDNSAutoTargets(f.dnsAutoPath, f.tunDev, dnsTargets); err != nil {
+			log.put("DNS_AUTO_STATE_FAILED", "-", err.Error())
 		}
 		omu.Unlock()
 		if _, ok := m.Groups[f.group]; !ok || len(m.RoutesOf(f.group)) == 0 {
@@ -368,7 +392,8 @@ func runAdaptive(args []string) {
 	}()
 
 	var mu sync.Mutex
-	pending := map[string]string{} // the name -> why it did not open directly
+	pending := map[string]string{} // name -> why it did not open directly
+	pendingDNS := map[string]bool{}
 	// A name found while no write happened for a batch's time is written at once (fix.39.2: the
 	// first blocked site waited up to 10 s for the ticker); the ones that follow within the batch
 	// time go together, as before - at most one write a batch time.
@@ -391,7 +416,12 @@ func runAdaptive(args []string) {
 					res := e.Check(ctx, n)
 					count("seen", 1)
 					switch res.Outcome {
-					case adaptive.Skip, adaptive.Known, adaptive.Cached:
+					case adaptive.Skip, adaptive.Known:
+						if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, res.Host) {
+							refresh()
+						}
+						continue
+					case adaptive.Cached:
 						continue
 					}
 					// The owner's «Вкл»: an advert or a counter is not added to the group.
@@ -414,8 +444,13 @@ func runAdaptive(args []string) {
 							log.put("SANDBOX_DNS_BLOCK", res.Host, "would send to the VPN with its DNS through the tunnel ("+d+"): "+why)
 						}
 					}
-					if res.Outcome == adaptive.Add && !skipAd {
+					dnsConfirmed := res.DNSAuto && autoDNSOn()
+					if (res.Outcome == adaptive.Add && !skipAd) || dnsConfirmed {
 						pending[res.Host] = res.Direct
+						if dnsConfirmed {
+							pending[res.Host] = res.Why
+						}
+						pendingDNS[res.Host] = dnsConfirmed
 						select {
 						case kick <- struct{}{}:
 						default:
@@ -433,7 +468,7 @@ func runAdaptive(args []string) {
 	if f.reconcile {
 		rc := adaptive.DefaultReconcile()
 		rc.TunnelDev = f.tunDev
-		rc.DNSBlock = func() bool { return f.dnsBlockOff == "" || !anyExists([]string{f.dnsBlockOff}) }
+		rc.DNSBlock = cfg.DNSBlock
 		prober := adaptive.NewProber(f.timeout, f.dns)
 		var vpnDownSaid time.Time
 		wg.Add(1)
@@ -474,6 +509,15 @@ func runAdaptive(args []string) {
 					log.put("MAINT_VPN_DOWN", "-", "the control sites do not open through the VPN: names that fail through it are not counted")
 				}
 				syncMode()
+				dnsChanged := false
+				if autoDNSOn() && modeOf() == "apply" {
+					for _, event := range ev {
+						if name := owned.Names[event.Host]; event.Event == "DNS_AUTO_CONFIRMED" && name != nil && name.DNSVia != f.tunDev {
+							name.DNSVia = f.tunDev
+							dnsChanged = true
+						}
+					}
+				}
 				if len(remove) > 0 {
 					lines := removalLines(ev)
 					b, err := w.Remove(remove, time.Now())
@@ -506,12 +550,12 @@ func runAdaptive(args []string) {
 				// The streaks of the checks are saved at most every ownedEvery (owner 12.11.2026: fewer
 				// writes to the USB drive; a power cut only delays a return by a check or two); a
 				// removal at once.
-				if len(remove) > 0 || time.Since(ownedSaved) >= ownedEvery {
+				if dnsChanged || len(remove) > 0 || time.Since(ownedSaved) >= ownedEvery {
 					owned.Save()
 					ownedSaved = time.Now()
 				}
 				omu.Unlock()
-				if len(remove) > 0 {
+				if dnsChanged || len(remove) > 0 {
 					refresh()
 				}
 			}
@@ -548,18 +592,34 @@ func runAdaptive(args []string) {
 	runBatch := func() {
 		mu.Lock()
 		var hosts []string
-		why := pending
+		why, dnsProof := pending, pendingDNS
 		for h := range pending {
 			hosts = append(hosts, h)
 		}
-		pending = map[string]string{}
+		pending, pendingDNS = map[string]string{}, map[string]bool{}
 		mu.Unlock()
 		omu.Lock()
 		syncMode()
 		syncAds()
+		if !autoDNSOn() {
+			allowed := hosts[:0]
+			for _, h := range hosts {
+				if !dnsProof[h] {
+					allowed = append(allowed, h)
+				}
+			}
+			hosts = allowed
+		}
 		if len(hosts) > 0 {
 			lastBatch = time.Now()
-			b, err := w.Add(hosts, time.Now())
+			tunnel := ""
+			for _, h := range hosts {
+				if dnsProof[h] {
+					tunnel = f.tunDev
+					break
+				}
+			}
+			b, err := w.AddForTunnel(hosts, time.Now(), tunnel)
 			switch {
 			case err != nil:
 				count("write_failed", 1)
@@ -571,7 +631,11 @@ func runAdaptive(args []string) {
 				count("added", len(b.Added))
 				for _, h := range b.Added {
 					log.put("ADDED", h, f.group)
-					owned.Names[h] = &adaptive.Name{Added: time.Now(), Why: why[h]}
+					name := &adaptive.Name{Added: time.Now(), Why: why[h]}
+					if dnsProof[h] {
+						name.DNSVia = f.tunDev
+					}
+					owned.Names[h] = name
 				}
 				if len(b.Added) > 0 {
 					owned.Mark(ads.Load())
@@ -602,6 +666,9 @@ func runAdaptive(args []string) {
 	for {
 		select {
 		case <-ctx.Done():
+			if f.dnsAutoPath != "" {
+				defer os.Remove(f.dnsAutoPath)
+			}
 			<-captureDone
 			wg.Wait()
 			summary()
@@ -644,7 +711,7 @@ func maintLog(prev map[string]int, ev []adaptive.ReconcileEvent, threshold int, 
 	still, unknown, vpnDown := 0, 0, false
 	for _, x := range ev {
 		switch x.Event {
-		case "REMOVE", "DROP":
+		case "REMOVE", "DROP", "DNS_AUTO_CONFIRMED":
 			continue
 		case "VPN_DOWN":
 			vpnDown = true

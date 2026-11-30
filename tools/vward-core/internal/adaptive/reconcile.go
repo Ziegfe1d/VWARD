@@ -68,8 +68,20 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 	}
 	for _, h := range o.Due(now, rc.Every, rc.Batch) {
 		n := o.Names[h]
-		r := p.Probe(ctx, h, wanDev)
 		n.Checked = now
+		var r ProbeResult
+		if n.DNSVia != "" && n.DNSVia == rc.TunnelDev && rc.DNSBlock != nil && rc.DNSBlock() {
+			// The router can already answer through the installed binding. An
+			// ISP-side check must resolve independently before counting as direct.
+			r = ProbeResult{Unknown, "direct DNS not independently confirmed"}
+			if tr, ok := p.(TunnelResolver); ok && wanDev != "" {
+				if ips := tr.LookupVia(ctx, h, wanDev); len(ips) > 0 {
+					r = tr.ProbeAt(ctx, h, wanDev, ips)
+				}
+			}
+		} else {
+			r = p.Probe(ctx, h, wanDev)
+		}
 		// A direct 403 or a certificate not for this name that the VPN answers properly is no
 		// «opens directly» (fix.39.2): the name stays, as for a direct failure.
 		if r.Verdict == Open && Suspect(r) && rc.TunnelDev != "" {
@@ -161,6 +173,9 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 					if ips := tr.LookupVia(ctx, h, rc.TunnelDev); len(ips) > 0 {
 						if v := tr.ProbeAt(ctx, h, rc.TunnelDev, ips); v.Verdict == Open && HTTPCode(v.Why) != "" && !WrongCert(v) {
 							ev = append(ev, ReconcileEvent{h, "SANDBOX_DNS_BLOCK", 0, strings.TrimPrefix(h, "www.") + "|in the group, the router's DNS has no address; through the tunnel " + ips[0].String() + "; vpn: " + v.Why})
+							if confirmedMissing(ctx, p, h) {
+								ev = append(ev, ReconcileEvent{h, "DNS_AUTO_CONFIRMED", 0, ""})
+							}
 						}
 					}
 				}

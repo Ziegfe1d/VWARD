@@ -53,7 +53,7 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.11
+VU_ENGINE_VERSION=2.0.12
 minimum_updater_version=$VU_ENGINE_VERSION
 manifest_v2_url=
 
@@ -1281,6 +1281,19 @@ vu_barrier_request_publish() {
     return "$vu_rr_publish_rc"
 }
 
+vu_dns_auto_quiesce() {
+    vu_da_state=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}/auto
+    for vu_da_file in "$vu_da_state/media-owned" "$vu_da_state/media-enabled"; do
+        if [ -e "$vu_da_file" ] || [ -L "$vu_da_file" ]; then
+            VWARD_DNS_AUTO_UPDATE_TOKEN="$VU_LOCK_TOKEN" \
+                "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" auto-suspend || return 1
+            [ ! -e "$vu_da_state/media-owned" ] && [ ! -L "$vu_da_state/media-owned" ] &&
+                [ ! -e "$vu_da_state/media-enabled" ] && [ ! -L "$vu_da_state/media-enabled" ] || return 1
+            break
+        fi
+    done
+}
+
 vu_barrier_enter() {
     [ "$VU_REQUEST_OWNED" = 1 ] || vu_barrier_request || return 1
     waited=0
@@ -1299,6 +1312,7 @@ vu_barrier_enter() {
         sed -i "s#^manifest_url=.*#manifest_url=$VWARD_TEST_FEED_BEFORE_BARRIER#" "$VU_CONFIG"
     vu_activity_clear || return 1
     vu_routing_quiet_check || return 1
+    vu_dns_auto_quiesce || { vu_log ERROR "Could not remove automatic DNS bindings before changing package files"; return 1; }
     return 0
 }
 
