@@ -4840,20 +4840,28 @@ function renderNav() {
   $('bellBtn').setAttribute('aria-label', n ? 'Уведомления: ' + n : 'Уведомления');
 }
 // Only the blocks whose markup changed are replaced: the rest keep their scroll, focus and open details.
-let rendered = null;
-function patchContent(html, whole) {
+let rendered = null, renderedContent = null;
+function patchContent(html, whole, background) {
+  if (background && !whole && html === renderedContent) return;
   const box = $('content'), t = document.createElement('template');
   t.innerHTML = html;
   ddEnhance(t.content);
   t.content.querySelectorAll('.meter i[data-width]').forEach(i => { i.style.width = Math.max(0, Math.min(100, Number(i.dataset.width))) + '%'; });
   const fresh = [...t.content.children], old = [...box.children];
+  // A dirty field may have lost focus without being submitted. Keep its block
+  // in place during background updates, including when other blocks change.
+  const dirty = background && !whole ? old.filter(block =>
+    [...block.querySelectorAll('textarea,input:not([type]),input[type="text"],input[type="search"],input[type="url"],input[type="password"],input[type="number"],input[type="email"],input[type="tel"]')]
+      .some(field => field.value !== field.defaultValue)) : [];
+  if (dirty.length && fresh.length !== old.length) return;
+  renderedContent = dirty.length ? null : html;
   // A card that was a placeholder or the browser's copy fades in with the router's answer.
   const waited = new Set([...box.querySelectorAll('.card.skel[data-card], .card.stale[data-card]')].map(c => c.dataset.card));
   // A refresh of the same page keeps its height while the blocks are swapped: a page that
   // shrank for a moment brought the phone's address bar back and moved the bottom bar.
   if (!whole) box.style.minHeight = box.offsetHeight + 'px';
   if (whole || fresh.length !== old.length) box.replaceChildren(t.content);
-  else fresh.forEach((n, i) => { if (!old[i].isEqualNode(n)) old[i].replaceWith(n); });
+  else fresh.forEach((n, i) => { if (!dirty.includes(old[i]) && !old[i].isEqualNode(n)) old[i].replaceWith(n); });
   // A new page slides in a little; a refresh of the same page never moves.
   if (whole) { box.classList.remove('page-enter'); void box.offsetWidth; box.classList.add('page-enter'); }
   if (waited.size) box.querySelectorAll('.card[data-card]').forEach(c => { if (waited.has(c.dataset.card) && !c.matches('.skel, .stale')) { c.classList.add('fade-in'); c.addEventListener('animationend', () => c.classList.remove('fade-in'), { once: true }); } });
@@ -4984,7 +4992,8 @@ function fitTitle(el) {
   el.style.fontSize = '';
   for (let fs = parseFloat(getComputedStyle(el).fontSize) || 18; el.scrollWidth > el.clientWidth + 1 && fs > 13; fs -= 1) el.style.fontSize = (fs - 1) + 'px';
 }
-function render() {
+function render(background = false) {
+  pendingPageDraw = null;
   const p = page(current);
   PAGEQ = null;
   document.title = p.title + ' · VWARD';
@@ -5000,7 +5009,7 @@ function render() {
   // smaller until it fits, down to 13 px; only below that it ends in «…».
   $('pageTitle').innerHTML = '<span class="page-title-text">' + esc(p.title) + '</span>';
   fitTitle($('pageTitle').firstChild);
-  patchContent(offNotice() + html, rendered !== current);
+  patchContent(offNotice() + html, rendered !== current, background === true);
   rendered = current;
   // A chosen chip scrolled out of its row is brought back into view (the row only, not the page).
   document.querySelectorAll('.chips').forEach(row => {
@@ -5052,16 +5061,23 @@ function busyStart(id, keys) {
 }
 function busyEnd(b) { if (!b || pageBusy !== b) return; pageBusy = null; document.body.classList.remove('loading', 'slow'); }
 const busyOn = id => !!pageBusy && pageBusy.id === id;
-let pendingPageDraw = null;
+let pendingPageDraw = null, pageDrawQueued = false;
 function schedulePageDraw(id) {
   if (current !== id) return;
-  if (pendingPageDraw === null) requestAnimationFrame(() => {
-    const pageId = pendingPageDraw;
-    pendingPageDraw = null;
-    if (current === pageId && !editing && !document.activeElement.matches('input,select,textarea')) render();
-  });
   pendingPageDraw = id;
+  if (pageDrawQueued) return;
+  pageDrawQueued = true;
+  requestAnimationFrame(() => {
+    pageDrawQueued = false;
+    if (current !== pendingPageDraw) { pendingPageDraw = null; return; }
+    if (editing || document.activeElement?.matches('input,select,textarea,[contenteditable="true"]')) return;
+    pendingPageDraw = null;
+    render(true);
+  });
 }
+document.addEventListener('focusout', () => {
+  if (pendingPageDraw !== null) schedulePageDraw(pendingPageDraw);
+});
 async function refreshPage(busy, auto) {
   const id = current, keys = DATA_FOR(id).concat('off', 'notes'), b = busy ? busyStart(id, keys) : null;
   // owner 12.11.2026: «Журналы» load on «Показать журнал» only; a history loads on opening and on

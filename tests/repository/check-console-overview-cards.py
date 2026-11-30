@@ -118,7 +118,7 @@ for k, v in o.items():
         fail(f"{k}: the line under the value is too long for one line: {v[2]!r}")
 # The first screen starts its own requests immediately. Cached resources
 # never produce a paint, and replies in one frame share a paint.
-refresh = JS[JS.index("let pendingPageDraw = null;"):JS.index("// The open journal follows")]
+refresh = JS[JS.index("let pendingPageDraw = null,"):JS.index("// The open journal follows")]
 startup = JS[JS.index("const initialPage = current;"):JS.rindex("restartTimer();")]
 program = r"""
 const assert = require('node:assert/strict');
@@ -127,7 +127,11 @@ const S = {}, inflight = {}, ACTAT = {}, calls = [], frames = [], resolve = {};
 const DATA_FOR = () => ['route', 'listsOverview'];
 const freshResource = key => ['off', 'notes'].includes(key);
 const resourceRequestKey = key => key;
-const document = {activeElement: {matches: () => false}};
+let focused = true;
+const listeners = {};
+const document = {activeElement: {matches: () => focused},
+  addEventListener: (name, handler) => { listeners[name] = handler; }};
+
 const requestAnimationFrame = callback => frames.push(callback);
 const render = () => { paints++; };
 const busyStart = id => pageBusy = {id};
@@ -142,6 +146,13 @@ function load(key) {
   resolve.route();
   resolve.listsOverview();
   await Promise.resolve();
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(paints, 0);
+  assert.equal(frames.length, 0);
+  focused = false;
+  listeners.focusout();
+  listeners.focusout();
   assert.equal(frames.length, 1);
   frames.shift()();
   assert.equal(paints, 1);
@@ -217,6 +228,39 @@ const LOADERS = {listd: () => {
   await Promise.all([replacement, sameReplacement]);
   assert.equal(resourceData('listd').revision, 3);
 })();
+"""
+r = subprocess.run(["node", "-e", program], capture_output=True, text=True)
+if r.returncode:
+    fail(r.stderr[-1800:])
+
+# Background cycles with identical markup never parse or patch the DOM.
+patch = JS[JS.index("let rendered = null, renderedContent"):JS.index("/* ---------- Потянуть вниз")]
+program = r"""
+const assert = require('node:assert/strict');
+let parsed = 0, replaced = 0, draft = '';
+const field = {get value() { return draft; }, defaultValue: ''};
+const old = [
+  {querySelectorAll: () => [field], isEqualNode: () => false, replaceWith: () => assert.fail('draft replaced')},
+  {querySelectorAll: () => [], isEqualNode: () => false, replaceWith: () => { replaced++; }}
+];
+const box = {children: old, querySelectorAll: () => [], style: {}, offsetHeight: 100};
+const $ = () => box;
+const ddEnhance = () => {};
+const FERR = null;
+const requestAnimationFrame = () => {};
+const document = {createElement: () => {
+  parsed++;
+  return {content: {children: [{}, {}], querySelectorAll: () => []}};
+}};
+""" + patch + r"""
+renderedContent = 'same';
+for (let i = 0; i < 10; i++) patchContent('same', false, true);
+assert.equal(parsed, 0);
+draft = 'unsaved';
+patchContent('different', false, true);
+assert.equal(parsed, 1);
+assert.equal(replaced, 1);
+assert.equal(field.value, 'unsaved');
 """
 r = subprocess.run(["node", "-e", program], capture_output=True, text=True)
 if r.returncode:
