@@ -86,11 +86,14 @@ dns_rules_check()
     DR_MISSN=$(printf '%s\n' "$DR_MISS" | grep -c .)
     DR_LIVEN=$((DR_WANT - DR_MISSN))
     if [ "$DR_MISSN" -eq 0 ]; then
-        DR_RES=no
+        DR_RES=skipped
         DR_FIRST=$(printf '%s\n' "$DR_RULES" | awk 'NF == 2 {print $2; exit}')
-        if [ -z "$DR_FIRST" ] || "${VWARD_NSLOOKUP:-nslookup}" "$DR_FIRST" 127.0.0.1 2>/dev/null |
-            awk '/^Name:/ {n = 1; next} n && /[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/ {ok = 1} END {exit !ok}'; then
-            DR_RES=yes
+        if [ -n "$DR_FIRST" ]; then
+            DR_RES=no
+            if "${VWARD_NSLOOKUP:-nslookup}" "$DR_FIRST" 127.0.0.1 2>/dev/null |
+                awk '/^Name:/ {n = 1; next} n && /[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/ {ok = 1} END {exit !ok}'; then
+                DR_RES=yes
+            fi
         fi
         printf 'RESULT=ok\nCONFIG=%s\nLIVE=%s\nTRIES=%s\nRESOLVES=%s\nAT=%s\nSIGNATURE=%s\n' "$DR_WANT" "$DR_LIVEN" "$DR_TRIES" "$DR_RES" "$NOW_EPOCH" "$DR_SIG" > "$DR"
         echo "$NOW_TEXT|DNS_RULES result=ok config=$DR_WANT live=$DR_LIVEN tries=$DR_TRIES resolves=$DR_RES" >> "$DR_LOG"
