@@ -1828,11 +1828,23 @@ EOF_ISTATS
 
     HINT_LAST="$(tail -n 1 /opt/var/log/vward-route-hints.log 2>/dev/null)"
     IP_LAST="$(tail -n 1 /opt/var/log/vward-policy-sync-sync.log 2>/dev/null)"
+    MEDIA_DNS_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
+    MEDIA_DNS_HELPER=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
+    MEDIA_DNS=off
+    if [ -e "$MEDIA_DNS_STATE/media-owned" ] || [ -e "$MEDIA_DNS_STATE/media-enabled" ]; then
+        MEDIA_DNS_RESULT="$("$MEDIA_DNS_HELPER" media-status 2>/dev/null)"
+        case "$MEDIA_DNS_RESULT" in
+            state=ready|state=waiting_vpn|state=recovering|state=recovery_required)
+                MEDIA_DNS=${MEDIA_DNS_RESULT#state=} ;;
+            *) MEDIA_DNS=unverified ;;
+        esac
+    fi
 
     "$JQ" -n \
       --arg ts "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
       --arg hint_last "$HINT_LAST" \
       --arg ip_last "$IP_LAST" \
+      --arg media_dns "$MEDIA_DNS" \
       --argjson domain_rows "$DOMAIN_ROWS" \
       --argjson domain_unique "$DOMAIN_UNIQUE" \
       --argjson domain_categories "$DOMAIN_CATEGORIES" \
@@ -1862,6 +1874,7 @@ EOF_ISTATS
             last_update:$hint_last
         },
         adaptive:{count:$adaptive_count,recent:$adaptive_recent,names:$adaptive_names},
+        media_dns:{state:$media_dns},
         ip:{
             categories:$ip_categories,
             cidr_total:$ip_cidr_total,
