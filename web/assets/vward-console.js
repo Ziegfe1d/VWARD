@@ -5070,7 +5070,8 @@ function schedulePageDraw(id) {
   requestAnimationFrame(() => {
     pageDrawQueued = false;
     if (current !== pendingPageDraw) { pendingPageDraw = null; return; }
-    if (editing || document.activeElement?.matches('input,select,textarea,[contenteditable="true"]')) return;
+    const active = document.activeElement;
+    if (editing || (active && active.matches('input,select,textarea,[contenteditable="true"]'))) return;
     pendingPageDraw = null;
     render(true);
   });
