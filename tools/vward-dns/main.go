@@ -204,10 +204,24 @@ func interfaceDialer(device string) dialContext {
 }
 
 // checkDNSPath proves a remote DNS response without the system resolver.
-// Exit 1 means a network error. Local errors and ambiguous replies return 2.
+// Some VPNs filter UDP/53. Report an outage only if TCP also fails.
 func checkDNSPath(u *tunnelUpstream) int {
+	udp := probeDNSPath(u, "udp")
+	if udp == 0 {
+		return 0
+	}
+	tcp := probeDNSPath(u, "tcp")
+	if tcp == 0 || (udp == 1 && tcp == 1) {
+		return tcp
+	}
+	return 2
+}
+
+func probeDNSPath(u *tunnelUpstream, transport string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
 	query := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
-	response, err := u.Exchange(query)
+	response, err := u.exchange(ctx, transport, query)
 	if err != nil {
 		var netErr net.Error
 		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, syscall.ENETUNREACH) ||
@@ -216,7 +230,7 @@ func checkDNSPath(u *tunnelUpstream) int {
 		}
 		return 2
 	}
-	if response.Rcode == dns.RcodeSuccess {
+	if !response.Truncated && response.Rcode == dns.RcodeSuccess {
 		for _, answer := range response.Answer {
 			if a, ok := answer.(*dns.A); ok && strings.EqualFold(a.Hdr.Name, query.Question[0].Name) &&
 				a.A.IsGlobalUnicast() && !a.A.IsPrivate() {

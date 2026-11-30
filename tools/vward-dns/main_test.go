@@ -105,6 +105,15 @@ func TestPilotExchange(t *testing.T) {
 	if got := checkDNSPath(bound); got != 0 {
 		t.Fatalf("the matching remote DNS answer must prove the path: %d", got)
 	}
+	bound.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "udp4" {
+			return nil, context.DeadlineExceeded
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	if got := checkDNSPath(bound); got != 0 {
+		t.Fatalf("UDP filtering must still allow a TCP answer to prove the path: %d", got)
+	}
 }
 
 type testUpstream struct {
