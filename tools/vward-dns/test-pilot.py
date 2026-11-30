@@ -129,7 +129,12 @@ int main(int argc, char **argv) {
     invoke = 'comm() { echo "comm: not found" >&2; return 127; }; . "$0"'
     pilot = SHELL + ["-c", invoke, str(HERE / "pilot.sh")]
 
+    installed_pilot = None
+
     def call(action, **settings):
+        if installed_pilot is not None and action.startswith("media-"):
+            return subprocess.run(installed_pilot + [action], env=env | settings | {"VWARD_DNS_BIN": ""},
+                                  text=True, capture_output=True, timeout=60)
         return subprocess.run(pilot + [action], env=env | settings, text=True, capture_output=True, timeout=60)
 
     def set_rules(rules):
@@ -315,12 +320,24 @@ int main(int argc, char **argv) {
     assert (fake / "mutations").read_text() == before
     set_rules([])
 
+    packaged = binary
     try:
         r = call("media-enable", PILOT_BAD_PROBE="1")
         assert r.returncode and "original_dns_configuration_restored" in r.stdout, r
         assert_restored([])
         assert not owned.exists() and not enabled.exists() and not pidfile.exists()
 
+        # The installed helper must use the packaged resolver with no bin override.
+        package_dir = fake / "opt/share/vward/dns-media"
+        package_dir.mkdir(parents=True, exist_ok=True)
+        arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[os.uname().machine]
+        packaged = package_dir / f"vward-dns-linux-{arch}"
+        shutil.copy2(binary, packaged)
+        shutil.copy2(HERE / "domains.txt", package_dir / "domains.txt")
+        helper = fake / "opt/bin/vward-dns-media.sh"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(HERE / "pilot.sh", helper)
+        installed_pilot = SHELL + ["-c", invoke, str(helper)]
         r = call("media-enable")
         assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
         assert sorted(state.read_text().splitlines()) == media
@@ -383,13 +400,13 @@ int main(int argc, char **argv) {
         set_rules(media)
         # Rollback still works after the listener's binary has been removed.
         backup = fake / "resolver-backup"
-        shutil.copy2(binary, backup)
-        binary.unlink()
+        shutil.copy2(packaged, backup)
+        packaged.unlink()
         r = call("media-disable", PILOT_LAN_ADDRESS="192.168.2.1")
         assert r.returncode == 0 and "original_dns_configuration_restored" in r.stdout, r
         assert_restored([])
         assert not owned.exists() and not enabled.exists() and not pidfile.exists()
-        shutil.copy2(backup, binary)
+        shutil.copy2(backup, packaged)
 
         # Power loss interrupted the initial commit. The owned journal alone
         # authorizes removal of the recorded partial attachment, not enabling.
@@ -403,7 +420,8 @@ int main(int argc, char **argv) {
     finally:
         if pidfile.exists():
             pid = int(pidfile.read_text().split()[0])
-            if Path(f"/proc/{pid}/exe").resolve() == binary:
+            exe = Path(f"/proc/{pid}/exe")
+            if exe.is_symlink() and os.readlink(exe).removesuffix(" (deleted)") in (str(binary), str(packaged)):
                 os.kill(pid, signal.SIGTERM)
 
 print("VWARD_DNS_PILOT=PASS")

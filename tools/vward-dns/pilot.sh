@@ -401,6 +401,29 @@ if [ "$1" = trial ]; then
     case "$HOLD_SECONDS" in *[!0-9]*) fail invalid_hold_seconds ;; esac
     [ "$HOLD_SECONDS" -le 180 ] 2>/dev/null || fail invalid_hold_seconds
 fi
+# The signed VWARD package includes the resolver for each supported CPU.
+# Temporary pilot bundles still use their adjacent binary.
+case "$1" in media-enable|media-reconcile|media-disable)
+    if [ -z "${VWARD_DNS_BIN:-}" ]; then
+        case "$(uname -m)" in
+            aarch64|arm64) media_arch=arm64 ;;
+            x86_64|amd64) media_arch=amd64 ;;
+            mips*)
+                if [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" = "$(printf '\002')" ]; then
+                    media_arch=mips
+                else
+                    media_arch=mipsle
+                fi ;;
+            *) media_arch= ;;
+        esac
+        if [ -n "$media_arch" ]; then
+            media_packaged=$ROOT/opt/share/vward/dns-media/vward-dns-linux-$media_arch
+            if [ -x "$media_packaged" ] || [ "${0##*/}" = vward-dns-media.sh ]; then
+                BIN=$media_packaged
+            fi
+        fi
+    fi ;;
+esac
 case "$1" in
     media-disable|media-reconcile|restore) ;;
     *) [ -x "$BIN" ] || fail binary_missing ;;

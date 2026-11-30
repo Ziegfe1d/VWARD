@@ -38,6 +38,9 @@ func OpenCapture(dev string) (*Capture, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ifi.Flags&net.FlagUp == 0 {
+		return nil, fmt.Errorf("bind %s: %w", dev, syscall.ENETDOWN)
+	}
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, int(htons(syscall.ETH_P_ALL)))
 	if err != nil {
 		return nil, fmt.Errorf("packet socket: %v", err)
@@ -52,7 +55,10 @@ func OpenCapture(dev string) (*Capture, error) {
 	}
 	// A second's timeout: the reader notices a stop.
 	tv := syscall.Timeval{Sec: 1}
-	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("receive timeout: %w", err)
+	}
 	return &Capture{fd: fd}, nil
 }
 

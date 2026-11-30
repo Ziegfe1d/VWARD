@@ -51,7 +51,11 @@ jobs:
           busybox sh -n tools/vward-dns/pilot.sh
           python3 tools/vward-dns/test-pilot.py
       - name: Build vward-dns
-        run: tools/vward-dns/build.sh "$RUNNER_TEMP/vward-dns"
+        run: |
+          tools/vward-dns/build.sh "$RUNNER_TEMP/vward-dns"
+          for arch in mipsle mips arm64 amd64; do
+            cmp "$RUNNER_TEMP/vward-dns/vward-dns-$arch/vward-dns" "tools/vward-dns/dist/vward-dns-linux-$arch"
+          done
       - name: Upload checked vward-dns package
         uses: actions/upload-artifact@v4
         with:

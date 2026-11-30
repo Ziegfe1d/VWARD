@@ -36,6 +36,10 @@ runtime	components/runtime/init.d/S89vward-update-recovery	/opt/etc/init.d/S89vw
 runtime	components/runtime/scripts/vward-cron-supervisor.sh	/opt/bin/vward-cron-supervisor.sh	0755
 runtime	tools/vward-dns/pilot.sh	/opt/bin/vward-dns-media.sh	0755
 runtime	tools/vward-dns/domains.txt	/opt/share/vward/dns-media/domains.txt	0644
+runtime	tools/vward-dns/dist/vward-dns-linux-mipsle	/opt/share/vward/dns-media/vward-dns-linux-mipsle	0755
+runtime	tools/vward-dns/dist/vward-dns-linux-mips	/opt/share/vward/dns-media/vward-dns-linux-mips	0755
+runtime	tools/vward-dns/dist/vward-dns-linux-arm64	/opt/share/vward/dns-media/vward-dns-linux-arm64	0755
+runtime	tools/vward-dns/dist/vward-dns-linux-amd64	/opt/share/vward/dns-media/vward-dns-linux-amd64	0755
 runtime	components/runtime/scripts/vward-sentinel.sh	/opt/bin/vward-sentinel.sh	0755
 runtime	components/runtime/scripts/vward-sentinel-act.sh	/opt/bin/vward-sentinel-act.sh	0755
 runtime	components/runtime/scripts/vward-off.sh	/opt/bin/vward-off.sh	0755

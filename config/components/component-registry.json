@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "platform": "VWARD Platform",
-  "platform_version": "0.2.0-rc.2.fix.39.13",
+  "platform_version": "0.2.0-rc.2.fix.39.15",
   "component_version_policy": "platform-release",
   "components": [
     {
@@ -198,6 +198,10 @@
         "/opt/bin/vward-cron-supervisor.sh",
         "/opt/bin/vward-dns-media.sh",
         "/opt/share/vward/dns-media/domains.txt",
+        "/opt/share/vward/dns-media/vward-dns-linux-mipsle",
+        "/opt/share/vward/dns-media/vward-dns-linux-mips",
+        "/opt/share/vward/dns-media/vward-dns-linux-arm64",
+        "/opt/share/vward/dns-media/vward-dns-linux-amd64",
         "/opt/bin/vward-sentinel.sh",
         "/opt/bin/vward-sentinel-act.sh",
         "/opt/bin/vward-off.sh",
