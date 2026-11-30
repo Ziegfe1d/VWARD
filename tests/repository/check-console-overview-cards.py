@@ -126,6 +126,7 @@ let current = 'overview', editing = false, pageBusy = null, paints = 0;
 const S = {}, inflight = {}, ACTAT = {}, calls = [], frames = [], resolve = {};
 const DATA_FOR = () => ['route', 'listsOverview'];
 const freshResource = key => ['off', 'notes'].includes(key);
+const resourceRequestKey = key => key;
 const document = {activeElement: {matches: () => false}};
 const requestAnimationFrame = callback => frames.push(callback);
 const render = () => { paints++; };
@@ -152,6 +153,48 @@ function load(key) {
   assert.equal(paints, 1);
   resolve.security();
   resolve.update();
+})();
+"""
+r = subprocess.run(["node", "-e", program], capture_output=True, text=True)
+if r.returncode:
+    fail(r.stderr[-1800:])
+
+# A late result from the previous list must not block or replace the
+# currently selected list. Requests for the same target still share a flight.
+loader_start = JS.index("const scopedResources =")
+loader = JS[loader_start:JS.index("const st =", loader_start)]
+program = r"""
+const assert = require('node:assert/strict');
+let current = 'l-alpha';
+const S = {loadedAt: {}, errors: {}, cached: {}}, KEY_TTL = {}, inflight = {};
+const calls = [], replies = {};
+const cacheWrite = () => {};
+const LOADERS = {listd: () => {
+  const target = current;
+  calls.push(target);
+  return new Promise((done, fail) => { replies[target] = {done, fail}; });
+}};
+""" + loader + r"""
+(async () => {
+  const first = load('listd');
+  current = 'l-beta';
+  const second = load('listd');
+  const again = load('listd', true);
+  assert.deepEqual(calls, ['l-alpha', 'l-beta']);
+  replies['l-beta'].done({name: 'beta'});
+  await Promise.all([second, again]);
+  replies['l-alpha'].done({name: 'alpha'});
+  await first;
+  assert.equal(resourceData('listd').name, 'beta');
+  assert.equal((await load('listd')).name, 'beta');
+  const betaTimestamp = S.loadedAt.listd;
+  current = 'l-gamma';
+  assert.equal(resourceData('listd'), null);
+  const third = load('listd');
+  replies['l-gamma'].fail(new Error('failed'));
+  assert.equal(await third, null);
+  assert.equal(S.loadedAt.listd, betaTimestamp);
+  assert.deepEqual(calls, ['l-alpha', 'l-beta', 'l-gamma']);
 })();
 """
 r = subprocess.run(["node", "-e", program], capture_output=True, text=True)

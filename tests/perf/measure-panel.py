@@ -37,16 +37,17 @@ spec.loader.exec_module(audit)
 PROC_MS, RUNCFG_S, NDMC_S, RCI_S = 10, 4.0, 0.3, 0.1
 CGI = "/opt/share/vward/console/www/cgi-bin/api.cgi"
 
-# Page -> the data requests it makes at opening (PAGES[].data of vward-console.js, plus the
-# «off» and «notes» every page adds).
+# Data requests when navigating inside the Panel (PAGES[].data of
+# vward-console.js plus page-specific additions from refreshPage).
+# The initial tab bootstrap can also fetch global status, security and update information.
 PAGES = {
-    "Обзор": ["status", "route-data", "wifi-data", "ads-data", "ads-view&view=stats", "lists-data", "awg-data", "tunnel-quality"],
-    "Сеть": ["status", "security-data", "config-data", "wifi-data"],
+    "Обзор": ["status", "route-data", "ads-data", "ads-view&view=stats", "lists-data&view=summary", "awg-data&view=summary", "tunnel-quality"],
+    "Сеть": ["status", "security-data", "config-data"],
     "VPN": ["status", "security-data", "config-data", "route-data", "awg-data", "ext-update-data", "tunnel-quality"],
     "Маршруты": ["route-data", "security-data", "status", "config-data", "lists-data", "services-data"],
     "Реклама": ["ads-data", "security-data", "ads-view&view=publish-status", "ads-https-data"],
     "DNS (ИИ)": ["ai-data", "status", "config-data"],
-    "Компоненты": ["status", "ads-data", "ads-view&view=agh", "security-data", "ext-update-data", "awg-data"],
+    "Компоненты": ["status", "config-data", "cron-data", "ads-data", "ads-view&view=agh", "security-data", "ext-update-data", "awg-data"],
     "Система": ["status", "diagnostics", "security-data", "config-data", "stability", "cron-data", "cleanup-data", "backup-data", "update-data", "ext-update-data"],
     "Настройки": ["security-data", "auth", "status", "config-data"],
 }

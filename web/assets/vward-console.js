@@ -685,17 +685,40 @@ const diagRunNote = () => {
   return r.error ? '<p class="result-note warn" role="status">Проверка не выполнена в ' + at + ': ' + esc(r.error) + '</p>'
                  : '<p class="result-note" role="status">Проверка выполнена в ' + at + ': в норме ' + r.ok + ' из ' + r.n + '.</p>';
 };
-const freshResource = key => S[key] && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
+const scopedResources = new Set(['listd', 'laddr', 'svcd']);
+const resourceTargets = {};
+function resourceRequestKey(key) {
+  return scopedResources.has(key) ? key + ':' + current : key;
+}
+function resourceData(key) {
+  return !scopedResources.has(key) || resourceTargets[key] === resourceRequestKey(key) ? S[key] : null;
+}
+const freshResource = key => resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
 async function load(key, force) {
-  if (inflight[key]) return inflight[key];
+  const requestKey = resourceRequestKey(key);
+  if (inflight[requestKey]) return inflight[requestKey];
   if (!force && freshResource(key)) return S[key];
-  inflight[key] = (async () => {
-    try { S[key] = await LOADERS[key](); S.errors[key] = null; delete S.cached[key]; cacheWrite(key); if (key === 'status') panelVerWatch(); }
-    catch (e) { S.errors[key] = e.message; }
-    finally { S.loadedAt[key] = Date.now(); delete inflight[key]; }
-    return S[key];
+  inflight[requestKey] = (async () => {
+    try {
+      const value = await LOADERS[key]();
+      if (resourceRequestKey(key) !== requestKey) return value;
+      S[key] = value;
+      if (scopedResources.has(key)) resourceTargets[key] = requestKey;
+      S.errors[key] = null;
+      delete S.cached[key];
+      cacheWrite(key);
+      if (key === 'status') panelVerWatch();
+    } catch (e) {
+      if (resourceRequestKey(key) === requestKey) S.errors[key] = e.message;
+    } finally {
+      if (resourceRequestKey(key) === requestKey && (!scopedResources.has(key) || resourceTargets[key] === requestKey)) {
+        S.loadedAt[key] = Date.now();
+      }
+      delete inflight[requestKey];
+    }
+    return resourceData(key);
   })();
-  return inflight[key];
+  return inflight[requestKey];
 }
 const st = () => S.status || {};
 // The router got a new VWARD while this tab was open: its scripts are the old ones. Say so once,
@@ -1605,7 +1628,6 @@ function listPath(l) {
   const tuns = (st().wg && st().wg.interfaces) || [];
   return tuns.length > 1 && l.route && tuns.some(t => t.name === l.route) ? 'через ' + tunLabel(l.route) : viaIs(l, 'vpn') ? 'через VPN' : viaIs(l, 'bypass') ? 'в обход VPN' + (l.doh.length ? ', Smart DNS: ' + l.doh.join(', ') : '') : viaIs(l, 'none') ? 'без маршрута' : 'через ' + l.route;
 }
-let listWant = '';
 // r-lists: «Авто» - VWARD's policy decides (watch); otherwise the route the list has now.
 // Four explicit paths; DNS requires the configured responding Smart DNS server.
 const LIST_MODES = [['auto', 'Авто'], ['vpn', 'VPN'], ['dns', 'DNS'], ['bypass', 'Провайдер']];
@@ -1671,7 +1693,7 @@ function routeSourcesRow(r) {
 }
 // Addresses Keenetic learned for one list, by domain (list-addrs).
 function addrPage(name) {
-  const a = S.laddr, fresh = a && a.name === name, l = ((S.lists && S.lists.lists) || []).find(x => x.name === name);
+  const a = resourceData('laddr'), fresh = a && a.name === name, l = ((S.lists && S.lists.lists) || []).find(x => x.name === name);
   if (!fresh && !(a && a.error)) return panel(l ? l.description || l.name : 'Список', empty('Загрузка…'));
   if (!a.ok) return panel(l ? l.description || l.name : 'Список', empty(errText(a)));
   const got = a.entries.filter(e => e.v4.length || e.v6.length), none = a.entries.length - got.length;
@@ -1737,12 +1759,11 @@ function ownListPage(l) {
       { desc: 'Правило действует на домен и его поддомены; маршрут - ' + (prof().tunnel_interface ? tunLabel(prof().tunnel_interface) : 'VPN') + '. Булавка: автоподбор и сверка маршрутов не снимают домен с VPN.' });
 }
 function listPage(name) {
-  const l = ((S.lists && S.lists.lists) || []).find(x => x.name === name), d = S.listd, ok = cfgOk();
+  const l = ((S.lists && S.lists.lists) || []).find(x => x.name === name), d = resourceData('listd'), ok = cfgOk();
   const tuns = (st().wg && st().wg.interfaces) || [];
   if (!l) return loadError(['lists']) + panel('Список', empty(S.lists ? 'Такого списка нет в Keenetic' : 'Загрузка…'));
   // fix.38.1 (owner 12.11.2026): every list opens its own page, VWARD's own list too.
   if (listOwn(l)) return ownListPage(l);
-  if ((!d || d.name !== name) && listWant !== name) { listWant = name; load('listd', true).then(render); }
   const fresh = d && d.name === name, title = l.description || l.name, can = ok && (viaIs(l, 'vpn') || viaIs(l, 'bypass'));
   const editOk = ok && !l.dns_mode;
   const rm = (act, v, label) => '<button class="icon-btn" type="button" data-list-dom="' + act + '" data-dom="' + esc(v) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"' + (editOk ? '' : ' disabled') + '>' + ico('close') + '</button>';
@@ -4212,7 +4233,7 @@ function svcVia(e) {
   return !S.lists ? '' : !l ? 'список удалён в Keenetic' : !l.route ? 'без маршрута' : (e.tunnel !== 'auto' ? '' : pin ? 'по категории · ' : 'автоматически · ') + 'через ' + tunLabel(l.route);
 }
 function servicePage(id) {
-  const V = S.services, x = V && (V.services || []).find(v => v.id === id), e = V && (V.enabled || []).find(v => v.id === id), d = S.svcd;
+  const V = S.services, x = V && (V.services || []).find(v => v.id === id), e = V && (V.enabled || []).find(v => v.id === id), d = resourceData('svcd');
   if (!x) return loadError(['services']) + panel('Сервис', empty(V ? 'Такого сервиса нет в каталоге' : 'Загрузка…'));
   const tuns = (st().wg && st().wg.interfaces) || [], ok = cfgOk() && !SVC.busy;
   const l = e && ((S.lists && S.lists.lists) || []).find(v => v.name === e.group);
@@ -5061,7 +5082,7 @@ async function refreshPage(busy, auto) {
   // Cached answers are already visible. New answers can share a paint without
   // making a fast card wait for the slowest request.
   const draw = () => schedulePageDraw(id);
-  await Promise.all([...new Set(keys)].filter(k => inflight[k] || !freshResource(k)).map(k => load(k).then(draw, draw)));
+  await Promise.all([...new Set(keys)].filter(k => inflight[resourceRequestKey(k)] || !freshResource(k)).map(k => load(k).then(draw, draw)));
   if (b && pageBusy === b) { busyEnd(b); draw(); }
 }
 // The open journal follows the router: on opening, every REFRESH_SEC while shown,
