@@ -177,14 +177,18 @@ loader = JS[loader_start:JS.index("const st =", loader_start)]
 program = r"""
 const assert = require('node:assert/strict');
 let current = 'l-alpha';
-const S = {loadedAt: {}, errors: {}, cached: {}}, KEY_TTL = {}, inflight = {};
+let now = 100000;
+Date.now = () => now;
+const S = {loadedAt: {}, errors: {}, cached: {}}, KEY_TTL = {listd: 110}, inflight = {};
+const FILES = {root: 'etc', path: ''}, ADSV = {filter: 'all', search: ''};
 const calls = [], replies = {};
-const cacheWrite = () => {};
-const LOADERS = {listd: () => {
-  const target = current;
+let writes = 0;
+const cacheWrite = () => { writes++; }, errText = x => x.error;
+const request = target => {
   calls.push(target);
   return new Promise((done, fail) => { replies[target] = {done, fail}; });
-}};
+};
+const LOADERS = {listd: () => request(current), files: () => request(FILES.path), qlog: () => request(ADSV.search)};
 """ + loader + r"""
 (async () => {
   const first = load('listd');
@@ -204,9 +208,12 @@ const LOADERS = {listd: () => {
   const third = load('listd');
   replies['l-gamma'].fail(new Error('failed'));
   assert.equal(await third, null);
+  assert.equal(await load('listd'), null, 'backoff must not return another list');
+  assert.equal(resourceIssue('listd'), 'failed');
   assert.equal(S.loadedAt.listd, betaTimestamp);
   assert.deepEqual(calls, ['l-alpha', 'l-beta', 'l-gamma']);
   current = 'l-beta';
+  assert.equal(resourceIssue('listd'), null, 'a previous list error must not follow the user');
   const background = load('listd', true);
   const beforeWrite = replies['l-beta'];
   const afterWrite = load('listd', true, true);
@@ -227,6 +234,44 @@ const LOADERS = {listd: () => {
   replies['l-beta'].done({name: 'beta', revision: 3});
   await Promise.all([replacement, sameReplacement]);
   assert.equal(resourceData('listd').revision, 3);
+  const lastGood = S.loadedAt.listd, lastWrites = writes;
+  now += 1;
+  const busy = load('listd', true);
+  replies['l-beta'].done({ok: false, error: 'busy'});
+  await busy;
+  assert.equal(resourceData('listd').revision, 3, 'a failed API envelope must keep good data');
+  assert.equal(S.errors.listd, 'busy');
+  assert.equal(S.loadedAt.listd, lastGood);
+  assert.equal(writes, lastWrites);
+  const afterFailure = calls.length;
+  await load('listd');
+  assert.equal(calls.length, afterFailure, 'an immediate background retry must back off');
+  now += 15000;
+  const retry = load('listd');
+  assert.equal(calls.length, afterFailure + 1, 'failure must not inherit the 110 s success TTL');
+  replies['l-beta'].done({});
+  await retry;
+  assert.equal(resourceData('listd').revision, 3, 'an empty API object must preserve the last good data');
+  now += 15000;
+  const recovery = load('listd');
+  replies['l-beta'].done({ok: true, name: 'beta', revision: 4});
+  await recovery;
+  assert.equal(S.errors.listd, null);
+  assert.equal(S.loadedAt.listd, now);
+  assert.equal(resourceData('listd').revision, 4);
+  for (const [key, params, field] of [['files', FILES, 'path'], ['qlog', ADSV, 'search']]) {
+    const callsBefore = calls.length;
+    params[field] = 'first';
+    const first = load(key);
+    params[field] = 'second';
+    const second = load(key);
+    assert.deepEqual(calls.slice(callsBefore), ['first', 'second']);
+    replies.second.done({ok: true, entries: ['second']});
+    await second;
+    replies.first.done({ok: true, entries: ['first']});
+    await first;
+    assert.deepEqual(resourceData(key).entries, ['second']);
+  }
 })();
 """
 r = subprocess.run(["node", "-e", program], capture_output=True, text=True)
