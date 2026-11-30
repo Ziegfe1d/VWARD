@@ -685,9 +685,10 @@ const diagRunNote = () => {
   return r.error ? '<p class="result-note warn" role="status">Проверка не выполнена в ' + at + ': ' + esc(r.error) + '</p>'
                  : '<p class="result-note" role="status">Проверка выполнена в ' + at + ': в норме ' + r.ok + ' из ' + r.n + '.</p>';
 };
+const freshResource = key => S[key] && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
 async function load(key, force) {
   if (inflight[key]) return inflight[key];
-  if (!force && S[key] && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000) return S[key];
+  if (!force && freshResource(key)) return S[key];
   inflight[key] = (async () => {
     try { S[key] = await LOADERS[key](); S.errors[key] = null; delete S.cached[key]; cacheWrite(key); if (key === 'status') panelVerWatch(); }
     catch (e) { S.errors[key] = e.message; }
@@ -5028,6 +5029,16 @@ function busyStart(id, keys) {
 }
 function busyEnd(b) { if (!b || pageBusy !== b) return; pageBusy = null; document.body.classList.remove('loading', 'slow'); }
 const busyOn = id => !!pageBusy && pageBusy.id === id;
+let pendingPageDraw = null;
+function schedulePageDraw(id) {
+  if (current !== id) return;
+  if (pendingPageDraw === null) requestAnimationFrame(() => {
+    const pageId = pendingPageDraw;
+    pendingPageDraw = null;
+    if (current === pageId && !editing && !document.activeElement.matches('input,select,textarea')) render();
+  });
+  pendingPageDraw = id;
+}
 async function refreshPage(busy, auto) {
   const id = current, keys = DATA_FOR(id).concat('off', 'notes'), b = busy ? busyStart(id, keys) : null;
   // owner 12.11.2026: «Журналы» load on «Показать журнал» only; a history loads on opening and on
@@ -5047,9 +5058,10 @@ async function refreshPage(busy, auto) {
   if (id === 'd-review') keys.push('review');
   if (id === 'd-blocked') keys.push('blocked');
   if (id === 'd-allowed') keys.push('allowed');
-  // Each answer is drawn as soon as it arrives: a slow source does not hold the others back.
-  const draw = () => { if (current === id && !editing && !document.activeElement.matches('input,select,textarea')) render(); };
-  await Promise.all(keys.map(k => load(k).then(draw, draw)));
+  // Cached answers are already visible. New answers can share a paint without
+  // making a fast card wait for the slowest request.
+  const draw = () => schedulePageDraw(id);
+  await Promise.all([...new Set(keys)].filter(k => inflight[k] || !freshResource(k)).map(k => load(k).then(draw, draw)));
   if (b && pageBusy === b) { busyEnd(b); draw(); }
 }
 // The open journal follows the router: on opening, every REFRESH_SEC while shown,
@@ -6249,8 +6261,12 @@ applyTheme();
 { const h = decodeURIComponent(location.hash.slice(1)), id = h && page(h) ? h : idOf(location.pathname); if (id && page(id)) current = id; }
 cacheRead();
 history.replaceState({ p: current, d: 0 }, '', pathOf(current));
-busyStart(current);
+busyStart(current, DATA_FOR(current));
 render();
-Promise.all(['status', 'security', 'update'].map(k => load(k))).then(() => { render(); refreshPage(true); });
+const initialPage = current;
+refreshPage(true);
+for (const key of ['status', 'security', 'update']) {
+  load(key).then(() => schedulePageDraw(initialPage));
+}
 restartTimer();
 })();

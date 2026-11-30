@@ -116,4 +116,46 @@ for k, v in want.items():
 for k, v in o.items():
     if len(v[2]) > 24:
         fail(f"{k}: the line under the value is too long for one line: {v[2]!r}")
+# The first screen starts its own requests immediately. Cached resources
+# never produce a paint, and replies in one frame share a paint.
+refresh = JS[JS.index("let pendingPageDraw = null;"):JS.index("// The open journal follows")]
+startup = JS[JS.index("const initialPage = current;"):JS.rindex("restartTimer();")]
+program = r"""
+const assert = require('node:assert/strict');
+let current = 'overview', editing = false, pageBusy = null, paints = 0;
+const S = {}, inflight = {}, ACTAT = {}, calls = [], frames = [], resolve = {};
+const DATA_FOR = () => ['route', 'listsOverview'];
+const freshResource = key => ['off', 'notes'].includes(key);
+const document = {activeElement: {matches: () => false}};
+const requestAnimationFrame = callback => frames.push(callback);
+const render = () => { paints++; };
+const busyStart = id => pageBusy = {id};
+const busyEnd = () => { pageBusy = null; };
+function load(key) {
+  calls.push(key);
+  return new Promise(done => { resolve[key] = done; });
+}
+""" + refresh + startup + r"""
+(async () => {
+  assert.deepEqual(calls, ['route', 'listsOverview', 'status', 'security', 'update']);
+  resolve.route();
+  resolve.listsOverview();
+  await Promise.resolve();
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(paints, 1);
+  resolve.status();
+  await Promise.resolve();
+  assert.equal(frames.length, 1);
+  current = 'routes';
+  frames.shift()();
+  assert.equal(paints, 1);
+  resolve.security();
+  resolve.update();
+})();
+"""
+r = subprocess.run(["node", "-e", program], capture_output=True, text=True)
+if r.returncode:
+    fail(r.stderr[-1800:])
+
 print("CONSOLE_OVERVIEW_CARDS=PASS")
