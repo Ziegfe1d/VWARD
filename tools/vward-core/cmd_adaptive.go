@@ -547,10 +547,9 @@ func runAdaptive(args []string) {
 						}
 					}
 				}
-				// The streaks of the checks are saved at most every ownedEvery (owner 12.11.2026: fewer
-				// writes to the USB drive; a power cut only delays a return by a check or two); a
-				// removal at once.
-				if dnsChanged || len(remove) > 0 || time.Since(ownedSaved) >= ownedEvery {
+				// Save routine maintenance on the existing USB cadence, and removals at once.
+				// DNS evidence is published to the runtime snapshot below without waiting for USB.
+				if len(remove) > 0 || time.Since(ownedSaved) >= ownedEvery {
 					owned.Save()
 					ownedSaved = time.Now()
 				}
