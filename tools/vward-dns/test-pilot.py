@@ -417,6 +417,45 @@ int main(int argc, char **argv) {
         assert r.returncode == 0 and "original_dns_configuration_restored" in r.stdout, r
         assert state.read_text().splitlines() == [unrelated]
         assert not owned.exists() and not enabled.exists()
+
+        # A custom scope is stored in the journal. Reconcile and rollback must
+        # keep using it if the owner edits the configuration while it is active.
+        scope = fake / "opt/etc/vward/dns-vpn-zones.conf"
+        scope.parent.mkdir(parents=True, exist_ok=True)
+        scope.write_text("probe=www.example.org\nexample.org\n")
+        scope.chmod(0o600)
+        custom_rule = "ip name-server 192.168.1.1:65153 example.org"
+        r = call("media-enable")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        assert owned.read_text().endswith(scope.read_text())
+        # Emulate a process left by an interrupted enable before ownership
+        # was recorded. Changing the scope must replace that process.
+        orphan = pidfile.read_text()
+        owned.unlink()
+        enabled.unlink()
+        set_rules([unrelated])
+        scope.write_text("probe=www.example.org\nexample.org\nexample.net\n")
+        # The existing unrelated binding overlaps example.net and blocks it.
+        r = call("media-enable")
+        assert r.returncode and "dns_scope_differs_from_expected" in r.stderr, r
+        assert pidfile.read_text() == orphan
+        scope.write_text("probe=www.example.org\nexample.org\nexample.edu\n")
+        r = call("media-enable")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        assert pidfile.read_text() != orphan
+        assert owned.read_text().endswith(scope.read_text())
+        scope.write_text("probe=www.example.com\nexample.com\n")
+        r = call("media-reconcile")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        r = call("media-disable")
+        assert r.returncode == 0 and "original_dns_configuration_restored" in r.stdout, r
+        assert state.read_text().splitlines() == [unrelated]
+        scope.write_text("probe=www.example.com\n*\n")
+        before = (fake / "mutations").read_text()
+        r = call("media-enable")
+        assert r.returncode and "invalid_dns_scope" in r.stderr, r
+        assert (fake / "mutations").read_text() == before
     finally:
         if pidfile.exists():
             pid = int(pidfile.read_text().split()[0])

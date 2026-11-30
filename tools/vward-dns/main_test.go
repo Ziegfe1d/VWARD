@@ -108,7 +108,7 @@ func TestPilotListener(t *testing.T) {
 	// Use a second loopback address to exercise an explicit bind without
 	// depending on the build machine's LAN configuration.
 	address := netip.MustParseAddr("127.0.0.2")
-	p, err := newProxy(address, 0, []upstream.Upstream{failed, healthy})
+	p, err := newProxy(address, 0, []upstream.Upstream{failed, healthy}, domains, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,5 +163,59 @@ func TestPilotListener(t *testing.T) {
 	healthy.failed.Store(true)
 	if res := query(client, tcp.String(), "www.youtube.com.", dns.TypeA); res.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("VPN outage must fail this pilot request: %v", res)
+	}
+}
+
+func TestConfiguredScope(t *testing.T) {
+	scope, name, err := parseScope("probe=www.example.org\nexample.org\nexample.net\n")
+	if err != nil || name != "www.example.org." || !inScope("cdn.example.net.", scope) ||
+		inScope("notexample.org.", scope) || inScope("www.youtube.com.", scope) {
+		t.Fatalf("unexpected scope: %v %q %v", scope, name, err)
+	}
+	for _, invalid := range []string{
+		"probe=www.example.org\nother.net\n",
+		"probe=www.example.org\nexample.org\nexample.org\n",
+		"probe=www.example.org\nexample.org\nexample.org;reboot\n",
+		"probe=www.example.org\n*\n",
+	} {
+		if _, _, err := parseScope(invalid); err == nil {
+			t.Errorf("admitted invalid scope %q", invalid)
+		}
+	}
+}
+
+func TestConfiguredResolverForwardsOnlySelectedZones(t *testing.T) {
+	address := netip.MustParseAddr("127.0.0.2")
+	server := &testUpstream{}
+	p, err := newProxy(address, 0, []upstream.Upstream{server}, []string{"example.org"}, "www.example.org.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := p.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Shutdown(ctx) })
+	endpoint := p.Addr(proxy.ProtoUDP).String()
+	client := &dns.Client{Timeout: time.Second}
+	query := func(name string, kind uint16) *dns.Msg {
+		t.Helper()
+		response, _, err := client.Exchange(new(dns.Msg).SetQuestion(name, kind), endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if got := query("www.example.org.", dns.TypeA); got.Rcode != dns.RcodeSuccess {
+		t.Fatalf("configured zone was refused: %v", got)
+	}
+	if got := query("www.youtube.com.", dns.TypeA); got.Rcode != dns.RcodeRefused {
+		t.Fatalf("default zone was forwarded with the custom scope: %v", got)
+	}
+	if server.exchanges.Load() != 1 {
+		t.Fatalf("unexpected upstream request count: %d", server.exchanges.Load())
+	}
+	if got := query(healthName, dns.TypeTXT); len(got.Answer) != 1 || got.Answer[0].(*dns.TXT).Txt[0] != "1 0" {
+		t.Fatalf("configured probe counter incorrect: %v", got)
 	}
 }

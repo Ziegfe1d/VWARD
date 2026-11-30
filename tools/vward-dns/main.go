@@ -37,9 +37,11 @@ var domains = strings.Fields(mediaDomains)
 var resolvers = []string{"8.8.8.8:53", "1.1.1.1:53"}
 var routerLoopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
-func selected(name string) bool {
+func selected(name string) bool { return inScope(name, domains) }
+
+func inScope(name string, zones []string) bool {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
-	for _, domain := range domains {
+	for _, domain := range zones {
 		if name == domain || strings.HasSuffix(name, "."+domain) {
 			return true
 		}
@@ -48,22 +50,72 @@ func selected(name string) bool {
 	return false
 }
 
+func validHost(host string) bool {
+	if len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func parseScope(raw string) ([]string, string, error) {
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	if len(lines) < 2 || len(lines) > 65 {
+		return nil, "", errors.New("DNS scope must contain one probe and 1 to 64 zones")
+	}
+	host, ok := strings.CutPrefix(lines[0], "probe=")
+	if !ok || !validHost(host) {
+		return nil, "", errors.New("invalid DNS scope probe host")
+	}
+	zones := lines[1:]
+	for i, zone := range zones {
+		if !validHost(zone) || inScope(zone, zones[:i]) {
+			return nil, "", errors.New("invalid or overlapping DNS zone")
+		}
+		for _, previous := range zones[:i] {
+			if inScope(previous, []string{zone}) {
+				return nil, "", errors.New("overlapping DNS zones")
+			}
+		}
+	}
+	if !inScope(host, zones) {
+		return nil, "", errors.New("DNS probe must be inside the configured scope")
+	}
+	return zones, dns.Fqdn(host), nil
+}
+
 type dialContext func(context.Context, string, string) (net.Conn, error)
 
 type pilotStats struct {
-	youtube   atomic.Uint64
-	instagram atomic.Uint64
+	first  atomic.Uint64
+	second atomic.Uint64
 }
 
-func (s *pilotStats) count(response *dns.Msg) {
+func (s *pilotStats) count(response *dns.Msg, probeName string) {
 	if response == nil || response.Rcode != dns.RcodeSuccess || len(response.Question) != 1 {
 		return
 	}
-	switch strings.ToLower(response.Question[0].Name) {
+	name := strings.ToLower(response.Question[0].Name)
+	if probeName != "" {
+		if name == probeName {
+			s.first.Add(1)
+		}
+		return
+	}
+	switch name {
 	case "www.youtube.com.":
-		s.youtube.Add(1)
+		s.first.Add(1)
 	case "www.instagram.com.":
-		s.instagram.Add(1)
+		s.second.Add(1)
 	}
 }
 
@@ -148,7 +200,7 @@ func tunnelDialer(device string) (dialContext, error) {
 	return dialer.DialContext, nil
 }
 
-func newProxy(address netip.Addr, port int, servers []upstream.Upstream) (*proxy.Proxy, error) {
+func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string) (*proxy.Proxy, error) {
 	stats := &pilotStats{}
 	return proxy.New(&proxy.Config{
 		UDPListenAddr:  []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
@@ -170,19 +222,19 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream) (*proxy
 				request.Res = new(dns.Msg).SetReply(request.Req)
 				request.Res.Answer = []dns.RR{&dns.TXT{
 					Hdr: dns.RR_Header{Name: healthName, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
-					Txt: []string{fmt.Sprintf("%d %d", stats.youtube.Load(), stats.instagram.Load())},
+					Txt: []string{fmt.Sprintf("%d %d", stats.first.Load(), stats.second.Load())},
 				}}
 
 				return nil
 			}
-			if !selected(questions[0].Name) {
+			if !inScope(questions[0].Name, zones) {
 				request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeRefused)
 
 				return nil
 			}
 			err := p.Resolve(request)
 			if err == nil {
-				stats.count(request.Res)
+				stats.count(request.Res, probeName)
 			}
 
 			return err
@@ -190,7 +242,7 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream) (*proxy
 	})
 }
 
-func serve(device string, address netip.Addr, port int) error {
+func serve(device string, address netip.Addr, port int, zones []string, probeName string) error {
 	dial, err := tunnelDialer(device)
 	if err != nil {
 		return err
@@ -200,7 +252,7 @@ func serve(device string, address netip.Addr, port int) error {
 		servers = append(servers, &tunnelUpstream{address: resolver, dial: dial})
 	}
 
-	server, err := newProxy(address, port, servers)
+	server, err := newProxy(address, port, servers, zones, probeName)
 	if err != nil {
 		return err
 	}
@@ -219,10 +271,14 @@ func serve(device string, address netip.Addr, port int) error {
 }
 
 // Probe both services and YouTube's media DNS dependencies through the pilot or Keenetic :53.
-func probe(address string) error {
-	for _, host := range []string{
+func probe(address, probeName string) error {
+	hosts := []string{
 		"www.instagram.com.", "www.youtube.com.", "i.ytimg.com.", "redirector.googlevideo.com.",
-	} {
+	}
+	if probeName != "" {
+		hosts = []string{probeName}
+	}
+	for _, host := range hosts {
 		query := new(dns.Msg).SetQuestion(host, dns.TypeA)
 		client := &dns.Client{Timeout: probeDeadline}
 		response, _, err := client.Exchange(query, address)
@@ -293,6 +349,7 @@ func run(args []string) error {
 	port := cmd.Int("port", defaultPort, "DNS port")
 	host := cmd.String("address", routerLoopback.String(), "local DNS IPv4 address")
 	device := cmd.String("tunnel", "", "Linux tunnel interface")
+	scopePath := cmd.String("scope", "", "validated DNS scope file")
 	if err := cmd.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -303,9 +360,20 @@ func run(args []string) error {
 	if err != nil || !address.Is4() || (!address.IsGlobalUnicast() && address != routerLoopback) {
 		return errors.New("a specific IPv4 DNS address is required")
 	}
+	zones, probeName := domains, ""
+	if *scopePath != "" {
+		raw, readErr := os.ReadFile(*scopePath)
+		if readErr != nil {
+			return readErr
+		}
+		zones, probeName, err = parseScope(string(raw))
+		if err != nil {
+			return err
+		}
+	}
 	endpoint := net.JoinHostPort(address.String(), strconv.Itoa(*port))
 	if args[0] == "probe" {
-		return probe(endpoint)
+		return probe(endpoint, probeName)
 	}
 	if args[0] == "health" {
 		return health(endpoint)
@@ -314,7 +382,7 @@ func run(args []string) error {
 		return errors.New("a tunnel and an unreserved DNS port are required")
 	}
 
-	return serve(*device, address, *port)
+	return serve(*device, address, *port, zones, probeName)
 }
 
 func main() {

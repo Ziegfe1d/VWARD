@@ -14,6 +14,8 @@ TRIAL_PENDING=$STATE/pending
 RECOVERY=$TRIAL_PENDING
 MEDIA_OWNED=$STATE/media-owned
 MEDIA_ENABLED=$STATE/media-enabled
+MEDIA_CONFIG=$ROOT/opt/etc/vward/dns-vpn-zones.conf
+MEDIA_SCOPE=
 MEDIA_RUN=$ROOT/tmp/vward-dns-media
 MEDIA_OFF=${VWARD_COMPONENT_STATE:-$ROOT/opt/etc/vward/components}/vward.off
 MEDIA_SYS=${VWARD_SYSFS_NET:-$ROOT/sys/class/net}
@@ -97,7 +99,7 @@ compare_rules() {
     ' "$3" "$2"
 }
 
-# Every remembered rule is validated against the data generated from the fixed pilot scope.
+# Every remembered rule is checked against the scope preserved in the recovery journal.
 # Recovery tolerates a partially executed switch or a lost response to a Keenetic command.
 restore() {
     [ -f "$RECOVERY" ] && [ ! -L "$RECOVERY" ] || return 1
@@ -220,6 +222,9 @@ prepare_recovery() {
         fi
         [ "$RECOVERY" != "$MEDIA_OWNED" ] ||
             printf 'tunnel=%s\nscope_sha256=%s\n' "$MEDIA_TUNNEL" "$MEDIA_SCOPE_SHA"
+        if [ -n "$MEDIA_SCOPE" ]; then
+            cat "$MEDIA_SCOPE" || return 1
+        fi
         cat "$WORK/before"
     } > "$WORK/recovery"
 }
@@ -261,11 +266,22 @@ media_health() {
     "$BIN" health -port "$PORT" -address "$PILOT_ADDRESS"
 }
 
+media_probe() {
+    if [ -n "$MEDIA_SCOPE" ]; then set -- "$@" -scope "$MEDIA_SCOPE"; fi
+    "$BIN" probe "$@"
+}
+
 media_listener() {
     if media_pid && media_health >/dev/null 2>&1; then return 0; fi
-    [ -x "$BIN" ] && [ "$("$BIN" domains)" = "$DOMAINS" ] || return 1
+    [ -x "$BIN" ] || return 1
+    [ -n "$MEDIA_SCOPE" ] || [ "$("$BIN" domains)" = "$DOMAINS" ] || return 1
     private_dir "$MEDIA_RUN" && media_stop || return 1
-    (trap '' HUP; exec "$BIN" serve -tunnel "$DEVICE" -port "$PORT" -address "$PILOT_ADDRESS") \
+    (
+        trap '' HUP
+        set -- serve -tunnel "$DEVICE" -port "$PORT" -address "$PILOT_ADDRESS"
+        if [ -n "$MEDIA_SCOPE" ]; then set -- "$@" -scope "$MEDIA_SCOPE"; fi
+        exec "$BIN" "$@"
+    ) \
         </dev/null >"$MEDIA_RUN/listener.log" 2>&1 &
     MEDIA_PID=$!
     MEDIA_START=1
@@ -284,10 +300,13 @@ media_listener() {
 
 media_prove_forwarded() {
     counts=$(media_health) || fail local_health_unverified
-    "$BIN" probe -port 53 || fail keenetic_probe_failed
+    media_probe -port 53 || fail keenetic_probe_failed
     counts_after=$(media_health) || fail local_health_unverified
     printf '%s\n%s\n' "$counts" "$counts_after" |
-        awk 'NR == 1 {a=$1; b=$2} NR == 2 {ok=($1+0>a+0 && $2+0>b+0)} END {exit !ok}' ||
+        awk -v scope="$MEDIA_SCOPE" '
+            NR == 1 {a=$1; b=$2}
+            NR == 2 {ok=($1+0>a+0 && (scope != "" || $2+0>b+0))}
+            END {exit !ok}' ||
         fail queries_not_seen_by_vward_dns
 }
 
@@ -355,7 +374,7 @@ media_reconcile() {
     done
     rm -f "$MEDIA_RUN/interface"
     media_listener || fail local_resolver_failed
-    "$BIN" probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_resolver_failed
+    media_probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_resolver_failed
     compare_rules -23 "$WORK/pilot" "$WORK/current" >"$WORK/missing" || fail media_dns_snapshot_unverified
     compare_rules -23 "$WORK/current" "$WORK/live" >"$WORK/reapply" || fail media_dns_snapshot_unverified
     # Revalidate after the potentially slow check. Reapplying one rule preserves
@@ -469,18 +488,74 @@ case "$TUNNEL" in OpkgTun[0-9]) ;; *) fail not_an_opkg_tunnel ;; esac
 [ "$DEVICE" = "$(printf '%s' "$TUNNEL" | tr 'A-Z' 'a-z')" ] || fail tunnel_device_unverified
 [ "$1" != serve ] || exec "$BIN" serve -tunnel "$DEVICE" -port "$PORT" -address "$PILOT_ADDRESS"
 
-DOMAIN_FILE=$BASE/domains.txt
-[ -r "$DOMAIN_FILE" ] || DOMAIN_FILE=$ROOT/opt/share/vward/dns-media/domains.txt
-DOMAINS=$(cat "$DOMAIN_FILE" 2>/dev/null) || fail scope_file_missing
-[ "$(printf '%s\n' "$DOMAINS" | grep -Ec '^[a-z0-9-]+(\.[a-z0-9-]+)+$')" = 8 ] &&
-    [ "$(printf '%s\n' "$DOMAINS" | wc -l)" -eq 8 ] || fail invalid_pilot_domains
-if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
-    MEDIA_SCOPE_SHA=$(printf '%s\n' "$DOMAINS" | sha256sum) || fail media_scope_unverified
-    MEDIA_SCOPE_SHA=${MEDIA_SCOPE_SHA%% *}
-fi
 WORK=$(mktemp -d "$ROOT/tmp/vward-dns-pilot.XXXXXX") || fail work_directory
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
+
+if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
+    if present "$RECOVERY"; then
+        # New records carry their scope. Older records retain the built-in scope.
+        sed '1,3d' "$RECOVERY" > "$WORK/scope" || fail invalid_recovery_record
+        if [ -s "$WORK/scope" ]; then MEDIA_SCOPE=$WORK/scope; fi
+    elif present "$MEDIA_CONFIG"; then
+        owned_file "$MEDIA_CONFIG" || fail unsafe_dns_scope_file
+        case "$(ls -ldn "$MEDIA_CONFIG" 2>/dev/null)" in
+            -rw-------[\ .+]*) ;;
+            *) fail unsafe_dns_scope_file ;;
+        esac
+        # Bounded before parsing, even if a malformed file has no line breaks.
+        dd if="$MEDIA_CONFIG" bs=17000 count=1 > "$WORK/scope" 2>/dev/null || fail scope_file_missing
+        [ "$(wc -c < "$WORK/scope")" -lt 17000 ] || fail invalid_dns_scope
+        MEDIA_SCOPE=$WORK/scope
+    fi
+fi
+
+if [ -n "$MEDIA_SCOPE" ]; then
+    awk '
+        function host(s, labels, n, i) {
+            if (length(s) > 253 || s !~ /^[a-z0-9-]+(\.[a-z0-9-]+)+$/) return 0
+            n=split(s, labels, ".")
+            for (i=1; i<=n; i++)
+                if (length(labels[i]) > 63 || labels[i] ~ /^-|-$/) return 0
+            return 1
+        }
+        function inside(a, b) {
+            return a == b || (length(a) > length(b) &&
+                substr(a, length(a)-length(b)) == "." b)
+        }
+        NR == 1 {
+            probe=substr($0,7)
+            if ($0 !~ /^probe=/ || !host(probe)) bad=1
+            next
+        }
+        {
+            if (NR > 65 || !host($0)) {bad=1; exit}
+            for (z in zones) if (inside(z,$0) || inside($0,z)) {bad=1; exit}
+            zones[$0]=1
+            if (inside(probe,$0)) covered=1
+            print
+        }
+        END {if (bad || !covered) exit 1}
+    ' "$MEDIA_SCOPE" > "$WORK/zones" || fail invalid_dns_scope
+    # Normalize a missing trailing newline so the journal can reproduce this file.
+    { head -n 1 "$MEDIA_SCOPE"; cat "$WORK/zones"; } > "$WORK/canonical-scope" || fail invalid_dns_scope
+    MEDIA_SCOPE=$WORK/canonical-scope
+    DOMAINS=$(cat "$WORK/zones") || fail invalid_dns_scope
+else
+    DOMAIN_FILE=$BASE/domains.txt
+    [ -r "$DOMAIN_FILE" ] || DOMAIN_FILE=$ROOT/opt/share/vward/dns-media/domains.txt
+    DOMAINS=$(cat "$DOMAIN_FILE" 2>/dev/null) || fail scope_file_missing
+    [ "$(printf '%s\n' "$DOMAINS" | grep -Ec '^[a-z0-9-]+(\.[a-z0-9-]+)+$')" = 8 ] &&
+        [ "$(printf '%s\n' "$DOMAINS" | wc -l)" -eq 8 ] || fail invalid_pilot_domains
+fi
+if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
+    if [ -n "$MEDIA_SCOPE" ]; then
+        MEDIA_SCOPE_SHA=$(sha256sum < "$MEDIA_SCOPE") || fail media_scope_unverified
+    else
+        MEDIA_SCOPE_SHA=$(printf '%s\n' "$DOMAINS" | sha256sum) || fail media_scope_unverified
+    fi
+    MEDIA_SCOPE_SHA=${MEDIA_SCOPE_SHA%% *}
+fi
 for domain in $DOMAINS; do
     for resolver in 8.8.8.8 1.1.1.1; do
         printf 'ip name-server %s %s on %s\n' "$resolver" "$domain" "$TUNNEL"
@@ -532,8 +607,11 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             capture_baseline
             [ ! -s "$WORK/before" ] || fail media_dns_requires_zero_rules
             media_interface 2>/dev/null || fail media_vpn_not_ready
+            # An interrupted enable can leave a listener without an ownership
+            # record. Start the new scope with a fresh listener.
+            media_stop || fail resolver_stop_unverified
             media_listener || fail local_resolver_failed
-            "$BIN" probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_resolver_failed
+            media_probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_resolver_failed
             private_dir "$STATE" && prepare_recovery || fail cannot_prepare_restore
             capture_baseline
             [ ! -s "$WORK/before" ] || fail media_dns_requires_zero_rules

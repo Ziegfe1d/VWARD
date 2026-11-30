@@ -2395,7 +2395,7 @@ const RENDER = {
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',
           svc && svc.length ? svc.slice(0, 2).map(e => svcName(e.id || e)).join(', ') + (svc.length > 2 ? ' и другие' : '') : 'YouTube, ChatGPT и другие'],
         ['Автоподбор доменов', auto ? countText(nAd) : 'выключен', auto ? '' : 'warn', 'd-adaptive', '', ''],
-        mediaDnsLabel ? ['DNS YouTube и Instagram', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
+        mediaDnsLabel ? ['DNS через VPN для выбранных зон', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
         routeSourcesRow(r)
       ])) +
       panel('Подсети через VPN', kv([
