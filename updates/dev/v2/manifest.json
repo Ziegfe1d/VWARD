@@ -1,26 +1,26 @@
 {
   "signed": {
     "schema": 2,
-    "update_id": "vward-0.2.0-rc.2.fix.39.14",
-    "sequence": 2026113001,
-    "version": "0.2.0-rc.2.fix.39.14",
+    "update_id": "vward-0.2.0-rc.2.fix.39.15",
+    "sequence": 2026113002,
+    "version": "0.2.0-rc.2.fix.39.15",
     "channel": "dev",
     "priority": "ROUTINE",
-    "published_at": "2026-11-29T23:53:48Z",
+    "published_at": "2026-11-30T09:03:13Z",
     "min_updater_version": "2.0.0",
     "files_base": "https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/v2/files/",
     "files": [
       {
         "target": "/opt/share/vward/VERSION",
-        "sha256": "d83ef333fc67a7dab8e60ac1dc4340f7a49c8f7b8890d7114255ceb955272dc1",
+        "sha256": "c43288bf57fd1c30692ea0606b9ad75e731457356ffb80371852d5a859138d81",
         "size": 21,
         "mode": "0644",
         "component": "platform-core"
       },
       {
         "target": "/opt/share/vward/package-map.tsv",
-        "sha256": "371884cee3589128f96de62b1856078c62a56a22413a5a4963ce0206b0c11a74",
-        "size": 8600,
+        "sha256": "423131b1f64b5901b527bb08938b4edce341f50e925ab7a8860eba584ac65738",
+        "size": 9166,
         "mode": "0644",
         "component": "platform-core"
       },
@@ -47,7 +47,7 @@
       },
       {
         "target": "/opt/lib/vward/vward-domain-classifier-lib.sh",
-        "sha256": "b3b3e9e0fd0be3969ed33fe06ded77d9947fd9a1661c7b20db3b24329a8a538f",
+        "sha256": "05aeb3146354ebd752ab82975b5d7c22e41e5df979950f00c403af1ee2f088b9",
         "size": 7121,
         "mode": "0644",
         "component": "route-engine"
@@ -250,8 +250,50 @@
       },
       {
         "target": "/opt/bin/vward-cron-supervisor.sh",
-        "sha256": "a581888eb7b8806f77e5949bb7dc5c7ebb9f863997c6c3f00ad6c5c16ec0b11e",
-        "size": 43015,
+        "sha256": "9da5023f54ea40b8c0d099014d03341a7f658d19ee323e0e68f76e5ed9c2b1f9",
+        "size": 43679,
+        "mode": "0755",
+        "component": "runtime"
+      },
+      {
+        "target": "/opt/bin/vward-dns-media.sh",
+        "sha256": "a2f2caa18a0310f9fb3159b89721f44f05c0df3e7038a50f8b40513d49afe79b",
+        "size": 28001,
+        "mode": "0755",
+        "component": "runtime"
+      },
+      {
+        "target": "/opt/share/vward/dns-media/domains.txt",
+        "sha256": "9013304b5ebdb13224f706427998616e1a122e2ad48126d197306377fd917d14",
+        "size": 109,
+        "mode": "0644",
+        "component": "runtime"
+      },
+      {
+        "target": "/opt/share/vward/dns-media/vward-dns-linux-mipsle",
+        "sha256": "dac1288cf62fc8d87d1b35b951b9bc647aece349984c8909c0417cefe98d0de6",
+        "size": 9765043,
+        "mode": "0755",
+        "component": "runtime"
+      },
+      {
+        "target": "/opt/share/vward/dns-media/vward-dns-linux-mips",
+        "sha256": "5631a0c97cee84e210781a0d31b79306485305974127bc3bfa0ca753454f8051",
+        "size": 9765043,
+        "mode": "0755",
+        "component": "runtime"
+      },
+      {
+        "target": "/opt/share/vward/dns-media/vward-dns-linux-arm64",
+        "sha256": "b3b04fa5614a1e64c9c0fd58cf65fa43b5e80bb1b3e7225c1fcd0004c001bc19",
+        "size": 8257684,
+        "mode": "0755",
+        "component": "runtime"
+      },
+      {
+        "target": "/opt/share/vward/dns-media/vward-dns-linux-amd64",
+        "sha256": "87cb4df542539573db2fef8abe41dab9edc86790eebc545c070a66fb8f33f366",
+        "size": 8908948,
         "mode": "0755",
         "component": "runtime"
       },
@@ -369,15 +411,15 @@
       },
       {
         "target": "/opt/share/vward/console/www/assets/vward-console.js",
-        "sha256": "2e319aafa07682fe1370607196e7883b1f767c7f02ee067b9b9c699372d82beb",
-        "size": 682452,
+        "sha256": "6e2ab93e0f8aae4ccb1e39c43ca84d37a5b1e68c6f2843c4e5e226b1b463fcc8",
+        "size": 682949,
         "mode": "0644",
         "component": "console"
       },
       {
         "target": "/opt/share/vward/console/www/cgi-bin/api.cgi",
-        "sha256": "fee91063f25aac2ee908aa6a704f45fe1e985dcb86a01f6efd4765fe1b572d71",
-        "size": 288484,
+        "sha256": "aa787d458009b4c9b10325cbfd87556102eb60936003765f1133bf1b0937a371",
+        "size": 289129,
         "mode": "0755",
         "component": "console"
       },
@@ -516,7 +558,7 @@
       },
       {
         "target": "/opt/share/vward/ads-privacy-guard/vward-ads-privacy-common.sh",
-        "sha256": "1d1b4f1006371d1a3be5e9c3bbc39bb049d2b8d4a28e6f897fa4e7efb6a82a8a",
+        "sha256": "77047184978e21287a8afd55db7b41f05d346c6e5c14117a7a91910f33ce9d31",
         "size": 31323,
         "mode": "0644",
         "component": "ads-privacy-guard"
@@ -568,8 +610,8 @@
         },
         {
           "name": "vward-update-common-base.sh",
-          "sha256": "bb149991808af3400e71408a0d7be986efdbfbdc282e7c4c8e87c35506470453",
-          "size": 58453,
+          "sha256": "3a1f21e9aa3b49cab7d5c367f9a8d46b2b4ac6e16a7e2652349ba8cd69e0f6ca",
+          "size": 58758,
           "mode": "0755"
         },
         {
@@ -586,8 +628,8 @@
         },
         {
           "name": "vward-update-hardening.sh",
-          "sha256": "7f5a3c8074b6de317211ce2dea152e032bd97f506e6c26205131a153119cbea4",
-          "size": 14440,
+          "sha256": "cff201c6a8ec1890ae83d0f5a1c1ab39b73d9aa879f54fcfd1c0e03fa6eecec2",
+          "size": 14510,
           "mode": "0755"
         },
         {
@@ -616,15 +658,15 @@
         },
         {
           "name": "component-registry.json",
-          "sha256": "91ebe4f2b87b1c8967a32ebd23495a2fc8c77bf9a74b4b3b1df46b4c8f464f32",
-          "size": 9047,
+          "sha256": "986b9315e9d709d5d3aec06d65f8461a5f70ac6b3692f298ba90ddd579d9676d",
+          "size": 9376,
           "mode": "0644"
         }
       ]
     },
     "compatibility": {
       "min_vward": "0.1.9-beta",
-      "max_vward": "0.2.0-rc.2.fix.39.14"
+      "max_vward": "0.2.0-rc.2.fix.39.15"
     },
     "affected_components": [
       "ads-privacy-guard",
@@ -648,5 +690,5 @@
       "key_id": "vward-prod-2026-01"
     }
   },
-  "signature": "PKvGB7Ndh5lTrGIfV9wiq3AoTwwUZXtrxzQmFZ3JOx+OT6osNS6x6nz4KYRUb8Fn2i0t1oqSWo8mmlcKKUODDA=="
+  "signature": "8hSWt/3KDgdhRxzfOtrJyEy6X2xmhxyKahGqqqImrtQH5yruo/qGjUm+LBhKjgHcgzmMe3O9N7mfBmTrHvNWBg=="
 }
