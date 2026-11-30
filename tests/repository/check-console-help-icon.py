@@ -6,6 +6,7 @@ page's own block shows its explanation in place instead (the texts are kept).
 Owner 13.11.2026: the «?» right after the last word, wrapping with it (rows and blocks alike), never
 apart at the edge when the title wraps or the block folds."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,7 +33,8 @@ if "const head = same && !extra ? ''" not in panel:
     fail("no title-less head holding a lone «?»")
 if "$('pageTitle').innerHTML = '<span class=\"page-title-text\">' + esc(p.title) + '</span>';" not in JS or "qBtn(PAGEQ" in JS:
     fail("RED: no «?» in the top bar on any page (owner 02.11)")
-if "PAGEQ = null;" not in JS[JS.index("function render() {"):JS.index("function render() {") + 200]:
+renderer = re.search(r"^function render\([^\r\n)]*\) \{\n(.*?)^\}", JS, re.MULTILINE | re.DOTALL)
+if not renderer or "PAGEQ = null;" not in renderer[1][:200]:
     fail("PAGEQ must be reset on every render")
 if "again.focus()" not in JS:
     fail("the «?» must keep the keyboard focus after it opens or closes")

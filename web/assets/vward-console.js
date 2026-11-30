@@ -685,16 +685,42 @@ const diagRunNote = () => {
   return r.error ? '<p class="result-note warn" role="status">Проверка не выполнена в ' + at + ': ' + esc(r.error) + '</p>'
                  : '<p class="result-note" role="status">Проверка выполнена в ' + at + ': в норме ' + r.ok + ' из ' + r.n + '.</p>';
 };
-async function load(key, force) {
-  if (inflight[key]) return inflight[key];
-  if (!force && S[key] && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000) return S[key];
-  inflight[key] = (async () => {
-    try { S[key] = await LOADERS[key](); S.errors[key] = null; delete S.cached[key]; cacheWrite(key); if (key === 'status') panelVerWatch(); }
-    catch (e) { S.errors[key] = e.message; }
-    finally { S.loadedAt[key] = Date.now(); delete inflight[key]; }
-    return S[key];
+const scopedResources = new Set(['listd', 'laddr', 'svcd']);
+const resourceTargets = {};
+function resourceRequestKey(key) {
+  return scopedResources.has(key) ? key + ':' + current : key;
+}
+function resourceData(key) {
+  return !scopedResources.has(key) || resourceTargets[key] === resourceRequestKey(key) ? S[key] : null;
+}
+const freshResource = key => resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
+async function load(key, force, afterWrite) {
+  const requestKey = resourceRequestKey(key);
+  if (!afterWrite && inflight[requestKey]) return inflight[requestKey].promise;
+  if (!force && !afterWrite && freshResource(key)) return S[key];
+  const flight = inflight[requestKey] = {};
+  const applies = () => inflight[requestKey] === flight && resourceRequestKey(key) === requestKey;
+  flight.promise = (async () => {
+    try {
+      const value = await LOADERS[key]();
+      if (!applies()) return value;
+      S[key] = value;
+      if (scopedResources.has(key)) resourceTargets[key] = requestKey;
+      S.errors[key] = null;
+      delete S.cached[key];
+      cacheWrite(key);
+      if (key === 'status') panelVerWatch();
+    } catch (e) {
+      if (applies()) S.errors[key] = e.message;
+    } finally {
+      if (applies() && (!scopedResources.has(key) || resourceTargets[key] === requestKey)) {
+        S.loadedAt[key] = Date.now();
+      }
+      if (inflight[requestKey] === flight) delete inflight[requestKey];
+    }
+    return resourceData(key);
   })();
-  return inflight[key];
+  return flight.promise;
 }
 const st = () => S.status || {};
 // The router got a new VWARD while this tab was open: its scripts are the old ones. Say so once,
@@ -1604,7 +1630,6 @@ function listPath(l) {
   const tuns = (st().wg && st().wg.interfaces) || [];
   return tuns.length > 1 && l.route && tuns.some(t => t.name === l.route) ? 'через ' + tunLabel(l.route) : viaIs(l, 'vpn') ? 'через VPN' : viaIs(l, 'bypass') ? 'в обход VPN' + (l.doh.length ? ', Smart DNS: ' + l.doh.join(', ') : '') : viaIs(l, 'none') ? 'без маршрута' : 'через ' + l.route;
 }
-let listWant = '';
 // r-lists: «Авто» - VWARD's policy decides (watch); otherwise the route the list has now.
 // Four explicit paths; DNS requires the configured responding Smart DNS server.
 const LIST_MODES = [['auto', 'Авто'], ['vpn', 'VPN'], ['dns', 'DNS'], ['bypass', 'Провайдер']];
@@ -1670,7 +1695,7 @@ function routeSourcesRow(r) {
 }
 // Addresses Keenetic learned for one list, by domain (list-addrs).
 function addrPage(name) {
-  const a = S.laddr, fresh = a && a.name === name, l = ((S.lists && S.lists.lists) || []).find(x => x.name === name);
+  const a = resourceData('laddr'), fresh = a && a.name === name, l = ((S.lists && S.lists.lists) || []).find(x => x.name === name);
   if (!fresh && !(a && a.error)) return panel(l ? l.description || l.name : 'Список', empty('Загрузка…'));
   if (!a.ok) return panel(l ? l.description || l.name : 'Список', empty(errText(a)));
   const got = a.entries.filter(e => e.v4.length || e.v6.length), none = a.entries.length - got.length;
@@ -1736,12 +1761,11 @@ function ownListPage(l) {
       { desc: 'Правило действует на домен и его поддомены; маршрут - ' + (prof().tunnel_interface ? tunLabel(prof().tunnel_interface) : 'VPN') + '. Булавка: автоподбор и сверка маршрутов не снимают домен с VPN.' });
 }
 function listPage(name) {
-  const l = ((S.lists && S.lists.lists) || []).find(x => x.name === name), d = S.listd, ok = cfgOk();
+  const l = ((S.lists && S.lists.lists) || []).find(x => x.name === name), d = resourceData('listd'), ok = cfgOk();
   const tuns = (st().wg && st().wg.interfaces) || [];
   if (!l) return loadError(['lists']) + panel('Список', empty(S.lists ? 'Такого списка нет в Keenetic' : 'Загрузка…'));
   // fix.38.1 (owner 12.11.2026): every list opens its own page, VWARD's own list too.
   if (listOwn(l)) return ownListPage(l);
-  if ((!d || d.name !== name) && listWant !== name) { listWant = name; load('listd', true).then(render); }
   const fresh = d && d.name === name, title = l.description || l.name, can = ok && (viaIs(l, 'vpn') || viaIs(l, 'bypass'));
   const editOk = ok && !l.dns_mode;
   const rm = (act, v, label) => '<button class="icon-btn" type="button" data-list-dom="' + act + '" data-dom="' + esc(v) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"' + (editOk ? '' : ' disabled') + '>' + ico('close') + '</button>';
@@ -4211,7 +4235,7 @@ function svcVia(e) {
   return !S.lists ? '' : !l ? 'список удалён в Keenetic' : !l.route ? 'без маршрута' : (e.tunnel !== 'auto' ? '' : pin ? 'по категории · ' : 'автоматически · ') + 'через ' + tunLabel(l.route);
 }
 function servicePage(id) {
-  const V = S.services, x = V && (V.services || []).find(v => v.id === id), e = V && (V.enabled || []).find(v => v.id === id), d = S.svcd;
+  const V = S.services, x = V && (V.services || []).find(v => v.id === id), e = V && (V.enabled || []).find(v => v.id === id), d = resourceData('svcd');
   if (!x) return loadError(['services']) + panel('Сервис', empty(V ? 'Такого сервиса нет в каталоге' : 'Загрузка…'));
   const tuns = (st().wg && st().wg.interfaces) || [], ok = cfgOk() && !SVC.busy;
   const l = e && ((S.lists && S.lists.lists) || []).find(v => v.name === e.group);
@@ -4816,20 +4840,28 @@ function renderNav() {
   $('bellBtn').setAttribute('aria-label', n ? 'Уведомления: ' + n : 'Уведомления');
 }
 // Only the blocks whose markup changed are replaced: the rest keep their scroll, focus and open details.
-let rendered = null;
-function patchContent(html, whole) {
+let rendered = null, renderedContent = null;
+function patchContent(html, whole, background) {
+  if (background && !whole && html === renderedContent) return;
   const box = $('content'), t = document.createElement('template');
   t.innerHTML = html;
   ddEnhance(t.content);
   t.content.querySelectorAll('.meter i[data-width]').forEach(i => { i.style.width = Math.max(0, Math.min(100, Number(i.dataset.width))) + '%'; });
   const fresh = [...t.content.children], old = [...box.children];
+  // A dirty field may have lost focus without being submitted. Keep its block
+  // in place during background updates, including when other blocks change.
+  const dirty = background && !whole ? old.filter(block =>
+    [...block.querySelectorAll('textarea,input:not([type]),input[type="text"],input[type="search"],input[type="url"],input[type="password"],input[type="number"],input[type="email"],input[type="tel"]')]
+      .some(field => field.value !== field.defaultValue)) : [];
+  if (dirty.length && fresh.length !== old.length) return;
+  renderedContent = dirty.length ? null : html;
   // A card that was a placeholder or the browser's copy fades in with the router's answer.
   const waited = new Set([...box.querySelectorAll('.card.skel[data-card], .card.stale[data-card]')].map(c => c.dataset.card));
   // A refresh of the same page keeps its height while the blocks are swapped: a page that
   // shrank for a moment brought the phone's address bar back and moved the bottom bar.
   if (!whole) box.style.minHeight = box.offsetHeight + 'px';
   if (whole || fresh.length !== old.length) box.replaceChildren(t.content);
-  else fresh.forEach((n, i) => { if (!old[i].isEqualNode(n)) old[i].replaceWith(n); });
+  else fresh.forEach((n, i) => { if (!dirty.includes(old[i]) && !old[i].isEqualNode(n)) old[i].replaceWith(n); });
   // A new page slides in a little; a refresh of the same page never moves.
   if (whole) { box.classList.remove('page-enter'); void box.offsetWidth; box.classList.add('page-enter'); }
   if (waited.size) box.querySelectorAll('.card[data-card]').forEach(c => { if (waited.has(c.dataset.card) && !c.matches('.skel, .stale')) { c.classList.add('fade-in'); c.addEventListener('animationend', () => c.classList.remove('fade-in'), { once: true }); } });
@@ -4960,7 +4992,8 @@ function fitTitle(el) {
   el.style.fontSize = '';
   for (let fs = parseFloat(getComputedStyle(el).fontSize) || 18; el.scrollWidth > el.clientWidth + 1 && fs > 13; fs -= 1) el.style.fontSize = (fs - 1) + 'px';
 }
-function render() {
+function render(background = false) {
+  pendingPageDraw = null;
   const p = page(current);
   PAGEQ = null;
   document.title = p.title + ' · VWARD';
@@ -4976,7 +5009,7 @@ function render() {
   // smaller until it fits, down to 13 px; only below that it ends in «…».
   $('pageTitle').innerHTML = '<span class="page-title-text">' + esc(p.title) + '</span>';
   fitTitle($('pageTitle').firstChild);
-  patchContent(offNotice() + html, rendered !== current);
+  patchContent(offNotice() + html, rendered !== current, background === true);
   rendered = current;
   // A chosen chip scrolled out of its row is brought back into view (the row only, not the page).
   document.querySelectorAll('.chips').forEach(row => {
@@ -5028,6 +5061,24 @@ function busyStart(id, keys) {
 }
 function busyEnd(b) { if (!b || pageBusy !== b) return; pageBusy = null; document.body.classList.remove('loading', 'slow'); }
 const busyOn = id => !!pageBusy && pageBusy.id === id;
+let pendingPageDraw = null, pageDrawQueued = false;
+function schedulePageDraw(id) {
+  if (current !== id) return;
+  pendingPageDraw = id;
+  if (pageDrawQueued) return;
+  pageDrawQueued = true;
+  requestAnimationFrame(() => {
+    pageDrawQueued = false;
+    if (current !== pendingPageDraw) { pendingPageDraw = null; return; }
+    const active = document.activeElement;
+    if (editing || (active && active.matches('input,select,textarea,[contenteditable="true"]'))) return;
+    pendingPageDraw = null;
+    render(true);
+  });
+}
+document.addEventListener('focusout', () => {
+  if (pendingPageDraw !== null) schedulePageDraw(pendingPageDraw);
+});
 async function refreshPage(busy, auto) {
   const id = current, keys = DATA_FOR(id).concat('off', 'notes'), b = busy ? busyStart(id, keys) : null;
   // owner 12.11.2026: «Журналы» load on «Показать журнал» only; a history loads on opening and on
@@ -5047,9 +5098,10 @@ async function refreshPage(busy, auto) {
   if (id === 'd-review') keys.push('review');
   if (id === 'd-blocked') keys.push('blocked');
   if (id === 'd-allowed') keys.push('allowed');
-  // Each answer is drawn as soon as it arrives: a slow source does not hold the others back.
-  const draw = () => { if (current === id && !editing && !document.activeElement.matches('input,select,textarea')) render(); };
-  await Promise.all(keys.map(k => load(k).then(draw, draw)));
+  // Cached answers are already visible. New answers can share a paint without
+  // making a fast card wait for the slowest request.
+  const draw = () => schedulePageDraw(id);
+  await Promise.all([...new Set(keys)].filter(k => inflight[resourceRequestKey(k)] || !freshResource(k)).map(k => load(k).then(draw, draw)));
   if (b && pageBusy === b) { busyEnd(b); draw(); }
 }
 // The open journal follows the router: on opening, every REFRESH_SEC while shown,
@@ -5436,14 +5488,16 @@ const CONFIRMED = {
   'wifi-bind': c => { const op = c.op, mac = current.slice(2), token = { 'bind-2g': 'WIFI_BIND_2G', 'bind-5g': 'WIFI_BIND_5G', auto: 'WIFI_BAND_AUTO' }[op]; return runAction('wifi', 'wifi-control', { op: op, mac: mac, confirm: token }, 'Диапазон изменён').then(() => load('wifi', true)).then(render); }
 };
 async function cfgSet(fields, okMsg, reload) {
+  let changed = false;
   try {
     const x = await apiPost('config', fields);
+    changed = x.ok && x.result !== 'unchanged';
     toast(x.ok ? (x.result === 'unchanged' ? 'Уже сохранено' : okMsg) : 'Не сохранено: ' + errText(x), null, actKey(fields));
     return x;
   } catch (e) { toast('Ошибка: ' + e.message); return null; }
   finally {
     const keys = fields.op === 'journal' ? reload || [] : ['config'].concat(reload || []);
-    await Promise.all([...new Set(keys)].map(k => load(k, true))); render();
+    await Promise.all([...new Set(keys)].map(k => load(k, true, changed))); render();
   }
 }
 const WAN_ERRORS = {
@@ -6249,8 +6303,12 @@ applyTheme();
 { const h = decodeURIComponent(location.hash.slice(1)), id = h && page(h) ? h : idOf(location.pathname); if (id && page(id)) current = id; }
 cacheRead();
 history.replaceState({ p: current, d: 0 }, '', pathOf(current));
-busyStart(current);
+busyStart(current, DATA_FOR(current));
 render();
-Promise.all(['status', 'security', 'update'].map(k => load(k))).then(() => { render(); refreshPage(true); });
+const initialPage = current;
+refreshPage(true);
+for (const key of ['status', 'security', 'update']) {
+  load(key).then(() => schedulePageDraw(initialPage));
+}
 restartTimer();
 })();
