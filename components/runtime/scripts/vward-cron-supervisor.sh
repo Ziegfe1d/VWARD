@@ -61,8 +61,6 @@ recover_critical()
 {
     # VWARD switched off as a whole: cron and the Panel only.
     [ ! -e "$OFF_FLAG" ] || return 0
-    /opt/etc/init.d/S91vward-route-engine start \
-        >/dev/null 2>&1
 
     /opt/bin/vward-tunnel-health.sh \
         >/dev/null 2>&1
@@ -930,6 +928,7 @@ while :; do
 
     date > "$HEARTBEAT"
 
+    CROND_RECOVERED=0
     PIDS=$(pidof crond 2>/dev/null)
     CNT=$(echo "$PIDS" | wc -w)
 
@@ -949,7 +948,7 @@ while :; do
 
             log_event "CROND_RESTARTED|pid=$PIDS"
 
-            recover_critical
+            CROND_RECOVERED=1
 
         else
             log_event "CROND_RESTART_FAILED|count=$CNT|pids=$PIDS"
@@ -963,6 +962,8 @@ while :; do
 
     TICK=$((TICK + 1))
     [ -e "$OFF_FLAG" ] || keep_route_engine
+    # Run the missed tunnel checks after the normal, rate-limited routing check.
+    [ "$CROND_RECOVERED" -eq 0 ] || recover_critical
     # Once a minute, not on the first round: at boot S93 starts the Panel just after.
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick
