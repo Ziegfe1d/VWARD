@@ -182,6 +182,7 @@ python3 tests/repository/check-stability-page.py || fail "Panel: Система,
 python3 tests/repository/check-vward-off.py || fail "Emergency switch: Отключить VWARD"
 python3 tests/repository/check-ssh-safety.py || fail "SSH always reachable"
 python3 tests/repository/check-agents.py || fail "Agents: the components agent watches the others"
+python3 tests/repository/check-agent-queue.py || fail "Agent requests submitted during an action and crash recovery"
 python3 tests/repository/check-policy-smartdns.py || fail "Smart DNS wins over IP categories"
 python3 tests/repository/check-adaptive-ru-zone.py || fail "Russian zones leave AdaptiveAuto and never come back through the VPN"
 python3 tests/repository/check-probe-codes.py || fail "a real answer of the server is not a reason for the VPN; one failed hint check does not move a site"

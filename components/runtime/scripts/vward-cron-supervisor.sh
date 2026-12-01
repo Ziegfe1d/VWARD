@@ -386,17 +386,32 @@ agent_do()
     esac
 }
 
-# Requests in the order they came; while VWARD is switched off nothing starts (they go).
+# After a crash the outcome of an in-progress action is unknown. A new
+# pending request for the same key remains available for the next check.
+recover_interrupted_requests()
+{
+    for RQ in "$REQ_DIR"/.running.*; do
+        [ -f "$RQ" ] || continue
+        log_event "AGENT_REQUEST_INTERRUPTED|${RQ##*/.running.}"
+        rm -f "$RQ"
+    done
+}
+
+# Claim the current request before acting. A new request for the same command
+# can then occupy the pending slot without being removed by this action.
 process_requests()
 {
     for RQ in "$REQ_DIR"/*; do
         [ -f "$RQ" ] || continue
-        RQ_BY=; [ ! -s "$RQ" ] || read -r RQ_BY < "$RQ" || :
+        RQ_NAME=${RQ##*/}
+        RQ_RUNNING=$REQ_DIR/.running.$RQ_NAME
+        [ ! -e "$RQ_RUNNING" ] && mv -f "$RQ" "$RQ_RUNNING" 2>/dev/null || continue
+        RQ_BY=; [ ! -s "$RQ_RUNNING" ] || read -r RQ_BY < "$RQ_RUNNING" || :
         RQ_BY=${RQ_BY:-unknown}
         VWARD_ACTOR="components-agent asked-by=$RQ_BY"
-        [ -e "$OFF_FLAG" ] || agent_do "${RQ##*/}"
+        [ -e "$OFF_FLAG" ] || agent_do "$RQ_NAME"
         VWARD_ACTOR=components-agent
-        rm -f "$RQ"
+        rm -f "$RQ_RUNNING"
     done
 }
 
@@ -912,6 +927,7 @@ watch_services()
 
 
 log_event "SUPERVISOR_START|pid=$$"
+recover_interrupted_requests
 SUP_STARTED=$(date +%s)
 DOH_SKIP=0 DOH_WAIT=1 DOH_FAILS=0
 TICK=0
