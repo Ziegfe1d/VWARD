@@ -535,7 +535,7 @@ e9888f8f84d0df206f6627bde3529bf90a6cb66d2c932f79386744fc176892cc  tests/routing-
 455d155f8036abb97ec9ea02d60aa8008ea0eb3a97c909c81437f725cd45f914  tests/routing-readers/check-live-bootstrap-ancestry.py
 ae13401d5475a3cb24594f74cbfa68ecc7c8904ade078a6a1d2be35c14b742c2  tests/routing-readers/check-live-bootstrap-lifetime.py
 083d4a97dce886407120ae9915247341f0314ab778ebd4843d1a2f206f5fb982  tests/routing-readers/check-live-bootstrap.py
-7d3a7998b2d04587f07768dfa0a53d4d508f9ee690280ee6b28ea3753fd09183  tests/routing-readers/check-live-cold-map-lifetime.py
+3ed95bed0978d301a755749aea16dd770f63559ae646e3f3c30d7417ec33dbcd  tests/routing-readers/check-live-cold-map-lifetime.py
 6f786e2fdbed7276b33d4e0cce9b991f87b6e56d0ec762b9cf240084b09d157f  tests/routing-readers/check-live-cold-map.py
 bb646fa80b0d2431e9260dd919c32a67ad325c04b111109d7f5fa92d44a684e5  tests/routing-readers/check-live-console-entry.py
 d7feabe11cb4972b9b34e70b3023e800c4d3200dcf4c1e8d237e87f0770b20d9  tests/routing-readers/check-live-default-binding.py
