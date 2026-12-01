@@ -325,6 +325,7 @@ python3 tests/repository/check-policy-groups.py || fail "IP categories see tunne
 sh tests/repository/check-wan-guard-recovery.sh || fail "WAN recovery cancellation safety"
 python3 tests/repository/check-wan-manual-recovery.py || fail "Manual WAN recovery"
 sh tests/repository/check-runtime-pid-safety.sh || fail "Runtime PID identity safety"
+python3 tests/repository/check-supervisor-startup.py || fail "Supervisor startup ownership and crash recovery"
 sh tests/repository/check-terminating-signal-traps.sh || fail "Terminating signal trap safety"
 sh tests/repository/check-runtime-update-admission.sh || fail "Runtime update admission safety"
 sh tests/repository/check-updater-stale-lock-atomic.sh || fail "Updater stale-lock atomicity"

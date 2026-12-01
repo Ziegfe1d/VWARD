@@ -14,25 +14,15 @@ HEARTBEAT="/tmp/vward-cron-supervisor.last"
 INTERVAL=10
 
 mkdir -p /opt/var/run/vward /opt/var/log
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+[ -r "$VWARD_ADMISSION_LIB" ] || { echo "supervisor: runtime admission library unavailable" >&2; exit 1; }
+. "$VWARD_ADMISSION_LIB"
 
-
-if ! mkdir "$LOCK" 2>/dev/null; then
-
-    OLD=$(cat "$LOCK/pid" 2>/dev/null)
-
-    if [ -n "$OLD" ] &&
-       kill -0 "$OLD" 2>/dev/null; then
-        exit 0
-    fi
-
-    rm -rf "${LOCK:?}"
-    mkdir "$LOCK" || exit 1
-fi
-
-
-echo $$ > "$LOCK/pid"
-echo $$ > "$PIDFILE"
-
+# Keep the live election ticket for the lifetime of the daemon. Its identity
+# is in the ticket name, so a crash before PID publication leaves no
+# ownerless runtime lock that the next launch would have to trust.
+vward_lock_gate_enter "$LOCK" || exit 0
+SUPERVISOR_TICKET=$vlg_claim
 
 cleanup()
 {
@@ -41,11 +31,14 @@ cleanup()
     [ "$CUR" = "$$" ] &&
         rm -f "$PIDFILE"
 
-    rm -rf "${LOCK:?}"
+    # Other maintenance helpers can use the same library during this run.
+    vlg_claim=$SUPERVISOR_TICKET
+    vward_lock_gate_leave "$LOCK"
 }
 
 trap cleanup EXIT
 trap 'exit 0' INT TERM
+echo $$ > "$PIDFILE" || exit 1
 
 
 log_event()
@@ -89,8 +82,6 @@ CONFIG_BIN=${VWARD_CONSOLE_CONFIG_BIN:-/opt/bin/vward-console-config.sh}
 COMP_STATE_DIR=${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}
 COMP_PENDING_FILE=${VWARD_COMPONENT_PENDING:-/opt/etc/vward/component-ops/pending}
 AGH_OFF_FILE=${VWARD_AGH_DISABLED:-$COMP_STATE_DIR/adguardhome.disabled}
-VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-[ ! -r "$VWARD_ADMISSION_LIB" ] || . "$VWARD_ADMISSION_LIB"
 # An admission library of an older release: every optional part on, as before.
 command -v vward_extra >/dev/null 2>&1 || vward_extra() { return 0; }
 UPTIME_FILE=${VWARD_UPTIME_FILE:-/proc/uptime}
