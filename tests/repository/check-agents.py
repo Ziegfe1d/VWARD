@@ -68,16 +68,26 @@ with tempfile.TemporaryDirectory() as tmp:
         job_text = job_text.replace(real, str(local))
     script = (f'PROC={proc}; UPTIME_FILE={proc}/uptime; AGENTS_STATE={t}/agents.state; AGENT_NOTED=" "\n'
               f'log_event() {{ echo "$*" >> {t}/log; }}\n'
-              f'AGENT_JOBS="\n{job_text}"\n' + func("age_of") + func("ppid_of") + func("watch_agents") + "watch_agents\nwatch_agents\n")
-    r = subprocess.run(["sh", "-c", script], env=os.environ | {"PATH": f"{t}:{os.environ['PATH']}"}, text=True, capture_output=True, timeout=60)
-    hung.wait(timeout=10)
+              f'ps() {{ "{t}/ps" "$@"; }}\n'
+              f'awk() {{ echo awk >> {t}/tools; command awk "$@"; }}\n'
+              f'sed() {{ echo sed >> {t}/tools; command sed "$@"; }}\n'
+              f'AGENT_JOBS="\n{job_text}"\n' + func("watch_agents") + "watch_agents\nwatch_agents\n")
+    try:
+        r = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=60)
+        hung.wait(timeout=10)
+        young_running = young.poll() is None
+    finally:
+        for process in (hung, young):
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
     log = (t / "log").read_text() if (t / "log").exists() else ""
     state = dict(l.split("=", 1) for l in (t / "agents.state").read_text().split())
     if r.returncode != 0 or r.stderr:
         fail(f"watch_agents: {r.returncode} {r.stderr}")
     if hung.returncode is None or f"AGENT_HUNG|network|vward-tunnel-guard.sh|pid={hung.pid}" not in log or state.get("network") != "hung":
         fail(f"a hung run is stopped and said: {log} {state}")
-    if young.poll() is not None:
+    if not young_running:
         fail("a young run is left alone")
     if "AGENT_TWICE|network|vward-wan-guard.sh|runs=2" not in log:
         fail(f"two runs of one agent at a time are reported (its subshell is not one): {log}")
@@ -85,11 +95,13 @@ with tempfile.TemporaryDirectory() as tmp:
         fail(f"an agent that has not run for 4 hours is late, said once: {log} {state}")
     if state.get("updates") != "ok" or state.get("components") != "ok":
         fail(f"the others are ok: {state}")
-    young.kill()
+    calls = (t / "tools").read_text().splitlines()
+    if calls != ["awk", "awk"]:
+        fail(f"two polls must parse two process snapshots with no per-job awk/sed: {calls.count('awk')} awk, {calls.count('sed')} sed")
     # Right after the agent itself started, a job has its own interval before it is late (fix.31).
     (t / "log").write_text("")
     fresh = script.replace('AGENT_NOTED=" "', 'AGENT_NOTED=" "; SUP_STARTED=$(date +%s)').replace("watch_agents\nwatch_agents\n", "watch_agents\n")
-    subprocess.run(["sh", "-c", fresh], env=os.environ | {"PATH": f"{t}:{os.environ['PATH']}"}, text=True, capture_output=True, timeout=60)
+    subprocess.run(["sh", "-c", fresh], text=True, capture_output=True, check=True, timeout=60)
     if "AGENT_LATE|" in (t / "log").read_text():
         fail(f"no «late» before a job had its interval since the agent started: {(t / 'log').read_text()}")
 
