@@ -38,17 +38,31 @@ d = Path(os.environ['PILOT_FIXTURE'])
 state = d / 'state'
 rules = set(state.read_text().splitlines())
 cmd = sys.argv[2]
-if cmd in ('show running-config', 'show startup-config'):
+if cmd in ('show running-config', 'show startup-config', 'more flash:startup-config'):
     with (d / 'reads').open('a') as stream:
         print(cmd, file=stream)
+    if cmd == 'show startup-config':
+        print('Command::Base error: unknown command')
+        sys.exit(0)
+    if cmd == 'more flash:startup-config':
+        if os.environ.get('PILOT_STARTUP_REPLY') == 'not_config':
+            print('!')
+            sys.exit(0)
+        if os.environ.get('PILOT_STARTUP_REPLY') == 'invalid':
+            print('interface Home\n!')
+            print('Command::Base error[123]: incomplete startup-config', file=sys.stderr)
+            sys.exit(0)
+        if os.environ.get('PILOT_STARTUP_REPLY') == 'failed':
+            print('interface Home\n!')
+            sys.exit(1)
+        saved = d / 'startup'
+        print('interface Home\n!')
+        print(saved.read_text() if saved.exists() else '')
+        sys.exit(0)
     print('interface OpkgTun0\n!')
     print('object-group fqdn AutoFixture\n include auto.example.edu\n!\ndns-proxy')
     print(' route object-group AutoFixture ' + os.environ.get('PILOT_AUTO_ROUTE_TARGET', 'OpkgTun0') + ' auto\n!')
-    if cmd == 'show startup-config':
-        saved = d / 'startup'
-        print(saved.read_text() if saved.exists() else '')
-    else:
-        print('\n'.join(sorted(rules)))
+    print('\n'.join(sorted(rules)))
     sys.exit()
 with (d / 'mutations').open('a') as stream:
     print(cmd, file=stream)
@@ -451,6 +465,12 @@ int main(int argc, char **argv) {
         targets.write_text("tunnel=opkgtun0\n" + proof + "www.example.org\nauto.example.edu\n")
         targets.chmod(0o600)
         before = (fake / "mutations").read_text()
+        auto_owned = pending.with_name("auto") / "media-owned"
+        for reply in ("not_config", "invalid", "failed"):
+            r = call("auto-sync", PILOT_STARTUP_REPLY=reply)
+            assert r.returncode and "error=startup_dns_unverified" in r.stderr, r
+            assert (fake / "mutations").read_text() == before
+            assert not auto_owned.exists()
         r = call("auto-sync", PILOT_AUTO_ROUTE_TARGET="OpkgTun1")
         assert r.returncode and "error=dns_auto_route_unverified" in r.stderr, r
         assert (fake / "mutations").read_text() == before
@@ -474,9 +494,14 @@ int main(int argc, char **argv) {
             marker.write_text(token + "\n")
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN="wrong:vward-update")
         assert r.returncode and (fake / "mutations").read_text() == before, r
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token, PILOT_STARTUP_REPLY="invalid")
+        assert r.returncode and "error=dns_restore_unverified" in r.stderr and auto_owned.exists(), r
+        assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
+        assert (fake / "mutations").read_text()[len(before):].splitlines() == ["no " + auto_rule]
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
         assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
         assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        assert not auto_owned.exists()
         for marker in markers:
             marker.unlink()
         markers[1].parent.rmdir()

@@ -63,18 +63,28 @@ ndmc_timed() {
 # Includes both suffix directions to catch overlapping user bindings, as well
 # as domain-specific encrypted upstreams. The global chain is outside the scope.
 snapshot() {
-    ndmc_timed "${2:-show running-config}" > "$WORK/config" 2>/dev/null || return 1
-    awk -v domains="$DOMAINS" -v iface="$TUNNEL" "$SCOPE_AWK"'
+    config_kind=${2:-running}
+    case "$config_kind" in
+        running) ndmc_timed 'show running-config' > "$WORK/config" 2>/dev/null ;;
+        # A tunnel can exist in the running configuration before it is saved.
+        startup) ndmc_timed 'more flash:startup-config' > "$WORK/config" 2>&1 ;;
+        *) return 1 ;;
+    esac || return 1
+    awk -v domains="$DOMAINS" -v iface="$TUNNEL" -v kind="$config_kind" "$SCOPE_AWK"'
         {sub(/\r$/, "")}
         $1 == "interface" && $2 == iface {seen_interface = 1}
+        /^interface[[:space:]]/ && NF >= 2 {seen_config_interface = 1}
         $1 == "!" {seen_separator = 1}
+        kind == "startup" && /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {exit 1}
         ($1 == "ip" || $1 == "ipv6") && $2 == "name-server" && NF >= 4 && overlaps($4) {
             $1 = $1; print; next
         }
         $1 == "https" || $1 == "tls" || $1 == "dns-proxy" || $1 == "filter" {
             for (i = 1; i < NF; i++) if ($i == "domain" && overlaps($(i+1))) {print "foreign encrypted DNS rule"; next}
         }
-        END {if (!seen_interface || !seen_separator) exit 1}
+        END {
+            if (!seen_separator || (kind == "startup" ? !seen_config_interface : !seen_interface)) exit 1
+        }
     ' "$WORK/config" > "$WORK/rows" || return 1
     LC_ALL=C sort "$WORK/rows" > "$1"
 }
@@ -128,11 +138,11 @@ restore() {
         done
         # An unrelated VWARD or Keenetic change may have saved the running
         # config while the DNS override was active. Remove its saved copy too.
-        snapshot "$WORK/startup" 'show startup-config' &&
+        snapshot "$WORK/startup" startup &&
             compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" || return 1
         if [ -s "$WORK/saved" ]; then
             ndm 'system configuration save' &&
-                snapshot "$WORK/startup" 'show startup-config' &&
+                snapshot "$WORK/startup" startup &&
                 compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" &&
                 [ ! -s "$WORK/saved" ] || return 1
         fi
@@ -807,7 +817,7 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
                 [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off" ] || fail dns_auto_is_off
                 auto_default_dns_unfiltered || fail dns_auto_local_filter_unverified
                 grep -q '^vu_dns_auto_quiesce()' "${VWARD_UPDATER_ROOT:-$ROOT/opt/share/vward/updater}/current/vward-update-common-base.sh" || fail dns_auto_updater_unverified
-                snapshot "$WORK/startup" 'show startup-config' || fail startup_dns_unverified
+                snapshot "$WORK/startup" startup || fail startup_dns_unverified
             fi
             ! present "$RECOVERY" || fail media_dns_already_owned
             capture_baseline
