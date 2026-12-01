@@ -7,6 +7,11 @@ VWARD_ACTOR=network-agent
 export VWARD_ACTOR
 
 
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+[ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
+. "$VWARD_ADMISSION_LIB"
+# The components agent checks DNS rules independently of the VPN guard switch.
+[ "${1:-}" = dns-rules ] || vward_component_gate tunnel-guard
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 [ -r "$VWARD_PROFILE_LIB" ] || { echo "VWARD device profile library is unavailable" >&2; exit 1; }
 . "$VWARD_PROFILE_LIB"
@@ -143,9 +148,6 @@ if [ "${1:-}" = dns-rules ]; then
         DRT_FLAGS=; [ ! -r "$DRT_SYS/flags" ] || read -r DRT_FLAGS < "$DRT_SYS/flags" 2>/dev/null || :
         case "$DRT_FLAGS" in 0x*) [ $((DRT_FLAGS & 1)) -eq 1 ] || exit 0 ;; esac
     fi
-    VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-    [ -r "$VWARD_ADMISSION_LIB" ] || exit 1
-    . "$VWARD_ADMISSION_LIB"
     vward_admission_enter dns-rules || exit $?
     trap 'vward_admission_leave' EXIT
     trap 'exit 130' HUP INT TERM
@@ -159,9 +161,6 @@ if [ "${1:-}" = dns-rules ]; then
     exit 0
 fi
 
-VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-[ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
-. "$VWARD_ADMISSION_LIB"
 vward_component_gate tunnel-guard
 vward_admission_enter tunnel-health || exit $?
 
