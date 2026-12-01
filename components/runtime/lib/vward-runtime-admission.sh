@@ -895,32 +895,49 @@ vward_agent_acts() {
 VWARD_AGENT_REQ=${VWARD_AGENT_REQ:-${VWARD_ROOT_PREFIX:-}/tmp/vward-agent-components}
 VWARD_AGENT_PIDFILE=${VWARD_AGENT_PIDFILE:-${VWARD_ROOT_PREFIX:-}/opt/var/run/vward/cron-supervisor.pid}
 
-# vward_agent_ask REQUEST [WAIT]: 0 = queued (no WAIT) or done within WAIT seconds. A components
-# agent that is not running is started first, so a request is never left alone.
+# vward_agent_ask REQUEST [WAIT]: 0 = queued (no WAIT) or no longer pending/running
+# within WAIT seconds. The supervisor logs the action's outcome.
 # An update is stopping or replacing VWARD's programs: nothing is started meanwhile.
 vward_update_pending() {
     [ -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] || [ -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ]
 }
 
+vward_agent_request_pending() {
+    [ -e "$VWARD_AGENT_REQ/$1" ] || [ -e "$VWARD_AGENT_REQ/.running.$1" ]
+}
+
 vward_agent_ask() {
     # Capitals too: Keenetic names its tunnels with them (without them every
     # «engine-kick:OpkgTun2» of the tunnel guard was refused before it was sent).
-    case "$1" in ''|*[!A-Za-z0-9:._-]*) return 64 ;; esac
+    case "$1" in ''|.*|*[!A-Za-z0-9:._-]*) return 64 ;; esac
     # During an update the components agent is stopped on purpose: asking would start it.
     ! vward_update_pending || return 75
     mkdir -p "$VWARD_AGENT_REQ" 2>/dev/null || return 1
+    [ ! -d "$VWARD_AGENT_REQ/$1" ] || return 1
     # Who asks (VWARD_ACTOR), for the journals: «started by the components agent, asked by…».
-    printf '%s\n' "${VWARD_ACTOR:-}" | tr -cd 'A-Za-z0-9 ._:=\n-' > "$VWARD_AGENT_REQ/$1" 2>/dev/null || return 1
+    _va_tmp=$(mktemp "$VWARD_AGENT_REQ/.request.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "${VWARD_ACTOR:-}" | tr -cd 'A-Za-z0-9 ._:=\n-' > "$_va_tmp"; then
+        rm -f "$_va_tmp"
+        return 1
+    fi
+    if vward_update_pending; then
+        rm -f "$_va_tmp"
+        return 75
+    fi
+    if ! mv -f "$_va_tmp" "$VWARD_AGENT_REQ/$1"; then
+        rm -f "$_va_tmp"
+        return 1
+    fi
     [ ! -p "$VWARD_AGENT_REQ/.wake" ] || printf 'x\n' 1<>"$VWARD_AGENT_REQ/.wake" 2>/dev/null || :
     _va_p=
     [ ! -r "$VWARD_AGENT_PIDFILE" ] || read -r _va_p 2>/dev/null < "$VWARD_AGENT_PIDFILE" || :
     case "$_va_p" in ''|*[!0-9]*) _va_p=0 ;; esac
-    if [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; then
+    if { [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; } && ! vward_update_pending; then
         "${VWARD_AGENT_INIT:-/opt/etc/init.d/S92vward-runtime}" start </dev/null >/dev/null 2>&1 || :
     fi
     _va_w=${2:-0}
     case "$_va_w" in ''|*[!0-9]*) _va_w=0 ;; esac
     _va_n=0
-    while [ -e "$VWARD_AGENT_REQ/$1" ] && [ "$_va_n" -lt "$_va_w" ]; do sleep 1; _va_n=$((_va_n + 1)); done
-    [ "$_va_w" = 0 ] || [ ! -e "$VWARD_AGENT_REQ/$1" ]
+    while vward_agent_request_pending "$1" && [ "$_va_n" -lt "$_va_w" ]; do sleep 1; _va_n=$((_va_n + 1)); done
+    [ "$_va_w" = 0 ] || ! vward_agent_request_pending "$1"
 }
