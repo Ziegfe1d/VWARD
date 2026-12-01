@@ -97,7 +97,22 @@ script_end = """
 console.log(JSON.stringify({k: [k.tunnel, k.feed, k.https, k.rci], noDns, withChecks, feedFailed: [feedFailed.feed, feedFailed.https], oldFeed: [oldFeed.feed, oldFeed.https],
   off: [off.tunnel, off.off], rowsText, noCount: noCount.rci}));
 """
-lines = subprocess.run(["node", "-e", script + script_end], text=True, capture_output=True, check=True).stdout.splitlines()
+render_start = js.index("  'd-stability'() {")
+render_stability = js[render_start:js.index("  'd-cron'() {", render_start)]
+render_fixture = """
+const S = {stab:{ok:true, state:{}, cpu:[{component:'sentinel',cs:300,runs:1}]}};
+const panel = (title, body) => title + body, kv = rows => JSON.stringify(rows), empty = t => t;
+const stabCls = () => '', num = Number, fmtUptime = String, loadError = () => '';
+const renderers = {
+""" + render_stability + """};
+console.log(renderers['d-stability']());
+"""
+rendered = subprocess.run(["node", "-e", script + script_end + render_fixture], text=True, capture_output=True)
+if rendered.returncode:
+    fail(f"loading a valid stability report broke the page: {rendered.stderr[-750:]}")
+lines = rendered.stdout.splitlines()
+if "Нагрузка" not in lines[2] or "sentinel" not in lines[2]:
+    fail(f"the full page did not render the CPU row: {lines[2]}")
 out, more = json.loads(lines[0]), json.loads(lines[1])
 # Tunnel 3 of 4, feed answered, HTTPS fine (the feed came over it), Keenetic refused 2 of 200
 # requests of the day (fix.30: a share, not «more than 10 - 0%»); without the counter a curve.
