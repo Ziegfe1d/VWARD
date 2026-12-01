@@ -106,7 +106,7 @@ def server(root):
             if f.name == "vward-console.js":
                 # The crawler reads the page list and the addresses from the script itself.
                 i = data.rstrip().rfind(b"})();")
-                data = data[:i] + b"window.__vw = { PAGES, DETAILS, pathOf };\n" + data[i:]
+                data = data[:i] + b"window.__vw = { PAGES, DETAILS, pathOf, renderNav };\n" + data[i:]
             ctype = {".js": "application/javascript", ".css": "text/css"}.get(f.suffix, "text/html")
             self.send_response(200)
             self.send_header("Content-Type", ctype + "; charset=utf-8")
@@ -134,6 +134,14 @@ const fs = require('fs');
     p.on('pageerror', e => out.errors.push({ width, page: cur, kind: 'pageerror', text: String(e.stack || e).slice(0, 500) }));
     p.on('console', m => { if (m.type() === 'error') out.errors.push({ width, page: cur, kind: 'console', text: m.text().slice(0, 300) }); });
     await p.goto(base + '/', { waitUntil: 'networkidle' });
+    const navKeepsFocus = await p.evaluate(() => {
+      const tab = document.querySelector('#tabbar [data-tab="overview"]');
+      if (!tab) return false;
+      tab.focus();
+      __vw.renderNav();
+      return document.activeElement === tab;
+    });
+    if (!navKeepsFocus) out.errors.push({ width, page: 'overview', kind: 'navigation', text: 'background render lost tab focus' });
     const ids = await p.evaluate(() => __vw.PAGES.map(x => x.id).concat(Object.keys(__vw.DETAILS)));
     const queue = ids.slice(), seen = new Set(queue);
     let visited = 0;
