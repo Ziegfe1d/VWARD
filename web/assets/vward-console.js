@@ -126,7 +126,9 @@ async function apiJson(r) {
 }
 async function apiGet(action, params) {
   const q = new URLSearchParams(Object.assign({ action: action }, params || {}));
-  return apiJson(await apiFetch(API + '?' + q.toString()));
+  const value = await apiJson(await apiFetch(API + '?' + q.toString()));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('неверный формат ответа роутера');
+  return value;
 }
 // A journal text: an HTTP error, a JSON error instead of the text or a body that stops coming are
 // failures, never an empty journal (fix.35.3: apiFetch's 20 s end with the headers, not the body).
@@ -649,7 +651,7 @@ S.cached = {};
 function cacheRead() {
   CACHE_KEYS.forEach(k => {
     const c = store.get('vward-cache-' + k, null);
-    if (c && c.d && Date.now() - c.t < CACHE_TTL) { S[k] = c.d; S.cached[k] = c.t; }
+    if (c && c.d && Date.now() - c.t < CACHE_TTL && !resourceError(k, c.d)) { S[k] = c.d; S.cached[k] = c.t; }
   });
 }
 function cacheWrite(k) {
@@ -685,37 +687,64 @@ const diagRunNote = () => {
   return r.error ? '<p class="result-note warn" role="status">Проверка не выполнена в ' + at + ': ' + esc(r.error) + '</p>'
                  : '<p class="result-note" role="status">Проверка выполнена в ' + at + ': в норме ' + r.ok + ' из ' + r.n + '.</p>';
 };
-const scopedResources = new Set(['listd', 'laddr', 'svcd']);
+const scopedResources = new Set(['listd', 'laddr', 'svcd', 'files', 'qlog', 'blocked', 'allowed']);
 const resourceTargets = {};
+const resourceRetries = {};
+const resourceArrays = { cron: 'jobs', files: 'entries', laddr: 'entries', qlog: 'entries', review: 'entries', blocked: 'entries', allowed: 'entries', svcd: 'domains' };
+function resourceError(key, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'неверный формат ответа роутера';
+  if (value.ok === false) return errText(value);
+  const field = resourceArrays[key];
+  if (!Object.keys(value).length || (field && !Array.isArray(value[field]))) return 'роутер ответил без данных';
+  return '';
+}
 function resourceRequestKey(key) {
+  if (key === 'files') return JSON.stringify([key, FILES.root, FILES.path]);
+  if (key === 'qlog') return JSON.stringify([key, ADSV.filter, ADSV.search]);
+  if (key === 'blocked') return JSON.stringify([key, ADSV.blockedSearch]);
+  if (key === 'allowed') return JSON.stringify([key, ADSV.allowedSearch]);
   return scopedResources.has(key) ? key + ':' + current : key;
 }
 function resourceData(key) {
   return !scopedResources.has(key) || resourceTargets[key] === resourceRequestKey(key) ? S[key] : null;
 }
-const freshResource = key => resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
+function resourceIssue(key) {
+  const retry = resourceRetries[key];
+  return !scopedResources.has(key) || (retry && retry.target === resourceRequestKey(key)) ? S.errors[key] : null;
+}
+function freshResource(key) {
+  const retry = resourceRetries[key];
+  // An error must not extend the lifetime of the last good data. Back off
+  // briefly so that navigating between pages does not hammer a busy router.
+  if (retry && retry.target === resourceRequestKey(key)) return Date.now() < retry.at;
+  return resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
+}
 async function load(key, force, afterWrite) {
   const requestKey = resourceRequestKey(key);
   if (!afterWrite && inflight[requestKey]) return inflight[requestKey].promise;
-  if (!force && !afterWrite && freshResource(key)) return S[key];
+  if (!force && !afterWrite && freshResource(key)) return resourceData(key);
   const flight = inflight[requestKey] = {};
   const applies = () => inflight[requestKey] === flight && resourceRequestKey(key) === requestKey;
   flight.promise = (async () => {
     try {
       const value = await LOADERS[key]();
       if (!applies()) return value;
+      const error = value && resourceError(key, value);
+      if (error) throw new Error(error);
       S[key] = value;
       if (scopedResources.has(key)) resourceTargets[key] = requestKey;
       S.errors[key] = null;
+      S.loadedAt[key] = Date.now();
       delete S.cached[key];
+      delete resourceRetries[key];
       cacheWrite(key);
       if (key === 'status') panelVerWatch();
     } catch (e) {
-      if (applies()) S.errors[key] = e.message;
-    } finally {
-      if (applies() && (!scopedResources.has(key) || resourceTargets[key] === requestKey)) {
-        S.loadedAt[key] = Date.now();
+      if (applies()) {
+        S.errors[key] = e.message;
+        resourceRetries[key] = { target: requestKey, at: Date.now() + 10000 };
       }
+    } finally {
       if (inflight[requestKey] === flight) delete inflight[requestKey];
     }
     return resourceData(key);
@@ -741,7 +770,7 @@ function panelVerWatch() {
 const plat = () => st().platform || {};
 const prof = () => (S.security && S.security.profile) || {};
 const cfg = () => S.config || {};
-const cfgOk = () => !!(S.config && S.config.ok && S.config.writable);
+const cfgOk = () => !!(S.config && S.config.ok && S.config.writable && !resourceIssue('config'));
 const cfgRoute = () => cfg().route || {};
 
 /* ---------- Структура разделов ---------- */
@@ -1338,7 +1367,7 @@ function resultBox(id) {
   return t ? '<p class="result-note">' + esc(t) + '</p>' : '';
 }
 function loadError(keys) {
-  const errs = keys.map(k => S.errors[k]).filter(Boolean);
+  const errs = keys.map(resourceIssue).filter(Boolean);
   // One short line with a spinner (owner 02.11): it does not grow the page or cover it.
   return errs.length ? '<p class="field-warn retry" title="' + esc(errs[0]) + '"><i class="spin" aria-hidden="true"></i>Часть данных не получена · повторяем…</p>' : '';
 }
@@ -1696,12 +1725,11 @@ function routeSourcesRow(r) {
 // Addresses Keenetic learned for one list, by domain (list-addrs).
 function addrPage(name) {
   const a = resourceData('laddr'), fresh = a && a.name === name, l = ((S.lists && S.lists.lists) || []).find(x => x.name === name);
-  if (!fresh && !(a && a.error)) return panel(l ? l.description || l.name : 'Список', empty('Загрузка…'));
-  if (!a.ok) return panel(l ? l.description || l.name : 'Список', empty(errText(a)));
+  if (!fresh) return panel(l ? l.description || l.name : 'Список', empty(resourceIssue('laddr') || 'Загрузка…'));
   const got = a.entries.filter(e => e.v4.length || e.v6.length), none = a.entries.length - got.length;
   const rows = got.map(e => '<li class="row" data-d="' + esc(e.fqdn) + '"><div class="row-main"><b>' + dom(e.fqdn) + '</b><small class="mono">' +
     esc(e.v4.concat(e.v6).join(', ')) + '</small></div></li>').join('');
-  return panel(l ? l.description || l.name : name, kv([['IPv4', fmtInt(a.v4)], ['IPv6', fmtInt(a.v6)]])) +
+  return loadError(['laddr']) + panel(l ? l.description || l.name : name, kv([['IPv4', fmtInt(a.v4)], ['IPv6', fmtInt(a.v6)]])) +
     panel('По доменам', (got.length > 8 ? '<label class="search-field list-filter">' + ico('search') + '<input class="input" type="search" data-list-filter placeholder="Найти домен или адрес" aria-label="Найти домен или адрес" autocomplete="off"></label>' : '') +
       (got.length ? '<ul class="rows" data-list-rows>' + rows + '</ul>' : empty('Адресов пока нет: устройства ещё не открывали эти домены')),
       { desc: none ? 'Доменов без адресов: ' + none + ' - их ещё не открывали.' : 'Адреса обновляются, когда устройства открывают домены.' });
@@ -1771,7 +1799,7 @@ function listPage(name) {
   const rm = (act, v, label) => '<button class="icon-btn" type="button" data-list-dom="' + act + '" data-dom="' + esc(v) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"' + (editOk ? '' : ' disabled') + '>' + ico('close') + '</button>';
   const addF = (kind, ph, label) => inputBar({ form: 'list-add', attrs: ' data-kind="' + kind + '"', label: label, name: 'domain', placeholder: ph, aria: 'Домен', off: !editOk, icon: 'plus', btn: 'Добавить' });
   const inc = fresh ? d.include : [], exc = fresh ? d.exclude : [];
-  return cfgNote() + (fresh || !d || !d.error ? '' : '<p class="field-warn">' + esc(errText(d)) + '</p>') +
+  return cfgNote() + loadError(['listd']) +
     panel(title, '<dl class="kv">' +
       listWayRows(l, tuns, title) + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
       kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов списка']]) +
@@ -2913,7 +2941,7 @@ const RENDER = {
     const d = S.stab;
     if (!d) return loadError(['stab']) + panel('Стабильность', empty('Загрузка…'));
     if (!d.ok) return panel('Стабильность', empty(errText(d)));
-    const st = d.state || {}, chk = stabChecks(d), day = stabScore(stabRows(d, 86400), chk), week = stabScore(stabRows(d, 7 * 86400));
+    const state = d.state || {}, chk = stabChecks(d), day = stabScore(stabRows(d, 86400), chk), week = stabScore(stabRows(d, 7 * 86400));
     const idx = sc => sc && sc.index != null ? sc.index + '%' : 'не проверено';
     const times = (n, one, few, many) => n + ' ' + plural(n, one, few, many);
     // Load (owner 02.11): the total in hours and minutes, the average of one run and the share of
@@ -2928,9 +2956,9 @@ const RENDER = {
       mem.SwapTotal ? 'swap занят ' + fmtKB(mem.SwapTotal - mem.SwapFree) + ' из ' + fmtKB(mem.SwapTotal) : 'swap нет'] : null;
     const progRows = progs.map(p => [PROG_NAME[p.name] || p.name, fmtKB(p.rss_kb), '', '', '', p.swap_kb ? 'ещё ' + fmtKB(p.swap_kb) + ' в swap' : '']);
     const ev = (d.events || []).map(e => '<li class="row"><div class="row-main"><b>' + esc(stabEvent(e.what)) + '</b><small>' + esc(e.at) + '</small></div></li>').join('');
-    return panel('Итог', kv([
+    return loadError(['stab']) + panel('Итог', kv([
       ['За сутки', idx(day), stabCls(day && day.index)], ['За неделю', idx(week), stabCls(week && week.index)],
-      ['DNS отвечал', day && day.dns != null ? pct(day.dns) : 'не проверено', day && day.dns != null && day.dns < 0.99 ? 'warn' : '', '', '', day ? (day.dnsOk + day.dnsFail) + ' проверок' + (st.dns_ms_avg >= 0 ? ' · в среднем ' + st.dns_ms_avg + ' мс' : '') : ''],
+      ['DNS отвечал', day && day.dns != null ? pct(day.dns) : 'не проверено', day && day.dns != null && day.dns < 0.99 ? 'warn' : '', '', '', day ? (day.dnsOk + day.dnsFail) + ' проверок' + (state.dns_ms_avg >= 0 ? ' · в среднем ' + state.dns_ms_avg + ' мс' : '') : ''],
       ['Починки', day ? (day.ok + day.bad ? day.ok + ' из ' + (day.ok + day.bad) + ' помогли' : 'не понадобились') : '—', day && day.bad ? 'warn' : ''],
       ['Сбои программ VWARD', day ? (day.downs + day.leaks ? [day.downs ? times(day.downs, 'пропадание', 'пропадания', 'пропаданий') : '', day.leaks ? times(day.leaks, 'утечка', 'утечки', 'утечек') : ''].filter(Boolean).join(', ') : 'не было') : '—', day && (day.downs || day.leaks) ? 'warn' : ''],
       ['Часов с нехваткой памяти', day ? String(day.low) : '—', day && day.low ? 'warn' : ''],
@@ -2947,7 +2975,7 @@ const RENDER = {
     const row = x => { const comp = JOB_COMPONENT[x.name] || x.component, on = !comp || compOn(comp), ok = x.rc === 0;
       return '<li class="row' + (comp ? ' link" role="button" tabindex="0" data-go="c-' + esc(comp) : '') + '"><div class="row-main"><b>' + esc(JOB_TAGS[x.tag] || JOB_NAMES[x.name] || x.name) + '</b><small>' + esc(cronText(x.schedule)) + ' · ' + esc(fmtStamp(x.last) || 'ещё не запускалось') + '</small></div>' +
         '<span class="pill ' + (!on ? 'warn' : x.rc == null ? '' : ok ? 'ok' : 'crit') + '">' + (!on ? 'Выкл' : x.rc == null ? 'Нет данных' : ok ? 'Успешно' : 'Ошибка, код ' + x.rc) + '</span>' + (comp ? ico('chevron', 'chev') : '') + '</li>'; };
-    return panel('Планировщик', kv([['Планировщик заданий', sv.crond ? 'Работает' : 'Не работает', sv.crond ? 'ok' : 'crit'], ['Агент компонентов', sv.supervisor ? 'Работает' : 'Не работает', sv.supervisor ? 'ok' : 'crit']])) +
+    return loadError(['cron', 'status']) + panel('Планировщик', kv([['Планировщик заданий', sv.crond ? 'Работает' : 'Не работает', sv.crond ? 'ok' : 'crit'], ['Агент компонентов', sv.supervisor ? 'Работает' : 'Не работает', sv.supervisor ? 'ok' : 'crit']])) +
       panel('Задания', !cr ? empty('Загрузка…') : !cr.ok ? empty(errText(cr)) : jobs.length ? '<ul class="rows">' + jobs.map(row).join('') + '</ul>' : empty('Задания не найдены'),
         { desc: 'Задания VWARD по расписанию.' });
   },
@@ -3122,25 +3150,25 @@ const RENDER = {
     const q = S.qlog, f = [['all', 'Все'], ['blocked', 'Заблокированные'], ['allowed', 'Разрешённые'], ['review', 'На проверке']];
     const set = ADSV.filter !== 'all', open = ADSV.filtersOpen || set;
     const fbtn = '<button class="icon-btn filter-btn' + (set ? ' on' : '') + '" type="button" data-act="qfilters" aria-expanded="' + open + '" aria-label="Фильтр" title="Фильтр">' + ico('sliders') + '</button>';
-    return panel('Журнал запросов', searchBar('ads-qsearch', ADSV.search, 'Найти домен', fbtn) +
+    return loadError(['qlog']) + panel('Журнал запросов', searchBar('ads-qsearch', ADSV.search, 'Найти домен', fbtn) +
       (open ? '<div class="chips" role="group" aria-label="Фильтр">' + f.map(x => '<button type="button" data-qfilter="' + x[0] + '" aria-pressed="' + (ADSV.filter === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' : '') +
       (!q ? empty('Загрузка…') : !q.ok ? empty(errText(q)) : q.entries.length ? '<ul class="rows">' + q.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small><span class="st ' + (e.blocked ? 'crit' : 'ok') + '">' + (e.blocked ? 'заблокирован' : 'разрешён') + '</span>' + (e.verdict === 'SUSPECT' ? ' · на проверке' : '') + ' · ' + esc(fmtTime(e.time)) + ' · ' + esc(e.client) + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, e.blocked ? 'allow' : 'block') + '</span></li>').join('') + '</ul>' : empty('Запросов не найдено')),
       { desc: 'Последние запросы устройств.' });
   },
   'd-review'() {
     const r = S.review;
-    return panel('На проверке', !r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + (e.action === 'BLOCK' ? ' · <span class="st crit">пока заблокирован</span>' : '') + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'allow') + adsRuleBtn(e.domain, 'block') + '</span></li>').join('') + '</ul>' : empty('Нечего проверять'),
+    return loadError(['review']) + panel('На проверке', !r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + (e.action === 'BLOCK' ? ' · <span class="st crit">пока заблокирован</span>' : '') + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'allow') + adsRuleBtn(e.domain, 'block') + '</span></li>').join('') + '</ul>' : empty('Нечего проверять'),
       { desc: 'Спорные домены: решите сами.' });
   },
   'd-blocked'() {
     const r = S.blocked;
-    return panel('Заблокировано', searchBar('ads-bsearch', ADSV.blockedSearch, 'Найти домен') +
+    return loadError(['blocked']) + panel('Заблокировано', searchBar('ads-bsearch', ADSV.blockedSearch, 'Найти домен') +
       (!r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'allow') + '</span></li>').join('') + '</ul>' + (r.total > r.entries.length ? '<p class="panel-desc">Показаны ' + r.entries.length + ' из ' + fmtInt(r.total) + ' - уточните поиск.</p>' : '') : empty('Ничего не найдено')),
       { desc: 'Домены, которые VWARD заблокировал автоматически.' });
   },
   'd-allowed'() {
     const r = S.allowed;
-    return panel('Разрешено', searchBar('ads-asearch', ADSV.allowedSearch, 'Найти домен') +
+    return loadError(['allowed']) + panel('Разрешено', searchBar('ads-asearch', ADSV.allowedSearch, 'Найти домен') +
       (!r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'block') + '</span></li>').join('') + '</ul>' + (r.total > r.entries.length ? '<p class="panel-desc">Показаны ' + r.entries.length + ' из ' + fmtInt(r.total) + ': уточните поиск.</p>' : '') : empty('Ничего не найдено')),
       { desc: 'Домены, которые VWARD проверил и признал безопасными. Любой можно заблокировать вручную.' });
   },
@@ -3163,14 +3191,14 @@ const RENDER = {
   'd-files'() {
     if (!FILES.root) return panel('Папки VWARD', '<ul class="rows">' + FILE_ROOTS.map(r => '<li class="row link" role="button" tabindex="0" data-files-root="' + r[0] + '"><div class="row-main"><b>' + esc(r[1]) + '</b><small>' + esc(r[2]) + '</small></div>' + ico('chevron', 'chev') + '</li>').join('') + '</ul>',
       { desc: 'Только просмотр, ключи и пароли скрыты.' });
-    const x = S.files, here = x && x.ok && x.root === FILES.root && x.path === FILES.path ? x : null;
+    const here = resourceData('files'), issue = resourceIssue('files');
     const title = [FILE_ROOTS.find(r => r[0] === FILES.root)[1]].concat(FILES.path ? FILES.path.split('/') : []).join(' / ');
     const up = '<li class="row link" role="button" tabindex="0" data-files-up="1"><div class="row-main"><b>..</b><small>' + (FILES.path ? 'на уровень выше' : 'к списку папок') + '</small></div>' + ico('up', 'chev') + '</li>';
-    return panel(title, !here ? (x && !x.ok && !S.errors.files ? '<ul class="rows">' + up + '</ul>' + empty(errText(x)) : empty('Загрузка…')) : '<ul class="rows">' + up + here.entries.map(e => {
+    return (here ? loadError(['files']) : '') + panel(title, '<ul class="rows">' + up + (here ? here.entries.map(e => {
       const dir = e.kind === 'dir', open = !e.closed && (dir || e.kind === 'file');
       return '<li class="row' + (open ? ' link" role="button" tabindex="0" data-files-' + (dir ? 'dir' : 'open') + '="' + esc(e.name) + '"' : '"') + '><div class="row-main"><b>' + esc(e.name) + (dir ? '/' : '') + '</b><small>' + (dir ? 'папка' : fmtBytes(e.size)) + (e.time ? ' · ' + esc(e.time) : '') + '</small></div>' +
         (e.closed ? '<span class="pill">закрыт</span>' : ico(dir ? 'chevron' : 'eye', 'chev')) + '</li>';
-    }).join('') + '</ul>' + (here.entries.length ? '' : empty('Папка пуста')));
+    }).join('') : '') + '</ul>' + (!here ? empty(issue || 'Загрузка…') : here.entries.length ? '' : empty('Папка пуста')));
   },
   'd-notes'() {
     const p = plat(), pend = (S.update && S.update.pending) || {};
@@ -3228,7 +3256,10 @@ const RENDER = {
 const HOURS = Array.from({ length: 24 }, (x, i) => { const h = (i < 10 ? '0' : '') + i + ':00'; return [h, h]; });
 function withCur(opts, v, unit) { return v == null || v === '' || opts.some(o => String(o[0]) === String(v)) ? opts : opts.concat([[v, v + unit]]); }
 function countText(n) { return n + ' ' + plural(n, 'домен', 'домена', 'доменов'); }
-function cfgNote() { return !S.config ? '' : !S.config.writable ? '<p class="field-warn">Изменение настроек из VWARD недоступно: на роутере нет программы настроек VWARD. Установите обновление VWARD.</p>' : ''; }
+function cfgNote() {
+  if (resourceIssue('config')) return loadError(['config']);
+  return S.config && !S.config.writable ? '<p class="field-warn">Изменение настроек из VWARD недоступно: на роутере нет программы настроек VWARD. Установите обновление VWARD.</p>' : '';
+}
 // A search: one field with a magnifier inside, Enter searches; an optional button beside it.
 function searchBar(form, value, placeholder, extra) {
   return '<form class="search-bar" data-form="' + form + '"><label class="search-field">' + ico('search') + '<input class="input" type="search" name="q" value="' + esc(value) + '" placeholder="' + esc(placeholder) + '" aria-label="' + esc(placeholder) + '" autocomplete="off" enterkeyhint="search"></label>' + (extra || '') + '</form>';
@@ -3840,6 +3871,7 @@ function notesHtml(v) {
   const n = NOTES[v];
   if (!n) return empty('Загрузка…');
   if (!n.ok) return empty(n.error === 'notes_unavailable' ? 'Описание этой версии не найдено' : errText(n));
+  if (typeof n.text !== 'string') return empty('Роутер не передал описание версии');
   const fmt = t => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>');
   let html = '', items = [], title = '';
   const flush = () => { if (items.length) { html += '<ul class="notes">' + items.map(i => '<li>' + fmt(i) + '</li>').join('') + '</ul>'; items = []; } };
@@ -4243,7 +4275,7 @@ function servicePage(id) {
   const tuns = (st().wg && st().wg.interfaces) || [], ok = cfgOk() && !SVC.busy;
   const l = e && ((S.lists && S.lists.lists) || []).find(v => v.name === e.group);
   const doms = d && d.ok && d.id === id ? d.domains : null;
-  return cfgNote() + panel(x.title, '<dl class="kv">' +
+  return cfgNote() + loadError(['svcd']) + panel(x.title, '<dl class="kv">' +
       ctrlRow('Через VPN', sw('data-svc="' + esc(id) + '"', !!e, (e ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big), e ? svcVia(e) : 'выключен - идёт напрямую') +
       (e ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
         : sel('data-svc-tun="' + esc(id) + '"' + (ok ? '' : ' disabled'), 'Туннель для ' + x.title, [['auto', 'Автоматически']].concat(tuns.map(t => [t.name, tunLabel(t.name)])), e.tunnel), e.tunnel === 'auto' ? 'автовыбор по проверке туннелей' : 'туннель закреплён') : '') + '</dl>' +
@@ -4829,12 +4861,25 @@ function tabsHtml() {
   return tabIds.map(id => '<button class="tab" type="button" data-tab="' + id + '"' + (id === cur ? ' aria-current="page"' : '') + '>' + ico(page(id).icon) + '<span>' + SHORT[id] + '</span></button>').join('') +
     '<button class="tab" type="button" data-tab="more"' + (tabIds.includes(cur) ? '' : ' aria-current="page"') + '>' + ico('more') + '<span>Ещё</span></button>';
 }
+let tabbarLayout = '';
 function renderNav() {
-  const cur = navId(current), warnPages = new Set(notifications().map(n => navId(n.to)));
-  $('tabbar').innerHTML = tabsHtml();
-  $('tabbar').querySelectorAll('[data-tab]').forEach(t => { if (warnPages.has(t.dataset.tab) && t.dataset.tab !== cur) t.insertAdjacentHTML('beforeend', '<span class="dot" aria-label="Есть уведомление"></span>'); });
-  document.documentElement.style.setProperty('--tabs', WIDE.matches ? barIds().length : tabIds.length + 1);
-  const active = notifications();
+  const bar = $('tabbar'), ids = barIds(), compact = !WIDE.matches;
+  const layout = (compact ? 'compact:' : 'wide:') + ids.join(',');
+  if (layout !== tabbarLayout) {
+    bar.innerHTML = tabsHtml();
+    tabbarLayout = layout;
+    document.documentElement.style.setProperty('--tabs', ids.length + (compact ? 1 : 0));
+  }
+  const cur = navId(current), selected = compact && !ids.includes(cur) ? 'more' : cur;
+  const active = notifications(), warnPages = new Set(active.map(n => navId(n.to)));
+  for (const tab of bar.children) {
+    const id = tab.dataset.tab, isCurrent = tab.hasAttribute('aria-current');
+    if (id === selected && !isCurrent) tab.setAttribute('aria-current', 'page');
+    else if (id !== selected && isCurrent) tab.removeAttribute('aria-current');
+    const dot = tab.querySelector('.dot'), warns = id !== cur && warnPages.has(id);
+    if (warns && !dot) tab.insertAdjacentHTML('beforeend', '<span class="dot" aria-label="Есть уведомление"></span>');
+    else if (!warns && dot) dot.remove();
+  }
   notesWatch(active);
   const unread = notesUnread(), n = unread.length;
   // Nothing wrong among the unread (a new version, a saved setting): a calm accent badge, not the red one.
@@ -4892,7 +4937,12 @@ function patchContent(html, whole, background) {
     if (y0 != null && pulled >= 80) {
       const own = !document.body.classList.contains('loading');
       if (own) document.body.classList.add('loading');
-      Promise.all(DATA_FOR(current).concat('off').map(k => load(k, true))).then(() => { render(); toast('Данные обновлены'); }, render)
+      const id = current, keys = DATA_FOR(id).concat('off');
+      Promise.all(keys.map(k => load(k, true))).then(() => {
+        if (current !== id) return;
+        render();
+        if (!keys.some(resourceIssue)) toast('Данные обновлены');
+      }, render)
         .finally(() => { if (own && !pageBusy) document.body.classList.remove('loading'); reset(); });
       return;
     }
