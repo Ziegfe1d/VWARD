@@ -33,17 +33,22 @@ def check_tick(shell, work, case, expected):
     tick = SOURCE.split("TICK=0", 1)[1].split("while :; do", 1)[1]
     tick = tick.split("    # Once a minute,", 1)[0]
     functions = "".join(extract(n) for n in
-                        ("recover_critical", "start_of", "keep_route_engine", "restart_allowed", "re_held"))
+                        ("read_crond_pids", "recover_critical", "start_of", "keep_route_engine", "restart_allowed", "re_held"))
     body = (functions + tick).replace("/opt/etc/init.d/", str(work) + "/").replace("/opt/bin/", str(work) + "/")
     script.write_text('''
 TICK=0 RE_HELD= RE_HELD_AT=0 UNNICE=
 RESTART_MAX=5 RESTART_DIR=$WORK RUN_DIR=$WORK OFF_FLAG=$WORK/off HEARTBEAT=$WORK/heartbeat
 INITD=$FIXTURE BIN_DIR=$FIXTURE UPTIME_FILE=/proc/uptime
 pidof() {
+    if [ "$CASE" = multiple ] || { [ "$CASE" = restarted_multiple ] && [ -f "$WORK/crond-started" ]; }; then
+        printf '123  456\t789\\n'
+        return
+    fi
     if [ "$CASE" = running ] || { [ "$CASE" != crond_failed ] && [ -f "$WORK/crond-started" ]; }; then
         echo 123
     fi
 }
+wc() { echo wc >> "$CALLS"; command wc "$@"; }
 sleep() { :; }
 vward_core_adaptive_pid() { [ "$CASE" = healthy ]; }
 core_check() { echo core-check >> "$CALLS"; }
@@ -57,6 +62,10 @@ log_event() { printf '%s\\n' "$*" >> "$EVENTS"; }
     subprocess.run(shell + [str(script)], env=env, check=True, timeout=10)
     actual = calls.read_text().splitlines() if calls.exists() else []
     assert actual == expected, f"{case}: got {actual}, expected {expected}"
+    if case == "multiple":
+        assert "CROND_MULTIPLE|count=3|" in events.read_text()
+    if case == "restarted_multiple":
+        assert "CROND_RESTART_FAILED|count=3|" in events.read_text()
     if case == "limit":
         assert "RESTART_LIMIT|route-engine|starts_last_hour=5" in events.read_text()
         assert limits.read_text().count("t ") == 5
@@ -90,6 +99,8 @@ for shell in shells:
             "disabled": cron + tunnel,
             "off": cron,
             "crond_failed": cron + route,
+            "multiple": route,
+            "restarted_multiple": cron + route,
             "running": route,
         }.items():
             check_tick(shell, work, case, expected)
