@@ -247,7 +247,17 @@ auto_default_dns_unfiltered() {
 
 auto_routes_current() {
     [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
-    "${VWARD_CORE_BIN:-$ROOT/opt/share/vward/core/vward-core}" dns-auto-verify "$DEVICE" "$DOMAINS" < "$WORK/config"
+    "${VWARD_CORE_BIN:-$ROOT/opt/share/vward/core/vward-core}" dns-auto-verify "$DEVICE" "$DOMAINS" < "$WORK/config" &&
+        date +%s > "$WORK/route-checked" && mv -f "$WORK/route-checked" "$MEDIA_RUN/route-checked"
+}
+
+auto_route_proof_fresh() {
+    [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
+    owned_file "$MEDIA_RUN/route-checked" && read -r auto_checked < "$MEDIA_RUN/route-checked" || return 1
+    case "$auto_checked" in ''|*[!0-9]*) return 1 ;; esac
+    auto_check_now=$(date +%s) || return 1
+    [ "$auto_checked" -gt 0 ] && [ "$auto_checked" -le "$auto_check_now" ] &&
+        [ "$((auto_check_now-auto_checked))" -lt 300 ]
 }
 
 auto_update_owner() {
@@ -406,7 +416,7 @@ media_disable() {
     fi
     restore || fail dns_restore_unverified
     media_stop || fail resolver_stop_unverified
-    rm -f "$MEDIA_RUN/interface"
+    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked"
     echo "result=original_dns_configuration_restored"
 }
 
@@ -428,6 +438,13 @@ media_ready() {
 media_reconcile() {
     [ "$PROFILE_LAN" = "$PILOT_ADDRESS" ] || fail media_lan_changed
     [ "$MEDIA_TUNNEL" = "$TUNNEL" ] || fail media_tunnel_changed
+    # A legacy filter assigned since activation may be absent from narrow RCI.
+    # Reuse a recent full proof during healthy one-minute checks.
+    if ! auto_route_proof_fresh && { ! snapshot "$WORK/current" || ! auto_routes_current; }; then
+        MEDIA_STATUS=dns_auto_route_unverified
+        media_disable
+        return
+    fi
     if ! media_interface 2>/dev/null; then
         rm -f "$MEDIA_RUN/interface"
         MEDIA_STATUS=waiting_vpn

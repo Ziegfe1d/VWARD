@@ -56,15 +56,16 @@ type IPRoute struct {
 // Model is what the core knows of the router. Areas a narrow read did not fetch are nil
 // (unknown), never empty: an empty slice means «read, and there is none».
 type Model struct {
-	Groups      map[string]*Group
-	GroupOrder  []string
-	Routes      []Route
-	DoH         []DoH
-	NameServers []NameServer
-	IPRoutes    []IPRoute
-	Interfaces  []string
-	DNSOther    []string        // every other line of dns-proxy (filter profiles ...), verbatim; never written
-	Read        map[string]bool // area -> was read (groups, routes, doh, nameservers, iproutes, interfaces)
+	Groups            map[string]*Group
+	GroupOrder        []string
+	Routes            []Route
+	DoH               []DoH
+	NameServers       []NameServer
+	IPRoutes          []IPRoute
+	Interfaces        []string
+	DNSOther          []string        // every other line of dns-proxy, verbatim; never written
+	DNSFilterMayApply bool            // filter engine/assignments from RCI or a legacy host filter in CLI
+	Read              map[string]bool // area -> was read (groups, routes, doh, nameservers, iproutes, interfaces)
 }
 
 func newModel() *Model {
@@ -110,6 +111,12 @@ func ParseRunning(text string) *Model {
 				ctx = "group"
 			case len(f) == 1 && f[0] == "dns-proxy":
 				ctx = "dns-proxy"
+			case len(f) >= 2 && f[0] == "ip" && f[1] == "hotspot":
+				if len(f) == 2 {
+					ctx = "hotspot"
+				} else if hasLegacyDNSFilter(f[2:]) {
+					m.DNSFilterMayApply = true
+				}
 			case len(f) >= 2 && f[0] == "interface":
 				m.Interfaces = append(m.Interfaces, f[1])
 			case len(f) >= 3 && f[0] == "ip" && f[1] == "name-server":
@@ -142,9 +149,17 @@ func ParseRunning(text string) *Model {
 			default:
 				m.DNSOther = append(m.DNSOther, body)
 			}
+		case "hotspot":
+			if hasLegacyDNSFilter(f) {
+				m.DNSFilterMayApply = true
+			}
 		}
 	}
 	return m
+}
+
+func hasLegacyDNSFilter(f []string) bool {
+	return len(f) >= 3 && f[0] == "host" && f[2] == "filter"
 }
 
 func parseDoH(raw string) DoH {

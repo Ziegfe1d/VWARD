@@ -61,7 +61,13 @@ if cmd in ('show running-config', 'show startup-config', 'more flash:startup-con
         sys.exit(0)
     print('interface OpkgTun0\n!')
     print('object-group fqdn AutoFixture\n include auto.example.edu\n!\ndns-proxy')
+    print(' rebind-protect auto\n filter profile Fixture\n filter profile Fixture description Test')
+    print(' filter profile Fixture dns53 upstream 192.0.2.53\n filter profile Fixture intercept enable')
+    if os.environ.get('PILOT_ACTIVE_FILTER') == '1':
+        print(' filter engine public\n filter assign interface profile Home Fixture')
     print(' route object-group AutoFixture ' + os.environ.get('PILOT_AUTO_ROUTE_TARGET', 'OpkgTun0') + ' auto\n!')
+    if os.environ.get('PILOT_LEGACY_FILTER') == '1':
+        print('ip hotspot\n host 02:00:00:00:00:01 filter profile Fixture\n!')
     print('\n'.join(sorted(rules)))
     sys.exit()
 with (d / 'mutations').open('a') as stream:
@@ -471,16 +477,34 @@ int main(int argc, char **argv) {
             assert r.returncode and "error=startup_dns_unverified" in r.stderr, r
             assert (fake / "mutations").read_text() == before
             assert not auto_owned.exists()
-        r = call("auto-sync", PILOT_AUTO_ROUTE_TARGET="OpkgTun1")
-        assert r.returncode and "error=dns_auto_route_unverified" in r.stderr, r
-        assert (fake / "mutations").read_text() == before
+        for conflict in ({"PILOT_AUTO_ROUTE_TARGET": "OpkgTun1"}, {"PILOT_ACTIVE_FILTER": "1"}):
+            r = call("auto-sync", **conflict)
+            assert r.returncode and "error=dns_auto_route_unverified" in r.stderr, r
+            assert (fake / "mutations").read_text() == before
+            assert not auto_owned.exists()
         r = call("auto-sync")
         assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
         assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
         before = (fake / "mutations").read_text()
+        reads = (fake / "reads").read_text()
         r = call("auto-sync")
         assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
         assert (fake / "mutations").read_text() == before
+        assert (fake / "reads").read_text() == reads, "recent automatic route proof was reread"
+
+        # A filter assigned later may only be observable in running-config.
+        route_checked = fake / "tmp/vward-dns-auto/route-checked"
+        route_checked.write_text(f"{int(time.time()) - 301}\n")
+        (net / "flags").write_text("0x10\n")
+        r = call("auto-sync", PILOT_LEGACY_FILTER="1")
+        assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
+        assert (fake / "mutations").read_text()[len(before):].splitlines() == ["no " + auto_rule]
+        assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        assert not auto_owned.exists() and not route_checked.exists()
+        (net / "flags").write_text("0x11\n")
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        before = (fake / "mutations").read_text()
 
         # The updater can remove live and saved automatic rules before
         # rollback. A caller without the established barrier cannot act.
