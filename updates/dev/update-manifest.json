@@ -1,22 +1,22 @@
 {
   "signed": {
     "schema": 1,
-    "update_id": "vward-0.2.0-rc.2.fix.39.19",
-    "sequence": 2026120102,
-    "version": "0.2.0-rc.2.fix.39.19",
+    "update_id": "vward-0.2.0-rc.2.fix.39.20",
+    "sequence": 2026120201,
+    "version": "0.2.0-rc.2.fix.39.20",
     "channel": "dev",
     "priority": "ROUTINE",
-    "published_at": "2026-12-01T17:45:35Z",
+    "published_at": "2026-12-02T16:22:37Z",
     "min_updater_version": "1.2.0",
     "package": {
-      "url": "https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/packages/vward-0.2.0-rc.2.fix.39.19.tar.gz",
-      "sha256": "3c07fffd3273bdebe4be793eef6d8326d2de0e5e5d8c433fe7113f01ee37f82e",
-      "size": 14212255,
-      "unpacked_size": 39259326
+      "url": "https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/packages/vward-0.2.0-rc.2.fix.39.20.tar.gz",
+      "sha256": "ecae7eae31cb3f5e18691a88cb905aad591e43e2c35f95e7d876e641714ea145",
+      "size": 14213534,
+      "unpacked_size": 39260212
     },
     "compatibility": {
       "min_vward": "0.1.9-beta",
-      "max_vward": "0.2.0-rc.2.fix.39.19"
+      "max_vward": "0.2.0-rc.2.fix.39.20"
     },
     "affected_components": [
       "ads-privacy-guard",
@@ -40,5 +40,5 @@
       "key_id": "vward-prod-2026-01"
     }
   },
-  "signature": "4GfPdGbJ+JjFcTZOZhQbt6TwxeeAuHVzYHydr08jL6wqzWM1t706GzroYath3iv1n/4HJEi7SZ8a4iNrj4lLCw=="
+  "signature": "lZtUOtgqX1iJFUbeJNwpwid3tRWIMulbms1a81if8Lv5AJCVBi8r2GyMOJNPzOdNwjZ+l7K3V/BRNmdFwNLkDw=="
 }
