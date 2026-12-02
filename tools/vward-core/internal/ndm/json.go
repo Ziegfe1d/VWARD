@@ -106,6 +106,12 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 	if err := json.Unmarshal(b, &o); err != nil {
 		return err
 	}
+	if raw := o["filter"]; raw != nil {
+		filter, ok := raw.(map[string]any)
+		m.DNSFilterMayApply = !ok || filterConfigPresent(filter["engine"]) || filterConfigPresent(filter["assign"])
+	} else {
+		m.DNSFilterMayApply = false
+	}
 	m.Routes, m.DoH = []Route{}, []DoH{}
 	for _, x := range list(o["route"]) {
 		r, _ := x.(map[string]any)
@@ -147,6 +153,27 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 	}
 	m.Read["routes"], m.Read["doh"] = true, true
 	return nil
+}
+
+// Keenetic can return empty objects for unconfigured assignment subtrees.
+func filterConfigPresent(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return x != ""
+	case map[string]any:
+		for _, field := range x {
+			if filterConfigPresent(field) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		return len(x) != 0
+	default:
+		return true
+	}
 }
 
 func list(v any) []any {

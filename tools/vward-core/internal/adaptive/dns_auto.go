@@ -21,11 +21,11 @@ type dnsAutoPolicy struct {
 
 func readDNSAutoPolicy(m *ndm.Model, tunnel string) dnsAutoPolicy {
 	p := dnsAutoPolicy{tunnel: tunnel}
-	if m == nil || m.DoH == nil || !IsDNSAutoTunnel(tunnel) {
+	if m == nil || m.DoH == nil || m.DNSFilterMayApply || !IsDNSAutoTunnel(tunnel) {
 		return p
 	}
 	for _, rule := range m.DNSOther {
-		if rule != "rebind-protect" && rule != "no rebind-protect" {
+		if !dnsAutoAllowsDNSProxySetting(rule) {
 			return p
 		}
 	}
@@ -78,6 +78,33 @@ func readDNSAutoPolicy(m *ndm.Model, tunnel string) dnsAutoPolicy {
 		}
 	}
 	return p
+}
+
+// Profile definitions do not activate a filter. Engine selection and profile
+// assignments are separate commands, which still block automatic DNS.
+// Rebind protection stays in the DNS path and continues to validate answers.
+func dnsAutoAllowsDNSProxySetting(rule string) bool {
+	f := strings.Fields(rule)
+	switch strings.Join(f, " ") {
+	case "rebind-protect", "rebind-protect auto", "rebind-protect strict", "no rebind-protect", "no filter engine":
+		return true
+	}
+	if len(f) < 3 || f[0] != "filter" || f[1] != "profile" {
+		return false
+	}
+	if len(f) == 3 {
+		return true
+	}
+	switch f[3] {
+	case "description":
+		return len(f) >= 5
+	case "dns53", "https", "tls":
+		return len(f) >= 6 && f[4] == "upstream"
+	case "intercept":
+		return len(f) == 5 && f[4] == "enable" || len(f) == 6 && f[4] == "no" && f[5] == "enable"
+	default:
+		return false
+	}
 }
 
 func IsDNSAutoTunnel(tunnel string) bool {
