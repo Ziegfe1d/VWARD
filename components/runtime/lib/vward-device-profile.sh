@@ -719,42 +719,11 @@ vward_routing_scope_gate() {
 # keeps Keenetic busy). Only where Keenetic's ndmc is a program, so «command -v ndmc» still says
 # whether there is one; a stand-in named by VWARD_NDMC (the tests) is called by its path and stays
 # as it is.
-# Some Keenetic BusyBox builds have no timeout applet. Watch the actual program, not an
-# intermediate shell, so an unavailable native read or write cannot hold the routing lock.
-vward_run_bounded() (
-    _vrb_limit=$1; shift
-    "$@" </dev/null & _vrb_pid=$!
-    (
-        sleep "$_vrb_limit" & _vrb_sleep=$!
-        trap 'kill "$_vrb_sleep" 2>/dev/null; exit 0' TERM
-        wait "$_vrb_sleep" || exit 0
-        kill -KILL "$_vrb_pid" 2>/dev/null
-    ) </dev/null >/dev/null 2>&1 & _vrb_watch=$!
-    trap 'kill -KILL "$_vrb_pid" 2>/dev/null; kill "$_vrb_watch" 2>/dev/null; wait; exit 130' HUP INT TERM
-    wait "$_vrb_pid"; _vrb_rc=$?
-    kill "$_vrb_watch" 2>/dev/null || :
-    wait "$_vrb_watch" 2>/dev/null || :
-    return "$_vrb_rc"
-)
-
-_VWARD_NATIVE_NDMC=$(command -v ndmc 2>/dev/null)
-case "$_VWARD_NATIVE_NDMC" in
+case "$(command -v ndmc 2>/dev/null)" in
     /*)
         ndmc()
         {
             vward_routing_ndmc_gate "$@" || return $?
-            if [ -n "${VWARD_NDMC_TIME_LIMIT:-}" ]; then
-                _vward_ndmc_count
-                vward_uptime_cs; _vnd_t0=$_VCS
-                vward_run_bounded "$VWARD_NDMC_TIME_LIMIT" "$_VWARD_NATIVE_NDMC" "$@"
-                _vnd_rc=$?
-                _vnd_st=; [ "$_vnd_rc" -lt 126 ] || _vnd_st=rc=$_vnd_rc
-                vward_keenetic_timed "ndmc:$*" "$_vnd_t0" "$_vnd_st"
-                case "$*" in "-c show "*|"-c system configuration save"*) ;; *) vward_keenetic_dirty ;; esac
-                # Reserve 75 for the admission gate above: its refusal proves ndmc did not run.
-                [ "$_vnd_rc" != 75 ] || return 1
-                return "$_vnd_rc"
-            fi
             [ "${VWARD_KEENETIC_TIMING:-1}" = 1 ] || { command ndmc "$@"; return; }
             _vward_ndmc_count
             vward_uptime_cs; _vnd_t0=$_VCS

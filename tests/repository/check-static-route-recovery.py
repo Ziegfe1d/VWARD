@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "components/tunnel-guard/scripts/vward-tunnel-health.sh"
+SCRIPT = ROOT / "tests/perf/emulator/viva-static-route-lab.sh"
 ADMISSION = ROOT / "components/runtime/lib/vward-runtime-admission.sh"
 PROFILE = ROOT / "components/runtime/lib/vward-device-profile.sh"
 
@@ -102,9 +102,9 @@ esac >> "$FIXTURE/fib"
         def commands():
             return (t / "writes").read_text().splitlines() if (t / "writes").exists() else []
 
-        def tick(uptime):
+        def tick(uptime, settings=env):
             (t / "uptime").write_text(f"{uptime}.00 1.00\n")
-            return subprocess.run(shell + [str(SCRIPT), "static-routes"], env=env, text=True,
+            return subprocess.run(shell + [str(SCRIPT), "static-routes"], env=settings, text=True,
                                   capture_output=True, timeout=10)
 
         def result_is(expected):
@@ -118,8 +118,16 @@ esac >> "$FIXTURE/fib"
         tick(840)
         if commands() or (t / "reads").exists():
             fail("the default mode treated legacy ownership as permission to write")
-        (t / "fib").write_text(initial_fib)
         (t / "lists.conf").write_text("static_route_recovery=1\n")
+        implicit = t / "opt/var/lib/vward/policy-sync"
+        implicit.parent.mkdir(parents=True)
+        shutil.copytree(t / "policy", implicit)
+        settings = {key: value for key, value in env.items() if key != "VWARD_STATIC_ROUTES_POLICY"}
+        tick(850, settings)
+        tick(870, settings)
+        if commands() or (t / "reads").exists():
+            fail("the exercise must require an explicit fixture ledger")
+        (t / "fib").write_text(initial_fib)
 
         tick(900)
         tick(960)

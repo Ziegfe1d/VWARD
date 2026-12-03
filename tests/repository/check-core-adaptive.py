@@ -51,7 +51,9 @@ for arch, s in sums.items():
         fail(f"{gz.name} is not the pinned build")
 
 # 2. S91's core block.
-BLOCK = S91[S91.index("# ---- Autopodbor in Go"):S91.index('\ncase "$1" in')]
+GATE_START = S91.index("route_engine_enabled()\n")
+GATE_END = S91.index("\n}\n", GATE_START) + 3
+BLOCK = S91[GATE_START:GATE_END] + S91[S91.index("# ---- Autopodbor in Go"):S91.index('\ncase "$1" in')]
 
 
 def run(tmp: Path, script: str, stale=False, pinned=None) -> str:

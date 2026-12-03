@@ -325,7 +325,7 @@ ndmc() {{
                    VWARD_DOMAIN_LISTS_CONF=str(state / "lists.conf"),
                    VWARD_STATIC_ROUTES_POLICY=str(state / "policy"), VWARD_AGENTS_CONF=str(state / "agents.conf"),
                    VWARD_KEENETIC_BUSY="0", VWARD_STATIC_ROUTES_LOG=str(state / "recovery.log"))
-        guard = ROOT / "components/tunnel-guard/scripts/vward-tunnel-health.sh"
+        guard = ROOT / "tests/perf/emulator/viva-static-route-lab.sh"
         for _ in range(2):
             lab.run("router", "sh", str(guard), "static-routes", env=env)
         for family in ("-4", "-6"):

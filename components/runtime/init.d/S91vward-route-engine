@@ -39,11 +39,15 @@ case "${1:-}" in
 esac
 
 # Component switch: when route-engine is disabled, start/restart stop it instead.
+route_engine_enabled()
+{
+    vward_component_enabled route-engine
+}
 VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
 COMPONENT_ENABLED=1
 if [ -r "$VWARD_ADMISSION_LIB" ]; then
     . "$VWARD_ADMISSION_LIB"
-    vward_component_enabled route-engine || COMPONENT_ENABLED=0
+    route_engine_enabled || COMPONENT_ENABLED=0
 fi
 
 PIDFILE="/opt/var/run/vward/route-engine.pid"
@@ -655,7 +659,7 @@ core_install()
         CI_RESULT=changed
     fi
     core_save_sum "$CI_WANT" || :
-    if [ "$COMPONENT_ENABLED" = 1 ] && vward_component_enabled route-engine && [ ! -e "$CORE_ETC/engine.shell" ]; then
+    if [ "$COMPONENT_ENABLED" = 1 ] && route_engine_enabled && [ ! -e "$CORE_ETC/engine.shell" ]; then
         CI_PID=$(vward_core_adaptive_pid)
         if { [ "$CI_RESULT" = changed ] || [ -n "$CI_PID" ]; } &&
             [ ! "${VWARD_PROC:-/proc}/$CI_PID/exe" -ef "$CORE_BIN" ]; then
