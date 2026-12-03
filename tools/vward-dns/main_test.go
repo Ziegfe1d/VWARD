@@ -50,10 +50,7 @@ func TestPilotExchange(t *testing.T) {
 		if _, isUDP := writer.RemoteAddr().(*net.UDPAddr); isUDP {
 			reply.Truncated = true
 		} else {
-			reply.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   net.IPv4(203, 0, 113, 8),
-			}}
+			reply.Answer = []dns.RR{ipv4Answer(req)}
 		}
 		_ = writer.WriteMsg(reply)
 	})
@@ -84,6 +81,121 @@ func TestPilotExchange(t *testing.T) {
 	}
 }
 
+func startUDPResolver(t *testing.T, handler dns.HandlerFunc) string {
+	t.Helper()
+	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	server := &dns.Server{PacketConn: packet, Handler: handler, NotifyStartedFunc: func() { close(ready) }}
+	go func() { _ = server.ActivateAndServe() }()
+	<-ready
+	t.Cleanup(func() { _ = server.Shutdown() })
+	return packet.LocalAddr().String()
+}
+
+func ipv4Answer(req *dns.Msg) *dns.A {
+	return &dns.A{
+		Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.IPv4(203, 0, 113, 8),
+	}
+}
+
+func TestProbeRetriesTemporaryFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rcodes  []int
+		want    int32
+		success bool
+	}{
+		{"recovery", []int{dns.RcodeServerFailure, dns.RcodeRefused}, 3, true},
+		{"outage", []int{dns.RcodeServerFailure, dns.RcodeServerFailure, dns.RcodeServerFailure}, 3, false},
+		{"nxdomain", []int{dns.RcodeNameError}, 1, false},
+		{"nodata", []int{dns.RcodeSuccess}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			address := startUDPResolver(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				n := int(attempts.Add(1)) - 1
+				res := new(dns.Msg).SetReply(req)
+				if n < len(tc.rcodes) {
+					res.Rcode = tc.rcodes[n]
+				} else {
+					res.Answer = []dns.RR{ipv4Answer(req)}
+				}
+				_ = w.WriteMsg(res)
+			})
+			err := probe(address, "www.youtube.com.")
+			if got := attempts.Load(); (err == nil) != tc.success || got != tc.want {
+				t.Fatalf("probe success=%v after %d requests, error=%v", err == nil, got, err)
+			}
+		})
+	}
+}
+
+func TestTunnelExchangeRetriesTemporaryUDPFailure(t *testing.T) {
+	for _, initial := range []struct {
+		name string
+		drop bool
+	}{
+		{"servfail", false},
+		{"timeout", true},
+	} {
+		t.Run(initial.name, func(t *testing.T) { testTunnelUDPRetry(t, initial.drop) })
+	}
+}
+
+func testTunnelUDPRetry(t *testing.T, drop bool) {
+	t.Helper()
+	var attempts atomic.Int32
+	address := startUDPResolver(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		res := new(dns.Msg).SetReply(req)
+		if attempts.Add(1) == 1 {
+			if drop {
+				return
+			}
+			res.Rcode = dns.RcodeServerFailure
+		} else {
+			res.Answer = []dns.RR{ipv4Answer(req)}
+		}
+		_ = w.WriteMsg(res)
+	})
+	dialer := &net.Dialer{}
+	var networks []string
+	u := &tunnelUpstream{address: address, dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		networks = append(networks, network)
+		return dialer.DialContext(ctx, network, addr)
+	}}
+	req := new(dns.Msg).SetQuestion("www.youtube.com.", dns.TypeA)
+	res, err := u.Exchange(req)
+	if err != nil || len(res.Answer) != 1 || res.Id != req.Id {
+		t.Fatalf("wanted a matching answer after the upstream recovered, got %v, %v", res, err)
+	}
+	if got := attempts.Load(); got != 2 || len(networks) != 2 || networks[0] != "udp4" || networks[1] != "udp4" {
+		t.Fatalf("expected two UDP exchanges on the supplied dialer, got %d via %v", got, networks)
+	}
+}
+
+func TestForwardingProofRequiresPublicIPv4Answer(t *testing.T) {
+	query := new(dns.Msg).SetQuestion("www.youtube.com.", dns.TypeA)
+	stats := &pilotStats{}
+	stats.count(new(dns.Msg).SetReply(query), "")
+	res := new(dns.Msg).SetReply(query)
+	answer := ipv4Answer(query)
+	answer.A = net.IPv4(192, 168, 1, 2)
+	res.Answer = []dns.RR{answer}
+	stats.count(res, "")
+	if got := stats.first.Load(); got != 0 {
+		t.Fatalf("empty or private DNS answers incremented the proof counter: %d", got)
+	}
+	res.Answer = []dns.RR{ipv4Answer(query)}
+	stats.count(res, "")
+	if got := stats.first.Load(); got != 1 {
+		t.Fatalf("public A answer did not increment the proof counter: %d", got)
+	}
+}
+
 type testUpstream struct {
 	exchanges atomic.Int32
 	failed    atomic.Bool
@@ -97,8 +209,11 @@ func (u *testUpstream) Exchange(req *dns.Msg) (*dns.Msg, error) {
 	if u.failed.Load() {
 		return nil, errors.New("test tunnel unavailable")
 	}
-
-	return new(dns.Msg).SetReply(req), nil
+	res := new(dns.Msg).SetReply(req)
+	if req.Question[0].Qtype == dns.TypeA {
+		res.Answer = []dns.RR{ipv4Answer(req)}
+	}
+	return res, nil
 }
 
 func TestPilotListener(t *testing.T) {
@@ -143,6 +258,9 @@ func TestPilotListener(t *testing.T) {
 	if res := query(otherTCP, tcp.String(), healthName, dns.TypeTXT); res.Rcode != dns.RcodeRefused {
 		t.Fatalf("TCP health check from a client other than the router was allowed: %v", res)
 	}
+	if res := query(otherTCP, tcp.String(), forwardingName, dns.TypeTXT); res.Rcode != dns.RcodeRefused {
+		t.Fatalf("TCP forwarding counters exposed to a client other than the router: %v", res)
+	}
 	if res := query(client, udp.String(), "example.org.", dns.TypeA); res.Rcode != dns.RcodeRefused {
 		t.Fatalf("unrelated DNS query was allowed: %v", res)
 	}
@@ -156,6 +274,9 @@ func TestPilotListener(t *testing.T) {
 	if res := query(client, tcp.String(), "www.instagram.com.", dns.TypeAAAA); res.Rcode != dns.RcodeSuccess {
 		t.Fatal(res)
 	}
+	if res := query(client, tcp.String(), "www.instagram.com.", dns.TypeA); res.Rcode != dns.RcodeSuccess {
+		t.Fatal(res)
+	}
 	res := query(client, tcp.String(), healthName, dns.TypeTXT)
 	if len(res.Answer) != 1 || res.Answer[0].(*dns.TXT).Txt[0] != "1 1" {
 		t.Fatalf("service counters incorrect: %v", res)
@@ -163,6 +284,10 @@ func TestPilotListener(t *testing.T) {
 	healthy.failed.Store(true)
 	if res := query(client, tcp.String(), "www.youtube.com.", dns.TypeA); res.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("VPN outage must fail this pilot request: %v", res)
+	}
+	res = query(client, tcp.String(), forwardingName, dns.TypeTXT)
+	if len(res.Answer) != 1 || res.Answer[0].(*dns.TXT).Txt[0] != "1 1 1" {
+		t.Fatalf("forwarding failure was not recorded: %v", res)
 	}
 }
 

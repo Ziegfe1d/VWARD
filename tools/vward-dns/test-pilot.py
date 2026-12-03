@@ -32,12 +32,36 @@ with tempfile.TemporaryDirectory() as temp:
     state, live = fake / "state", fake / "live"
     ndmc = fake / "ndmc"
     ndmc.write_text(r"""#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 from pathlib import Path
 d = Path(os.environ['PILOT_FIXTURE'])
 state = d / 'state'
 rules = set(state.read_text().splitlines())
 cmd = sys.argv[2]
+if cmd == 'fixture-refresh-auto-targets':
+    snapshot = d / 'tmp/vward-dns-auto.targets'
+    lines = snapshot.read_text().splitlines()
+    change = os.environ['PILOT_REFRESH_AUTO_SNAPSHOT']
+    if change == 'timestamp':
+        lines[2] = 'observed=' + str(int(time.time()))
+    elif change == 'stale':
+        lines[2] = 'observed=1'
+    elif change == 'future':
+        lines[2] = 'observed=' + str(int(time.time()) + 600)
+    elif change == 'identity':
+        owner, start = lines[1].split()
+        lines[1] = owner + ' ' + str(int(start) + 1)
+    elif change == 'owner':
+        lines[1] = 'owner=' + (d / 'tmp/vward-dns-auto/pid').read_text().strip()
+    elif change == 'tunnel':
+        lines[0] = 'tunnel=opkgtun1'
+    elif change == 'scope':
+        lines[-1] = 'another.example.org'
+    updated = snapshot.with_suffix('.new')
+    updated.write_text('\n'.join(lines) + ('' if change == 'partial' else '\n'))
+    updated.chmod(0o600)
+    updated.replace(snapshot)
+    sys.exit()
 if cmd in ('show running-config', 'show startup-config', 'more flash:startup-config'):
     with (d / 'reads').open('a') as stream:
         print(cmd, file=stream)
@@ -116,10 +140,17 @@ case "$1:$3" in
                   n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
                   echo "$((n+1))" > "$PILOT_FIXTURE/forwarded"
               fi ;;
-    probe:65153|probe:65154) [ "${{PILOT_BAD_LOCAL_PROBE:-0}}" != 1 ] && {{ [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ]; }} ;;
+    probe:65153|probe:65154) if [ "$3" = 65154 ] && [ -n "${{PILOT_REFRESH_AUTO_SNAPSHOT:-}}" ]; then
+                  "$VWARD_NDMC" -c fixture-refresh-auto-targets || exit 1
+              fi
+              [ "${{PILOT_BAD_LOCAL_PROBE:-0}}" != 1 ] && {{ [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ]; }} ;;
     health:65153|health:65154) [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ] || exit 1
                  n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
-                 echo "$n $n" ;;
+                 if [ "${{6:-}}" = -forwarding ]; then
+                     printf '%s %s %s\n' "$n" "$n" "${{PILOT_RECORDED_FAILURES:-0}}"
+                 else
+                     echo "$n $n"
+                 fi ;;
     *) exit 1 ;;
 esac
 """)
@@ -382,6 +413,19 @@ int main(int argc, char **argv) {
         assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
         assert (fake / "reads").read_text() == reads, "healthy minute reread Keenetic"
 
+        # A quick bounce may leave the same interface index and resolver PID.
+        # A failed forwarded query invalidates cached proof without touching bindings.
+        before = (fake / "mutations").read_text()
+        listener = pidfile.read_text()
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1", PILOT_BAD_PROBE="1")
+        assert r.returncode and "keenetic_probe_failed" in r.stderr, r
+        assert call("media-status").stdout.strip() == "state=keenetic_probe_failed"
+        forwarded = (fake / "forwarded").read_text()
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        assert (fake / "forwarded").read_text() != forwarded
+        assert (fake / "mutations").read_text() == before and pidfile.read_text() == listener
+
         # Losing the tunnel alone changes no DNS rule. On link return, require
         # fresh forwarding proof even if the listener and rules never moved.
         (net / "flags").write_text("0x10\n")
@@ -467,11 +511,13 @@ int main(int argc, char **argv) {
         shutil.copy2(ROOT / "components/update-engine/vward-update-common-base.sh", updater)
         auto_rule = "ip name-server 192.168.1.1:65154 auto.example.edu"
         identity = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
-        proof = f"owner={os.getpid()} {identity}\nobserved={int(time.time())}\n"
-        targets.write_text("tunnel=opkgtun0\n" + proof + "www.example.org\nauto.example.edu\n")
+        proof = f"owner={os.getpid()} {identity}\nobserved={int(time.time()) - 60}\n"
+        target_snapshot = "tunnel=opkgtun0\n" + proof + "www.example.org\nauto.example.edu\n"
+        targets.write_text(target_snapshot)
         targets.chmod(0o600)
         before = (fake / "mutations").read_text()
         auto_owned = pending.with_name("auto") / "media-owned"
+        assert call("auto-status").stdout.strip() == "state=idle"
         for reply in ("not_config", "invalid", "failed"):
             r = call("auto-sync", PILOT_STARTUP_REPLY=reply)
             assert r.returncode and "error=startup_dns_unverified" in r.stderr, r
@@ -482,9 +528,24 @@ int main(int argc, char **argv) {
             assert r.returncode and "error=dns_auto_route_unverified" in r.stderr, r
             assert (fake / "mutations").read_text() == before
             assert not auto_owned.exists()
-        r = call("auto-sync")
+            assert call("auto-status").stdout.strip() == "state=route_unverified"
+        for change in ("stale", "future", "identity", "owner", "tunnel", "scope", "partial"):
+            targets.write_text(target_snapshot)
+            r = call("auto-sync", PILOT_REFRESH_AUTO_SNAPSHOT=change)
+            assert r.returncode and "error=dns_auto_snapshot_changed" in r.stderr, r
+            assert (fake / "mutations").read_text() == before and not auto_owned.exists()
+            assert call("auto-status").stdout.strip() == "state=snapshot_changed"
+        targets.write_text(target_snapshot)
+        r = call("auto-sync", PILOT_REFRESH_AUTO_SNAPSHOT="timestamp")
         assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
         assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
+        assert call("auto-status").stdout.strip() == "state=ready"
+        (net / "flags").write_text("0x10\n")
+        assert call("auto-status").stdout.strip() == "state=waiting_vpn"
+        (net / "flags").write_text("0x11\n")
+        (net / "ifindex").write_text("15\n")
+        assert call("auto-status").stdout.strip() == "state=recovering"
+        (net / "ifindex").write_text("14\n")
         before = (fake / "mutations").read_text()
         reads = (fake / "reads").read_text()
         r = call("auto-sync")

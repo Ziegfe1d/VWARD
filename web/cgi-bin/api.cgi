@@ -1891,12 +1891,34 @@ EOF_ISTATS
             *) MEDIA_DNS=unverified ;;
         esac
     fi
+    AUTO_DNS=unverified
+    AUTO_DNS_RESULT="$("$MEDIA_DNS_HELPER" auto-status 2>/dev/null)"
+    case "$AUTO_DNS_RESULT" in
+        state=off|state=idle|state=ready|state=waiting_vpn|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
+            AUTO_DNS=${AUTO_DNS_RESULT#state=} ;;
+    esac
+    ROUTE_CORE_INIT=${VWARD_ROUTE_INIT:-${VWARD_ROOT_PREFIX:-}/opt/etc/init.d/S91vward-route-engine}
+    ROUTE_CORE_INSTALLED=unknown ROUTE_CORE_RUNNING=unknown
+    if [ -x "$ROUTE_CORE_INIT" ]; then
+        CORE_RESULT="$("$ROUTE_CORE_INIT" core-status 2>/dev/null)"
+        while IFS='=' read -r CORE_KEY CORE_VALUE; do
+            case "$CORE_KEY=$CORE_VALUE" in
+                installed=current|installed=outdated|installed=missing) ROUTE_CORE_INSTALLED=$CORE_VALUE ;;
+                running=current|running=outdated|running=not_running) ROUTE_CORE_RUNNING=$CORE_VALUE ;;
+            esac
+        done <<EOF
+$CORE_RESULT
+EOF
+    fi
 
     "$JQ" -n \
       --arg ts "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
       --arg hint_last "$HINT_LAST" \
       --arg ip_last "$IP_LAST" \
       --arg media_dns "$MEDIA_DNS" \
+      --arg auto_dns "$AUTO_DNS" \
+      --arg core_installed "$ROUTE_CORE_INSTALLED" \
+      --arg core_running "$ROUTE_CORE_RUNNING" \
       --argjson domain_rows "$DOMAIN_ROWS" \
       --argjson domain_unique "$DOMAIN_UNIQUE" \
       --argjson domain_categories "$DOMAIN_CATEGORIES" \
@@ -1927,6 +1949,8 @@ EOF_ISTATS
         },
         adaptive:{count:$adaptive_count,recent:$adaptive_recent,names:$adaptive_names},
         media_dns:{state:$media_dns},
+        auto_dns:{state:$auto_dns},
+        core:{installed:$core_installed,running:$core_running},
         ip:{
             categories:$ip_categories,
             cidr_total:$ip_cidr_total,
