@@ -2434,16 +2434,26 @@ const RENDER = {
 
   wan() {
     const w = st().wan || {}, pr = prof(), stage = num(w.recovery_stage) || 0, guardOn = wanOn();
+    const checking = !!inflight.status || (busyOn('wan') && (S.loadedAt.status || 0) < pageBusy.at);
+    const at = S.cached.status || S.loadedAt.status;
+    const stale = at && (checking || S.cached.status || S.errors.status);
+    const dev = w.interface ? w.device : pr.wan_device;
+    const down = w.port_link === 'down';
+    const waiting = checking || (!at && !S.errors.status);
+    const cable = w.port_link === 'up' ? 'Подключён' + (w.speed ? ' · ' + fmtSpeed(w.speed) : '') :
+      down ? 'Нет сигнала' : waiting ? 'Проверяем…' : 'Не удалось определить';
+    const gatewayState = w.gateway_accessible === true ? ' · доступен' : w.gateway_accessible === false ? ' · недоступен' : '';
+    const dns = w.dns_accessible === true ? 'отвечает' : w.dns_accessible === false ? 'не отвечает' : 'Нет данных';
     const STAGE = { 1: 'сбой замечен, проверяем ещё раз', 2: 'запрошен новый адрес у провайдера', 3: 'интернет переподключается' };
     // The address check is the routing's (one place: «Маршрутизация», owner 2026-10-12).
     return loadError(['status']) +
       panel('Подключение', kv([
-        ['Интерфейс', (pr.wan_interface || '—') + (pr.wan_device ? ' (' + pr.wan_device + ')' : '')],
-        ['Кабель', isTrue(w.carrier) ? 'подключён' + (w.speed ? ' · ' + fmtSpeed(w.speed) : '') : 'нет сигнала'],
-        ['IPv4', w.address || '—'],
-        ['Шлюз', (w.gateway || '—') + (w.gateway ? (w.gateway_accessible ? ' · доступен' : ' · недоступен') : '')],
-        ['DNS', w.dns_accessible ? 'отвечает' : 'не отвечает']
-      ]), { right: st().wan && w.internet === false ? headPill('crit', 'Нет связи') : '' }) +
+        ['Интерфейс', (w.interface || pr.wan_interface || '—') + (dev ? ' (' + dev + ')' : '')],
+        ['Кабель', cable],
+        ['IPv4', down ? '—' : w.address || '—'],
+        ['Шлюз системы', !down && w.gateway ? w.gateway + gatewayState : '—'],
+        ['DNS системы', down ? '—' : dns]
+      ]), { desc: stale ? 'Данные на ' + fmtTime(at) : '', right: !stale && w.internet === false ? headPill('crit', 'Нет связи') : '' }) +
       panel('Восстановление интернета', '<dl class="kv">' +
         ctrlRow('Восстанавливать автоматически', sw('data-cfg-wg', guardOn, 'Восстанавливать интернет автоматически', !cfgOk()), guardOn ? '' : 'выключено: при сбое воспользуйтесь кнопками ниже') +
         (guardOn ? ctrlRow('Проверять', segSel('data-cfg-wanp="CHECK_INTERVAL_MIN"' + (cfgOk() ? '' : ' disabled'), 'Как часто проверять интернет', [[1, '1 мин'], [5, '5 мин'], [15, '15 мин'], [30, '30 мин']], ((cfg().wan_guard || {}).params || {}).CHECK_INTERVAL_MIN || 1), 'при сбое - каждую минуту, пока связь не вернётся') : '') + '</dl>' +
@@ -2452,7 +2462,7 @@ const RENDER = {
         // The manual buttons in the same section: two sections of one name were one too many (owner 2026-10-17).
         wanNowRows() +
         kv([['История подключения', '', '', 'a-wan'], ['Дополнительно', '', '', 'd-wanrec', '', 'когда начинать, как часто переподключать, история']]),
-        { desc: 'Пропал интернет - VWARD переподключит.' });
+        { desc: guardOn ? 'При сбое VWARD переподключит интернет автоматически.' : 'При сбое подключение можно восстановить вручную.' });
   },
 
   vpn() {
@@ -5134,7 +5144,7 @@ let pageBusy = null;
 function busyStart(id, keys) {
   // The same page still loading (the first answers, then the rest): the same 3 seconds.
   if (pageBusy && pageBusy.id === id) return pageBusy;
-  const b = pageBusy = { id: id, slow: false };
+  const b = pageBusy = { id: id, slow: false, at: Date.now() };
   document.body.classList.add('loading'); document.body.classList.remove('slow');
   // «Обзор» says it in its own line under the title; other pages - under the top bar.
   // fix.38.1 (owner 12.11.2026, «роутер медленно отвечает» on every page): a page whose data is
@@ -5361,7 +5371,7 @@ function openNotes() {
 }
 const SEARCH_INDEX = [
   ['system', 'Модель'], ['system', 'KeeneticOS'], ['system', 'Веб-интерфейс Keenetic'], ['system', 'VWARD'], ['system', 'Диагностика'], ['system', 'Файлы VWARD'], ['system', 'Свободно'],
-  ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
+  ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз системы'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
   ['settings', 'Только зарегистрированные устройства'], ['vpn', 'Агент VPN'], ['vpn', 'Маршрутизация списков'], ['vpn', 'История агента VPN'],
   ['d-smartdns', 'Агент Smart DNS'],
   ['routes', 'Автоподбор доменов'], ['routes', 'Доменные списки'], ['routes', 'Источники'], ['vpn', 'IP-категории'],

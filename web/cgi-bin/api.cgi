@@ -4246,6 +4246,8 @@ header_json
   --argjson isp "$ISP" \
   --argjson inet "$INET" \
   --argjson wg_interfaces "$WG_INTERFACES" \
+  --arg wan_interface "${VWARD_WAN_INTERFACE:-}" \
+  --arg wan_device "${VWARD_WAN_DEVICE:-}" \
   --arg managed_tunnel "${VWARD_TUNNEL_DEVICE:-}" \
   --arg gv "$GVERSION" \
   --arg gm "$GMODE" \
@@ -4365,6 +4367,8 @@ header_json
     mode:$gm,
     action:$ga,
 
+    interface:$wan_interface,
+    device:$wan_device,
     link:($isp.link // ""),
     connected:($isp.connected // ""),
     state:($isp.state // ""),
@@ -4372,15 +4376,16 @@ header_json
     address:($isp.address // ""),
     gateway:($inet.gateway.address // ""),
 
-    speed:($isp.port.speed // ""),
-    duplex:($isp.port.duplex // ""),
+    port_link:(($isp.port | objects | .link) // null | if . == "up" or . == "down" then . else null end),
+    speed:(($isp.port | objects | .speed) // ""),
+    duplex:(($isp.port | objects | .duplex) // ""),
     carrier:$carrier,
 
     gateway_accessible:
-      ($inet["gateway-accessible"] // false),
+      ($inet["gateway-accessible"] | if type == "boolean" then . else null end),
 
     dns_accessible:
-      ($inet["dns-accessible"] // false),
+      ($inet["dns-accessible"] | if type == "boolean" then . else null end),
 
     # Keenetic busy past the time limit answers nothing: unknown (null), not «no internet» (a Viva
     # 2026-10-13: «Нет интернета» while the provider never dropped).
