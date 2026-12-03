@@ -652,6 +652,40 @@ vward_lock_release() {
     return "$vl_release_rc"
 }
 
+# vward_route_sources_publish STATUS ATTEMPTS CATALOG_READY
+# The existing four columns remain readable after a downgrade.
+vward_route_sources_publish()
+(
+    [ -s "$2" ] || exit 0
+    vrsp_dir=${1%/*}
+    [ "$vrsp_dir" != "$1" ] || vrsp_dir=.
+    mkdir -p "$vrsp_dir" || exit 1
+    vrsp_lock=$1.lock
+    if ! vward_lock_take "$vrsp_lock"; then
+        sleep 1
+        vward_lock_take "$vrsp_lock" || exit 1
+    fi
+    vrsp_tmp=$1.tmp.$$
+    trap 'rm -f "$vrsp_tmp"; vward_lock_release "$vrsp_lock" >/dev/null 2>&1 || :' EXIT
+    vrsp_old=$1
+    [ -r "$vrsp_old" ] || vrsp_old=/dev/null
+    awk -F'|' -v OFS='|' -v published="$3" '
+        FILENAME == ARGV[1] {
+            rows[$1]=$0; attempt[$1]=$2+0
+            good[$1]=($5 ~ /^[0-9]+$/ ? $5 : ($3=="ok" ? $2 : ""))
+            next
+        }
+        NF==5 && $2+0 >= attempt[$1] {
+            id=$1; outcome=$3; copy=$5
+            if (outcome!="fail") good[id]=$2
+            if (published=="1" && copy=="retained") copy="catalog"
+            rows[id]=id OFS $2 OFS (outcome=="fail" ? "fail" : "ok") OFS $4 OFS good[id] OFS copy OFS outcome
+            attempt[id]=$2+0
+        }
+        END {for (id in rows) print rows[id]}
+    ' "$vrsp_old" "$2" > "$vrsp_tmp" && mv -f "$vrsp_tmp" "$1"
+)
+
 # Sweep and take participate in the SAME short election. The stale test is
 # inside it; a stale value observed before entering grants no deletion right.
 vward_locks_sweep() {
