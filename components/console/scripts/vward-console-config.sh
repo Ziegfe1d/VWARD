@@ -253,9 +253,10 @@ core_list() {
 }
 
 done_ok() {
-    if [ "$2" = changed ] && [ "$OP" != journal ]; then
-        rm -rf "${VWARD_CONSOLE_CACHE_DIR:-/tmp/vward-console-cache}" "${VWARD_KCACHE:-${VWARD_ROOT_PREFIX:-}/tmp/vward-keenetic}/running-config" 2>/dev/null
-    fi
+    case "$OP:$2" in
+        journal:*|smartdns-store:*) ;;
+        *:changed) rm -rf "${VWARD_CONSOLE_CACHE_DIR:-/tmp/vward-console-cache}" "${VWARD_KCACHE:-${VWARD_ROOT_PREFIX:-}/tmp/vward-keenetic}/running-config" 2>/dev/null ;;
+    esac
     audit "$1 result=$2"; printf 'result=%s\n' "$2"; exit 0
 }
 
@@ -4283,21 +4284,31 @@ keenetic_smartdns() {
 # smartdns-store auto|keenetic|agh: where new Smart DNS domains go (fix.32) - the owner's
 # choice; auto: AdGuard Home while it works, else Keenetic.
 smartdns_store() {
-    ss_v=$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$SMARTDNS_CONF" 2>/dev/null)
+    ss_v=
+    if [ -e "$SMARTDNS_CONF" ] || [ -L "$SMARTDNS_CONF" ]; then
+        ss_v=$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$SMARTDNS_CONF" 2>/dev/null) || return 1
+    fi
     case "$ss_v" in keenetic|agh) echo "$ss_v" ;; *) echo auto ;; esac
 }
 op_smartdns_store() {
     case "$1" in auto|keenetic|agh) ;; *) die invalid_value 64 ;; esac
-    [ "$(smartdns_store)" != "$1" ] || done_ok "smartdns-store $1" unchanged
+    ss_saved=$(smartdns_store) || die verification_failed
+    if [ "$ss_saved" = "$1" ]; then
+        printf 'store=%s\n' "$ss_saved"
+        done_ok "smartdns-store $1" unchanged
+    fi
     # Preference for future writes may be chosen before a server/component exists.
     # Availability is checked by the writer, never by silently replacing this choice.
     new_tmp "$SMARTDNS_CONF" || die write_failed
     { grep -v '^SMARTDNS_STORE=' "$SMARTDNS_CONF" 2>/dev/null; [ "$1" = auto ] || printf 'SMARTDNS_STORE=%s\n' "$1"; } > "$TMPFILE" || die write_failed
-    if [ -s "$TMPFILE" ]; then install_tmp "$SMARTDNS_CONF" 0600 || die write_failed; else rm -f "$SMARTDNS_CONF"; fi
+    if [ -s "$TMPFILE" ]; then install_tmp "$SMARTDNS_CONF" 0600 || die write_failed; else rm -f "$SMARTDNS_CONF" || die write_failed; fi
+    ss_saved=$(smartdns_store) || die verification_failed
+    [ "$ss_saved" = "$1" ] || die verification_failed
+    printf 'store=%s\n' "$ss_saved"
     done_ok "smartdns-store $1" changed
 }
 smartdns_effective_store() {
-    ses=$(smartdns_store)
+    ses=$(smartdns_store) || ses=auto
     if [ "$ses" = auto ]; then
         ses=keenetic
         ses_cap=$(vward_smartdns_storage)

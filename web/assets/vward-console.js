@@ -631,6 +631,7 @@ const LOADERS = {
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
   adsOverview: () => apiGet('ads-data', { view: 'summary' }),
+  sdPrefs: () => apiGet('smartdns-server'),
   ads: () => apiGet('ads-data'), https: () => apiGet('ads-https-data'), config: () => apiGet('config-data'),
   adsstats: () => apiGet('ads-view', { view: 'stats' }), agh: () => apiGet('ads-view', { view: 'agh' }), backups: () => apiGet('backup-data'), ext: () => apiGet('ext-update-data'),
   wanhist: () => apiText('log', { name: 'recovery', count: 100 }).then(t => ({ ok: true, text: t })),
@@ -665,7 +666,7 @@ const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
 // asking them every 15 seconds only loaded the router. An action reloads what it changed.
-const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
+const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, sdPrefs: 110, adspub: 55, adsstats: 110, agh: 110,
   https: 290, security: 290, services: 290, update: 110, ext: 590, backups: 290, cron: 110, listsOverview: 110, awgOverview: 25 };
 // «Запустить проверку»: the progress, the result or the error stay on the page (the bell is only
 // an extra channel). load() keeps errors in S.errors, so a failed run is not reported as done.
@@ -695,6 +696,8 @@ const resourceArrays = { cron: 'jobs', files: 'entries', laddr: 'entries', qlog:
 function resourceError(key, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'неверный формат ответа роутера';
   if (value.ok === false) return errText(value);
+  if (key === 'sdPrefs' && (!['auto', 'keenetic', 'agh'].includes(value.store) || typeof value.enabled !== 'boolean' ||
+      typeof value.has_server !== 'boolean' || typeof value.writable !== 'boolean')) return 'роутер ответил без данных';
   if (key === 'adsOverview' && (typeof value.component_enabled !== 'boolean' || typeof value.paused !== 'boolean' ||
       !value.dns_guard || typeof value.dns_guard !== 'object' || Array.isArray(value.dns_guard))) return 'роутер ответил без данных';
   const field = resourceArrays[key];
@@ -734,6 +737,9 @@ async function load(key, force, afterWrite) {
       if (!applies()) return value;
       const error = value && resourceError(key, value);
       if (error) throw new Error(error);
+      if (key === 'ai' && flight.smartdnsStore && value && value.smartdns && typeof value.smartdns === 'object') {
+        value.smartdns.store = flight.smartdnsStore;
+      }
       S[key] = value;
       if (scopedResources.has(key)) resourceTargets[key] = requestKey;
       S.errors[key] = null;
@@ -773,7 +779,10 @@ function panelVerWatch() {
 const plat = () => st().platform || {};
 const prof = () => (S.security && S.security.profile) || {};
 const cfg = () => S.config || {};
-const cfgOk = () => !!(S.config && S.config.ok && S.config.writable && !resourceIssue('config'));
+const cfgOk = () => {
+  const key = current === 'ai' ? 'sdPrefs' : 'config', c = S[key];
+  return !!(c && c.ok && c.writable && !resourceIssue(key));
+};
 const cfgRoute = () => cfg().route || {};
 
 /* ---------- Структура разделов ---------- */
@@ -784,7 +793,7 @@ const PAGES = [
   { id: 'routes', title: 'Маршруты', icon: 'list', group: 'Сеть', data: ['route', 'security', 'status', 'config', 'lists', 'services'] },
   { id: 'ads', title: 'Реклама и трекеры', icon: 'block', group: 'Сеть', data: ['ads', 'security', 'adspub'] },
   // ИИ-сервисы (owner 2026-10-17): each AI service through VPN, Smart DNS or the provider.
-  { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['ai', 'status', 'config'] },
+  { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['sdPrefs', 'ai', 'status'] },
   // Programs VWARD works with (AdGuard Home, later its own tunnel engine): each has its page here.
   { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
   { id: 'system', title: 'Система', icon: 'platform', group: 'VWARD', data: ['status', 'diag', 'security', 'config', 'stab', 'cron', 'cleanup', 'backups', 'update', 'ext'] },
@@ -2040,7 +2049,11 @@ async function svRecover(id, mode) {
   await Promise.all([load('ai', true), load('services', true)]); render();
 }
 function aiPage() {
-  const a = S.ai, svc = (a && a.services) || [], sd = (a && a.smartdns) || {}, tuns = ((st().wg && st().wg.interfaces) || []).filter(t => !tunOff(t));
+  const a = S.ai, prefs = S.sdPrefs, svc = (a && a.services) || [];
+  const sd = Object.assign({}, a && a.smartdns);
+  if (prefs && (!sd.store || S.loadedAt.sdPrefs > (S.loadedAt.ai || 0))) sd.store = prefs.store;
+  const enabled = a ? a.smartdns_enabled : !!(prefs && prefs.enabled), ownServer = a ? !!sd.own : !!(prefs && prefs.has_server);
+  const tuns = ((st().wg && st().wg.interfaces) || []).filter(t => !tunOff(t));
   const allVia = svc.length && svc.every(s => s.via === svc[0].via) ? svc[0].via : '';
   // fix.35.5 (A8): a server is a server - AdGuard Home being installed is not one (after the expired
   // server went, «Smart DNS» stayed open with no server to write to).
@@ -2092,14 +2105,14 @@ function aiPage() {
   // The server does not answer (01.11.2026: the subscription ended): its domains do not resolve.
   const sdDead = a && sd.alive === 'no' ? panel('Smart DNS не отвечает', '<p class="result-note warn">Сервер Smart DNS не отвечает на DNS-запросы: сайты, привязанные к нему (' +
     fmtInt((sd.keenetic || 0) + (sd.agh_domains || 0)) + '), не открываются. Уберите сервер кнопкой ниже или переведите сервисы на VPN.</p>') : '';
-  return loadError(['ai']) + actionRecovery(a && a.recovery) + sdDead + aiQuestion(sd) + aiRoomPanel(sd) +
-    panel('Smart DNS', '<dl class="kv">' + ctrlRow('Smart DNS', sw('data-sd-feature', !!(a && a.smartdns_enabled), 'Smart DNS', !cfgOk() || !a || (!a.smartdns_enabled && !sd.own)),
-        a && a.smartdns_enabled ? 'включён: режим «DNS» доступен, пока сервер отвечает; Keenetic - не больше 8 строк' :
+  return loadError(['sdPrefs', 'ai']) + actionRecovery(a && a.recovery) + sdDead + aiQuestion(sd) + aiRoomPanel(sd) +
+    panel('Smart DNS', '<dl class="kv">' + ctrlRow('Smart DNS', sw('data-sd-feature', enabled, 'Smart DNS', !cfgOk() || (!enabled && !ownServer)),
+        !(a || prefs) ? 'Проверяем…' : enabled ? 'включён: режим «DNS» доступен, пока сервер отвечает; Keenetic - не больше 8 строк' :
           'выключен: VWARD не пишет строки Smart DNS в Keenetic и AdGuard Home и не проверяет сервер; ' +
-          (a && !sd.own ? 'включить можно, когда задан свой сервер DoH (ниже)' : 'включается, только если сервер отвечает')) + '</dl>' +
+          (!ownServer ? 'включить можно, когда задан свой сервер DoH (ниже)' : 'включается, только если сервер отвечает')) + '</dl>' +
       confirmBox('sd-off', 'Выключить Smart DNS? VWARD снимет свои строки Smart DNS (по адресу своего сервера) из Keenetic и AdGuard Home, с откатом при ошибке. Чужие строки, NextDNS, ваши правила DNS и DNS провайдера не трогаются. Адрес сервера сохранится.', 'Выключить', true) + kv([
         (sd.server_rows || []).length ? null : ['Сервер', !a ? '…' : 'не задан', a && noSd ? 'warn' : ''],
-        ['Домены Smart DNS', 'открыть', '', 'd-smartdns', '', 'и агент: держит их мимо VPN']]) + sdStoreRow(a, sd) +
+        ['Домены Smart DNS', 'открыть', '', 'd-smartdns', '', 'и агент: держит их мимо VPN']]) + sdStoreRow(a, sd, prefs) +
       sdServers(a, sd) +
       inputBar({ form: 'ai-dns-add', label: sd.own ? 'Заменить свой сервер DoH' : 'Свой сервер DoH', name: 'server', mono: true, placeholder: 'https://dns.example/dns-query', aria: 'Адрес DoH', off: !cfgOk(), icon: 'plus', btn: 'Сохранить' }) +
       '<div class="panel-actions">' + (sd.own ? btn('ai-dns-clear', 'close', 'Убрать свой сервер') : '') +
@@ -2139,31 +2152,43 @@ function sdServers(a, sd) {
 }
 // Where new Smart DNS domains go, the owner's choice (fix.32); AdGuard Home only while it works.
 let SDSTORE_BUSY = false;
-function sdStoreRow(a, sd) {
-  if (!a) return '';
+function sdStoreRow(a, sd, prefs) {
+  if (!a && !prefs) return '';
   const cap = sd.storage || {}, component = cap.component || 'AdGuard Home';
+  const locked = !cfgOk() || SDSTORE_BUSY;
   const reason = ({ not_installed: 'компонент не установлен или не подключён', not_running: 'компонент не запущен', disabled: 'компонент выключен', inactive_handler: 'выбран другой DNS-обработчик', upstream_file_unsupported: 'привязки из внешнего файла не поддерживаются' })[cap.reason] || 'доступность не подтверждена';
   const counts = [(sd.keenetic || 0) ? 'Роутер: ' + fmtInt(sd.keenetic) + ' из ' + fmtInt(sd.keenetic_max || 8) : '', (sd.agh_domains || 0) ? component + ': ' + fmtInt(sd.agh_domains) : ''].filter(Boolean).join(' · ') || 'Привязок пока нет';
-  const target = cap.target === 'agh' ? component : cap.target === 'keenetic' ? 'Роутер' : 'недоступно';
-  const note = counts + '. ' + (sd.store === 'auto' || !sd.store ? 'Новые привязки: ' + target : 'Выбрано: ' + (sd.store === 'agh' ? component : 'Роутер')) +
-    (sd.store === 'agh' && !cap.available ? ' · ' + reason : '') + '. Выбор действует только на новые привязки; существующие не переносятся.';
+  const target = cap.available ? component : 'Роутер';
+  const details = a ? counts + '. ' + (sd.store === 'auto' || !sd.store ? 'Новые привязки: ' + target : 'Выбрано: ' + (sd.store === 'agh' ? component : 'Роутер')) +
+    (sd.store === 'agh' && !cap.available ? ' · ' + reason : '') + '. ' : '';
+  const note = details + 'Выбор действует только на новые привязки; существующие не переносятся.';
   // No AdGuard Home on the router (owner 12.11.2026: nothing pushes it): only «Авто» and «Роутер»,
   // unless it is already chosen or holds domains - then its state stays in view.
-  const aghOpt = cap.reason !== 'not_installed' || sd.store === 'agh' || (sd.agh_domains || 0) > 0;
+  const aghOpt = sd.store === 'agh' || (a && (cap.reason !== 'not_installed' || (sd.agh_domains || 0) > 0));
   return '<dl class="kv sd-storage">' + ctrlRow('Хранилище Smart DNS', choiceSlider('sd-store',
-    [['auto', 'Авто', SDSTORE_BUSY], ['keenetic', 'Роутер', SDSTORE_BUSY]].concat(aghOpt ? [['agh', String(component).replace(/ Home$/, ''), SDSTORE_BUSY]] : []), sd.store || 'auto', 'Хранилище Smart DNS'), note) + '</dl>';
+    [['auto', 'Авто', locked], ['keenetic', 'Роутер', locked]].concat(aghOpt ? [['agh', String(component).replace(/ Home$/, ''), locked]] : []), sd.store || 'auto', 'Хранилище Smart DNS'), note) + '</dl>';
 }
 async function sdStoreSet(v) {
-  if (SDSTORE_BUSY) return;
+  if (SDSTORE_BUSY || !cfgOk()) return;
   SDSTORE_BUSY = true; render();
-  let x, confirmed;
+  let x;
   try {
     x = await apiPost('smartdns-server', { op: 'store', store: v });
-  } catch (err) { x = { ok: false, error: err.message }; }
-  try { confirmed = await apiGet('ai-data'); } catch (_) { confirmed = null; }
-  const readable = confirmed && confirmed.ok && Array.isArray(confirmed.services) && confirmed.smartdns && typeof confirmed.smartdns === 'object';
-  const verified = readable && confirmed.smartdns.store === v;
-  if (readable) S.ai = confirmed;
+  } catch (err) {
+    // The write may have succeeded before the reply was lost.
+    try { x = await apiGet('smartdns-server'); } catch (_) { x = { ok: false, error: err.message }; }
+  }
+  const verified = x && x.ok === true && x.store === v;
+  if (verified) {
+    // Keep details already in flight and use the newer preference when they arrive.
+    if (inflight.ai) inflight.ai.smartdnsStore = v;
+    delete inflight.sdPrefs;
+    if (S.ai && S.ai.smartdns) S.ai.smartdns.store = v;
+    if (S.sdPrefs) {
+      S.sdPrefs.store = v;
+      S.loadedAt.sdPrefs = Date.now();
+    }
+  }
   actionResult = { id: 'aidns', text: verified ? 'Хранилище сохранено. Существующие привязки не перенесены.' :
     'Выбор не подтверждён: ' + (x && !x.ok ? errText(x) : 'не удалось перечитать настройку') };
   SDSTORE_BUSY = false; render();
@@ -2176,7 +2201,7 @@ async function smartdnsServer(op, url, host) {
   actionResult = { id: 'aidns', text: op === 'set' ? 'Сохраняем…' : 'Убираем привязки…' }; render();
   let x; try { x = await apiPost('smartdns-server', body); } catch (err) { x = { ok: false, error: err.message }; }
   const c = x.cleared || {};
-  await load('ai', true);
+  await Promise.all(['ai', 'sdPrefs'].map(k => load(k, true, x.ok)));
   const sd = (S.ai && S.ai.smartdns) || {}, left = (sd.server_rows || []).filter(r => host ? r.host === host : r.own);
   const n = r => (r.keenetic || 0) + (r.agh || 0), still = left.reduce((t, r) => t + n(r), 0), other = (sd.server_rows || []).filter(r => !r.own && n(r));
   actionResult = { id: 'aidns', text: !x.ok ? 'Не выполнено: ' + errText(x) : op === 'set' ? 'Сервер сохранён' :
@@ -5580,7 +5605,7 @@ async function cfgSet(fields, okMsg, reload) {
     return x;
   } catch (e) { toast('Ошибка: ' + e.message); return null; }
   finally {
-    const keys = fields.op === 'journal' ? reload || [] : ['config'].concat(reload || []);
+    const keys = fields.op === 'journal' ? reload || [] : [fields.op === 'smartdns-feature' ? 'sdPrefs' : 'config'].concat(reload || []);
     await Promise.all([...new Set(keys)].map(k => load(k, true, changed))); render();
   }
 }
