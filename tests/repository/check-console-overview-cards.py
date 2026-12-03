@@ -28,7 +28,7 @@ if "const CARD_IDS = ['system', 'updates', 'wan', 'vpn', 'lists', 'routes', 'ads
 if "{ id: 'routes', title: 'Маршруты'" not in JS or "routes: 'Маршруты'" not in JS:
     fail("the routing section is «Маршруты» on the card, the page and the bottom bar")
 # No Wi-Fi card: «Контроль Wi-Fi клиентов» is frozen (fix.39).
-if "data: ['status', 'route', 'ads', 'adsstats', 'listsOverview', 'awgOverview', 'tq']" not in JS:
+if "data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq']" not in JS:
     fail("the Overview loads AdGuard Home's statistics and the lightweight summaries")
 API = (ROOT / "web/cgi-bin/api.cgi").read_text()
 if '(if $inet | has("internet") then $inet.internet else null end)' not in API:
@@ -54,7 +54,7 @@ def line(start):
 code = "".join([line("const isTrue = "), grab("const tunPill = ", "];\n"), line("const tunGuardOff = "), line("const tunOff = "), line("const viaIs = "),
                 line("const vpnDirect = "), line("const lowDisk = "), line("const adsOff = "), grab("function wifiWarnText("),
                 line("const tunnelModuleState = "), line("const vlessOf = "), line("const awgOf = "), grab("const tunLost = ", "\n};\n"),
-                grab("function visibleLists() {"),
+                grab("function visibleLists() {"), grab("function adsStatusKey() {"),
                 grab("function routeSummary() {"), grab("function vpnSummary() {"), grab("function updateSummary() {"),
                 grab("function overviewWan("), grab("function cardData(id) {")])
 harness = """
@@ -93,6 +93,15 @@ S.errors.status = null; STATUS.wan = { internet: false, address: '100.86.0.1' };
 // «Мало места»: a tenth of a big drive is plenty (252 GB with 23.8 GB free is not a warning).
 // The ads component switched off (fix.34): «выключено», not «0 заблокировано».
 { const keep = S.ads; S.ads = { component_enabled: false, counts: { blocked: 0 } }; const c = cardData('ads'); out.adsoff = [c.value, c.sub, c.pill[1]]; S.ads = keep; }
+S.adsOverview = { ok: true, component_enabled: true, paused: false, dns_guard: {chain_state: 'out'} };
+S.loadedAt.adsOverview = 10;
+out.adsChain = cardData('ads').pill;
+S.ads = { ok: true, component_enabled: true, paused: true, dns_guard: {chain_state: 'in'} };
+S.loadedAt.ads = 11;
+out.adsPaused = cardData('ads').pill;
+S.adsOverview.dns_guard = {};
+S.loadedAt.adsOverview = 12;
+out.adsResumed = cardData('ads').pill;
 out.low = [lowDisk(264241152, 24956108), lowDisk(8388608, 200000), lowDisk(8388608, 700000), lowDisk(33554432, 2097152)];
 console.log(JSON.stringify(out));
 """
@@ -113,6 +122,10 @@ for name, expected in {
         fail(f"WAN {name}: {actual!r}, want {expected!r}")
 if o.pop("adsoff") != ["выключено", "компонент выключен", "Выкл"]:
     fail("the ads component switched off: the card says «выключено»")
+if [o.pop("adsChain"), o.pop("adsPaused"), o.pop("adsResumed")] != [
+    ["warn", "Не фильтруется"], ["warn", "Пауза"], ["ok", "Работает"]
+]:
+    fail("the Overview ad card uses the newest status, from the summary or the detailed page")
 if o.pop("low") != [False, True, True, False]:
     fail("«Мало места» by a share alone: a big drive with gigabytes free warns")
 if o.pop("stale") != [["warn", "Данные на T1791770000"]] * 2:
@@ -212,7 +225,7 @@ const request = key => {
   return new Promise((done, fail) => { replies[key] = {done, fail}; });
 };
 const LOADERS = Object.fromEntries(['status', 'route', 'off', 'notes'].map(key => [key, () => request(key)]));
-""" + grab("function rememberWan(") + wan_loader + grab("function overviewWan(") + overview + loading + r"""
+""" + grab("function rememberWan(") + wan_loader + grab("function overviewWan(") + grab("function adsStatusKey() {") + overview + loading + r"""
 (async () => {
   assert.match(overview(), /card skel/);
   const first = refreshPage(true);

@@ -630,6 +630,7 @@ const LOADERS = {
   status: () => apiGet('status'), route: () => apiGet('route-data'), update: () => apiGet('update-data'), lists: () => apiGet('lists-data'),
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
+  adsOverview: () => apiGet('ads-data', { view: 'summary' }),
   ads: () => apiGet('ads-data'), https: () => apiGet('ads-https-data'), config: () => apiGet('config-data'),
   adsstats: () => apiGet('ads-view', { view: 'stats' }), agh: () => apiGet('ads-view', { view: 'agh' }), backups: () => apiGet('backup-data'), ext: () => apiGet('ext-update-data'),
   wanhist: () => apiText('log', { name: 'recovery', count: 100 }).then(t => ({ ok: true, text: t })),
@@ -645,7 +646,7 @@ const LOADERS = {
 // The last answers are kept in the browser: a reopened console shows them at once
 // and refreshes from the router in the background.  Nothing secret is in them;
 // a login prompt or «Выйти» drops them.
-const CACHE_KEYS = ['tq', 'status', 'route', 'lists', 'update', 'security', 'ads', 'config', 'adsstats', 'agh', 'backups', 'cron', 'awg', 'ext', 'diag', 'adspub', 'services', 'notes', 'journal'];
+const CACHE_KEYS = ['tq', 'status', 'route', 'lists', 'update', 'security', 'ads', 'adsOverview', 'config', 'adsstats', 'agh', 'backups', 'cron', 'awg', 'ext', 'diag', 'adspub', 'services', 'notes', 'journal'];
 const CACHE_TTL = 86400000, CACHE_MAX = 400000;
 S.cached = {};
 let lastWan = null;
@@ -670,7 +671,7 @@ const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
 // asking them every 15 seconds only loaded the router. An action reloads what it changed.
-const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
+const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
   https: 290, security: 290, services: 290, update: 110, ext: 590, backups: 290, cron: 110, listsOverview: 110, awgOverview: 25 };
 // «Запустить проверку»: the progress, the result or the error stay on the page (the bell is only
 // an extra channel). load() keeps errors in S.errors, so a failed run is not reported as done.
@@ -700,6 +701,8 @@ const resourceArrays = { cron: 'jobs', files: 'entries', laddr: 'entries', qlog:
 function resourceError(key, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'неверный формат ответа роутера';
   if (value.ok === false) return errText(value);
+  if (key === 'adsOverview' && (typeof value.component_enabled !== 'boolean' || typeof value.paused !== 'boolean' ||
+      !value.dns_guard || typeof value.dns_guard !== 'object' || Array.isArray(value.dns_guard))) return 'роутер ответил без данных';
   const field = resourceArrays[key];
   if (!Object.keys(value).length || (field && !Array.isArray(value[field]))) return 'роутер ответил без данных';
   return '';
@@ -784,7 +787,7 @@ const cfgRoute = () => cfg().route || {};
 
 /* ---------- Структура разделов ---------- */
 const PAGES = [
-  { id: 'overview', title: 'Обзор', icon: 'home', group: 'Главное', data: ['status', 'route', 'ads', 'adsstats', 'listsOverview', 'awgOverview', 'tq'] },
+  { id: 'overview', title: 'Обзор', icon: 'home', group: 'Главное', data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq'] },
   { id: 'wan', title: 'Сеть', icon: 'globe', group: 'Сеть', data: ['status', 'security', 'config'] },
   { id: 'vpn', title: 'VPN', icon: 'shield', group: 'Сеть', data: ['status', 'security', 'config', 'route', 'awg', 'ext', 'tq'] },
   { id: 'routes', title: 'Маршруты', icon: 'list', group: 'Сеть', data: ['route', 'security', 'status', 'config', 'lists', 'services'] },
@@ -828,7 +831,7 @@ const compsOffUnexpected = () => compsOff().filter(x => x.off_with !== 'install'
 const compOn = id => { const p = (st().parts && st().parts.list || []).find(x => x.id === id); if (p && p.enabled != null) return p.enabled; const g = graphOf(id); return !g || g.enabled !== false; };
 let adsStatsAsked = false;
 // Ads switched off as a component: its page's own answer, or the registry when that is loaded.
-const adsOff = () => (S.ads && S.ads.component_enabled === false) || !compOn('ads-privacy-guard');
+const adsOff = (a = S.ads) => (a && a.component_enabled === false) || !compOn('ads-privacy-guard');
 /* Что включится или выключится вместе с компонентом - как в vward-console-config.sh. */
 function compCascade(id, off) {
   const g = cfg().components || [];
@@ -926,13 +929,15 @@ const LOG_CODES = {
   MAINT_ISP_PROBE_UNRELIABLE: 'Проверка через провайдера недостоверна: сайты не оцениваются', ADD_ABORT_ISP_UNRELIABLE: 'Не добавлен в VPN: проверка через провайдера недостоверна',
   ADD_SKIP_RU_ZONE: 'Российский домен: не через VPN', ADD_SKIP_ROUTER_OWN: 'Служба роутера (KeenDNS, облако): не через VPN', HINT_SKIP_ROUTER_OWN: 'Служба роутера (KeenDNS, облако): не через VPN', ADD_ABORT_WG_FAIL: 'Не добавлен: VPN тоже не открывает', ADD_ABORT_DIRECT_RECOVERED: 'Не добавлен: открылся напрямую',
   ABORTED_ISP_PROBE_UNRELIABLE: 'Проверка IP-категорий остановлена: проверка через провайдера недостоверна', ABORTED_TUNNEL_DOWN: 'Проверка IP-категорий остановлена: туннель не отвечает',
-  POLICY_SCAN_START: 'Проверка IP-категорий запущена',
+  POLICY_SCAN_START: 'Проверка IP-категорий запущена', POLICY_SYNC_START: 'Синхронизация подсетей запущена',
   AGH_BIND_FULL: 'Нет места для DNS-привязки в Keenetic', AGH_UNBIND: 'DNS-привязка снята', ADAPTIVE_FULL: 'AdaptiveAuto полон'
 };
 const logLevel = t => /ERROR|FAILED\b|_FAIL\b|CRASH|BROKEN|ошибк|не удал/i.test(t) ? 'err' :
   /WARN|UNSTABLE|UNRELIABLE|TIMEOUT|_DOWN\b|RESTART|ABORT|SKIP|FULL\b|не отвечает|DNS_CHAIN_OUT|WOULD_TAKE_OUT/i.test(t) ? 'warn' :
   /_OK\b|\bOK\b|PASS|SUCCESS|RECOVERED|RESTORED|_UP\b|DNS_CHAIN_IN\b/.test(t) ? 'ok' : 'info';
 const LOG_SIGN = { err: 'alert', warn: 'alert', ok: 'check', info: 'info' };
+const LOG_ACTORS = { 'panel-owner': 'Пользователь VWARD', 'components-agent': 'Агент компонентов', 'network-agent': 'Агент сети',
+  'maintenance-agent': 'Агент обслуживания', 'realtime-agent': 'Контроль состояния', 'vward-off': 'Отключение VWARD', unknown: 'неизвестен' };
 const wbr = h => h.replace(/([.\-\/])(?=[A-Za-z0-9А-Яа-я])/g, '$1<wbr>');
 // Reasons the DNS guard writes (DNS_CHAIN_OUT reason=…, WOULD_TAKE_OUT …): words, not codes.
 const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запросы обратно роутеру', loop: 'AdGuard Home перезапускался по кругу', silent: 'AdGuard Home не отвечал',
@@ -957,9 +962,15 @@ function logEntry(raw) {
   // A Panel action says what really happened (fix.35.3: «result=checked» read «изменены»); its
   // technical words go to the details, the raw line stays in copy and export.
   if (code === 'CONSOLE_CONFIG') {
-    const all = parts.join(' '), r = (/\bresult=([a-z_]+)/.exec(all) || [])[1], er = (/\berror=([a-z0-9_]+)/.exec(all) || [])[1];
+    const actor = /^actor=([a-z-]+)$/.exec(parts[parts.length - 1] || '');
+    if (actor) parts.pop();
+    const all = parts.join(' '), outcome = all.split(' reason=', 1)[0];
+    const r = (/\bresult=([a-z_]+)$/.exec(outcome) || [])[1], er = (/\berror=([a-z0-9_]+)$/.exec(outcome) || [])[1];
     const what = r === 'changed' ? 'изменены' : r === 'unchanged' ? 'без изменений' : r === 'checked' ? 'проверены' : er ? 'действие не выполнено' + (API_ERRORS[er] ? ': ' + API_ERRORS[er] : '') : 'действие';
-    return { t: t, src: src, code: code, text: 'Настройки Панели VWARD: ' + what, more: [all].concat(more), level: er ? 'warn' : logLevel(code + ' ' + body) };
+    const details = [all];
+    if (actor) details.push('Исполнитель: ' + (Object.prototype.hasOwnProperty.call(LOG_ACTORS, actor[1]) ? LOG_ACTORS[actor[1]] : LOG_ACTORS.unknown));
+    const level = er ? 'warn' : r === 'changed' || r === 'checked' ? 'ok' : r === 'unchanged' ? 'info' : logLevel(code + ' ' + body);
+    return { t: t, src: src, code: code, text: 'Настройки Панели VWARD: ' + what, more: details.concat(more), level: level };
   }
   // A fork is not a restored VPN channel. Show the attempt as a warning, not
   // a successful recovery; put the technical tunnel identifier in details.
@@ -1020,6 +1031,11 @@ function logEntry(raw) {
     if (/^signal=(HUP|INT|TERM)$/.test(parts[0] || '')) text = 'Проверка IP-категорий прервана';
     return { t: t, src: src, code: code, text: text, more: more, level: 'warn' };
   }
+  if (code === 'POLICY_SYNC_RESULT') {
+    const rc = /^rc=(\d+)$/.exec(parts[0] || '');
+    if (rc) return { t: t, src: src, code: code, more: more, level: rc[1] === '0' ? 'ok' : 'warn',
+      text: rc[1] === '0' ? 'Задание синхронизации подсетей завершено' : 'Синхронизация подсетей завершилась с ошибкой (код ' + rc[1] + ')' };
+  }
   if (code === 'SKIPPED_TUNNEL_DOWN') {
     return { t: t, src: src, code: code, text: 'Проверка IP-категорий пропущена. Доступность VPN не подтверждена',
       more: parts.map(logField).concat(more), level: 'warn' };
@@ -1048,16 +1064,22 @@ function logFeed(text) {
     (rep ? '<small class="log-more">Повторилось ' + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + ' подряд, ' + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
   const out = [];
   let rep = null;
-  raw.map(logEntry).forEach(e => {
+  const flush = () => {
+    if (!rep) return;
+    out.push(card(rep.e, rep.n > 1 ? rep : null));
+    rep = null;
+  };
+  raw.forEach(entry => {
+    const e = logEntry(entry);
     const d = e.t ? new Date(e.t).toLocaleDateString('ru-RU') : '';
     const key = e.src + '\n' + e.level + '\n' + e.text + '\n' + e.more.join(' ');
-    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; out[rep.at] = card(rep.e, rep); return; }
-    rep = null;
+    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; return; }
+    flush();
     if (d && d !== day) { day = d; out.push('<div class="log-day">' + esc(d) + '</div>'); }
     if (logImportant && /^HINT_/.test(e.code) && (e.level === 'info' || e.level === 'ok')) { if (hintAt < 0) { hintAt = out.length; out.push(''); } hints.push(card(e)); return; }
-    rep = { key: key, e: e, n: 1, a: e.t, b: e.t, at: out.length };
-    out.push(card(e));
+    rep = { key: key, e: e, n: 1, a: e.t, b: e.t };
   });
+  flush();
   if (hintAt >= 0) out[hintAt] = '<details class="log-group"><summary>' + ico('route', 'log-sign') + 'Автоподбор: ' + hints.length + ' ' + plural(hints.length, 'проверка', 'проверки', 'проверок') + '</summary>' + hints.join('') + '</details>';
   return out.join('');
 }
@@ -1450,7 +1472,8 @@ function notifications() {
   if (offComps.length) n.push({ sev: 'warn', title: 'Выключено компонентов: ' + offComps.length, text: offComps.map(x => compName(x.id)).join(', '), to: 'utils' });
   if (S.config && S.config.wan_guard && S.config.wan_guard.enabled === false) n.push({ sev: 'warn', title: 'Восстановление интернета выключено', text: 'при сбое интернет не восстановится автоматически', to: 'wan' });
   if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Агент VPN выключен', text: 'при падении туннеля сайты из списков VPN будут недоступны', to: 'vpn' });
-  if (S.ads && S.ads.paused) n.push({ sev: 'warn', title: 'Блокировка рекламы на паузе', text: 'реклама не блокируется', to: 'ads' });
+  const ads = S[adsStatusKey()];
+  if (ads && ads.paused) n.push({ sev: 'warn', title: 'Блокировка рекламы на паузе', text: 'реклама не блокируется', to: 'ads' });
   if (awgLost().length) n.push({ sev: 'warn', title: 'Туннели не подключатся', text: awgLost().map(x => x.description || x.name).join(', ') + ': загрузите их файлы - VWARD поднимет их в модуле', to: 'vpn' });
   return n;
 }
@@ -1505,7 +1528,15 @@ function wifiWarnText(wf) {
   return wifiName(c.mac) + ': ' + (c.recommendation === 'bind_2g' ? 'лучше 2,4 ГГц' : 'проверить');
 }
 // Which router answer each card is drawn from.
-const CARD_KEY = { system: 'status', updates: 'status', wan: 'status', vpn: 'status', storage: 'status', lists: 'listsOverview', routes: 'route', wifi: 'wifi', ads: 'ads' };
+const CARD_KEY = { system: 'status', updates: 'status', wan: 'status', vpn: 'status', storage: 'status', lists: 'listsOverview', routes: 'route', wifi: 'wifi' };
+// A detailed response after an Ads action can be newer than the Overview's summary.
+function adsStatusKey() {
+  if (!S.ads) return 'adsOverview';
+  if (!S.adsOverview) return 'ads';
+  const adsAt = S.loadedAt.ads || S.cached.ads || 0;
+  const summaryAt = S.loadedAt.adsOverview || S.cached.adsOverview || 0;
+  return adsAt > summaryAt ? 'ads' : 'adsOverview';
+}
 // Little space: under 256 MB, or under a tenth and under 1 GB (a tenth of a big drive is plenty).
 const lowDisk = (total, free) => free < 262144 || (free / total < 0.1 && free < 1048576);
 // The version for people (owner 01.11.2026, ROADMAP §3): «0.2.0 RC2 #36.1.261111» - the stage, the
@@ -1616,7 +1647,7 @@ function overviewWan(wan) {
   return card;
 }
 function cardData(id) {
-  const s = st(), p = plat(), wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {}, a = S.ads || {};
+  const s = st(), p = plat(), wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {};
   const listsAt = (visibleLists() || {}).stale_at;
   const listsAge = listsAt ? ['warn', 'Данные на ' + fmtStamp(listsAt)] : null;
   const tunnels = wg.interfaces || [], up = tunnels.filter(t => isTrue(t.connected)).length;
@@ -1657,12 +1688,12 @@ function cardData(id) {
     case 'wifi': return { icon: 'wifi', title: 'Wi-Fi клиенты', to: 'wifi', value: S.wifi && !wf.enabled ? '—' : fmtInt(wf.count) + ' ' + plural(num(wf.count) || 0, 'клиент', 'клиента', 'клиентов'), sub: wf.enabled ? (warnWifi ? wifiWarnText(wf) : 'без замечаний') : 'сбор данных выключен', pill: !S.wifi ? ['', '—'] : warnWifi ? ['warn', 'Внимание'] : wf.enabled ? ['ok', 'Работает'] : ['', 'Выключен'] };
     // What AdGuard Home blocked today (the domains VWARD itself blocked are a handful and read as
     // «almost nothing blocked»: they are on the Ads page).
-    case 'ads': { const q = S.adsstats;
+    case 'ads': { const q = S.adsstats, a = S[adsStatusKey()];
       // The component switched off (the scheduler leaves at its gate): «выключено», not «0 заблокировано».
-      if (adsOff()) return { icon: 'block', title: 'Реклама', to: 'ads', value: 'выключено', sub: 'компонент выключен', pill: ['', 'Выкл'] };
+      if (adsOff(a)) return { icon: 'block', title: 'Реклама', to: 'ads', value: 'выключено', sub: 'компонент выключен', pill: ['', 'Выкл'] };
       return { icon: 'block', title: 'Реклама', to: 'ads', value: q && q.ok ? fmtInt(q.blocked) : '—',
       // «заблокировано за сутки» was cut on a phone (fix.34): a shorter line.
-      sub: q && q.ok ? 'блокировок за сутки' : q ? 'нет статистики' : 'загрузка…', pill: !S.ads ? ['', '—'] : a.paused ? ['warn', 'Пауза'] : ((a.dns_guard || {}).chain_state === 'out') ? ['warn', 'Не фильтруется'] : ['ok', 'Работает'] }; }
+      sub: q && q.ok ? 'блокировок за сутки' : q ? 'нет статистики' : 'загрузка…', pill: !a ? ['', '—'] : a.paused ? ['warn', 'Пауза'] : ((a.dns_guard || {}).chain_state === 'out') ? ['warn', 'Не фильтруется'] : ['ok', 'Работает'] }; }
     case 'storage': { const t = num(g.total_kb), f = num(g.free_kb), used = t ? Math.round((t - f) / t * 100) : null; return { icon: 'storage', title: 'Хранилище', to: 'system', value: t ? fmtKB(t - f) : '—', sub: t ? 'занято из ' + fmtKB(t) : 'нет данных', pill: used == null ? ['', '—'] : lowDisk(t, f) ? ['warn', used + ' %'] : ['ok', used + ' %'], meter: used }; }
   }
   return null;
@@ -1861,8 +1892,8 @@ const cardAlert = p => p && (p[0] === 'warn' || p[0] === 'crit') ? '<span class=
 const CHAIN_WHY = { update: 'VWARD обновляет его', loop: 'он перезапускается по кругу', silent: 'он не отвечает', fast: 'он перестал отвечать',
   loop_upstream: 'его серверы DNS указывают обратно на роутер (петля)', silent_10min: 'он не отвечал 10 минут подряд', absent: 'на его порту никто не отвечает',
   released: 'он выключен в Панели' };
-function chainNotice() {
-  const g = (S.ads && S.ads.dns_guard) || {};
+function chainNotice(a = S.ads) {
+  const g = (a && a.dns_guard) || {};
   if (g.chain_state !== 'out') return '';
   const since = num(g.chain_since), at = since ? ' с ' + new Date(since * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
   return '<p class="field-warn" data-go="d-agh" role="button" tabindex="0">AdGuard Home временно вне цепочки DNS' + at + ': ' + esc(CHAIN_WHY[g.chain_reason] || 'он недоступен') +
@@ -2424,7 +2455,7 @@ const RENDER = {
       (editing ? btn('edit', 'check', 'Готово', 'small primary') : btn('edit', 'edit', 'Настроить', 'small')) + '</div>';
     if (editing) html += '<div class="edit-bar"><span>Вид</span><div class="segmented" role="group" aria-label="Вид карточек"><button type="button" data-view="grid" aria-pressed="' + (cardView === 'grid') + '">' + ico('platform') + 'Плитки</button><button type="button" data-view="list" aria-pressed="' + (cardView === 'list') + '">' + ico('logs') + 'Список</button></div><button class="link-btn" type="button" data-act="cards-reset">Сбросить</button></div>';
     html += '<div class="cards' + (editing ? ' editing' : '') + '" data-view="' + cardView + '">' + list.map((id, n) => {
-      const c = cardData(id), h = hiddenCards.includes(id), k = CARD_KEY[id];
+      const c = cardData(id), h = hiddenCards.includes(id), k = id === 'ads' ? adsStatusKey() : CARD_KEY[id];
       // Nothing from the router yet: the card's frame with placeholders, filled in as the answer comes.
       if (!editing && S[k] == null && !S.errors[k]) return '<div class="card skel" data-card="' + id + '" aria-busy="true"><div class="card-icon">' + ico(c.icon) + '</div><div class="card-title">' + esc(c.title) + '</div><div class="sk sk-value"></div><div class="sk sk-sub"></div></div>';
       // The browser's copy from the last visit: shown at once, a little faded until the router answers.
@@ -2432,7 +2463,7 @@ const RENDER = {
         (c.meter != null ? '<div class="meter"><i data-width="' + c.meter + '"></i></div>' : '') +
         (editing ? '<div class="card-edit"><button class="icon-btn" type="button" data-card-move="' + id + ':up" aria-label="Выше"' + (n === 0 ? ' disabled' : '') + '>' + ico('up') + '</button><button class="icon-btn" type="button" data-card-move="' + id + ':down" aria-label="Ниже"' + (n === list.length - 1 ? ' disabled' : '') + '>' + ico('down') + '</button><button class="icon-btn" type="button" data-card-toggle="' + id + '" aria-label="' + (h ? 'Показать' : 'Скрыть') + ' карточку">' + ico(h ? 'eyeOff' : 'eye') + '</button></div>' : '') + '</div>';
     }).join('') + '</div>';
-    return loadError(['status']) + chainNotice() + html;
+    return loadError(['status', 'adsOverview']) + chainNotice(S[adsStatusKey()]) + html;
   },
 
   wan() {
