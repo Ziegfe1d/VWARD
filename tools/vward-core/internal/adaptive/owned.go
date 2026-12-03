@@ -14,14 +14,17 @@ import (
 // (the shell engine kept the same list in adaptive-persist.txt; it is taken over once). A name
 // the owner adds by hand is not here and is never removed.
 type Owned struct {
-	Path  string           `json:"-"`
-	Names map[string]*Name `json:"names"`
+	Path            string           `json:"-"`
+	Names           map[string]*Name `json:"names"`
+	EvidenceVersion int              `json:"evidence_version"`
 	// Names the owner took out of the group (not Autopodbor): not put back for RefuseFor.
 	Refused map[string]time.Time `json:"refused,omitempty"`
 }
 
 // RefuseFor: how long a name the owner took out stays out.
 const RefuseFor = 30 * 24 * time.Hour
+
+const probeEvidenceVersion = 1
 
 type Name struct {
 	DNSVia  string    `json:"dns_via,omitempty"` // independently confirmed DNS through the tunnel, identifies the tunnel
@@ -87,6 +90,15 @@ func LoadOwned(path string) (*Owned, error) {
 	if o.Refused == nil {
 		o.Refused = map[string]time.Time{}
 	}
+	if o.EvidenceVersion < probeEvidenceVersion {
+		// Old counters cannot distinguish real confirmations from HTTP 5xx
+		// or a failed check judged against an invalid tunnel control.
+		for _, n := range o.Names {
+			if n != nil {
+				n.Streak, n.LastOK, n.VPNFail, n.LastVPNFail = 0, time.Time{}, 0, time.Time{}
+			}
+		}
+	}
 	return o, nil
 }
 
@@ -133,6 +145,7 @@ func (o *Owned) Save() error {
 	if err := os.MkdirAll(filepath.Dir(o.Path), 0o700); err != nil {
 		return err
 	}
+	o.EvidenceVersion = max(o.EvidenceVersion, probeEvidenceVersion)
 	b, _ := json.MarshalIndent(o, "", " ")
 	tmp := o.Path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)

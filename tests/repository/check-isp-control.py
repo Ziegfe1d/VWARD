@@ -30,7 +30,8 @@ m = re.search(r"^vward_isp_control\(\) \{\n.*?^\}\n", lib, re.S | re.M)
 if not m:
     fail("missing vward_isp_control")
 fn = m.group(0)
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+busybox = shutil.which("busybox")
+shells = [["sh"]] + ([[busybox, "sh"]] if busybox else [])
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
@@ -38,6 +39,7 @@ for shell in shells:
         # curl stand-in: «up» answers 200 for the hosts listed, else a timeout (rc 28, 000).
         (t / "bin/curl").write_text('#!/bin/sh\necho "$*" >> "$T/calls"\nfor a; do u=$a; done\n'
                                     'h=${u#*://}; h=${h%%/*}\n[ ! -e "$T/crash" ] || kill -ILL $$\n'
+                                    'if [ "$h" = "${VWARD_FIXTURE_HTTP_ERROR:-}" ]; then printf 503; exit 0; fi\n'
                                     'if grep -qx "$h" "$T/up" 2>/dev/null; then printf 200; exit 0; fi\n'
                                     'printf 000; exit 28\n')
         (t / "bin/curl").chmod(0o755)
@@ -59,6 +61,19 @@ for shell in shells:
         out, calls = run(["vk.com"])
         if out != "rc=0" or len(calls) != 2:
             fail(f"one control site down is not the provider: {out} {calls}")
+        out, calls = run([], {"VWARD_FIXTURE_HTTP_ERROR": "ya.ru"})
+        if out != "rc=2" or len(calls) != 2:
+            fail(f"an application error leaves the WAN control inconclusive: {out} {calls}")
+        out, calls = run(["ya.ru"], keep=True)
+        if out != "rc=2" or calls:
+            fail(f"the inconclusive HTTP result is cached: {out} {calls}")
+        out, calls = run(["vk.com"], {"VWARD_FIXTURE_HTTP_ERROR": "ya.ru"})
+        if out != "rc=0" or len(calls) != 2:
+            fail(f"try a second control after an application error: {out} {calls}")
+        (t / "state").write_text(Path("/proc/uptime").read_text().split(".")[0] + " 0\n")
+        out, calls = run([], {"VWARD_FIXTURE_HTTP_ERROR": "ya.ru"}, keep=True)
+        if out != "rc=2" or len(calls) != 2:
+            fail(f"pre-upgrade control cache must be checked again: {out} {calls}")
         out, calls = run([])
         if out != "rc=1" or len(calls) != 2:
             fail(f"both control sites fail through the provider: unreliable: {out}")

@@ -295,11 +295,14 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 	}
 	// The refusals above come first (a block is a block whatever the certificate); an answer
 	// with a certificate for another name says so, and one that froze after its first kilobytes.
-	stall := ""
-	if !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
-		stall = " stall"
+	answer := ProbeResult{Open, "http " + f[1] + wrongCert}
+	if serverError(answer) {
+		return answer
 	}
-	return ProbeResult{Open, "http " + f[1] + wrongCert + stall}
+	if !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
+		answer.Why += " stall"
+	}
+	return answer
 }
 
 // froze: the rest of the answer is read up to stallCap bytes from the server, for at most limit;
@@ -352,6 +355,20 @@ func HTTPCode(why string) string {
 // WrongCert: the answer came with a certificate for another name.
 func WrongCert(r ProbeResult) bool { return hasMark(r.Why, "wrong-cert") }
 
+func serverError(r ProbeResult) bool {
+	code := HTTPCode(r.Why)
+	return len(code) == 3 && code[0] == '5'
+}
+
+// pathVerdict distinguishes a reachable peer from a usable response for route decisions.
+// The original Why survives so the journal keeps the status and certificate marker.
+func pathVerdict(r ProbeResult) Verdict {
+	if r.Verdict == Open && (serverError(r) || WrongCert(r)) {
+		return Unknown
+	}
+	return r.Verdict
+}
+
 // Stalled: the answer froze after its first kilobytes (the «16 KB» block).
 func Stalled(r ProbeResult) bool { return hasMark(r.Why, "stall") }
 
@@ -369,7 +386,7 @@ func hasMark(why, mark string) bool {
 // another name. Only these are compared with the VPN; any other answer is «opens directly»
 // at once, as before (no extra check on the common path).
 func Suspect(r ProbeResult) bool {
-	return r.Verdict == Open && (HTTPCode(r.Why) == "403" || WrongCert(r) || Stalled(r))
+	return r.Verdict == Open && !serverError(r) && (HTTPCode(r.Why) == "403" || WrongCert(r) || Stalled(r))
 }
 
 // RefusedHere: the site refuses this path and answers the VPN (fix.39.2, owner 16.11.2026):
@@ -377,10 +394,10 @@ func Suspect(r ProbeResult) bool {
 // not allowed» directly, without a word of the country); or a certificate for another name
 // directly and the right one through the VPN (a stub of the provider, a spoofed DNS answer).
 func RefusedHere(direct, vpn ProbeResult) bool {
-	if direct.Verdict != Open || vpn.Verdict != Open || HTTPCode(vpn.Why) == "" {
+	if direct.Verdict != Open || serverError(direct) || pathVerdict(vpn) != Open || HTTPCode(vpn.Why) == "" {
 		return false
 	}
-	clean := !WrongCert(vpn) && !Stalled(vpn)
+	clean := !Stalled(vpn)
 	if HTTPCode(direct.Why) == "403" && HTTPCode(vpn.Why) != "403" && clean {
 		return true
 	}

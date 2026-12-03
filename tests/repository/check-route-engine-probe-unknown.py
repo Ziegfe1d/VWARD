@@ -22,7 +22,7 @@ ENGINE = (ROOT / "components/route-engine/scripts/vward-route-engine.sh").read_t
 PROFILE = ROOT / "components/runtime/lib/vward-device-profile.sh"
 NAMES = ("state_path read_state save_state regular_cooldown adaptive_due tls_broken tls_crash "
          "probe probe_ran unknown_recent probe_unknown alt_tunnel event_result handle_new "
-         "handle_adaptive add_adaptive hint_direct_known handle_hint list_watch_unknown list_watch_check").split()
+         "handle_adaptive add_adaptive hint_direct_known handle_hint wg_quick_probe list_watch_unknown list_watch_check").split()
 
 
 def func(name):
@@ -93,6 +93,11 @@ def check(label, cond, detail=""):
 for shell in SHELLS:
     sname = shell[-1]
 
+    with tempfile.TemporaryDirectory() as tmp:
+        r = run(shell, tmp, 'for i in 1 2; do wg_quick_probe; echo "rc=$?"; done',
+                curl={"nwg0": [(0, "503"), (0, "200")]})
+        check(f"{sname} VPN quick probe uses HTTP response", r.stdout.splitlines() == ["rc=1", "rc=0"], r.stdout)
+
     # 1. handle_new: every UNKNOWN cause leaves no failure state and no route.
     for case, kw in {
         "tls-turn-refused": dict(tls_take=1, curl={"eth3": [(7, "000|-")] * 2, "nwg0": [(7, "000|-")] * 2}),
@@ -102,6 +107,10 @@ for shell in SHELLS:
         "vpn-crash-139": dict(curl={"eth3": [(28, "000|1.0")] * 2, "nwg0": [(139, "")]}),
         "vpn-crash-132": dict(curl={"eth3": [(35, "000|0.1")] * 2, "nwg0": [(132, "")]}),
         "vpn-retry-143": dict(curl={"eth3": [(7, "000|-")] * 2, "nwg0": [(0, "200|0.1"), (143, "")]}),
+        "direct-http-500": dict(curl={"eth3": [(0, "500|0.1")]}),
+        "direct-http-503-with-body-timeout": dict(curl={"eth3": [(28, "503|1.0")]}),
+        "vpn-http-523": dict(curl={"eth3": [(28, "000|1.0")] * 2, "nwg0": [(0, "523|0.1")]}),
+        "vpn-retry-http-503": dict(curl={"eth3": [(7, "000|-")] * 2, "nwg0": [(0, "200|0.1"), (0, "503|0.1")]}),
         "no-curl-127": dict(curl={"eth3": [(127, "")]}),
     }.items():
         with tempfile.TemporaryDirectory() as tmp:

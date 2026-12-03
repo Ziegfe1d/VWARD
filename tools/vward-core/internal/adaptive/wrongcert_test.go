@@ -14,6 +14,7 @@ import (
 type certScript struct {
 	mu      sync.Mutex
 	results map[string]ProbeResult
+	first   map[string]ProbeResult
 	calls   []string
 }
 
@@ -22,6 +23,10 @@ func (p *certScript) Probe(_ context.Context, host, dev string) ProbeResult {
 	defer p.mu.Unlock()
 	key := dev + " " + host
 	p.calls = append(p.calls, key)
+	if r, ok := p.first[key]; ok {
+		delete(p.first, key)
+		return r
+	}
 	if r, ok := p.results[key]; ok {
 		return r
 	}
@@ -55,6 +60,8 @@ func TestReconcileWrongCertNeedsVerifiedDirectAnswer(t *testing.T) {
 		{"vpn is unavailable", "opkgtun4", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{Blocked, "tls: timeout"}, "DIRECT_UNKNOWN", 0, 1},
 		{"no tunnel configured", "", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{}, "DIRECT_UNKNOWN", 0, 0},
 		{"vpn has a valid answer", "opkgtun4", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{Open, "http 200"}, "DIRECT_FAIL", 0, 1},
+		{"vpn application error", "opkgtun4", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{Open, "http 523"}, "DIRECT_UNKNOWN", 0, 1},
+		{"direct application error", "opkgtun4", ProbeResult{Open, "http 523"}, ProbeResult{}, "DIRECT_UNKNOWN", 0, 0},
 		{"403 refusal remains blocked", "opkgtun4", ProbeResult{Open, "http 403"}, ProbeResult{Open, "http 200"}, "DIRECT_FAIL", 0, 1},
 		{"verified direct answer can remove", "opkgtun4", ProbeResult{Open, "http 200"}, ProbeResult{}, "REMOVE", 3, 0},
 	}

@@ -55,7 +55,7 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 		if !vpnAsked {
 			vpnAsked = true
 			for _, c := range rc.VPNControl {
-				if p.Probe(ctx, c, rc.TunnelDev).Verdict == Open {
+				if pathVerdict(p.Probe(ctx, c, rc.TunnelDev)) == Open {
 					vpnWorks = true
 					break
 				}
@@ -84,7 +84,7 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 		}
 		// A direct 403 or a certificate not for this name that the VPN answers properly is no
 		// «opens directly» (fix.39.2): the name stays, as for a direct failure.
-		if r.Verdict == Open && Suspect(r) && rc.TunnelDev != "" {
+		if Suspect(r) && rc.TunnelDev != "" {
 			v := p.Probe(ctx, h, rc.TunnelDev)
 			if RefusedHere(r, v) {
 				n.Streak, n.LastOK, n.VPNFail, n.LastVPNFail = 0, time.Time{}, 0, time.Time{}
@@ -94,7 +94,7 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 			}
 			// fix.39.5 (owner's journal 16.11.2026): the VPN did not answer, so a 403 or a foreign
 			// certificate cannot be told from a refusal - not counted as «opens directly».
-			if v.Verdict != Open {
+			if pathVerdict(v) != Open {
 				// Preserve the pre-existing 403/stall policy when the VPN
 				// cannot answer; only a mismatched direct certificate is
 				// invalid evidence for the confirmation streaks.
@@ -106,13 +106,11 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 				continue
 			}
 		}
-		// A response from a different TLS identity is not proof that the
-		// requested site opens directly. This also applies when the tunnel
-		// is absent or answers with another mismatched certificate.
-		if r.Verdict == Open && WrongCert(r) {
+		// An ambiguous HTTP response breaks both consecutive confirmation streaks.
+		if r.Verdict == Open && pathVerdict(r) == Unknown {
 			n.Streak, n.LastOK, n.VPNFail, n.LastVPNFail = 0, time.Time{}, 0, time.Time{}
 			n.Why = r.Why
-			ev = append(ev, ReconcileEvent{h, "DIRECT_UNKNOWN", 0, r.Why + " (certificate mismatch; not counted)"})
+			ev = append(ev, ReconcileEvent{h, "DIRECT_UNKNOWN", 0, r.Why + " (not counted)"})
 			continue
 		}
 		switch r.Verdict {
@@ -140,7 +138,11 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 			switch {
 			case v.Verdict == Open:
 				n.VPNFail, n.LastVPNFail = 0, time.Time{}
-				ev = append(ev, ReconcileEvent{h, "DIRECT_FAIL", 0, r.Why})
+				why := r.Why
+				if pathVerdict(v) == Unknown {
+					why = "direct: " + r.Why + "; vpn: " + v.Why + " (not counted)"
+				}
+				ev = append(ev, ReconcileEvent{h, "DIRECT_FAIL", 0, why})
 			case v.Verdict == Blocked && vpnOK():
 				if !n.LastVPNFail.IsZero() && now.Sub(n.LastVPNFail) < rc.MinGap {
 					continue
@@ -171,7 +173,7 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 			if r.Why == "no address" && rc.DNSBlock != nil && rc.DNSBlock() && rc.TunnelDev != "" && AdName(h) == "" {
 				if tr, ok := p.(TunnelResolver); ok {
 					if ips := tr.LookupVia(ctx, h, rc.TunnelDev); len(ips) > 0 {
-						if v := tr.ProbeAt(ctx, h, rc.TunnelDev, ips); v.Verdict == Open && HTTPCode(v.Why) != "" && !WrongCert(v) {
+						if v := tr.ProbeAt(ctx, h, rc.TunnelDev, ips); pathVerdict(v) == Open && HTTPCode(v.Why) != "" {
 							ev = append(ev, ReconcileEvent{h, "SANDBOX_DNS_BLOCK", 0, strings.TrimPrefix(h, "www.") + "|in the group, the router's DNS has no address; through the tunnel " + ips[0].String() + "; vpn: " + v.Why})
 							if confirmedMissing(ctx, p, h) {
 								ev = append(ev, ReconcileEvent{h, "DNS_AUTO_CONFIRMED", 0, ""})

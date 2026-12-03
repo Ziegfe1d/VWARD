@@ -57,7 +57,10 @@ for shell in SHELLS:
             f'o=; read -r o _ < "{t}/tls.probe/owner" 2>/dev/null\n'
             f'if [ -n "$o" ] && kill -0 "$o" 2>/dev/null; then echo owned >> "{t}/curl.log"; else echo unowned >> "{t}/curl.log"; fi\n'
             f'rc=0; [ ! -f "{t}/curl.rc" ] || read -r rc < "{t}/curl.rc"\n'
-            "printf '200|0.1'\nexit \"$rc\"\n")
+            'iface=\nwhile [ $# -gt 0 ]; do [ "$1" != --interface ] || iface=$2; shift; done\n'
+            'code=200\nif [ "$iface" = eth3 ] && [ -n "${VWARD_FIXTURE_WAN_CODE:-}" ]; then\n'
+            '    code=$VWARD_FIXTURE_WAN_CODE; rc=${VWARD_FIXTURE_WAN_RC:-0}\nfi\n'
+            "printf '%s|0.1' \"$code\"\nexit \"$rc\"\n")
         (t / "bin/curl").chmod(0o755)
 
         def run(body, extra=""):
@@ -87,6 +90,12 @@ for shell in SHELLS:
         check(f"{n} every curl owned", lines("curl.log") == ["owned"] * 3, lines("curl.log"))
         check(f"{n} held then given back", "rc=0 turn=1" in r.stdout and "own=self" in r.stdout and "gone" in r.stdout,
               r.stdout + r.stderr)
+
+        r = run('export VWARD_FIXTURE_WAN_CODE=523 VWARD_FIXTURE_WAN_RC=28; '
+                'probe h eth3 192.0.2.1; echo "rc=$? http=$PCODE"; '
+                'echo "$(classify_isp_vs_vpn h 192.0.2.1)"; rc_turn_give')
+        check(f"{n} HTTP 523 remains unknown when body times out",
+              "rc=2 http=523" in r.stdout and "UNKNOWN|28|523|0|200" in r.stdout, r.stdout + r.stderr)
 
         # 2. Children of the holder borrow the turn (classify after a direct check).
         r = run('probe h eth3 192.0.2.1; rc_turn_check 2; CR=$(classify_isp_vs_vpn h 192.0.2.1); echo "cr=$CR turn=$RC_TURN"\n'

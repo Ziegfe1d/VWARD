@@ -492,9 +492,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 666a9f9dbb18337b475a759c6d3d99adfa3961809fb6330e9f8ed8057361582f ;;
-        mips) echo fc79dc4f46645e94855e60815543dd813ec21eff0a6744aa31bb8c1e1e201a77 ;;
-        arm64) echo afcf83c6238a1679c8c6de1bfdf2dd4cc31e349b4b3c2b798cef99749431f405 ;;
+        mipsle) echo f4a3276372f6ca5e7bd0dc917f84f35796c6bce1d23bec794ab4ebeb8571d6eb ;;
+        mips) echo 290d43ad3ef4f01fd21696ce457418295f3d13a634e608c21538ccb150abd117 ;;
+        arm64) echo 55caf1ca0ca4686e21f3e1501a4044cf08467600b1191ad0cab3c55e655ad643 ;;
         *) return 1 ;;
     esac
 }

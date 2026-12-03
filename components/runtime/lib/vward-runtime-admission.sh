@@ -135,7 +135,7 @@ vward_busy() {
 # A site check through the provider that failed while this fails too says nothing about the site
 # (01.11.2026: the audit had ok 4 of 482, 281 timeouts, api.ozon.ru «broken»): the verdict is
 # «unknown», never «the provider blocks it». One curl per VWARD_ISP_CONTROL_TTL (120 s) at most,
-# the answer kept in /tmp. 0: works; 1: does not; 2: cannot tell (no WAN device, no curl).
+# the answer kept in /tmp. 0: works; 1: does not; 2: cannot tell.
 # VWARD_ISP_CONTROL=0 turns it off (always 0).
 vward_isp_control() {
     [ "${VWARD_ISP_CONTROL:-1}" = 1 ] || return 0
@@ -145,11 +145,11 @@ vward_isp_control() {
     read -r vic_now _ 2>/dev/null < "${VWARD_UPTIME_FILE:-/proc/uptime}" || :
     vic_now=${vic_now%%.*}
     case "$vic_now" in ''|*[!0-9]*) vic_now=0 ;; esac
-    vic_t= vic_r=
-    [ ! -r "$vic_f" ] || read -r vic_t vic_r 2>/dev/null < "$vic_f" || :
-    case "$vic_t:$vic_r" in
-        *[!0-9:]*|:*|*:) ;;
-        *) [ "$vic_now" -lt "$vic_t" ] || [ $((vic_now - vic_t)) -ge "${VWARD_ISP_CONTROL_TTL:-120}" ] || return "$vic_r" ;;
+    vic_t= vic_r= vic_format=
+    [ ! -r "$vic_f" ] || read -r vic_t vic_r vic_format 2>/dev/null < "$vic_f" || :
+    case "$vic_t:$vic_r:$vic_format" in
+        *[!0-9:]*|:*|*::*) ;;
+        *:[012]:2) [ "$vic_now" -lt "$vic_t" ] || [ $((vic_now - vic_t)) -ge "${VWARD_ISP_CONTROL_TTL:-120}" ] || return "$vic_r" ;;
     esac
     [ -n "${VWARD_WAN_DEVICE:-}" ] && command -v curl >/dev/null 2>&1 || return 2
     # curl crashing on HTTPS (Entware's OpenSSL on some MIPS routers): the shared turn and
@@ -157,18 +157,20 @@ vward_isp_control() {
     # a curl that cannot do HTTPS cannot tell (2).
     [ -z "$(find "${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}" -mmin -60 2>/dev/null)" ] || return 2
     ! command -v vward_tls_take >/dev/null 2>&1 || vward_tls_take || return 2
-    vic_r=1 vic_rc=0
+    vic_r=1 vic_rc=0 vic_http_unknown=0
     for vic_u in ${VWARD_ISP_CONTROL_URLS:-https://ya.ru/ https://vk.com/}; do
         vic_c=$(curl --http1.1 -4 --noproxy '*' --interface "$VWARD_WAN_DEVICE" \
             --connect-timeout "${VWARD_ISP_CONTROL_CT:-2}" --max-time "${VWARD_ISP_CONTROL_MT:-3}" \
             -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code}' "$vic_u" 2>/dev/null)
         vic_rc=$?
-        [ "$vic_rc" = 0 ] && [ "${vic_c:-000}" != 000 ] && { vic_r=0; break; }
         case "$vic_rc" in 132|134|135|136|139) vic_r=2; break ;; esac
+        case "$vic_c" in 5[0-9][0-9]) vic_http_unknown=1; continue ;; esac
+        [ "$vic_rc" = 0 ] && [ "${vic_c:-000}" != 000 ] && { vic_r=0; break; }
     done
     ! command -v vward_tls_done >/dev/null 2>&1 || vward_tls_done "$vic_rc"
     [ "$vic_r" = 2 ] && return 2
-    printf '%s %s\n' "$vic_now" "$vic_r" > "$vic_f" 2>/dev/null
+    [ "$vic_r:$vic_http_unknown" != 1:1 ] || vic_r=2
+    printf '%s %s 2\n' "$vic_now" "$vic_r" > "$vic_f" 2>/dev/null
     return "$vic_r"
 }
 
