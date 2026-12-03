@@ -1079,6 +1079,23 @@ fi
 if [ "$ACTION" = ads-data ]; then
   header_json; [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
   AETC=/opt/etc/vward/ads-privacy-guard; AST=/opt/var/lib/vward/ads-privacy-guard
+  kv_file "${VWARD_ADS_CONTROL_STATE:-$AST/control.state}" paused=PAUSED
+  ADS_PAUSED=false; [ "$PAUSED" != 1 ] || ADS_PAUSED=true
+  ADS_ENABLED=true; [ ! -e "$COMPONENT_STATE/ads-privacy-guard.disabled" ] || ADS_ENABLED=false
+  if [ "$(qget view)" = summary ]; then
+    # The guard publishes this state. The Overview does not need its live probes.
+    CH_DIR=${VWARD_DNS_CHAIN_STATE:-/tmp/vward-dns-chain}
+    read_first "$CH_DIR/state" CH_STATE
+    if [ "$CH_STATE" = out ]; then
+      read_first "$CH_DIR/reason" CH_REASON
+      read_first "$CH_DIR/since" CH_SINCE
+    fi
+    "$JQ" -cn --argjson enabled "$ADS_ENABLED" --argjson paused "$ADS_PAUSED" \
+      --arg state "$CH_STATE" --arg reason "${CH_REASON:-}" --arg since "${CH_SINCE:-}" \
+      '{ok:true,component:"ads-privacy-guard",component_enabled:$enabled,paused:$paused,
+        dns_guard:(if $state == "out" then {chain_state:$state,chain_reason:$reason,chain_since:$since} else {} end)}'
+    exit 0
+  fi
   SETTINGS=/opt/bin/vward-ads-privacy-settings.sh; SRCCTL=/opt/bin/vward-ads-privacy-source-control.sh; JOB=/opt/bin/vward-ads-privacy-job.sh
   CLIENTS_BIN=${VWARD_ADS_CLIENTS_BIN:-/opt/bin/vward-ads-privacy-clients.sh}
   GUARD_BIN=${VWARD_ADS_DNS_GUARD_BIN:-/opt/bin/vward-ads-privacy-dns-guard.sh}
@@ -1102,7 +1119,6 @@ if [ "$ACTION" = ads-data ]; then
   GHOSTS="$(cat "$PD/GHOSTS")"; [ -n "$GHOSTS" ] || GHOSTS='[]'
   CLIENTS="$(cat "$PD/CLIENTS")"; [ -n "$CLIENTS" ] || CLIENTS='{}'
   ROUTEDNS="$(cat "$PD/ROUTEDNS")"; [ -n "$ROUTEDNS" ] || ROUTEDNS='{}'
-  PAUSED="$([ -r "$AST/control.state" ] && awk -F= '$1=="paused"{print $2;exit}' "$AST/control.state")"; [ "$PAUSED" = 1 ] || PAUSED=0
   # One pass over the verdicts: the ten newest judged (not trusted) domains, then
   # the four counts on the last line.  Memory stays small on a long file.
   VPASS="$(awk -F'|' '$3=="BLOCK"{b++} $2=="SUSPECT"{r++} $2=="ALLOW"{a++} $2=="TRUST"{t++}
@@ -1121,7 +1137,7 @@ EOF_COUNTS
   # The last scan and the newest domains it judged (the built-in trusted ones are left out).
   SCAN="$([ -r "$AST/last-run.status" ] && awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' "$AST/last-run.status" | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null)"; [ -n "$SCAN" ] || SCAN='{}'
   RECENT="$(printf '%s\n' "$VPASS" | sed '$d' | sort -r | "$JQ" -Rn '[inputs|split("\t")|{first_seen:.[0],domain:.[1],verdict:.[2],action:.[3],reason:.[4]}]' 2>/dev/null)"; [ -n "$RECENT" ] || RECENT='[]'
-  "$JQ" -n --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$([ "$PAUSED" = 1 ]&&echo true||echo false)" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$([ -e "$COMPONENT_STATE/ads-privacy-guard.disabled" ]&&echo false||echo true)" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
+  "$JQ" -n --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$ADS_PAUSED" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$ADS_ENABLED" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
   exit 0
 fi
 
@@ -3827,6 +3843,10 @@ if [ "$ACTION" = "log" ]; then
                             print stamp "|POLICY_SCAN_ABORT|" $4
                         else if (event == "CHAIN_ABORT audit_summary_not_confirmed")
                             print stamp "|POLICY_SCAN_ABORT|reason=summary_unconfirmed"
+                        else if (event == "SUBNET_SYNC_START")
+                            print stamp "|POLICY_SYNC_START"
+                        else if (event ~ /^SUBNET_SYNC_FINISHED rc=[0-9]+$/)
+                            print stamp "|POLICY_SYNC_RESULT|" $4
                     }' "$1" 2>/dev/null
                 ;;
             *)

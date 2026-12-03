@@ -112,7 +112,15 @@ die() {
     # The journal keeps every refusal with the router's answer (fix.30: a failed tunnel
     # creation left only «rc=1»).
     die_r=${die_r:-${RELAY_REASON:-}}
-    audit "${OP:-helper} ${ARG1:-} error=$1${die_r:+ reason=$die_r}"
+    die_target=
+    case "${OP:-}:${ARG1:-}" in
+        service:on|service:off|service:tunnel|service:reference)
+            case "${ARG2:-}" in
+                ''|[!a-z0-9]*|*[!a-z0-9.@_-]*) ;;
+                *) [ "${#ARG2}" -gt 63 ] || die_target=" $ARG2" ;;
+            esac ;;
+    esac
+    audit "${OP:-helper} ${ARG1:-}$die_target error=$1${die_r:+ reason=$die_r}"
     printf 'error=%s\n' "$1"; exit "${2:-1}"
 }
 
@@ -191,7 +199,13 @@ trap 'exit 1' HUP INT TERM
 
 audit() {
     mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null
-    printf '%s|CONSOLE_CONFIG|%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$AUDIT_LOG" 2>/dev/null
+    # An agent can include its requester in VWARD_ACTOR. Keep just the known role.
+    audit_actor=${VWARD_ACTOR%% *}
+    case "$audit_actor" in
+        panel-owner|components-agent|network-agent|maintenance-agent|realtime-agent|vward-off) ;;
+        *) audit_actor=unknown ;;
+    esac
+    printf '%s|CONSOLE_CONFIG|%s|actor=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" "$audit_actor" >> "$AUDIT_LOG" 2>/dev/null
     return 0
 }
 
