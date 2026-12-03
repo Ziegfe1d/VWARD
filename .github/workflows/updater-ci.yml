@@ -43,13 +43,17 @@ jobs:
         with:
           go-version: "1.25.1"
           cache-dependency-path: tools/vward-dns/go.sum
-      - name: Install BusyBox
-        run: sudo apt-get update && sudo apt-get install -y busybox
+      - name: Install BusyBox and network lab tools
+        run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux
       - name: Test DNS listener and Keenetic recovery
         run: |
           (cd tools/vward-dns && go vet ./... && go test -race -count=1 ./...)
           busybox sh -n tools/vward-dns/pilot.sh
           python3 tools/vward-dns/test-pilot.py
+      - name: Verify the DNS answer and actual VPN or WAN path after reconnect
+        run: |
+          (cd tools/vward-dns && CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/vward-dns.test")
+          sudo python3 tests/perf/check-viva-network-path.py "$RUNNER_TEMP/vward-dns.test"
       - name: Build vward-dns
         run: |
           tools/vward-dns/build.sh "$RUNNER_TEMP/vward-dns"
