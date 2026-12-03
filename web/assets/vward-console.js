@@ -917,13 +917,15 @@ const LOG_CODES = {
   MAINT_ISP_PROBE_UNRELIABLE: 'Проверка через провайдера недостоверна: сайты не оцениваются', ADD_ABORT_ISP_UNRELIABLE: 'Не добавлен в VPN: проверка через провайдера недостоверна',
   ADD_SKIP_RU_ZONE: 'Российский домен: не через VPN', ADD_SKIP_ROUTER_OWN: 'Служба роутера (KeenDNS, облако): не через VPN', HINT_SKIP_ROUTER_OWN: 'Служба роутера (KeenDNS, облако): не через VPN', ADD_ABORT_WG_FAIL: 'Не добавлен: VPN тоже не открывает', ADD_ABORT_DIRECT_RECOVERED: 'Не добавлен: открылся напрямую',
   ABORTED_ISP_PROBE_UNRELIABLE: 'Проверка IP-категорий остановлена: проверка через провайдера недостоверна', ABORTED_TUNNEL_DOWN: 'Проверка IP-категорий остановлена: туннель не отвечает',
-  POLICY_SCAN_START: 'Проверка IP-категорий запущена',
+  POLICY_SCAN_START: 'Проверка IP-категорий запущена', POLICY_SYNC_START: 'Синхронизация подсетей запущена',
   AGH_BIND_FULL: 'Нет места для DNS-привязки в Keenetic', AGH_UNBIND: 'DNS-привязка снята', ADAPTIVE_FULL: 'AdaptiveAuto полон'
 };
 const logLevel = t => /ERROR|FAILED\b|_FAIL\b|CRASH|BROKEN|ошибк|не удал/i.test(t) ? 'err' :
   /WARN|UNSTABLE|UNRELIABLE|TIMEOUT|_DOWN\b|RESTART|ABORT|SKIP|FULL\b|не отвечает|DNS_CHAIN_OUT|WOULD_TAKE_OUT/i.test(t) ? 'warn' :
   /_OK\b|\bOK\b|PASS|SUCCESS|RECOVERED|RESTORED|_UP\b|DNS_CHAIN_IN\b/.test(t) ? 'ok' : 'info';
 const LOG_SIGN = { err: 'alert', warn: 'alert', ok: 'check', info: 'info' };
+const LOG_ACTORS = { 'panel-owner': 'Пользователь VWARD', 'components-agent': 'Агент компонентов', 'network-agent': 'Агент сети',
+  'maintenance-agent': 'Агент обслуживания', 'realtime-agent': 'Контроль состояния', 'vward-off': 'Отключение VWARD', unknown: 'неизвестен' };
 const wbr = h => h.replace(/([.\-\/])(?=[A-Za-z0-9А-Яа-я])/g, '$1<wbr>');
 // Reasons the DNS guard writes (DNS_CHAIN_OUT reason=…, WOULD_TAKE_OUT …): words, not codes.
 const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запросы обратно роутеру', loop: 'AdGuard Home перезапускался по кругу', silent: 'AdGuard Home не отвечал',
@@ -948,9 +950,15 @@ function logEntry(raw) {
   // A Panel action says what really happened (fix.35.3: «result=checked» read «изменены»); its
   // technical words go to the details, the raw line stays in copy and export.
   if (code === 'CONSOLE_CONFIG') {
-    const all = parts.join(' '), r = (/\bresult=([a-z_]+)/.exec(all) || [])[1], er = (/\berror=([a-z0-9_]+)/.exec(all) || [])[1];
+    const actor = /^actor=([a-z-]+)$/.exec(parts[parts.length - 1] || '');
+    if (actor) parts.pop();
+    const all = parts.join(' '), outcome = all.split(' reason=', 1)[0];
+    const r = (/\bresult=([a-z_]+)$/.exec(outcome) || [])[1], er = (/\berror=([a-z0-9_]+)$/.exec(outcome) || [])[1];
     const what = r === 'changed' ? 'изменены' : r === 'unchanged' ? 'без изменений' : r === 'checked' ? 'проверены' : er ? 'действие не выполнено' + (API_ERRORS[er] ? ': ' + API_ERRORS[er] : '') : 'действие';
-    return { t: t, src: src, code: code, text: 'Настройки Панели VWARD: ' + what, more: [all].concat(more), level: er ? 'warn' : logLevel(code + ' ' + body) };
+    const details = [all];
+    if (actor) details.push('Исполнитель: ' + (Object.prototype.hasOwnProperty.call(LOG_ACTORS, actor[1]) ? LOG_ACTORS[actor[1]] : LOG_ACTORS.unknown));
+    const level = er ? 'warn' : r === 'changed' || r === 'checked' ? 'ok' : r === 'unchanged' ? 'info' : logLevel(code + ' ' + body);
+    return { t: t, src: src, code: code, text: 'Настройки Панели VWARD: ' + what, more: details.concat(more), level: level };
   }
   // A fork is not a restored VPN channel. Show the attempt as a warning, not
   // a successful recovery; put the technical tunnel identifier in details.
@@ -1011,6 +1019,11 @@ function logEntry(raw) {
     if (/^signal=(HUP|INT|TERM)$/.test(parts[0] || '')) text = 'Проверка IP-категорий прервана';
     return { t: t, src: src, code: code, text: text, more: more, level: 'warn' };
   }
+  if (code === 'POLICY_SYNC_RESULT') {
+    const rc = /^rc=(\d+)$/.exec(parts[0] || '');
+    if (rc) return { t: t, src: src, code: code, more: more, level: rc[1] === '0' ? 'ok' : 'warn',
+      text: rc[1] === '0' ? 'Задание синхронизации подсетей завершено' : 'Синхронизация подсетей завершилась с ошибкой (код ' + rc[1] + ')' };
+  }
   if (code === 'SKIPPED_TUNNEL_DOWN') {
     return { t: t, src: src, code: code, text: 'Проверка IP-категорий пропущена. Доступность VPN не подтверждена',
       more: parts.map(logField).concat(more), level: 'warn' };
@@ -1039,16 +1052,22 @@ function logFeed(text) {
     (rep ? '<small class="log-more">Повторилось ' + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + ' подряд, ' + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
   const out = [];
   let rep = null;
-  raw.map(logEntry).forEach(e => {
+  const flush = () => {
+    if (!rep) return;
+    out.push(card(rep.e, rep.n > 1 ? rep : null));
+    rep = null;
+  };
+  raw.forEach(entry => {
+    const e = logEntry(entry);
     const d = e.t ? new Date(e.t).toLocaleDateString('ru-RU') : '';
     const key = e.src + '\n' + e.level + '\n' + e.text + '\n' + e.more.join(' ');
-    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; out[rep.at] = card(rep.e, rep); return; }
-    rep = null;
+    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; return; }
+    flush();
     if (d && d !== day) { day = d; out.push('<div class="log-day">' + esc(d) + '</div>'); }
     if (logImportant && /^HINT_/.test(e.code) && (e.level === 'info' || e.level === 'ok')) { if (hintAt < 0) { hintAt = out.length; out.push(''); } hints.push(card(e)); return; }
-    rep = { key: key, e: e, n: 1, a: e.t, b: e.t, at: out.length };
-    out.push(card(e));
+    rep = { key: key, e: e, n: 1, a: e.t, b: e.t };
   });
+  flush();
   if (hintAt >= 0) out[hintAt] = '<details class="log-group"><summary>' + ico('route', 'log-sign') + 'Автоподбор: ' + hints.length + ' ' + plural(hints.length, 'проверка', 'проверки', 'проверок') + '</summary>' + hints.join('') + '</details>';
   return out.join('');
 }

@@ -3827,6 +3827,10 @@ if [ "$ACTION" = "log" ]; then
                             print stamp "|POLICY_SCAN_ABORT|" $4
                         else if (event == "CHAIN_ABORT audit_summary_not_confirmed")
                             print stamp "|POLICY_SCAN_ABORT|reason=summary_unconfirmed"
+                        else if (event == "SUBNET_SYNC_START")
+                            print stamp "|POLICY_SYNC_START"
+                        else if (event ~ /^SUBNET_SYNC_FINISHED rc=[0-9]+$/)
+                            print stamp "|POLICY_SYNC_RESULT|" $4
                     }' "$1" 2>/dev/null
                 ;;
             *)
