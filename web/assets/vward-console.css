@@ -470,7 +470,7 @@ small.st .icon{width:14px;height:14px}
 .overview-bar .ob-time{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .overview-bar .btn{flex:none}
 .icon-btn.spinning .icon{animation:upd-spin 1.2s linear infinite}
-.overview-bar .ob-time.slow{color:var(--warn);white-space:normal;line-height:1.2;font-size:var(--fs-xs)}
+.overview-bar .ob-time.slow{font-size:var(--fs-xs)}
 /* Загрузка: карточка-заготовка, пока роутер не ответил; копия браузера приглушена; ответ проявляется. */
 .sk{border-radius:6px;background:linear-gradient(90deg,var(--surface-2) 25%,var(--line) 50%,var(--surface-2) 75%);background-size:200% 100%;animation:sk-shine 1.4s ease-in-out infinite}
 .sk-value{grid-area:value;width:60%;height:20px;margin:3px 0 4px}
