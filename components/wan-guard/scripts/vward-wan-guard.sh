@@ -31,7 +31,7 @@ RCI_NET="$VWARD_RCI_BASE/show/internet/status"
 
 LOG="/opt/var/log/vward-wan-guard.log"
 STATE="/tmp/vward-wan-guard.state"
-LOCKDIR="/tmp/vward-wan-guard.lock.d"
+LOCKDIR="${VWARD_WAN_GUARD_LOCK:-/tmp/vward-wan-guard.lock.d}"
 
 CURL="/opt/bin/curl"
 JQ="/opt/bin/jq"
@@ -49,78 +49,12 @@ now()
     date '+%Y-%m-%d %H:%M:%S%z'
 }
 
-lock_is_live()
-{
-    LPID=; [ ! -r "$LOCKDIR/pid" ] || read -r LPID < "$LOCKDIR/pid" || :
-
-    case "$LPID" in
-        ''|*[!0-9]*)
-            return 1
-            ;;
-    esac
-
-    [ -d "/proc/$LPID" ] || return 1
-
-    # The manual recovery tool shares this lock.
-    grep -Eq "vward-wan-(guard|recovery)[.]sh" "/proc/$LPID/cmdline" 2>/dev/null
-}
-
 cleanup()
 {
-    if [ "$LOCK_OWNED" = "1" ]
-    then
-        OWNER=; [ ! -r "$LOCKDIR/pid" ] || read -r OWNER < "$LOCKDIR/pid" || :
-
-        if [ "$OWNER" = "$$" ]
-        then
-            rm -rf "${LOCKDIR:?}" 2>/dev/null || true
-        fi
+    if [ "$LOCK_OWNED" = "1" ]; then
+        vward_lock_release "$LOCKDIR" || :
     fi
     vward_admission_leave 2>/dev/null || true
-}
-
-acquire_lock()
-{
-    if mkdir "$LOCKDIR" 2>/dev/null
-    then
-        printf '%s\n' "$$" > "$LOCKDIR/pid"
-        LOCK_OWNED=1
-        return 0
-    fi
-
-    if lock_is_live
-    then
-        echo "CLASS=LOCKED"
-        echo "ACTION=${ACTION:-NONE}"
-        return 1
-    fi
-
-    sleep 1
-
-    if lock_is_live
-    then
-        echo "CLASS=LOCKED"
-        echo "ACTION=${ACTION:-NONE}"
-        return 1
-    fi
-
-    rm -rf "${LOCKDIR:?}" 2>/dev/null || {
-        echo "CLASS=LOCK_ERROR"
-        echo "ACTION=${ACTION:-NONE}"
-        return 1
-    }
-
-    if mkdir "$LOCKDIR" 2>/dev/null
-    then
-        printf '%s\n' "$$" > "$LOCKDIR/pid"
-        LOCK_OWNED=1
-        echo "STALE_LOCK_RECOVERED=YES"
-        return 0
-    fi
-
-    echo "CLASS=LOCKED"
-    echo "ACTION=${ACTION:-NONE}"
-    return 1
 }
 
 emit_state()
@@ -156,8 +90,8 @@ emit_state()
 
 # WAN_GUARDIAN_RECOVERY_V03
 
-REC_DIR="/tmp/vward-wan-guard-recovery"
-REC_LOG="/opt/var/log/vward-wan-guard-recovery.log"
+REC_DIR="${VWARD_WAN_RECOVERY_DIR:-/tmp/vward-wan-guard-recovery}"
+REC_LOG="${VWARD_WAN_RECOVERY_LOG:-/opt/var/log/vward-wan-guard-recovery.log}"
 WAN_BOUNCE_MARKER="$REC_DIR/owned-down"
 
 CONFIRM_FAILURES=3
@@ -305,32 +239,24 @@ wg_bucket_inc()
 
 wan_run_up()
 {
-    WR_UP_RC=1
-    WR_UP_TRIES=0
-
-    while [ "$WR_UP_TRIES" -lt 3 ]
-    do
-        WR_UP_TRIES=$((WR_UP_TRIES + 1))
-
-        LD_LIBRARY_PATH= "$NDMC" -c "interface $VWARD_WAN_INTERFACE up" \
-            >/tmp/vward-wan-guard.ndmc.up 2>&1
+    WR_PRE_UP_PHASE=$WAN_BOUNCE_PHASE
+    WAN_BOUNCE_PHASE=UP_COMMAND
+    WR_UP_RC=0
+    WR_UP_TRIES=$(vward_wan_bounce_step "$LOCKDIR" "$WAN_BOUNCE_MARKER" "$NDMC" "$VWARD_WAN_INTERFACE" up) ||
         WR_UP_RC=$?
-
-        [ "$WR_UP_RC" -eq 0 ] && return 0
-        [ "$WR_UP_TRIES" -ge 3 ] || sleep 2
-    done
-
-    return 1
+    WAN_BOUNCE_PHASE=$WR_PRE_UP_PHASE
+    [ "$WR_UP_RC" -eq 0 ]
 }
 
 wan_restore_incomplete_bounce()
 {
-    [ -f "$WAN_BOUNCE_MARKER" ] || return 0
+    [ -e "$WAN_BOUNCE_MARKER" ] || [ -L "$WAN_BOUNCE_MARKER" ] || return 0
+    vward_wan_recovery_dir_ok "$REC_DIR" && vward_wan_marker_ok "$WAN_BOUNCE_MARKER" || return 1
 
     WR_MARKER_INTERFACE=; [ ! -r "$WAN_BOUNCE_MARKER" ] || read -r WR_MARKER_INTERFACE < "$WAN_BOUNCE_MARKER" || :
     if [ "$WR_MARKER_INTERFACE" != "$VWARD_WAN_INTERFACE" ]; then
         mv "$WAN_BOUNCE_MARKER" "$WAN_BOUNCE_MARKER.invalid.$$" 2>/dev/null ||
-            rm -f "$WAN_BOUNCE_MARKER"
+            return 1
         printf '%s action=WAN_BOUNCE_MARKER_REJECTED expected=%s actual=%s\n' \
             "$(date '+%Y-%m-%d %H:%M:%S%z')" \
             "$VWARD_WAN_INTERFACE" \
@@ -339,7 +265,6 @@ wan_restore_incomplete_bounce()
     fi
 
     if wan_run_up; then
-        rm -f "$WAN_BOUNCE_MARKER"
         printf '%s action=WAN_BOUNCE_RECOVERY interface=%s up_rc=0 up_tries=%s\n' \
             "$(date '+%Y-%m-%d %H:%M:%S%z')" \
             "$VWARD_WAN_INTERFACE" \
@@ -357,15 +282,12 @@ wan_restore_incomplete_bounce()
 
 wan_signal_exit()
 {
-    if [ "$WAN_BOUNCE_PHASE" = DOWN_COMMAND ]; then
-        WAN_CANCEL_REQUESTED=1
-        return
-    fi
+    [ "${LOCK_OWNED:-0}" = 1 ] || exit 1
+    case "$WAN_BOUNCE_PHASE" in DOWN_COMMAND|UP_COMMAND) WAN_CANCEL_REQUESTED=1; return ;; esac
 
     trap '' 1 2 15
     if [ "$WAN_BOUNCE_PHASE" = OWNED_DOWN ]; then
         if wan_run_up >/dev/null 2>&1; then
-            rm -f "$WAN_BOUNCE_MARKER"
             WAN_BOUNCE_PHASE=IDLE
         fi
     else
@@ -380,7 +302,10 @@ wan_recover()
 
     WR_CLASS="$1"
 
-    mkdir -p "$REC_DIR"
+    mkdir -p "$REC_DIR" && vward_wan_recovery_dir_ok "$REC_DIR" || {
+        ACTION="WAN_BOUNCE_MARKER_FAILED"
+        return
+    }
 
     if [ -n "${WAN_GUARD_DISABLE_FILE:-}" ] && [ -e "$WAN_GUARD_DISABLE_FILE" ]; then
         wg_reset_all
@@ -473,35 +398,30 @@ wan_recover()
             return
         fi
 
-        umask 077
         WAN_BOUNCE_PHASE=DOWN_COMMAND
-        LD_LIBRARY_PATH= "$NDMC" -c "interface $VWARD_WAN_INTERFACE down" \
-            >/tmp/vward-wan-guard.ndmc.down 2>&1
+        vward_wan_bounce_step "$LOCKDIR" "$WAN_BOUNCE_MARKER" "$NDMC" "$VWARD_WAN_INTERFACE" down
         WR_DOWN_RC=$?
 
         if [ "$WR_DOWN_RC" -ne 0 ]; then
             WAN_BOUNCE_PHASE=IDLE
-            ACTION="WAN_BOUNCE_DOWN_FAILED"
+            case "$WR_DOWN_RC" in
+                2) ACTION="WAN_BOUNCE_MARKER_FAILED" ;;
+                3) ACTION="WAN_BOUNCE_STATE_UNVERIFIED" ;;
+                4) ACTION="WAN_BOUNCE_DOWN_UNVERIFIED" ;;
+                75) ACTION="WAN_BOUNCE_BUSY" ;;
+                *) ACTION="WAN_BOUNCE_DOWN_FAILED" ;;
+            esac
             DETAIL="$DETAIL recovery_count=$WR_FAIL_COUNT recovery_stage=$WR_STAGE down_rc=$WR_DOWN_RC"
             [ "$WAN_CANCEL_REQUESTED" = 0 ] || exit 1
             return
         fi
 
         WAN_BOUNCE_PHASE=OWNED_DOWN
-        if ! printf '%s\n' "$VWARD_WAN_INTERFACE" > "$WAN_BOUNCE_MARKER"; then
-            ACTION="WAN_BOUNCE_MARKER_FAILED"
-            wan_run_up >/dev/null 2>&1 || true
-            [ "$WR_UP_RC" -ne 0 ] || WAN_BOUNCE_PHASE=IDLE
-            DETAIL="$DETAIL recovery_count=$WR_FAIL_COUNT recovery_stage=$WR_STAGE down_rc=$WR_DOWN_RC up_rc=$WR_UP_RC"
-            return
-        fi
-
         [ "$WAN_CANCEL_REQUESTED" = 0 ] || wan_signal_exit
 
         sleep 5
 
         if wan_run_up; then
-            rm -f "$WAN_BOUNCE_MARKER"
             WAN_BOUNCE_PHASE=IDLE
         fi
 
@@ -585,19 +505,28 @@ wan_recover()
     DETAIL="$DETAIL recovery_count=0 recovery_stage=1 renew_rc=$WR_RENEW_RC"
 }
 
-if ! acquire_lock
-then
-    exit 0
-fi
-
 trap cleanup 0
 trap wan_signal_exit 1 2 15
+
+if ! vward_lock_take "$LOCKDIR"; then
+    echo "CLASS=LOCKED"
+    echo "ACTION=NONE"
+    exit 0
+fi
+LOCK_OWNED=1
+
+if { [ -e "$REC_DIR" ] || [ -L "$REC_DIR" ]; } && ! vward_wan_recovery_dir_ok "$REC_DIR"; then
+    echo "CLASS=WAN_RECOVERY_FAILED"
+    echo "ACTION=WAN_BOUNCE_MARKER_FAILED"
+    exit 1
+fi
 
 if ! wan_restore_incomplete_bounce; then
     echo "CLASS=WAN_RECOVERY_FAILED"
     echo "ACTION=WAN_BOUNCE_UP_FAILED"
     exit 1
 fi
+[ "$WAN_CANCEL_REQUESTED" = 0 ] || exit 1
 
 # Disabled: an interrupted bounce above was still finished; nothing else runs.
 vward_component_gate wan-guard

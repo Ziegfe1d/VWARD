@@ -14,6 +14,7 @@ grep -Fq 'WAN_BOUNCE_MARKER="$REC_DIR/owned-down"' "$SOURCE" ||
 grep -Fq 'trap wan_signal_exit 1 2 15' "$SOURCE" ||
     fail "WAN Guard signals do not use compensating recovery"
 
+printf '. "%s"\n' "$ROOT/components/runtime/lib/vward-runtime-admission.sh" > "$WORK/functions.sh"
 sed -n \
     -e '/^wg_num()/,/^}/p' \
     -e '/^wg_reset_fail()/,/^}/p' \
@@ -24,7 +25,10 @@ sed -n \
     -e '/^wan_restore_incomplete_bounce()/,/^}/p' \
     -e '/^wan_signal_exit()/,/^}/p' \
     -e '/^wan_recover()/,/^}/p' \
-    "$SOURCE" > "$WORK/functions.sh"
+    "$SOURCE" >> "$WORK/functions.sh"
+cat >> "$WORK/functions.sh" <<'SH'
+vward_interface_state(){ printf '%s\n' "${WAN_TEST_INTERFACE_STATE:-up}"; }
+SH
 
 for fn in wan_run_up wan_restore_incomplete_bounce wan_signal_exit wan_recover; do
     grep -q "^$fn()" "$WORK/functions.sh" || fail "missing $fn helper"
@@ -37,7 +41,7 @@ if [ "${*% down}" != "$*" ]; then
     if [ "${WAN_TEST_SIGNAL_DOWN:-0}" = 1 ]; then
         kill -TERM "$WAN_TEST_PARENT_PID"
     fi
-    [ "${WAN_TEST_FAIL_DOWN:-0}" = 1 ] && exit 1
+    [ "${WAN_TEST_FAIL_DOWN:-0}" != 1 ] || { echo "error: rejected"; exit 1; }
 fi
 [ "${WAN_TEST_FAIL_UP:-0}" = 1 ] && exit 1
 exit 0
@@ -46,6 +50,10 @@ chmod +x "$WORK/ndmc"
 
 WAN_TEST_LOG="$WORK/ndmc.log"
 export WAN_TEST_LOG
+VWARD_AGENTS_CONF="$WORK/agents.conf"
+VWARD_COMPONENT_STATE="$WORK/components"
+export VWARD_AGENTS_CONF VWARD_COMPONENT_STATE
+printf '%s\n' 'network=act' > "$VWARD_AGENTS_CONF"
 NDMC="$WORK/ndmc"
 VWARD_WAN_INTERFACE=ISP
 REC_DIR="$WORK/state"
@@ -53,12 +61,15 @@ WAN_BOUNCE_MARKER="$REC_DIR/owned-down"
 REC_LOG="$WORK/recovery.log"
 WAN_BOUNCE_PHASE=IDLE
 WAN_CANCEL_REQUESTED=0
+LOCKDIR="$WORK/lock"
 mkdir -p "$REC_DIR"
 
 # Avoid retry delays in the isolated failure simulation.
 sleep(){ :; }
 
 . "$WORK/functions.sh"
+vward_lock_take "$LOCKDIR" || fail "could not take WAN lock"
+LOCK_OWNED=1
 
 printf '%s\n' ISP > "$WAN_BOUNCE_MARKER"
 wan_restore_incomplete_bounce || fail "startup recovery rejected a successful WAN up"
@@ -73,16 +84,23 @@ fi
 [ ! -e "$WAN_BOUNCE_MARKER" ] || fail "signal recovery retained owned-down marker"
 grep -Fq 'interface ISP up' "$WAN_TEST_LOG" || fail "signal recovery did not request WAN up"
 
-# In-memory ownership closes the tiny interval after an accepted down but
-# before the persistent marker write completes.
+# The in-memory phase alone cannot authorize recovery.
 : > "$WAN_TEST_LOG"
 WAN_BOUNCE_PHASE=OWNED_DOWN
 rm -f "$WAN_BOUNCE_MARKER"
 if (wan_signal_exit); then
     fail "owned-down signal handler returned success"
 fi
-grep -Fq 'interface ISP up' "$WAN_TEST_LOG" || fail "in-memory owned down was not restored"
+[ ! -s "$WAN_TEST_LOG" ] || fail "a missing marker authorized WAN up"
 WAN_BOUNCE_PHASE=IDLE
+
+# Cancellation while waiting for the lock does not compensate another job.
+: > "$WAN_TEST_LOG"
+printf '%s\n' ISP > "$WAN_BOUNCE_MARKER"
+if (LOCK_OWNED=0; wan_signal_exit); then
+    fail "an unowned signal handler returned success"
+fi
+[ -f "$WAN_BOUNCE_MARKER" ] && [ ! -s "$WAN_TEST_LOG" ] || fail "unowned cancellation touched WAN"
 
 : > "$WAN_TEST_LOG"
 printf '%s\n' ISP > "$WAN_BOUNCE_MARKER"
@@ -113,7 +131,7 @@ DETAIL=test
 WAN_BOUNCE_PHASE=IDLE
 WAN_CANCEL_REQUESTED=0
 wan_recover PHY_DOWN
-[ "$ACTION" = WAN_BOUNCE_DOWN_FAILED ] || fail "failed down has wrong action: $ACTION"
+[ "$ACTION" = WAN_BOUNCE_DOWN_UNVERIFIED ] || fail "failed down has wrong action: $ACTION"
 grep -Fq 'interface ISP down' "$WAN_TEST_LOG" || fail "failed-down scenario did not attempt down"
 if grep -Fq 'interface ISP up' "$WAN_TEST_LOG"; then
     fail "failed down incorrectly forced WAN up"
@@ -133,6 +151,14 @@ grep -Fq 'interface ISP down' "$WAN_TEST_LOG" || fail "normal bounce missed down
 grep -Fq 'interface ISP up' "$WAN_TEST_LOG" || fail "normal bounce missed up"
 [ ! -e "$WAN_BOUNCE_MARKER" ] || fail "normal bounce retained ownership marker"
 
+# An interface already disabled must not become VWARD's recovery obligation.
+: > "$WAN_TEST_LOG"
+WAN_TEST_INTERFACE_STATE=down
+wan_recover PHY_DOWN
+[ "$ACTION" = WAN_BOUNCE_STATE_UNVERIFIED ] || fail "pre-existing shutdown was not reported"
+[ ! -s "$WAN_TEST_LOG" ] && [ ! -e "$WAN_BOUNCE_MARKER" ] || fail "pre-existing shutdown was changed"
+unset WAN_TEST_INTERFACE_STATE
+
 # Run a separate shell so TERM during the five-second bounce wait cannot kill
 # this test process.  The signal handler must compensate with up and exit.
 cat > "$WORK/term-scenario.sh" <<'SH'
@@ -145,6 +171,9 @@ REC_LOG="$5"; CONFIRM_FAILURES=1; BOUNCE_COOLDOWN=0
 MAX_BOUNCE_HOUR=10; MAX_BOUNCE_DAY=10; DETAIL=test
 WAN_BOUNCE_PHASE=IDLE; WAN_CANCEL_REQUESTED=0
 mkdir -p "$REC_DIR"
+LOCKDIR="$REC_DIR/lock"
+vward_lock_take "$LOCKDIR" || exit 98
+LOCK_OWNED=1
 sleep(){ [ "$1" = 5 ] && kill -TERM "$$" || :; }
 trap wan_signal_exit 1 2 15
 wan_recover PHY_DOWN
@@ -175,6 +204,9 @@ WAN_TEST_SIGNAL_DOWN=1; WAN_TEST_PARENT_PID=$$
 WAN_TEST_FAIL_DOWN="$6"
 export WAN_TEST_SIGNAL_DOWN WAN_TEST_PARENT_PID WAN_TEST_FAIL_DOWN
 mkdir -p "$REC_DIR"
+LOCKDIR="$REC_DIR/lock"
+vward_lock_take "$LOCKDIR" || exit 98
+LOCK_OWNED=1
 sleep(){ :; }
 trap wan_signal_exit 1 2 15
 wan_recover PHY_DOWN
