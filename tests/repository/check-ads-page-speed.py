@@ -4,7 +4,9 @@ filters and services, 8 s, nor its counters), ads-data asks the component's prog
 by side, and AdGuard Home's API address is resolved once and kept ten minutes, not with the
 whole device profile before every request."""
 
+import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -19,6 +21,60 @@ VIEW = (ROOT / "components/ads-privacy-guard/scripts/vward-ads-privacy-view.sh")
 
 def fail(message: str) -> None:
     raise SystemExit(f"ADS_PAGE_SPEED=FAIL: {message}")
+
+
+def check_overview_response(shell: list[str], fixture: Path) -> None:
+    chain = fixture / "chain"
+    chain.mkdir(exist_ok=True)
+    state = fixture / "components"
+    state.mkdir(exist_ok=True)
+    control = fixture / "control.state"
+    calls = fixture / "guard.calls"
+    guard = fixture / "guard"
+    guard.write_text('#!/bin/sh\necho "$1" >> "$ADS_TEST_GUARD_CALLS"\n')
+    guard.chmod(0o755)
+    env = os.environ | {
+        "QUERY_STRING": "action=ads-data&view=summary",
+        "REQUEST_METHOD": "GET",
+        "JQ": shutil.which("jq") or "/opt/bin/jq",
+        "VWARD_PROFILE_LIB": str(fixture / "missing-profile"),
+        "VWARD_CONSOLE_AUTH_CONF": str(fixture / "missing-auth"),
+        "VWARD_ADS_CONTROL_STATE": str(control),
+        "VWARD_COMPONENT_STATE": str(state),
+        "VWARD_DNS_CHAIN_STATE": str(chain),
+        "VWARD_ADS_DNS_GUARD_BIN": str(guard),
+        "ADS_TEST_GUARD_CALLS": str(calls),
+    }
+
+    def summary() -> dict:
+        r = subprocess.run(shell + [str(ROOT / "web/cgi-bin/api.cgi")], env=env,
+                           capture_output=True, text=True, timeout=10, check=True)
+        return json.loads(r.stdout.split("\n\n", 1)[1])
+
+    expected = {"ok": True, "component": "ads-privacy-guard", "component_enabled": True,
+                "paused": False, "dns_guard": {}}
+    assert summary() == expected, "overview must only return public status fields, even before the first guard run"
+    assert not calls.exists(), "overview must not start DNS guard status and its active probes"
+
+    control.write_text("paused=1\n")
+    (state / "ads-privacy-guard.disabled").touch()
+    (chain / "state").write_text("out\n")
+    (chain / "reason").write_text("silent_10min\n")
+    (chain / "since").write_text("1796110000\n")
+    assert summary() == (expected | {"paused": True, "component_enabled": False,
+                                    "dns_guard": {"chain_state": "out", "chain_reason": "silent_10min",
+                                                  "chain_since": "1796110000"}})
+    (chain / "state").unlink()
+    assert summary()["dns_guard"] == {}, "leftover reason and time must not show a DNS warning after recovery"
+    assert not calls.exists()
+
+
+if shutil.which("jq"):
+    with tempfile.TemporaryDirectory() as tmp:
+        check_overview_response(["sh"], Path(tmp))
+    if shutil.which("busybox"):
+        with tempfile.TemporaryDirectory() as tmp:
+            check_overview_response(["busybox", "sh"], Path(tmp))
 
 
 if "{ id: 'ads', title: 'Реклама и трекеры', icon: 'block', group: 'Сеть', data: ['ads', 'security', 'adspub'] }" not in JS:
