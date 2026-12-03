@@ -648,18 +648,24 @@ const LOADERS = {
 const CACHE_KEYS = ['tq', 'status', 'route', 'lists', 'update', 'security', 'ads', 'config', 'adsstats', 'agh', 'backups', 'cron', 'awg', 'ext', 'diag', 'adspub', 'services', 'notes', 'journal'];
 const CACHE_TTL = 86400000, CACHE_MAX = 400000;
 S.cached = {};
+let lastWan = null;
+function rememberWan(status, at) {
+  const wan = status && status.wan;
+  if (wan && typeof wan.internet === 'boolean') lastWan = { internet: wan.internet, at };
+}
 function cacheRead() {
   CACHE_KEYS.forEach(k => {
     const c = store.get('vward-cache-' + k, null);
     if (c && c.d && Date.now() - c.t < CACHE_TTL && !resourceError(k, c.d)) { S[k] = c.d; S.cached[k] = c.t; }
   });
+  rememberWan(S.status, S.cached.status);
 }
 function cacheWrite(k) {
   if (!CACHE_KEYS.includes(k)) return;
   const v = JSON.stringify({ t: Date.now(), d: S[k] });
   if (v.length < CACHE_MAX) { try { localStorage.setItem('vward-cache-' + k, v); } catch (e) { /* хранилище браузера недоступно */ } }
 }
-function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; }
+function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; lastWan = null; }
 const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
@@ -738,7 +744,10 @@ async function load(key, force, afterWrite) {
       delete S.cached[key];
       delete resourceRetries[key];
       cacheWrite(key);
-      if (key === 'status') panelVerWatch();
+      if (key === 'status') {
+        rememberWan(value, S.loadedAt.status);
+        panelVerWatch();
+      }
     } catch (e) {
       if (applies()) {
         S.errors[key] = e.message;
@@ -1583,8 +1592,31 @@ function updateSummary() {
   return { phase, failed: ['FAILED', 'RECOVERY_REQUIRED'].includes(phase), idle: ['IDLE', 'COMMITTED', undefined, null, ''].includes(phase),
     running: ['VERIFIED', 'BACKING_UP', 'INSTALLING', 'VERIFYING', 'COMMIT_PREPARED', 'ROLLING_BACK'].includes(phase) };
 }
+const wanAt = at => new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+function overviewWan(wan) {
+  const card = { icon: 'globe', title: 'Интернет', to: 'wan', value: 'Проверяем…', sub: '', pill: ['', ''] };
+  const w = wan || {}, known = typeof w.internet === 'boolean', pending = !!inflight.status;
+  const stale = S.cached.status, failed = S.errors.status || (S.loadedAt.status && !known);
+  const last = known ? { internet: w.internet, at: stale || S.loadedAt.status } : lastWan;
+  const knownValue = last && (last.internet ? 'В сети' : 'Нет связи');
+  card.sub = w.speed ? 'порт ' + fmtSpeed(w.speed) : w.address || '';
+  if (pending) {
+    if (knownValue) {
+      card.value = knownValue;
+      card.sub = (last.at ? 'На ' + wanAt(last.at) + ' · ' : '') + 'Обновляем…';
+    }
+  } else if (failed) {
+    card.value = 'Не удалось проверить';
+    if (last && last.at) card.sub = 'На ' + wanAt(last.at) + ' · ' + knownValue;
+  } else if (knownValue) {
+    card.value = knownValue;
+    if (stale) card.sub = 'Данные на ' + wanAt(stale);
+    else card.pill = w.internet ? ['ok', 'Работает'] : ['crit', 'Не работает'];
+  }
+  return card;
+}
 function cardData(id) {
-  const s = st(), p = plat(), w = s.wan || {}, wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {}, a = S.ads || {};
+  const s = st(), p = plat(), wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {}, a = S.ads || {};
   const listsAt = (visibleLists() || {}).stale_at;
   const listsAge = listsAt ? ['warn', 'Данные на ' + fmtStamp(listsAt)] : null;
   const tunnels = wg.interfaces || [], up = tunnels.filter(t => isTrue(t.connected)).length;
@@ -1596,7 +1628,7 @@ function cardData(id) {
       // One short line on a phone: the components are on the System page.
       sub: vm ? vm[2] : comps ? comps + ' ' + plural(comps, 'компонент', 'компонента', 'компонентов') : 'версия VWARD', pill: p.version ? ['ok', 'Работает'] : ['', '—'] }; }
     case 'updates': { const us = updateSummary(); return { icon: 'refresh', title: 'Обновления', to: 'u-vward', value: us.idle ? 'Новых нет' : phaseText(us.phase), sub: num(p.feed_ok_at) != null ? 'проверено ' + fmtStamp(p.feed_ok_at) : 'канал ' + (p.channel || '—'), pill: us.failed ? ['crit', 'Ошибка'] : ['', ''] }; }
-    case 'wan': return { icon: 'globe', title: 'Интернет', to: 'wan', value: w.internet ? 'В сети' : w.internet === false ? 'Нет связи' : s.wan ? 'Роутер отвечает медленно' : '—', sub: w.speed ? 'порт ' + fmtSpeed(w.speed) : w.address || 'адрес не получен', pill: w.internet ? ['ok', 'Работает'] : w.internet === false ? ['crit', 'Не работает'] : s.wan ? ['warn', 'Нет ответа'] : ['', '—'] };
+    case 'wan': return overviewWan(s.wan);
     // Only switched-on tunnels count: one the owner switched off is not a fault (owner 2026-10-12).
     case 'vpn': {
       const vs = vpnSummary(), on = vs.on, off = vs.off, upOn = vs.up.length, gOff = vs.guardOff[0];
@@ -2383,10 +2415,12 @@ const RENDER = {
   ai() { return aiPage(); },
   overview() {
     const list = cardOrder.filter(id => editing || !hiddenCards.includes(id));
-    const at = S.cached.status || S.loadedAt.status, ts = at ? new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '—', busy = busyOn('overview');
+    const at = S.cached.status || S.loadedAt.status, ts = at ? wanAt(at) : '—', busy = busyOn('overview');
     // While the page loads the icon spins; the text stays short so the bar never overflows.
-    const line = busy ? (pageBusy.slow ? 'Роутер отвечает медленно…' : 'Обновление…') : S.errors.status ? (at ? 'Данные на ' + ts + ' · нет ответа роутера' : 'Нет ответа роутера') : 'Обновлено ' + ts;
-    let html = '<div class="overview-bar"><span class="ob-time' + (busy && pageBusy.slow ? ' slow' : '') + '">' + line + '</span><button class="icon-btn' + (busy ? ' spinning' : '') + '" type="button" data-act="reload" aria-label="' + (busy ? 'Данные обновляются' : 'Обновить данные') + '">' + ico('refresh') + '</button><span class="spacer"></span>' +
+    const slow = busy && pageBusy.slow;
+    const line = busy ? (slow ? 'Проверка занимает больше времени…' : 'Обновление…') : S.errors.status ? 'Не удалось обновить данные' : at ? 'Обновлено ' + ts : 'Проверяем…';
+    const reloadLabel = busy ? 'Данные обновляются' : S.errors.status ? 'Повторить обновление' : 'Обновить данные';
+    let html = '<div class="overview-bar"><span class="ob-time' + (slow ? ' slow' : '') + '" title="' + line + '">' + line + '</span><button class="icon-btn' + (busy ? ' spinning' : '') + '" type="button" data-act="reload" aria-label="' + reloadLabel + '">' + ico('refresh') + '</button><span class="spacer"></span>' +
       (editing ? btn('edit', 'check', 'Готово', 'small primary') : btn('edit', 'edit', 'Настроить', 'small')) + '</div>';
     if (editing) html += '<div class="edit-bar"><span>Вид</span><div class="segmented" role="group" aria-label="Вид карточек"><button type="button" data-view="grid" aria-pressed="' + (cardView === 'grid') + '">' + ico('platform') + 'Плитки</button><button type="button" data-view="list" aria-pressed="' + (cardView === 'list') + '">' + ico('logs') + 'Список</button></div><button class="link-btn" type="button" data-act="cards-reset">Сбросить</button></div>';
     html += '<div class="cards' + (editing ? ' editing' : '') + '" data-view="' + cardView + '">' + list.map((id, n) => {
@@ -5859,7 +5893,19 @@ document.addEventListener('click', e => {
     S.notes = Object.assign({}, S.notes || {}, { read_at: Math.floor(Date.now() / 1000) }); renderNav(); openNotes();
     apiPost('notes', { op: 'read' }).then(x => { if (x && x.ok) { S.notes = x; cacheWrite('notes'); renderNav(); } }, () => {});
   }
-  else if (a === 'reload') { const b = busyStart(current); render(); Promise.all(DATA_FOR(current).map(k => load(k, true))).then(() => { busyEnd(b); render(); }); }
+  else if (a === 'reload') {
+    const id = current, b = busyStart(id);
+    const requests = DATA_FOR(id).map(k => {
+      const request = load(k, true);
+      return id === 'overview' ? request.then(() => schedulePageDraw(id)) : request;
+    });
+    render();
+    Promise.all(requests).then(() => {
+      busyEnd(b);
+      if (id === 'overview' && !editing) schedulePageDraw(id);
+      else render();
+    });
+  }
   else if (a === 'edit') { editing = !editing; render(); }
   else if (a === 'tc-mode') {
     const f = t.closest('form'), m = t.dataset.m;
@@ -6326,7 +6372,10 @@ function tick() {
   if (theme === 'time') applyTheme();
   if (current !== 'logs') refreshPage(false, true);
   if (current === 'd-adaptive' && !ADV.paused) adFeedLoad();
-  load('status', true).then(renderNav);
+  load('status', true).then(() => {
+    renderNav();
+    if (current === 'overview') schedulePageDraw(current);
+  });
 }
 function restartTimer() {
   if (timer) clearInterval(timer);
