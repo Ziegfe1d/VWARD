@@ -186,8 +186,8 @@ with tempfile.TemporaryDirectory() as td:
     (t / "cats").write_text("google\n")
     (t / "running").write_text("ip route 74.125.247.128 OpkgTun2 auto\nip route 8.8.8.0 255.255.255.0 OpkgTun2 auto\n")
     (t / "owned").write_text("74.125.247.128/32\n8.8.8.0/24\n")
-    script = "\n".join((extract_function(sync_source, "prefix_mask"), extract_function(sync_source, "route_line"),
-                        extract_function(sync_source, "reconcile_routes"))) + f"""
+    script = "\n".join(extract_function(sync_source, name) for name in
+                       ("prefix_mask", "route_line", "policy_route_change", "policy_save", "reconcile_routes")) + f"""
 log() {{ :; }}
 ndm() {{ echo "$*" >> "{t}/ndm.log"; }}
 WORK="{t}/work"; CATALOG="{t}/catalog"; OWNED="{t}/owned"; OWNED_DEVICE="{t}/owned-device"; ACTIVE="{t}/active"
