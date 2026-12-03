@@ -665,8 +665,11 @@ probe()
         return 2
     fi
 
-    # Любой реальный HTTP-ответ означает доступность сети.
-    # 451 отдельно считаем подозрительным блоком.
+    # 5xx confirms the peer answered. The application is still unverified.
+    case "$P_CODE" in
+        5[0-9][0-9]) P_WHY=http_server_error; return 2 ;;
+    esac
+    # A 451 is treated as a block.
     if [ "$P_RC" -eq 0 ] && [ "$P_CODE" != "000" ] && [ "$P_CODE" != "451" ]; then
         P_CLASS=SUCCESS
         return 0
@@ -1644,14 +1647,15 @@ hint_direct_known()
 
 wg_quick_probe()
 {
-    curl --http1.1 -4 -k \
+    WQ_CODE=$(curl --http1.1 -4 -k \
       --noproxy '*' \
       --interface "$WG" \
       --connect-timeout 1 \
       --max-time 2 \
-      -sS -o /dev/null \
-      "http://1.1.1.1/cdn-cgi/trace" \
-      >/dev/null 2>&1
+      -sS -o /dev/null -w '%{http_code}' \
+      "http://1.1.1.1/cdn-cgi/trace" 2>/dev/null) || return 1
+    case "$WQ_CODE" in 5[0-9][0-9]) return 1 ;; esac
+    return 0
 }
 
 

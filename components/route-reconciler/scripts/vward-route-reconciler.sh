@@ -313,6 +313,7 @@ probe()
     probe_run "$1" "$2" "$3"
     PROBE_RC=2
     isp_check_ran "$PRC" || return 2
+    case "$PCODE" in 5[0-9][0-9]) return 2 ;; esac
     PROBE_RC=1
     [ "$PRC" -eq 0 ] || return 1
     [ "$PCODE" != "000" ] || return 1
@@ -352,6 +353,10 @@ classify_isp_vs_vpn()
 
     CLASS="UNKNOWN"
 
+    case "$IC" in
+        5[0-9][0-9]) echo "$CLASS|$IRC|$IC|$VRC|$VC"; return 0 ;;
+    esac
+
     if [ "$IRC" -eq 0 ]; then
         case "$IC" in
             # 400/401/403/404: the server itself answered - the site is reachable directly
@@ -381,10 +386,6 @@ classify_isp_vs_vpn()
                         esac
                     fi
                 fi
-                ;;
-
-            5??)
-                CLASS="UNKNOWN"
                 ;;
 
             *)
@@ -707,10 +708,17 @@ while [ "$DONE" -lt "$MAX_PER_RUN" ] &&
         fi
     fi
 
-    # The direct check did not run (the turn not given, curl broken or crashed, stopped from
-    # outside): nothing is known about the name - no state, no VPN check (P0-2).
+    # An unexecuted or inconclusive direct check leaves the route in place.
     if [ "$PROBE_RC" = 2 ]; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_PROBE_UNKNOWN|$H|iface=wan|rc=$PRC" >> "$LOG"
+        case "$PCODE" in
+            5[0-9][0-9])
+                if isp_check_ran "$PRC"; then
+                    safe_name "$H"
+                    rm -f "$HYST_DIR/$SAFE_NAME.state"
+                fi
+                ;;
+        esac
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_PROBE_UNKNOWN|$H|iface=wan|rc=$PRC|http=$PCODE" >> "$LOG"
         continue
     fi
 
@@ -723,6 +731,10 @@ while [ "$DONE" -lt "$MAX_PER_RUN" ] &&
         echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_ISP_PROBE_UNRELIABLE|$H|left=$((MAX_PER_RUN - DONE))" >> "$LOG"
         break
     fi
+    if [ "$ISPC" != 0 ]; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_ISP_PROBE_UNKNOWN|$H|left=$((MAX_PER_RUN - DONE))" >> "$LOG"
+        break
+    fi
 
     # ISP не восстановился — проверяем текущий VPN.
     if [ "$TUN_DOWN" = 1 ]; then
@@ -731,7 +743,7 @@ while [ "$DONE" -lt "$MAX_PER_RUN" ] &&
         save_state "$H" "AUTO_VPN"
         echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_VPN_OK|$H" >> "$LOG"
     elif [ "$PROBE_RC" = 2 ]; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_PROBE_UNKNOWN|$H|iface=vpn|rc=$PRC" >> "$LOG"
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_PROBE_UNKNOWN|$H|iface=vpn|rc=$PRC|http=$PCODE" >> "$LOG"
     else
         save_state "$H" "BROKEN"
         echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_BROKEN|$H" >> "$LOG"
