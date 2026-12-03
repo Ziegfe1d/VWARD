@@ -278,7 +278,8 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     harness = tmp / "fn.sh"
     src = POLICY_SYNC.read_text()
-    fns = subprocess.run(["sed", "-n", "/^prefix_mask()/,/^}/p; /^ndm()/,/^}/p; /^log()/,/^}/p; /^route_line()/,/^}/p; /^reconcile_routes()/,/^}/p", str(POLICY_SYNC)],
+    fns = subprocess.run(["sed", "-n", "/^prefix_mask()/,/^}/p; /^ndm()/,/^}/p; /^log()/,/^}/p; /^route_line()/,/^}/p; "
+                          "/^policy_route_change()/,/^}/p; /^policy_save()/,/^}/p; /^reconcile_routes()/,/^}/p", str(POLICY_SYNC)],
                          text=True, capture_output=True).stdout
     for name in ("prefix_mask()", "ndm()", "reconcile_routes()"):
         if name not in fns:

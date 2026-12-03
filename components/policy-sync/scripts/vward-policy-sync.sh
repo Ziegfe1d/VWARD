@@ -262,12 +262,31 @@ ndm()
     fi
 
     echo "$OUT" |
-    grep -Eqi 'error\[|syntax error|not found|no such entry' && {
+    grep -Eqi 'error\[|syntax error|not found|no such entry|([[:alnum:]_]+::)+[[:alnum:]_]+:?[[:space:]]+error([^[:alnum:]_]|$)' && {
         log "NDM_FAIL cmd=$CMD result=$OUT"
         return 1
     }
 
     return 0
+}
+
+# Keep the save obligation across attempts and process restarts. A lost ndmc
+# response can leave the mutation applied, so record it before sending the command.
+policy_route_change()
+{
+    [ ! -L "$OWNED.save-pending" ] || return 1
+    [ -f "$OWNED.save-pending" ] || (umask 077; set -C; : > "$OWNED.save-pending") || return 1
+    ndm "$1"
+}
+
+policy_save()
+{
+    SAVE=NOT_NEEDED
+    [ -e "$OWNED.save-pending" ] || [ -L "$OWNED.save-pending" ] || return 0
+    SAVE=FAILED
+    [ -f "$OWNED.save-pending" ] && [ ! -L "$OWNED.save-pending" ] || return 1
+    ndm "system configuration save" && rm -f "$OWNED.save-pending" || return 1
+    SAVE=YES
 }
 
 replace_source_dir()
@@ -793,21 +812,19 @@ reconcile_routes()
     WANTED="$WORK/wanted-cidr"
     NEXT_OWNED="$WORK/next-owned"
 
-    : > "$WANTED"
-    : > "$NEXT_OWNED"
+    : > "$WANTED" && : > "$NEXT_OWNED" || return 1
 
     while IFS= read -r CAT; do
         [ -n "$CAT" ] || continue
-        [ -s "$CATALOG/$CAT.cidr" ] || continue
-        cat "$CATALOG/$CAT.cidr" >> "$WANTED"
-    done < "$CATS"
+        [ -s "$CATALOG/$CAT.cidr" ] || return 1
+        cat "$CATALOG/$CAT.cidr" >> "$WANTED" || return 1
+    done < "$CATS" || return 1
 
-    sort -u "$WANTED" > "$WANTED.sorted" &&
-    mv "$WANTED.sorted" "$WANTED" || rm -f "$WANTED.sorted"
+    sort -u "$WANTED" > "$WANTED.sorted" && mv "$WANTED.sorted" "$WANTED" || return 1
 
     if [ -s "$WORK/smartdns-blocks" ]; then
-        smartdns_split "$WORK/smartdns-blocks" "$WANTED" | sort -u > "$WANTED.split" &&
-        mv "$WANTED.split" "$WANTED" || rm -f "$WANTED.split"
+        smartdns_split "$WORK/smartdns-blocks" "$WANTED" > "$WANTED.split" &&
+            sort -u "$WANTED.split" > "$WANTED.sorted" && mv "$WANTED.sorted" "$WANTED" || return 1
     fi
 
     ADDED=0
@@ -822,13 +839,17 @@ reconcile_routes()
     PREV_WG="$(cat "$OWNED_DEVICE" 2>/dev/null)"
     case "$PREV_WG" in *[!A-Za-z0-9_.:-]*) PREV_WG="" ;; esac
     if [ -n "$PREV_WG" ] && [ "$PREV_WG" != "$RT" ] && [ "$PREV_WG" != "$WG" ]; then
+        if [ -s "$OWNED" ] && [ ! -s "$WANTED" ]; then
+            echo "ERROR=OWNERSHIP_INTERFACE_MISMATCH"
+            return 1
+        fi
         LEFT="$WORK/left-owned"
         : > "$LEFT"
         while IFS= read -r CIDR; do
             [ -n "$CIDR" ] || continue
             NET="${CIDR%/*}"
             MASK="$(prefix_mask "${CIDR#*/}")" || continue
-            if ndm "no ip route $NET $MASK $PREV_WG"; then
+            if policy_route_change "no ip route $NET $MASK $PREV_WG"; then
                 MOVED=$((MOVED + 1))
             else
                 echo "$CIDR" >> "$LEFT"
@@ -837,7 +858,7 @@ reconcile_routes()
         done < "$OWNED"
         mv "$LEFT" "$OWNED"
         if [ -s "$OWNED" ]; then
-            ndm "system configuration save" || true
+            policy_save || :
             echo "MOVED_FROM=$PREV_WG"
             echo "MOVE_PENDING=$(wc -l < "$OWNED")"
             log "MOVE from=$PREV_WG to=$WG withdrawn=$MOVED pending=$(wc -l < "$OWNED")"
@@ -868,7 +889,7 @@ reconcile_routes()
         PREFIX="${CIDR#*/}"
         MASK="$(prefix_mask "$PREFIX")" || continue
 
-        if ndm "ip route $NET $MASK $RT auto"; then
+        if policy_route_change "ip route $NET $MASK $RT auto"; then
             echo "$CIDR" >> "$NEXT_OWNED"
             ADDED=$((ADDED + 1))
         else
@@ -881,21 +902,30 @@ reconcile_routes()
     # shrink_max_routes or shrink_max_pct % of the owned routes at once, or a busy router: nothing
     # is removed (an incomplete running configuration stops the pass before, run_partial), the routes stay owned, the reason goes to
     # the log and $SHRINK_PENDING (the Panel). Each pass checks again; the held set is removed by
-    # «--confirm-shrink» (the same routes or fewer). shrink_guard=0 turns the guard off.
+    # «--confirm-shrink» (the same routes or fewer). An empty desired set always
+    # requires confirmation because prior versions could misattribute legacy entries.
     TO_REMOVE="$WORK/to-remove"
-    awk 'NR == FNR {w[$0] = 1; next} $0 != "" && !($0 in w)' "$WANTED" "$OWNED" > "$TO_REMOVE"
+    awk 'FILENAME == ARGV[1] {w[$0] = 1; next} $0 != "" && !($0 in w)' "$WANTED" "$OWNED" > "$TO_REMOVE" || return 1
     RM_N="$(wc -l < "$TO_REMOVE")"
     OWN_N="$(wc -l < "$OWNED")"
     SHRINK=""
-    if [ "$RM_N" -gt 0 ] && [ "$(lists_conf shrink_guard 1)" != 0 ]; then
+    if [ "$RM_N" -gt 0 ] && { [ ! -s "$WANTED" ] || [ "$(lists_conf shrink_guard 1)" != 0 ]; }; then
         SH_MAX="$(lists_conf shrink_max_routes 50)"
         SH_PCT="$(lists_conf shrink_max_pct 20)"
         if command -v vward_busy >/dev/null 2>&1 && vward_busy; then
             SHRINK=busy
+        elif [ ! -s "$WANTED" ]; then
+            SHRINK=empty_wanted
         elif [ "$RM_N" -gt "$SH_MAX" ] || { [ "$RM_N" -ge 10 ] && [ $((RM_N * 100)) -gt $((SH_PCT * OWN_N)) ]; }; then
             SHRINK=limit
-            if [ "${SHRINK_CONFIRMED:-0}" = 1 ] && [ -s "$SHRINK_PENDING.routes" ] &&
-               awk 'NR == FNR {p[$0] = 1; next} !($0 in p) {bad = 1; exit} END {exit bad}' "$SHRINK_PENDING.routes" "$TO_REMOVE"; then
+        fi
+        if { [ "$SHRINK" = limit ] || [ "$SHRINK" = empty_wanted ]; } &&
+           [ "${SHRINK_CONFIRMED:-0}" = 1 ] && [ -s "$SHRINK_PENDING.routes" ] &&
+           { [ "$SHRINK" != empty_wanted ] || grep -Fxq 'reason=empty_wanted' "$SHRINK_PENDING"; } &&
+           awk 'FILENAME == ARGV[1] {p[$0] = 1; next} !($0 in p) {bad = 1; exit} END {exit bad}' "$SHRINK_PENDING.routes" "$TO_REMOVE"; then
+            if [ "$SHRINK" = empty_wanted ] && ! confirmed_routes_unchanged "$RUN" "$TO_REMOVE"; then
+                echo "ERROR=SHRINK_ROUTE_CHANGED"
+            else
                 SHRINK=""
                 log "SHRINK_CONFIRMED remove=$RM_N owned=$OWN_N"
             fi
@@ -903,8 +933,8 @@ reconcile_routes()
     fi
 
     if [ -n "$SHRINK" ]; then
-        cat "$TO_REMOVE" >> "$NEXT_OWNED"
-        cp "$TO_REMOVE" "$SHRINK_PENDING.routes.new" && mv -f "$SHRINK_PENDING.routes.new" "$SHRINK_PENDING.routes"
+        cat "$TO_REMOVE" >> "$NEXT_OWNED" || return 1
+        cp "$TO_REMOVE" "$SHRINK_PENDING.routes.new" && mv -f "$SHRINK_PENDING.routes.new" "$SHRINK_PENDING.routes" || return 1
         printf 'reason=%s\nremove=%s\nowned=%s\nmax_routes=%s\nmax_pct=%s\nat=%s\n' "$SHRINK" "$RM_N" "$OWN_N" \
             "${SH_MAX:-}" "${SH_PCT:-}" "$(date '+%Y-%m-%d %H:%M:%S')" > "$SHRINK_PENDING.new" &&
             mv -f "$SHRINK_PENDING.new" "$SHRINK_PENDING"
@@ -920,7 +950,7 @@ reconcile_routes()
             PREFIX="${CIDR#*/}"
             MASK="$(prefix_mask "$PREFIX")" || continue
 
-            if ndm "no ip route $NET $MASK $RT"; then
+            if policy_route_change "no ip route $NET $MASK $RT"; then
                 REMOVED=$((REMOVED + 1))
             else
                 echo "$CIDR" >> "$NEXT_OWNED"
@@ -929,22 +959,12 @@ reconcile_routes()
         done < "$TO_REMOVE"
     fi
 
-    sort -u "$NEXT_OWNED" > "$OWNED.new" &&
-    mv "$OWNED.new" "$OWNED" || rm -f "$OWNED.new"
+    sort -u "$NEXT_OWNED" > "$OWNED.new" && mv "$OWNED.new" "$OWNED" || return 1
 
     cp "$CATS" "$ACTIVE.new"
     mv "$ACTIVE.new" "$ACTIVE"
 
-    if [ "$ADDED" -gt 0 ] || [ "$REMOVED" -gt 0 ] || [ "$MOVED" -gt 0 ]; then
-        if ndm "system configuration save"; then
-            SAVE="YES"
-        else
-            SAVE="FAILED"
-            ERRORS=$((ERRORS + 1))
-        fi
-    else
-        SAVE="NOT_NEEDED"
-    fi
+    policy_save || ERRORS=$((ERRORS + 1))
 
     echo "ACTIVE_CATEGORIES=$(wc -l < "$ACTIVE")"
     echo "WANTED_CIDR=$(wc -l < "$WANTED")"
@@ -964,6 +984,135 @@ reconcile_routes()
     fi
 
     [ "$ERRORS" -eq 0 ]
+}
+
+# Recognize the two native forms of a host route and reject competing rows
+# for the same prefix before applying a last-good entry.
+restore_route_state()
+{
+    awk -v cidr="$2" -v net="${2%/*}" -v mask="$3" -v target="$RT" '
+        function canonical( a,b,i,n,block) {
+            if (split(cidr,b,"/")!=2 || split(net,a,".")!=4) return 0
+            for (i=1;i<=4;i++) {
+                if (a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255) return 0
+                n=n*256+a[i]
+            }
+            block=1
+            for (i=b[2]+0;i<32;i++) block*=2
+            return n%block==0
+        }
+        function dotted_mask(s, a,i,partial) {
+            if (split(s,a,".")!=4) return 0
+            for (i=1;i<=4;i++) {
+                if (a[i]!~/^(255|254|252|248|240|224|192|128|0)$/ || (partial && a[i]!=0)) return 0
+                if (a[i]!=255) partial=1
+            }
+            return 1
+        }
+        BEGIN {
+            ansi=sprintf("%c",27) "\\[[0-9;?]*[[:alpha:]]"
+            if (!canonical()) {bad=1; exit}
+        }
+        {gsub(ansi, ""); sub(/\r$/, "")}
+        $1=="ip" && $2=="route" {
+            if ($3==cidr) at=4
+            else if ($3==net && $4==mask) at=5
+            else if ($3==net && mask=="255.255.255.255" && !dotted_mask($4)) at=4
+            else next
+            count++
+            if ($at==target && $(at+1)=="auto" && NF==at+1) exact++
+        }
+        END {
+            if (bad) exit 1
+            print count==0 ? "missing" : count==1 && exact==1 ? "exact" : "conflict"
+        }
+    ' "$1"
+}
+
+restore_config_usable()
+{
+    awk '
+        BEGIN {ansi=sprintf("%c",27) "\\[[0-9;?]*[[:alpha:]]"}
+        {gsub(ansi, "")}
+        /^![[:space:]]*$/ {separator=1}
+        /^[[:space:]]*([[:alnum:]_]+::)+[[:alnum:]_]+:?[[:space:]]+error([^[:alnum:]_]|$)/ {failed=1}
+        END {exit !(separator && !failed)}
+    ' "$1"
+}
+
+confirmed_routes_unchanged()
+{
+    restore_config_usable "$1" || return 1
+    while IFS= read -r SC_CIDR; do
+        SC_MASK=$(prefix_mask "${SC_CIDR#*/}") || return 1
+        [ "$(restore_route_state "$1" "$SC_CIDR" "$SC_MASK")" = exact ] || return 1
+    done < "$2"
+}
+
+restore_last_good()
+{
+    [ -s "$LAST_GOOD" ] || { echo "ERROR=NO_LAST_GOOD"; return 1; }
+    R_PREV=$(cat "$OWNED_DEVICE" 2>/dev/null)
+    if [ -s "$OWNED" ] && [ -n "$R_PREV" ] && [ "$R_PREV" != "$RT" ] && [ "$R_PREV" != "$WG" ]; then
+        echo "ERROR=OWNERSHIP_INTERFACE_MISMATCH"
+        return 1
+    fi
+
+    R_NEXT="$WORK/restore-owned"
+    R_WANTED="$WORK/restore-wanted"
+    R_ACK="$WORK/restore-accepted"
+    R_READBACK="$WORK/restore-readback"
+    cp "$OWNED" "$R_NEXT" && sort -u "$LAST_GOOD" > "$R_WANTED" && : > "$R_ACK" || return 1
+    R_ADDED=0 R_ERR=0 R_UNMANAGED=0
+    while IFS= read -r R_CIDR; do
+        [ -n "$R_CIDR" ] || continue
+        R_NET=${R_CIDR%/*}
+        if ! vward_valid_ipv4 "$R_NET" || ! R_MASK=$(prefix_mask "${R_CIDR#*/}") ||
+           ! R_STATE=$(restore_route_state "$RUN" "$R_CIDR" "$R_MASK"); then
+            R_ERR=$((R_ERR + 1))
+            continue
+        fi
+        case "$R_STATE" in
+            exact)
+                # This also covers a previous write whose result could not be
+                # verified. Preserve the native row and report incomplete ownership.
+                grep -Fxq "$R_CIDR" "$OWNED" && continue
+                R_UNMANAGED=$((R_UNMANAGED + 1)) ;;
+            missing)
+                if policy_route_change "ip route $R_NET $R_MASK $RT auto"; then
+                    printf '%s %s\n' "$R_CIDR" "$R_MASK" >> "$R_ACK" || return 1
+                    continue
+                fi ;;
+        esac
+        R_ERR=$((R_ERR + 1))
+    done < "$R_WANTED"
+
+    if [ -s "$R_ACK" ]; then
+        if vward_running_config > "$R_READBACK" && restore_config_usable "$R_READBACK" && ! run_partial "$R_READBACK"; then
+            while read -r R_CIDR R_MASK; do
+                if [ "$(restore_route_state "$R_READBACK" "$R_CIDR" "$R_MASK")" = exact ]; then
+                    printf '%s\n' "$R_CIDR" >> "$R_NEXT" || return 1
+                    R_ADDED=$((R_ADDED + 1))
+                else
+                    R_ERR=$((R_ERR + 1))
+                fi
+            done < "$R_ACK"
+        else
+            R_ERR=$((R_ERR + $(wc -l < "$R_ACK")))
+        fi
+    fi
+    if [ "$R_ADDED" -gt 0 ]; then
+        sort -u "$R_NEXT" > "$OWNED.new" && printf '%s\n' "$RT" > "$OWNED_DEVICE.new" &&
+            mv -f "$OWNED_DEVICE.new" "$OWNED_DEVICE" && mv -f "$OWNED.new" "$OWNED" || return 1
+    fi
+    policy_save || R_ERR=$((R_ERR + 1))
+    [ "$R_ERR" -ne 0 ] || rm -f "$SHRINK_PENDING" "$SHRINK_PENDING.routes"
+    log "RESTORE last-good routes=$(wc -l < "$R_WANTED") added=$R_ADDED unmanaged=$R_UNMANAGED errors=$R_ERR save=$SAVE"
+    echo "RESTORED=$R_ADDED"
+    echo "EXISTING_UNMANAGED=$R_UNMANAGED"
+    echo "ERRORS=$R_ERR"
+    echo "CONFIG_SAVE=$SAVE"
+    [ "$R_ERR" -eq 0 ]
 }
 
 echo "SUBNET_SYNC_VERSION=$VERSION"
@@ -1003,7 +1152,12 @@ fi
 RUN_RAW="$WORK/running.raw"
 RUN="$WORK/running"
 
-policy_config > "$RUN_RAW" || {
+if [ "$MODE" = --restore-last-good ] || [ "$MODE" = --confirm-shrink ]; then
+    # Retain exact route options for explicit operations.
+    vward_running_config > "$RUN_RAW"
+else
+    policy_config > "$RUN_RAW"
+fi || {
     echo "ERROR=CANNOT_READ_RUNNING_CONFIG"
     exit 1
 }
@@ -1015,8 +1169,14 @@ if [ ! -s "$RUN" ]; then
     exit 1
 fi
 
+if [ "$MODE" = --restore-last-good ] && ! restore_config_usable "$RUN"; then
+    echo "ERROR=CANNOT_VERIFY_RUNNING_CONFIG"
+    exit 1
+fi
+
 # An incomplete read would take the routes of the missing groups away: the pass stops here.
 if run_partial "$RUN"; then
+    [ "$MODE" != --restore-last-good ] || { echo "ERROR=CANNOT_VERIFY_RUNNING_CONFIG"; exit 1; }
     printf 'reason=partial_config\nat=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$SHRINK_PENDING.new" &&
         mv -f "$SHRINK_PENDING.new" "$SHRINK_PENDING"
     log "SKIP reconcile reason=partial_config lines=$(wc -l < "$RUN") owned=$(wc -l < "$OWNED")"
@@ -1027,23 +1187,12 @@ fi
 
 # One step back to the last set that synced clean: its routes are added again and owned.
 if [ "$MODE" = --restore-last-good ]; then
-    [ -s "$LAST_GOOD" ] || { echo "ERROR=NO_LAST_GOOD"; exit 1; }
-    R_ADDED=0 R_ERR=0
-    while IFS= read -r CIDR; do
-        ROUTE="$(route_line "$CIDR")" || continue
-        if grep -Fqx "$ROUTE" "$RUN" || { [ "${CIDR#*/}" = 32 ] && grep -Fqx "ip route ${CIDR%/*} $RT auto" "$RUN"; }; then
-            continue
-        fi
-        if ndm "$ROUTE"; then R_ADDED=$((R_ADDED + 1)); else R_ERR=$((R_ERR + 1)); fi
-    done < "$LAST_GOOD"
-    sort -u "$OWNED" "$LAST_GOOD" > "$OWNED.new" && mv "$OWNED.new" "$OWNED"
-    [ "$R_ADDED" -eq 0 ] || ndm "system configuration save" || R_ERR=$((R_ERR + 1))
-    rm -f "$SHRINK_PENDING" "$SHRINK_PENDING.routes"
-    log "RESTORE last-good routes=$(wc -l < "$LAST_GOOD") added=$R_ADDED errors=$R_ERR"
-    echo "RESTORED=$R_ADDED"
-    echo "ERRORS=$R_ERR"
-    [ "$R_ERR" -eq 0 ] && echo "SUBNET_SYNC=OK" || echo "SUBNET_SYNC=PARTIAL"
-    exit 0
+    if restore_last_good; then
+        echo "SUBNET_SYNC=OK"
+        exit 0
+    fi
+    echo "SUBNET_SYNC=PARTIAL"
+    exit 1
 fi
 
 DOMAINS="$WORK/policy-domains"

@@ -29,7 +29,8 @@ def func(name: str) -> str:
     return m.group(0)
 
 
-FUNCS = "".join(func(n) for n in ("prefix_mask", "route_line", "lists_conf", "smartdns_split", "run_partial", "reconcile_routes"))
+FUNCS = "".join(func(n) for n in ("prefix_mask", "route_line", "lists_conf", "smartdns_split", "run_partial",
+                                "policy_route_change", "policy_save", "reconcile_routes"))
 # The 25.10 picture: 9 categories, 508 routes; 3 of them (66 routes) left.
 CATS = {f"cat{i}": [f"45.{i}.{j}.0/24" for j in range(n)] for i, n in enumerate((22, 22, 22, 100, 100, 100, 50, 50, 42))}
 ALL = [c for nets in CATS.values() for c in nets]
