@@ -302,6 +302,7 @@ def test_path(helper):
         (state / "policy/owned.dynamic.routes").write_text(f"{prefix}/32\n")
         (state / "policy/owned.interface").write_text("OpkgTun7\n")
         (state / "agents.conf").write_text("network=act\n")
+        (state / "lists.conf").write_text("static_route_recovery=1\n")
         device = state / "sys/opkgtun7"
         device.mkdir(parents=True)
         (device / "ifindex").write_text("7\n")
@@ -321,6 +322,7 @@ ndmc() {{
         env = dict(os.environ, VWARD_ROOT_PREFIX=str(state), VWARD_PROFILE_LIB=str(profile),
                    VWARD_ADMISSION_LIB=str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
                    VWARD_COMPONENT_STATE=str(state / "components"), VWARD_SYSFS_NET=str(state / "sys"),
+                   VWARD_DOMAIN_LISTS_CONF=str(state / "lists.conf"),
                    VWARD_STATIC_ROUTES_POLICY=str(state / "policy"), VWARD_AGENTS_CONF=str(state / "agents.conf"),
                    VWARD_KEENETIC_BUSY="0", VWARD_STATIC_ROUTES_LOG=str(state / "recovery.log"))
         guard = ROOT / "components/tunnel-guard/scripts/vward-tunnel-health.sh"

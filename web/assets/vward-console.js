@@ -603,10 +603,12 @@ function probeText(r) {
   const hints = [...new Set((x.hints || []).map(h => h.category))];
   const s = siteState(r);
   const head2 = s.blocked ? esc(x.value) + ': заблокирован в AdGuard Home' : s.smart && !routes.length ? esc(x.value) + ': настроен Smart DNS' : head;
-  // One line says it: «claude.ai: напрямую - не входит ни в один список» (no «Основание» repeating it).
-  const head3 = !routes.length && !(x.groups || []).length && !s.blocked && !s.smart ? esc(x.value) + ': напрямую - не входит ни в один список' : head2;
+  const configAvailable = x.config_read !== false;
+  const noListMatch = !routes.length && !(x.groups || []).length;
+  const head3 = !s.blocked && !s.smart && (!configAvailable || noListMatch)
+    ? esc(x.value) + (configAvailable ? ': совпадений в доменных списках не найдено' : ': настройки доменных списков недоступны') : head2;
   return '<p class="probe-verdict ' + (routes.length || s.blocked ? 'vpn' : '') + '">' + head3 + '</p>' + kv([
-    head3 === head2 ? ['Основание', why] : null,
+    configAvailable && head3 === head2 ? ['Основание', why] : null,
     s.smart ? ['Smart DNS', s.smartOwn ? 'задан для домена' : 'задан для родительского домена'] : null,
     s.agh ? ['AdGuard Home', s.blocked ? (s.userBlock ? 'блокировка пользовательским правилом' : 'блокировка списком фильтрации') : 'не фильтруется'] : null,
     hints.length ? ['В каталоге сервисов', hints.slice(0, 3).join(', ')] : null

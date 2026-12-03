@@ -458,14 +458,6 @@ dns_rules_tick()
     ( $UNNICE "$DNS_RULES_BIN" dns-rules </dev/null >/dev/null 2>&1 & )
 }
 
-static_routes_tick()
-{
-    [ -s "${VWARD_STATIC_ROUTES_POLICY:-${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/policy-sync}/owned.dynamic.routes" ] || return 0
-    SRT_BIN=${VWARD_STATIC_ROUTES_BIN:-$BIN_DIR/vward-tunnel-health.sh}
-    [ -x "$SRT_BIN" ] || return 0
-    ( $UNNICE "$SRT_BIN" static-routes </dev/null >/dev/null 2>&1 & )
-}
-
 DNS_MEDIA_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
 DNS_MEDIA_BIN=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
 dns_media_tick()
@@ -974,7 +966,6 @@ while :; do
     # Once a minute, not on the first round: at boot S93 starts the Panel just after.
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick
-    [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || static_routes_tick
     if [ $((TICK % WATCH_EVERY)) -eq 0 ]; then
         dns_media_tick
         dns_auto_tick

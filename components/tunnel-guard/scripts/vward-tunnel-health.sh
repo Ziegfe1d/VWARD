@@ -6,6 +6,12 @@ export PATH
 VWARD_ACTOR=network-agent
 export VWARD_ACTOR
 
+# Keep the recovery exercise out of scheduled work until policy-sync can prove
+# ownership independently of a legacy ledger populated by --restore-last-good.
+if [ "${1:-}" = static-routes ]; then
+    SR_MODE=$(awk -F= '$1=="static_route_recovery" {print $2; exit}' "${VWARD_DOMAIN_LISTS_CONF:-/opt/etc/vward/route-engine/domain-lists.conf}" 2>/dev/null)
+    [ "$SR_MODE" = 1 ] || exit 0
+fi
 
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 [ -r "$VWARD_PROFILE_LIB" ] || { echo "VWARD device profile library is unavailable" >&2; exit 1; }
@@ -289,8 +295,6 @@ static_routes_recover()
     vward_component_enabled policy-sync || return 0
     [ -s "$SR_OWNED" ] && [ -f "$SR_OWNED" ] && [ ! -L "$SR_OWNED" ] && [ -O "$SR_OWNED" ] || return 0
     [ -f "$SR_POLICY/owned.interface" ] && [ ! -L "$SR_POLICY/owned.interface" ] && [ -O "$SR_POLICY/owned.interface" ] || return 0
-    SR_MODE=$(awk -F= '$1=="static_route_recovery" {print $2; exit}' "${VWARD_DOMAIN_LISTS_CONF:-/opt/etc/vward/route-engine/domain-lists.conf}" 2>/dev/null)
-    [ "${SR_MODE:-1}" = 1 ] || return 0
     vward_admission_enter static-routes || return $?
     SR_ROUTE_LOCK=${VWARD_ROUTE_CHANGE_LOCK:-${VWARD_ROOT_PREFIX:-}/tmp/vward-route-change.lock}
     SR_ROUTE_HELD= SR_POLICY_HELD= SR_WORK=
@@ -405,7 +409,7 @@ up
     printf '%s|STATIC_ROUTES result=prefix_present_in_fib\n' "$SR_NOW" >> "$SR_LOG"
 }
 
-# The components agent calls this once a minute even when tunnel-guard is disabled.
+# Explicit recovery exercise, used by the network lab with a controlled ledger.
 if [ "${1:-}" = static-routes ]; then
     VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
     [ -r "$VWARD_ADMISSION_LIB" ] || exit 1

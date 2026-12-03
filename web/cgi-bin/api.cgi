@@ -2571,7 +2571,8 @@ if [ "$ACTION" = "route-probe" ]; then
     trap 'exit 1' HUP INT TERM
 
     # A look that changes nothing: the shared copy too.
-    ndm_cached running "$CONFIG_TTL" "show running-config" > "$RUNCFG" 2>/dev/null
+    RP_CONFIG_READ=false
+    ndm_cached running "$CONFIG_TTL" "show running-config" > "$RUNCFG" 2>/dev/null && RP_CONFIG_READ=true
 
     valid_ipv4()
     {
@@ -2637,14 +2638,24 @@ if [ "$ACTION" = "route-probe" ]; then
             [ -r "$ADAPTIVE_PERSIST" ] && grep -Fxiq "$VALUE" "$ADAPTIVE_PERSIST" && ADAPTIVE=true
 
             # A list takes a domain with its subdomains, unless an exclude takes it out.
-            GROUPS="$(awk -v h="$VALUE" '
+            if [ "$RP_CONFIG_READ" = true ] && GROUPS="$(awk -v h="$VALUE" '
                 function under(d) {d = tolower(d); return h == d || (length(h) > length(d) && substr(h, length(h) - length(d)) == "." d)}
-                /^object-group fqdn /{g=$3;next}
-                /^!/{g="";next}
+                /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {failed=1;next}
+                /^(interface[[:space:]]|dns-proxy[[:space:]]*$)/ {section=1}
+                /^object-group fqdn /{g=$3;section=1;next}
+                /^![[:space:]]*$/{g="";separator=1;next}
                 g!="" && $1=="include" && under($2) {inc[g]=1}
                 g!="" && $1=="exclude" && under($2) {exc[g]=1}
-                END {for (g in inc) if (!(g in exc)) print g}
-            ' "$RUNCFG" | sort -u)"
+                END {
+                    if (!section || !separator || failed) exit 1
+                    for (g in inc) if (!(g in exc)) print g
+                }
+            ' "$RUNCFG")"; then
+                GROUPS="$(printf '%s\n' "$GROUPS" | sort -u)"
+            else
+                RP_CONFIG_READ=false
+                GROUPS=""
+            fi
             GROUPS_JSON="$(printf '%s\n' "$GROUPS" | "$JQ" -Rsc 'split("\n")|map(select(length>0))')"
             ROUTES_JSON="$(
                 printf '%s\n' "$GROUPS" | while IFS= read -r G; do
@@ -2658,10 +2669,10 @@ if [ "$ACTION" = "route-probe" ]; then
             rm -f "$RUNCFG.routes"
             [ -n "$NAMES_JSON" ] || NAMES_JSON='{}'
 
-            "$JQ" -n --arg type domain --arg value "$VALUE" \
+            "$JQ" -n --arg type domain --arg value "$VALUE" --argjson config_read "$RP_CONFIG_READ" \
               --argjson ips "$IPS_JSON" --argjson hints "$HINTS_JSON" \
               --argjson adaptive "$ADAPTIVE" --argjson groups "$GROUPS_JSON" --argjson routes "$ROUTES_JSON" --argjson names "$NAMES_JSON" --argjson router_routes "$ROUTER_ROUTES_JSON" \
-              '{ok:true,type:$type,value:$value,dns:{ipv4:$ips,source:"probe_dns"},hints:$hints,adaptive_auto:$adaptive,groups:$groups,routes:$routes,names:$names,router_routes:$router_routes,client_path_verified:false}'
+              '{ok:true,type:$type,value:$value,config_read:$config_read,dns:{ipv4:$ips,source:"probe_dns"},hints:$hints,adaptive_auto:$adaptive,groups:$groups,routes:$routes,names:$names,router_routes:$router_routes,client_path_verified:false}'
             ;;
         ip)
             valid_ipv4 "$VALUE" || {

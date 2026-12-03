@@ -10,7 +10,14 @@ ROOT=Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as td:
     t=Path(td);(t/'root/tmp').mkdir(parents=True)
     cfg=t/'running';cfg.write_text('object-group fqdn AdaptiveAuto\n    include api.ozon.ru\n!\ndns-proxy\n    route object-group AdaptiveAuto Wireguard0 auto\n!\n')
-    ndm=t/'ndmc';ndm.write_text('#!/bin/sh\ncat "'+str(cfg)+'"\n');ndm.chmod(0o755)
+    ndm=t/'ndmc';ndm.write_text(f'''#!/bin/sh
+case "$ROUTE_TEST_CONFIG" in
+ missing) exit 1 ;;
+ truncated) printf 'object-group fqdn AdaptiveAuto\\n    include api.ozon.ru\\n'; exit 0 ;;
+ rejected) cat "{cfg}"; printf 'Command::Base error: incomplete response\\n'; exit 0 ;;
+esac
+cat "{cfg}"
+''');ndm.chmod(0o755)
     resolve=t/'resolve';resolve.write_text('''#!/bin/sh
 case "$1" in
  api.ozon.ru) echo 'Name: api.ozon.ru'; echo 'Address 1: 192.0.2.10' ;;
@@ -35,6 +42,7 @@ esac
     assert oz['routes']==[{'group':'AdaptiveAuto','interface':'Wireguard0'}],oz
     assert oz.get('router_routes')==[{'ip':'192.0.2.10','known':True,'device':'eth9','gateway':'192.0.2.1','source':'192.0.2.2'}],oz
     assert oz.get('client_path_verified') is False,oz
+    assert oz['config_read'] is True,oz
     la=probe('domain','lampa.mx')
     assert la['routes']==[] and la['router_routes'][0]['device']=='tun9',la
     sc=probe('domain','game.example')
@@ -46,6 +54,11 @@ esac
     assert probe('ip','203.0.113.77')['router_routes'][0]['known'] is False
     env['VWARD_ROUTE_PROBE_KERNEL']='0'
     assert probe('domain','lampa.mx')['router_routes']==[]
+    for mode in ('missing','truncated','rejected'):
+        env.update(ROUTE_TEST_CONFIG=mode, VWARD_CONSOLE_CACHE_DIR=str(t/mode), VWARD_ROUTE_PROBE_KERNEL='1')
+        unavailable=probe('domain','api.ozon.ru')
+        assert unavailable['config_read'] is False and unavailable['groups']==[],(mode,unavailable)
+        assert unavailable['dns']['ipv4']==oz['dns']['ipv4'] and unavailable['router_routes']==oz['router_routes'],(mode,unavailable)
 print('ROUTE_PROBE_EVIDENCE=PASS')
 # Render the actual UI function: an absent category/list must not be called ISP.
 js=(ROOT/'web/assets/vward-console.js').read_text()
@@ -63,7 +76,11 @@ const both=r=>probeText(r)+probeDetails(r);
 let text=both({value:'lampa.mx',x:{ok:true,type:'domain',value:'lampa.mx',routes:[],groups:[],dns:{ipv4:['198.51.100.20']},router_routes:[{ip:'198.51.100.20',known:true,device:'tun9',gateway:'',source:''}]}});
 assert(!text.includes('через провайдера (без VPN)'),text);
 assert(text.includes('tun9') && text.includes('путь самого устройства'),text);
-assert(probeText({x:{ok:true,type:'domain',value:'lampa.mx',routes:[],groups:[],dns:{ipv4:[]},router_routes:[]}}).includes('напрямую - не входит ни в один список'));
+assert(text.includes('совпадений в доменных списках не найдено') && !text.includes('напрямую'),text);
+text=both({x:{ok:true,type:'domain',value:'lampa.mx',routes:[],groups:[],dns:{ipv4:[]},router_routes:[]}});
+assert(text.includes('совпадений в доменных списках не найдено') && !text.includes('напрямую'),text);
+text=both({x:{ok:true,type:'domain',value:'lampa.mx',config_read:false,routes:[],groups:[],dns:{ipv4:['198.51.100.20']},router_routes:[]}});
+assert(text.includes('настройки доменных списков недоступны') && !text.includes('совпадений'),text);
 // The router's own address (lo) is not shown as the site's route or DNS answer.
 text=both({x:{ok:true,type:'domain',value:'claude.ai',routes:[],groups:[],dns:{ipv4:['160.79.104.10','192.168.1.1']},router_routes:[{ip:'160.79.104.10',known:true,device:'eth3',gateway:'100.84.0.1'},{ip:'192.168.1.1',known:true,device:'lo'}]}});
 assert(!text.includes('192.168.1.1') && !text.includes(' lo'),text);

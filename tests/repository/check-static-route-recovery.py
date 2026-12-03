@@ -56,7 +56,6 @@ def run(shell):
         (net / "flags").write_text("0x1003\n")
         (t / "config").write_text(CONFIG)
         (t / "uptime").write_text("900.00 1.00\n")
-        (t / "lists.conf").write_text("static_route_recovery=1\n")
         (t / "agents.conf").write_text("all=act\n")
         (t / "interface").write_text("up\nup\nyes\n\n")
         (t / "fib").write_text(live + "198.18.0.0/16 dev opkgtun7 proto static\n"
@@ -110,6 +109,17 @@ esac >> "$FIXTURE/fib"
 
         def result_is(expected):
             return (t / "state/status").read_text().splitlines()[0] == f"RESULT={expected}"
+
+        # A legacy ledger can contain a foreign route recorded by --restore-last-good (#76).
+        # Missing configuration must never authorize the new writer based on that ledger.
+        initial_fib = (t / "fib").read_text()
+        (t / "fib").write_text(live)
+        tick(780)
+        tick(840)
+        if commands() or (t / "reads").exists():
+            fail("the default mode treated legacy ownership as permission to write")
+        (t / "fib").write_text(initial_fib)
+        (t / "lists.conf").write_text("static_route_recovery=1\n")
 
         tick(900)
         tick(960)
