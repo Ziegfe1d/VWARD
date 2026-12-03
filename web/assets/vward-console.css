@@ -378,7 +378,7 @@ small.st .icon{width:14px;height:14px}
 .result{display:flex;align-items:center;gap:12px;width:100%;padding:10px 16px;border:0;background:none;text-align:left}
 @media (hover:hover){.result:hover,.note-item:hover{background:var(--surface-2)}}
 .result small{display:block;color:var(--muted);font-size:var(--fs-xs)}
-.result-group{padding:10px 16px 4px;color:var(--faint);font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.result-group{margin:0;padding:10px 16px 4px;color:var(--faint);font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
 .menu-item{display:flex;align-items:center;gap:12px;width:100%;min-height:48px;padding:0 16px;border:0;background:none;text-align:left;font-weight:550}
 .menu-item .icon{color:var(--muted)}
 .menu-item .chev{margin-left:auto;color:var(--faint)}

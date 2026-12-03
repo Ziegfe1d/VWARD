@@ -1243,7 +1243,7 @@ const HEAD_ICONS = [
   [/^Подсети через VPN/, 'route'], [/^Списки и правила/, 'filter'], [/^Агенты$/, 'auto'], [/^Обслуживание$/, 'tools'], [/^Состояние$/, 'pulse'],
   [/^Устройство$/, 'cpu'], [/^Действия$/, 'tools'], [/^Оформление$/, 'sun'], [/^Меню$/, 'list'], [/^Задания$/, 'list'], [/^Восстановление интернета/, 'undo'],
   // Each section its own sign (owner 02.11: one «i» for different sections).
-  [/Хранение журнал/, 'archive'], [/^Исключени/, 'filter'], [/^Режим/, 'sliders'], [/События и реакции/, 'pulse'],
+  [/Хранение журнал/, 'archive'], [/^Исключени/, 'filter'], [/^Режим/, 'sliders'], [/Сценарии агентов/, 'pulse'],
   [/Удален|Корзин/, 'trash'], [/Очистк/, 'broom'], [/Сброс/, 'reset'], [/Аварийн/, 'power'], [/Резервн/, 'archive'],
   [/Сертификат/, 'cert'], [/ИИ-сервис/, 'spark'], [/Управлени/, 'sliders'], [/Агент|Работают всегда|Решения агента|Предполагаем/, 'shield'],
   [/Сервер|Страны/, 'server'], [/Smart DNS|DNS/, 'dns'], [/AdGuard|Фильтр|Блокиров|Заблокир|Разрешено|Правил|На проверке/, 'block'],
@@ -2350,19 +2350,18 @@ function modeSlider(agent, cur, label) {
   return '<div class="seg-slider two' + (on ? '' : ' off') + '" role="radiogroup" aria-label="' + esc(label) + '" data-i="' + from + '" data-to="' + to + '"><i class="seg-thumb"></i>' +
     ops.map(o => '<button type="button" role="radio" data-agent-mode="' + agent + '" data-mode="' + o[0] + '" aria-checked="' + (o[0] === cur) + '"' + (on ? '' : ' disabled') + '>' + o[1] + '</button>').join('') + '</div>';
 }
-// The agents' protocols: each known case, how the agent sees it and the one safe action it
-// takes (or, watching, writes down). The same cases as vward_agent_acts in their scripts.
+// Reference scenarios. Runtime checks and permissions determine which action is available.
 const AGENT_PROTOCOLS = [
-  ['network', 'Туннель не отвечает', 'проверки через туннель не проходят несколько минут', 'выключить туннель, списки - на резервный канал'],
-  ['network', 'Туннель снова отвечает', 'резервный канал держится, основной туннель ответил', 'вернуть списки на туннель'],
-  ['network', 'Интернет не отвечает', 'провайдер не отвечает подряд несколько проверок', 'заново получить адрес, затем переподключить'],
+  ['network', 'Отказ VPN-туннеля', 'несколько проверок через туннель подряд завершились неудачей', 'перевести списки на разрешённый резервный маршрут'],
+  ['network', 'Восстановление VPN-туннеля', 'основной туннель снова отвечает, пока работает резервный маршрут', 'вернуть списки на основной туннель'],
+  ['network', 'Потеря доступа к интернету', 'несколько проверок подключения провайдера подряд завершились неудачей', 'обновить адрес у провайдера или переподключить интерфейс'],
   ['components', 'Программа занимает много памяти', 'память выше предела несколько проверок подряд', 'перезапустить программу', 'memory-watch'],
-  ['components', 'Запуск завис', 'задание работает дольше своего предела', 'остановить зависший запуск'],
-  ['components', 'Программа просит перезапуск', 'другой агент сообщил о сбое', 'перезапустить программу'],
+  ['components', 'Зависшее задание', 'время выполнения задания превысило допустимое', 'остановить задание'],
+  ['components', 'Запрос на перезапуск', 'агент отправил запрос на перезапуск программы', 'перезапустить программу, если это разрешено'],
   ['components', 'AdGuard Home не запускается', 'программа падает с «Illegal instruction»', 'поставить официальную сборку той же версии', 'agh'],
-  ['updates', 'Доступно обновление пакета', 'новая версия в Entware или у AdGuard', 'установить с копией и откатом'],
+  ['updates', 'Обновление стороннего пакета', 'доступна новая версия и включены сторонние обновления', 'установить обновление с резервной копией'],
   ['maintenance', 'Программа падает', 'клиент DoH или curl падают при запуске', 'сверить пакеты с Entware и переустановить испорченные', 'repair'],
-  ['maintenance', 'Ошибки на USB-накопителе', 'сверка файлов нашла изменённые без записи программой', 'переустановить испорченные пакеты']
+  ['maintenance', 'Целостность файлов на USB', 'контрольная сумма файла пакета изменилась без зарегистрированной записи', 'сверить пакет с Entware и переустановить его, если повреждение подтвердилось']
 ];
 // «Предполагаемые действия» (owner 02.11): grouped by agent, the same action folded («× 3, последняя
 // …»), a short bold title and the time, the proposal below; tunnels by their Panel names; the
@@ -2701,15 +2700,22 @@ const RENDER = {
   },
   'd-agents'() {
     const am = agentsMode(), pr = ((S.config && S.config.agents) || {}).proposed || [];
+    const scenarios = agentList().map(a => {
+      const entries = AGENT_PROTOCOLS.filter(r => r[0] === a[0] && agentRowShown(r[4]));
+      if (!entries.length) return '';
+      return '<h3 class="result-group">' + esc(a[1]) + ' · ' + (am[a[0]] === 'act' ? 'Вкл' : 'Песочница') + '</h3>' +
+        '<ul class="rows" role="list">' + entries.map(([, title, condition, reaction]) =>
+          '<li class="row"><div class="row-main"><b>' + esc(title) + '</b><small><strong>Условие</strong> · ' + esc(condition) +
+          '</small><small><strong>Реакция</strong> · ' + esc(reaction) + '</small></div></li>').join('') + '</ul>';
+    }).join('');
     return loadError(['config']) + agentsPanel() +
       panel('Режим', '<p class="panel-desc">Песочница: агент работает, но только пишет в журнал, что сделал бы. Вкл: сам исправляет.</p>' +
         '<dl class="kv">' + ctrlRow('Все агенты', modeSlider('all', agentList().every(a => am[a[0]] === 'watch') ? 'watch' : 'act', 'Режим всех агентов'), '', 'stack') + '</dl>' +
         // fix.38.1 (owner 12.11.2026): one switch an agent, on - «Вкл», off - «Песочница»; no stack of sliders.
         '<dl class="kv">' + agentList().map(a => ctrlRow(a[1], sw('data-agent-act="' + a[0] + '"', am[a[0]] === 'act', a[1] + ': сам исправляет', !cfgOk()), am[a[0]] === 'act' ? 'вкл: сам исправляет' : 'песочница: записывает, что сделал бы')).join('') + '</dl>' + resultBox('agents')) +
-      // Events by agent, the mode once in the agent's line (owner 13.11.2026: not «Песочница» on every row).
-      panel('События и реакции', agentList().map(a => { const ev = AGENT_PROTOCOLS.filter(r => r[0] === a[0] && agentRowShown(r[4]));
-          return ev.length ? '<div class="result-group">' + esc(a[1]) + ' · ' + (am[a[0]] === 'act' ? 'Вкл' : 'Песочница') + '</div>' + kv(ev.map(r => [r[1], '', '', null, '', r[2] + ' → ' + r[3]])) : ''; }).join(''),
-        { desc: 'Что агент замечает и что делает. В песочнице он только записывает это в журнал.' }) +
+      panel('Сценарии агентов', scenarios ?
+        '<p class="panel-desc">Возможные действия в режиме «Вкл». В «Песочнице» агент записывает предложение в журнал.</p>' + scenarios :
+        empty('Нет данных об агентах'), { desc: 'Справочник. Записи о работе агентов находятся в «Журналах».' }) +
       // Always on: no «Включено» on each row (they cannot be off); the agent under each.
       panel('Работают всегда', kv(AGENT_LOCKED.filter(r => agentRowShown(r[2])).map(r => [r[0], '', '', null, '', agentName(r[1])])),
         { desc: 'Без этого роутер может остаться без интернета или без доступа к Панели, поэтому песочница их не останавливает.' }) +
@@ -5048,7 +5054,15 @@ document.addEventListener('click', e => {
 document.addEventListener('click', e => {
   const fold = e.target.closest('[data-fold]');
   if (fold && (fold.classList.contains('block-toggle') || !e.target.closest('a, button, input, select, [data-go]'))) {
-    e.stopPropagation(); foldToggle(fold.dataset.fold); render(); return;
+    const key = fold.dataset.fold, restoreFocus = document.activeElement === fold;
+    e.stopPropagation();
+    foldToggle(key);
+    render();
+    if (restoreFocus) {
+      const button = [...document.querySelectorAll('.block-toggle[data-fold]')].find(b => b.dataset.fold === key);
+      if (button) button.focus({ preventScroll: true });
+    }
+    return;
   }
   const opt = e.target.closest('.dd-opt');
   if (opt) { e.stopPropagation(); ddPick(Number(opt.dataset.ddI)); return; }
