@@ -39,17 +39,6 @@ routing_b_outcome_json() {
     ' 2>/dev/null || return 75
 }
 
-VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
-VWARD_RCI_BASE=http://127.0.0.1:79/rci
-PROFILE_READY=false
-if [ -r "$VWARD_PROFILE_LIB" ]; then
-    . "$VWARD_PROFILE_LIB"
-    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
-fi
-# No policy group is fine: only the domain operations need one, and
-# vward-console-config.sh refuses those itself.
-[ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
-
 header_json()
 {
     echo 'Content-Type: application/json; charset=utf-8'
@@ -100,6 +89,20 @@ qget()
         exit
     }'
 }
+
+ACTION="$(qget action)"
+[ -n "$ACTION" ] || ACTION=status
+VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
+VWARD_RCI_BASE=http://127.0.0.1:79/rci
+PROFILE_READY=false
+# Reading the saved Smart DNS preference needs only the local file.
+if [ "$ACTION:${REQUEST_METHOD:-GET}" != smartdns-server:GET ] && [ -r "$VWARD_PROFILE_LIB" ]; then
+    . "$VWARD_PROFILE_LIB"
+    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
+fi
+# No policy group is fine: only the domain operations need one, and
+# vward-console-config.sh refuses those itself.
+[ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
 
 fetch_json()
 {
@@ -345,9 +348,6 @@ secret_path()
     return 1
 }
 
-ACTION="$(qget action)"
-[ -n "$ACTION" ] || ACTION=status
-
 case "$ACTION" in
     status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
     *)
@@ -563,10 +563,10 @@ if [ "$AUTH_ENABLED" = 1 ] && [ "$ACTION" != auth ] && [ "$ACTION" != ping ] && 
     exit 0
 fi
 
-# The config handler invalidates after validation and keeps the cache for journal
-# operations. Notes only update the bell's history.
+# Config and Smart DNS validate individual operations before invalidating.
+# Notes only update the bell's history.
 if [ "${REQUEST_METHOD:-GET}" = POST ]; then
-    case "$ACTION" in notes|config) ;; *) rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null ;; esac
+    case "$ACTION" in notes|config|smartdns-server) ;; *) rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null ;; esac
 fi
 
 # vward-off: the emergency switch («Отключить VWARD», vward-off.sh). GET: its state. POST
@@ -2933,16 +2933,17 @@ if [ "$ACTION" = ai-data ]; then
         ctx && $1 == "https" && $2 == "upstream" && $(NF-1) == "domain" {h = $3; sub(/^https:\/\//, "", h); sub(/[\/:].*$/, "", h); print tolower($NF) "\t" h}')"
     AI_AGH="$(command -v vward_agh_smartdns_domains >/dev/null 2>&1 && vward_agh_smartdns_domains | head -n 400)"
     # Where Smart DNS domains go (fix.32): auto (AdGuard Home when it works), keenetic, agh.
-    AI_STORE="$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$CONFIG_ETC/smartdns.conf" 2>/dev/null)"
+    AI_CONF=${VWARD_SMARTDNS_CONF:-$CONFIG_ETC/smartdns.conf}
+    AI_STORE="$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$AI_CONF" 2>/dev/null)"
     case "$AI_STORE" in keenetic|agh) ;; *) AI_STORE=auto ;; esac
-    AI_OWN="$(awk -F= '$1 == "SMARTDNS_URL" {u = substr($0, index($0, "=") + 1); sub(/^https:\/\//, "", u); sub(/[\/:].*$/, "", u); print u; exit}' "$CONFIG_ETC/smartdns.conf" 2>/dev/null)"
+    AI_OWN="$(awk -F= '$1 == "SMARTDNS_URL" {u = substr($0, index($0, "=") + 1); sub(/^https:\/\//, "", u); sub(/[\/:].*$/, "", u); print u; exit}' "$AI_CONF" 2>/dev/null)"
     # Does the server answer (01.11.2026: the subscription ended, the domains stopped resolving): the
     # owner's own server, else the one Keenetic's lines and AdGuard Home's rows use most. 5 min cache.
     AI_ALIVE=""
     AI_SD_ON=false
     AI_SW=; read -r AI_SW 2>/dev/null < "${VWARD_SMARTDNS_SWITCH:-$CONFIG_ETC/smartdns.switch}" || :
     [ "$AI_SW" != 1 ] || AI_SD_ON=true
-    AI_URL="$(awk -F= '$1 == "SMARTDNS_URL" {print substr($0, index($0, "=") + 1); exit}' "$CONFIG_ETC/smartdns.conf" 2>/dev/null)"
+    AI_URL="$(awk -F= '$1 == "SMARTDNS_URL" {print substr($0, index($0, "=") + 1); exit}' "$AI_CONF" 2>/dev/null)"
     [ -n "$AI_URL" ] || AI_URL="$({ printf '%s\n' "$AI_RUN" | awk '/^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)} /^!/ {ctx = 0}
         ctx && $1 == "https" && $2 == "upstream" && $(NF-1) == "domain" {print $3}'
         command -v vward_agh_smartdns_urls >/dev/null 2>&1 && vward_agh_smartdns_urls; } | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')"
@@ -3052,7 +3053,24 @@ fi
 # smartdns-server: the owner's own DoH server for Smart DNS without AdGuard Home. The address
 # goes to the helper on stdin, never in a command line or a journal.
 if [ "$ACTION" = smartdns-server ]; then
-    header_json; [ "${REQUEST_METHOD:-GET}" = POST ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    header_json
+    if [ "${REQUEST_METHOD:-GET}" = GET ]; then
+        SSCONF=${VWARD_SMARTDNS_CONF:-$CONFIG_ETC/smartdns.conf}
+        SSSTORE=auto SSOWN=false SSSW=
+        if [ -e "$SSCONF" ] || [ -L "$SSCONF" ]; then
+            SSPREF="$(awk -F= '$1=="SMARTDNS_STORE" && !s++ {store=$2}
+                $1=="SMARTDNS_URL" && !u++ {own=(length(substr($0,index($0,"=")+1))>0)}
+                END {printf "%s %s\n",(store=="agh" || store=="keenetic") ? store : "auto",own ? "true" : "false"}' "$SSCONF" 2>/dev/null)" ||
+                { echo '{"ok":false,"error":"verification_failed"}'; exit 0; }
+            SSSTORE=${SSPREF% *}; SSOWN=${SSPREF#* }
+        fi
+        read -r SSSW 2>/dev/null < "${VWARD_SMARTDNS_SWITCH:-$CONFIG_ETC/smartdns.switch}" || :
+        "$JQ" -cn --arg store "$SSSTORE" --arg enabled "$SSSW" \
+            --argjson own "$SSOWN" \
+            --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
+            '{ok:true,store:$store,enabled:($enabled=="1"),has_server:$own,writable:$writable}'
+        exit 0
+    fi
     ! updater_mutation_busy || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
     [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
     read_body 512
@@ -3060,9 +3078,13 @@ if [ "$ACTION" = smartdns-server ]; then
     SSOP="$(form_value op)"
     if [ "$SSOP" = store ]; then
         SST="$(form_value store)"; case "$SST" in auto|keenetic|agh) ;; *) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
-        SSOUT="$("$CONFIG_HELPER" smartdns-store "$SST" 2>/dev/null | tail -n 1)"
+        SSALL="$("$CONFIG_HELPER" smartdns-store "$SST" 2>/dev/null)"; SSRC=$?
+        SSOUT="$(printf '%s\n' "$SSALL" | tail -n 1)"
         case "$SSOUT" in
-            result=*) "$JQ" -cn --arg r "${SSOUT#result=}" '{ok: true, result: $r}' ;;
+            result=changed|result=unchanged)
+                if [ "$SSRC" -eq 0 ] && printf '%s\n' "$SSALL" | grep -Fxq "store=$SST"; then
+                    "$JQ" -cn --arg r "${SSOUT#result=}" --arg store "$SST" '{ok:true,result:$r,store:$store}'
+                else echo '{"ok":false,"error":"verification_failed"}'; fi ;;
             error=*) E="${SSOUT#error=}"; case "$E" in *[!a-z0-9_]*) E=helper_failed ;; esac; "$JQ" -cn --arg e "$E" '{ok: false, error: $e}' ;;
             *) echo '{"ok":false,"error":"helper_failed"}' ;;
         esac
@@ -3078,6 +3100,7 @@ if [ "$ACTION" = smartdns-server ]; then
         printf '%s\n' "$SSHOST" | grep -Eq '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$' || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
         SSURL="host:$SSHOST"
     fi
+    rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null
     SSALL="$(printf '%s\n' "$SSURL" | VWARD_SMARTDNS_SELECTOR=1 "$CONFIG_HELPER" smartdns-server "$SSOP" 2>/dev/null)"
     unset SSURL BODY
     SSOUT="$(printf '%s\n' "$SSALL" | tail -n 1)"
