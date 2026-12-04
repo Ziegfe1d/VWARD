@@ -55,6 +55,7 @@ with tempfile.TemporaryDirectory() as d:
     for args, expected in (
         (["/opt/bin/sh", "/opt/bin/vward-vless-engine.sh", "kick", "OpkgTun0"], "rc=1 why=legacy-vpn-worker"),
         (["/opt/bin/vward-awg-engine.sh", "restart", "OpkgTun0"], "rc=1 why=legacy-vpn-worker"),
+        (["/bin/sh", "/opt/bin/vward-vless-engine.sh", "supervise"], "rc=1 why=legacy-vpn-worker"),
         (["/bin/sh", "/opt/bin/vward-vless-engine.sh", "status"], "rc=0 why="),
         (["/bin/sh", "/tmp/vward-vless-engine.sh", "kick", "OpkgTun0"], "rc=0 why="),
         (["/bin/sh", "-c", "echo /opt/bin/vward-vless-engine.sh kick"], "rc=0 why="),

@@ -1119,7 +1119,7 @@ vu_legacy_vpn_quiet() {
         [ -r "$vu_vq_proc/cmdline" ] || continue
         if { tr '\000' '\n' < "$vu_vq_proc/cmdline"; } 2>/dev/null | awk '
             function engine(arg) { return arg == "/opt/bin/vward-awg-engine.sh" || arg == "/opt/bin/vward-vless-engine.sh" }
-            function changes(arg) { return arg == "restart" || arg == "kick" || arg == "failover" }
+            function changes(arg) { return arg == "restart" || arg == "kick" || arg == "failover" || arg == "supervise" }
             NR == 1 { direct = engine($0); next }
             NR == 2 { if (direct) { active = changes($0); exit } script = engine($0); next }
             NR == 3 { active = script && changes($0); exit }
