@@ -1780,10 +1780,44 @@ const ROUTE_SOURCES = [
   { id: 'loyalsoldier', title: 'Loyalsoldier geoip', url: 'https://github.com/Loyalsoldier/geoip', unit: 'подсетей', what: 'Диапазоны адресов сервисов', why: 'Маршруты IP-категорий', ip: true },
   { id: 'official', title: 'Официальные подсети сервисов', url: 'https://core.telegram.org/resources/cidr.txt', unit: 'подсетей', what: 'Подсети, которые публикует сам сервис (Telegram)', why: 'Маршруты IP-категорий - точнее любых сборок', ip: true }
 ];
+function routeSourceStates(r) {
+  const got = new Map((r.sources || []).map(x => [x.id, x]));
+  const domainsOn = compOn('route-tools'), ipOn = compOn('policy-sync');
+  return ROUTE_SOURCES.map(source => {
+    const data = got.get(source.id) || {};
+    const enabled = source.ip ? ipOn : domainsOn;
+    const status = data.ts > 0 && (data.status || (data.ok === true ? 'ok' : data.ok === false ? 'fail' : 'unknown'));
+    return { source, data, enabled, status: ['ok', 'unchanged', 'fail'].includes(status) ? status : 'unknown' };
+  });
+}
 function routeSourcesRow(r) {
-  const got = r.sources || [], bad = got.filter(x => !x.ok).length;
-  // The number on the right, the rest under the name: a long value wrapped on a phone.
-  return ['Источники', String(ROUTE_SOURCES.length), bad ? 'warn' : '', 'd-rsources', '', bad ? bad + ' ' + plural(bad, 'не скачался', 'не скачались', 'не скачались') : !got.length ? 'обновление в 00:10' : 'все обновлены'];
+  const states = routeSourceStates(r), active = states.filter(x => x.enabled);
+  const bad = active.filter(x => x.status === 'fail').length;
+  const unknown = active.filter(x => x.status === 'unknown').length;
+  const unchanged = active.filter(x => x.status === 'unchanged').length;
+  const off = states.length - active.length, notes = [];
+  if (bad) notes.push(bad + ' из ' + active.length + ' ' + (bad === 1 ? 'не обновился' : 'не обновились'));
+  if (unknown) notes.push('для ' + unknown + ' нет данных');
+  if (unchanged) notes.push(unchanged + ' без изменений');
+  if (off) notes.push(off + (off === 1 ? ' выключен' : ' выключены'));
+  return ['Источники', String(states.length), bad ? 'warn' : '', 'd-rsources', '', notes.join(' · ') || 'все обновлены'];
+}
+function routeSourceDetails({ source, data, enabled, status }) {
+  const lines = [];
+  if (!enabled) lines.push('Источник не обновляется. ' + (source.ip ? 'IP-категории выключены.' : 'Инструменты маршрутов выключены.'));
+  if (status === 'unknown') return lines.concat('Нет данных о загрузке');
+  const labels = { ok: 'Данные обновлены', unchanged: 'Данные без изменений', fail: 'Не удалось обновить' };
+  lines.push('Попытка ' + fmtStamp(data.ts) + ' · ' + labels[status]);
+  if (status === 'fail') {
+    lines.push(data.last_success > 0 ? 'Последняя успешная загрузка ' + fmtStamp(data.last_success) : 'Нет даты последней успешной загрузки');
+  }
+  const count = data.count > 0 ? ' · ' + fmtInt(data.count) + ' ' + source.unit : '';
+  if (data.copy === 'catalog') lines.push((status === 'fail' ? 'Предыдущая копия' : 'Копия') + ' использована при сборке каталога' + count);
+  else if (data.copy === 'retained') lines.push('Копия есть · использование при сборке не подтверждено' + count);
+  else if (data.copy === 'missing') lines.push('Локальной копии нет');
+  else if (status === 'fail') lines.push('Использование предыдущей копии не подтверждено');
+  else if (count) lines.push(fmtInt(data.count) + ' ' + source.unit);
+  return lines;
 }
 // Addresses Keenetic learned for one list, by domain (list-addrs).
 function addrPage(name) {
@@ -3139,23 +3173,22 @@ const RENDER = {
       { desc: 'Включённый сервис идёт через VPN. В Keenetic он появится доменным списком со своим названием.' });
   },
   'd-rsources'() {
-    const got = ((S.route && S.route.sources) || []).reduce((m, x) => (m[x.id] = x, m), {});
-    const row = x => {
-      // The subnets are downloaded by the night run of «IP-категории»: switched off, they stay as they were
-      // (owner 16.11.2026 could not tell which sources still update).
-      const g = got[x.id], ipOff = x.ip && !compOn('policy-sync'), state = (!g ? 'ещё не обновлялся' : g.ok ? 'обновлён ' + fmtStamp(g.ts) + ' · ' + fmtInt(g.count) + ' ' + x.unit
-        : 'не скачался ' + fmtStamp(g.ts) + (g.count ? ' · работает прошлая копия: ' + fmtInt(g.count) + ' ' + x.unit : '')) + (ipOff ? ' · не обновляется: IP-категории выключены' : '');
+    const row = entry => {
+      const x = entry.source, warning = entry.enabled && entry.status === 'fail';
+      const details = routeSourceDetails(entry).map((line, i) => '<small class="st' + (i === 0 && warning ? ' warn' : '') + '">' +
+        (i === 0 && warning ? ico('alert') : '') + esc(line) + '</small>').join('');
       return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + esc(x.what) + '</small><small>' + esc(x.why) + '</small>' +
-        '<small class="st' + (g && !g.ok ? ' warn' : '') + '">' + (g && !g.ok ? ico('alert') : '') + esc(state) + '</small></div>' +
+        details + '</div>' +
         '<span class="row-acts"><a class="icon-btn" href="' + esc(x.url) + '" target="_blank" rel="noopener" aria-label="Открыть источник ' + esc(x.title) + '" title="Открыть источник">' + ico('external') + '</a></span></li>';
     };
     const V = S.services, svcRow = V && V.ok ? '<li class="row"><div class="row-main"><b>Каталог сервисов iplist</b><small>Домены сервисов для страницы «Сервисы», по категориям.</small>' +
         '<small class="st">' + esc((V.from === 'daily' ? 'обновлён ' + fmtStamp(V.checked) : 'копия из обновления VWARD') + ' · ' + fmtInt((V.services || []).length) + ' сервисов') + '</small></div>' +
         '<span class="row-acts"><a class="icon-btn" href="' + esc(V.source_url || 'https://github.com/rekryt/iplist') + '" target="_blank" rel="noopener" aria-label="Открыть источник iplist" title="Открыть источник">' + ico('external') + '</a></span></li>' : '';
-    return loadError(['route']) + panel('Источники', '<ul class="rows">' + ROUTE_SOURCES.map(row).join('') + svcRow + '</ul>' +
-      kv([['Каталог обновлён', catalogStamp(((S.route && S.route.domains) || {}).last_update)]]) +
+    return loadError(['route']) + panel('Источники', '<ul class="rows">' + routeSourceStates(S.route || {}).map(row).join('') + '</ul>' +
+      kv([['Сборка каталога доменных подсказок', catalogStamp(((S.route && S.route.domains) || {}).last_update)]]) +
       '<div class="panel-actions">' + btn('refresh-hints', 'refresh', 'Обновить сейчас') + '</div>' + resultBox('routes'),
-      { desc: 'Списки доменов - подсказки для автоподбора, обновляются ежедневно в 04:25 («Инструменты маршрутов»); решение по домену принимает автоподбор. Подсети - для IP-категорий, обновляются их ночной сверкой.' });
+      { desc: 'Доменные списки обновляют «Инструменты маршрутов» ежедневно в 04:25. Подсети обновляются при ночной сверке IP-категорий. Применение маршрутов отображается в разделе «IP-категории».' }) +
+      (svcRow ? panel('Сервисы', '<ul class="rows">' + svcRow + '</ul>') : '');
   },
   'd-adaptive'() {
     // fix.38 (owner 12.11.2026, mock-up v3/v4): the switch; «Сейчас» - what autopick does, live while
