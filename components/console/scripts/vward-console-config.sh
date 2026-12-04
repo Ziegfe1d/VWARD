@@ -494,6 +494,16 @@ ndm_secret() {
     printf '%s\n' "$ns_out" | "$JQ" -e 'type == "array" and length > 0 and ([.. | objects | select(.status? == "error")] | length == 0)' >/dev/null 2>&1
 }
 
+invalidate_device_map() {
+    # Also cancel an interface scan that began before this change. With an
+    # older profile library, keep the existing cache removal during updates.
+    if command -v vward_device_map_invalidate >/dev/null 2>&1; then
+        vward_device_map_invalidate
+    else
+        rm -f "$VWARD_DEVICE_MAP_CACHE"
+    fi
+}
+
 load_profile_base() {
     lib=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
     [ -r "$lib" ] || die profile_unavailable
@@ -538,7 +548,7 @@ load_profile_own() {
         og_routed=1
     fi
     set_kv "$VWARD_DEVICE_CONFIG" VWARD_POLICY_GROUP "$OWN_GROUP" 0600 || :
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     ( unset VWARD_POLICY_GROUP; vward_profile_load >/dev/null 2>&1 && [ "$VWARD_POLICY_GROUP" = "$OWN_GROUP" ] ) || {
         [ "$og_routed" = 0 ] || ndm "dns-proxy no route object-group $OWN_GROUP $VWARD_TUNNEL_INTERFACE"
         [ "$og_made" = 0 ] || ndm "no object-group fqdn $OWN_GROUP"
@@ -957,7 +967,7 @@ tunnel_undo() {
         1) cp -p "$DEVCONF_ORIG" "$VWARD_DEVICE_CONFIG" || undo_rc=1 ;;
         0) rm -f "$VWARD_DEVICE_CONFIG" || undo_rc=1 ;;
     esac
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     return "$undo_rc"
 }
 
@@ -982,7 +992,7 @@ op_policy_group() {
     policy_group_candidates | grep -qxF "$1" || die group_not_routed
     change_lock
     set_kv "$VWARD_DEVICE_CONFIG" VWARD_POLICY_GROUP "$1" 0600 || done_ok "policy-group $1" unchanged
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     (
         unset VWARD_POLICY_GROUP
         vward_profile_load >/dev/null 2>&1 && [ "$VWARD_POLICY_GROUP" = "$1" ]
@@ -1007,7 +1017,7 @@ op_tunnel() {
     case "$OLD_IF" in OpkgTun[0-9]|OpkgTun[0-9][0-9]) engine_tunnel "$OLD_IF" || MOVE_ALL=1 ;; esac
     [ "$(awk -F= '$1=="FAILOPEN_ACTIVE"{print $2}' "$TUNNEL_GUARD_STATE" 2>/dev/null)" != 1 ] || die failopen_active
 
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     map=$(vward_device_map 2>/dev/null) || die router_config_unavailable
     NEW_DEV=$(vward_map_vpns "$map" "${VWARD_WAN_DEVICE:-}" | awk -v n="$NEW_IF" '$1==n {print $2; exit}')
     vward_valid_ifname "$NEW_DEV" || die unknown_tunnel 64
@@ -1141,7 +1151,7 @@ op_tunnel() {
         { k=$0; sub(/=.*/, "", k); if (k in v) { if (!(k in done)) print k "=" v[k]; done[k]=1; next } print }
         END {for (k in v) if (!(k in done)) print k "=" v[k]}' > "$TMPFILE" || die write_failed
     install_tmp "$VWARD_DEVICE_CONFIG" 0600 || die write_failed
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     (
         unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
         vward_profile_load >/dev/null 2>&1 &&
@@ -3346,7 +3356,7 @@ create_on_engine() {
                  die "$en_err" ;;
         *) die engine_failed ;;
     esac
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     printf '%s\n' "$en_out" | grep -E '^info\.(name|handshake)=' | head -n 2
     tunnel_summary "$PLAN"
     done_ok "tunnel-conf create engine $(printf '%s\n' "$en_out" | sed -n 's/^info\.name=//p') endpoint=$(conf_get endpoint "$PLAN")" changed
@@ -3456,7 +3466,7 @@ op_tunnel_vless() {
     case "$(printf '%s\n' "$vl_out" | tail -n 1)" in
         result=checked) printf '%s\n' "$vl_out" | grep '^info\.'; done_ok "tunnel-conf check vless" checked ;;
         result=changed)
-            rm -f "$VWARD_DEVICE_MAP_CACHE"
+            invalidate_device_map
             printf '%s\n' "$vl_out" | grep -E '^info\.(name|handshake)=' | head -n 2
             done_ok "tunnel-conf create vless $(printf '%s\n' "$vl_out" | sed -n 's/^info\.name=//p')" changed ;;
         error=*) relay_reason "$vl_out"
@@ -3508,7 +3518,8 @@ op_tunnel_conf() {
                              die "$en_err" ;;
                     *) die engine_failed ;;
                 esac
-                rm -f "$VWARD_DEVICE_MAP_CACHE" "$TUNNEL_HEALTH_STATE"
+                invalidate_device_map
+                rm -f "$TUNNEL_HEALTH_STATE"
                 printf '%s\n' "$en_out" | grep '^info\.handshake=' | head -n 1
                 tunnel_summary "$PLAN"
                 done_ok "tunnel-conf replace engine $tc_arg endpoint=$(conf_get endpoint "$PLAN")" changed
@@ -3601,7 +3612,7 @@ op_tunnel_conf() {
             save_router || die config_save_failed
             TXN=0
             store_conf "$NEW_IF" "$tc_file" || audit "tunnel $NEW_IF conf not stored"
-            rm -f "$VWARD_DEVICE_MAP_CACHE"
+            invalidate_device_map
             printf 'info.name=%s\n' "$NEW_IF"
             tunnel_summary "$PLAN"
             done_ok "tunnel-conf create $NEW_IF endpoint=$(conf_get endpoint "$PLAN")" changed ;;
@@ -3628,7 +3639,7 @@ op_tunnel_conf() {
                 *) die engine_failed ;;
             esac
             ad_new=$(printf '%s\n' "$en_out" | sed -n 's/^info\.name=//p' | head -n 1)
-            rm -f "$VWARD_DEVICE_MAP_CACHE"
+            invalidate_device_map
             printf 'info.name=%s\n' "$ad_new"
             # The VWARD tunnel itself moves first; then lists and subnets, and the old one goes.
             step move
@@ -3662,7 +3673,8 @@ op_tunnel_state() {
         fi
         ndm "interface $2 down" || { ! engine_tunnel "$2" || "$ENG" enable "$2" >/dev/null 2>&1; die router_rejected; }
         save_router || die config_save_failed
-        rm -f "$VWARD_DEVICE_MAP_CACHE" "$TUNNEL_HEALTH_STATE"
+        invalidate_device_map
+        rm -f "$TUNNEL_HEALTH_STATE"
         done_ok "tunnel-state down $2" changed
     fi
     if engine_tunnel "$2"; then
@@ -3677,7 +3689,8 @@ op_tunnel_state() {
         ndm "interface $2 up" || die router_rejected
     fi
     [ "$1" != up ] || save_router || die config_save_failed
-    rm -f "$VWARD_DEVICE_MAP_CACHE" "$TUNNEL_HEALTH_STATE"
+    invalidate_device_map
+    rm -f "$TUNNEL_HEALTH_STATE"
     done_ok "tunnel-state $1 $2" changed
 }
 
@@ -3819,7 +3832,8 @@ op_tunnel_delete() {
     save_router || die config_save_failed
     TXN=0
     td_lists=$(grep -c . "$JOURNAL.lists") td_nets=$(grep -c . "$JOURNAL.nets")
-    rm -f "${TUNNEL_STORE:?}/$1/"*.conf "$VWARD_DEVICE_MAP_CACHE" "$JOURNAL.lists" "$JOURNAL.nets"
+    invalidate_device_map
+    rm -f "${TUNNEL_STORE:?}/$1/"*.conf "$JOURNAL.lists" "$JOURNAL.nets"
     rmdir "${TUNNEL_STORE:?}/$1" 2>/dev/null
     # The guard's memory of lists moved off this tunnel: nothing to come back to any more.
     td_gd=${TUNNEL_GUARD_STATE%/*}
@@ -4170,7 +4184,7 @@ op_backup_restore() {
         mkdir -p "$ROUTE_STATE" && cp "$br_stage/state/adaptive-persist.txt" "$PERSIST" || { rm -rf "${br_stage:?}"; die restore_failed; }
     fi
     rm -rf "${br_stage:?}"
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     mkdir -p "$ROUTE_STATE" 2>/dev/null && echo 0 > "$REFRESH_TS" 2>/dev/null
     done_ok "backup-restore $1" changed
 }
