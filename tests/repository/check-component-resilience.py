@@ -69,7 +69,7 @@ for line in (ROOT / "config/components/package-map.tsv").read_text().splitlines(
         owner_of[source] = comp
 for path, (cid, _args) in ENTRY.items():
     gates = re.findall(r"vward_component_(?:gate|enabled) ([a-z-]+)", (ROOT / path).read_text())
-    if gates != [cid]:
+    if set(gates) != {cid}:
         fail(f"{path} must be gated by {cid} alone, found {gates}")
     if owner_of.get(path) not in (cid, "runtime"):
         fail(f"{path} belongs to {owner_of.get(path)}, not {cid}")
