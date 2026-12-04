@@ -16,6 +16,7 @@ grep -Fq 'trap wan_signal_exit 1 2 15' "$SOURCE" ||
 
 printf '. "%s"\n' "$ROOT/components/runtime/lib/vward-runtime-admission.sh" > "$WORK/functions.sh"
 sed -n \
+    -e '/^wg_recovery_dir()/,/^}/p' \
     -e '/^wg_num()/,/^}/p' \
     -e '/^wg_reset_fail()/,/^}/p' \
     -e '/^wg_reset_all()/,/^}/p' \
@@ -29,6 +30,32 @@ sed -n \
 cat >> "$WORK/functions.sh" <<'SH'
 vward_interface_state(){ printf '%s\n' "${WAN_TEST_INTERFACE_STATE:-up}"; }
 SH
+
+# Test the production probe branch with the healthy route and each fallback
+# trigger. Keep the two alternate probes available on unconfirmed rounds.
+sed -n '/^wg_probe_paths()/,/^}/p' "$SOURCE" > "$WORK/probes.sh"
+cat >> "$WORK/probes.sh" <<'SH'
+test_ping() {
+    for destination do :; done
+    printf '%s\n' "$destination" >> "$WG_PROBE_LOG"
+    [ "$destination" != 1.0.0.1 ] || [ "$WG_PROBE_PRIMARY" = 0 ]
+}
+PING=test_ping ETH=eth-sample GW=192.0.2.1
+INTERNET=$1 DNS_ACCESSIBLE=$2 WG_PROBE_PRIMARY=$3
+wg_probe_paths
+printf '%s %s %s\n' "$PING_CF" "$PING_GW" "$PING_YA"
+SH
+WG_PROBE_LOG="$WORK/wg-probes.log"; export WG_PROBE_LOG
+for sample in 'true true 0|0 skipped skipped|1' 'true true 1|1 0 0|3' \
+    'false true 0|0 0 0|3' 'true false 0|0 0 0|3'; do
+    IFS='|' read -r scenario result count <<CASE
+$sample
+CASE
+    : > "$WG_PROBE_LOG"
+    test "$(sh "$WORK/probes.sh" $scenario)" = "$result" &&
+        test "$(wc -l < "$WG_PROBE_LOG")" -eq "$count" ||
+        fail "unexpected WAN probes for $scenario"
+done
 
 for fn in wan_run_up wan_restore_incomplete_bounce wan_signal_exit wan_recover; do
     grep -q "^$fn()" "$WORK/functions.sh" || fail "missing $fn helper"

@@ -316,8 +316,10 @@ sh tests/repository/check-update-boot-recovery.sh || fail "Updater boot recovery
 sh tests/repository/check-full-health-profile.sh || fail "Full update health profile"
 python3 tests/repository/check-ads-privacy-settings-registry.py || fail "Ads & Privacy Guard settings registry"
 python3 tests/repository/check-ads-privacy-integration.py || fail "Ads & Privacy Guard integration"
-grep -Fq 'interface $VWARD_WAN_INTERFACE down' components/wan-guard/scripts/vward-wan-guard.sh || fail "WAN down action is not profile-bound"
-grep -Fq 'interface $VWARD_WAN_INTERFACE up' components/wan-guard/scripts/vward-wan-guard.sh || fail "WAN up action is not profile-bound"
+for step in down up; do
+    grep -Fq 'vward_wan_bounce_step "$LOCKDIR" "$WAN_BOUNCE_MARKER" "$NDMC" "$VWARD_WAN_INTERFACE" '"$step" \
+        components/wan-guard/scripts/vward-wan-guard.sh || fail "WAN $step action is not profile-bound"
+done
 grep -Fq '"$CAPTURE_FILTER"' components/route-engine/scripts/vward-route-engine.sh || fail "DNS capture filter is not expanded safely"
 grep -Fq "'src net \$VWARD_LAN_SUBNET" components/route-engine/scripts/vward-route-engine.sh && fail "DNS capture filter remains single-quoted"
 python3 tests/repository/check-policy-sync-safety.py || fail "VPN audit safety"

@@ -63,12 +63,8 @@ emit_state()
     DETAIL="$2"
     wan_recover "$CLASS"
 
-    PREV=""
-
-    if [ -f "$STATE" ]
-    then
-        PREV="$(cat "$STATE" 2>/dev/null)"
-    fi
+    PREV=
+    [ ! -r "$STATE" ] || IFS= read -r PREV < "$STATE" || :
 
     echo "VERSION=$VERSION"
     echo "MODE=$MODE"
@@ -93,6 +89,15 @@ emit_state()
 REC_DIR="${VWARD_WAN_RECOVERY_DIR:-/tmp/vward-wan-guard-recovery}"
 REC_LOG="${VWARD_WAN_RECOVERY_LOG:-/opt/var/log/vward-wan-guard-recovery.log}"
 WAN_BOUNCE_MARKER="$REC_DIR/owned-down"
+WG_REC_READY=0
+
+wg_recovery_dir()
+{
+    [ "${WG_REC_READY:-0}" = 0 ] || return 0
+    { [ -d "$REC_DIR" ] || (umask 077; mkdir -p "$REC_DIR"); } &&
+        vward_wan_recovery_dir_ok "$REC_DIR" || return 1
+    WG_REC_READY=1
+}
 
 CONFIRM_FAILURES=3
 # Minutes between checks (cron starts this every minute); a failure being
@@ -156,6 +161,27 @@ wg_rci_get()
     printf '%s' "$WG_RCI"
 }
 
+wg_probe_paths()
+{
+    "$PING" -c 1 -W 2 -I "$ETH" 1.0.0.1 >/dev/null 2>&1
+    PING_CF=$?
+    if [ "$PING_CF" = 0 ] && [ "$INTERNET" = true ] && [ "$DNS_ACCESSIBLE" = true ]; then
+        # The provider path and routing/DNS reports agree. More probes cannot
+        # change the classification; keep them for unconfirmed rounds.
+        PING_GW=skipped PING_YA=skipped
+        return 0
+    fi
+
+    PING_GW=1
+    if [ -n "$GW" ] && [ "$GW" != "null" ]; then
+        "$PING" -c 1 -W 2 -I "$ETH" "$GW" >/dev/null 2>&1
+        PING_GW=$?
+    fi
+
+    "$PING" -c 1 -W 2 -I "$ETH" 77.88.8.1 >/dev/null 2>&1
+    PING_YA=$?
+}
+
 # wg_rci_missing REASON: Keenetic's RCI did not answer (busy: 99 «UTILITY_DEGRADED» in 17 hours
 # on a router whose internet worked, 2026-10-24). The connection is checked without it (fix.33.2,
 # WP-B): the carrier and an outside address through the WAN device. Up: nothing is known to be
@@ -194,7 +220,9 @@ wg_rci_missing()
 
 wg_reset_fail()
 {
-    rm -f "$REC_DIR/fail_class"
+    if [ -e "$REC_DIR/fail_class" ] || [ -L "$REC_DIR/fail_class" ]; then
+        rm -f "$REC_DIR/fail_class"
+    fi
     echo 0 > "$REC_DIR/fail_count"
 }
 
@@ -302,7 +330,7 @@ wan_recover()
 
     WR_CLASS="$1"
 
-    mkdir -p "$REC_DIR" && vward_wan_recovery_dir_ok "$REC_DIR" || {
+    wg_recovery_dir || {
         ACTION="WAN_BOUNCE_MARKER_FAILED"
         return
     }
@@ -515,7 +543,7 @@ if ! vward_lock_take "$LOCKDIR"; then
 fi
 LOCK_OWNED=1
 
-if { [ -e "$REC_DIR" ] || [ -L "$REC_DIR" ]; } && ! vward_wan_recovery_dir_ok "$REC_DIR"; then
+if { [ -e "$REC_DIR" ] || [ -L "$REC_DIR" ]; } && ! wg_recovery_dir; then
     echo "CLASS=WAN_RECOVERY_FAILED"
     echo "ACTION=WAN_BOUNCE_MARKER_FAILED"
     exit 1
@@ -531,7 +559,9 @@ fi
 # Disabled: an interrupted bounce above was still finished; nothing else runs.
 vward_component_gate wan-guard
 
-UPTIME="$(awk '{print int($1)}' /proc/uptime 2>/dev/null)"
+UPTIME=
+read -r UPTIME _ < /proc/uptime 2>/dev/null || UPTIME=
+UPTIME=${UPTIME%%.*}
 
 case "$UPTIME" in
     ''|*[!0-9]*)
@@ -557,7 +587,7 @@ if [ "$CHECK_INTERVAL_MIN" -gt 1 ] && [ "$(wg_num "$REC_DIR/fail_count" 0)" -eq 
         exit 0
     fi
 fi
-{ [ -d "$REC_DIR" ] || mkdir -p "$REC_DIR" 2>/dev/null; } && echo "$UPTIME" > "$REC_DIR/last_check" 2>/dev/null
+wg_recovery_dir 2>/dev/null && echo "$UPTIME" > "$REC_DIR/last_check" 2>/dev/null
 
 ISP_JSON="$(wg_rci_get "$RCI_ISP")"
 NET_JSON="$(wg_rci_get "$RCI_NET")"
@@ -604,21 +634,7 @@ read -r OPERSTATE 2>/dev/null < "/sys/class/net/$ETH/operstate" || OPERSTATE=unk
 [ -n "$CARRIER" ] || CARRIER=unknown
 [ -n "$OPERSTATE" ] || OPERSTATE=unknown
 
-PING_GW=1
-PING_CF=1
-PING_YA=1
-
-if [ -n "$GW" ] && [ "$GW" != "null" ]
-then
-    "$PING" -c 1 -W 2 -I "$ETH" "$GW" >/dev/null 2>&1
-    PING_GW=$?
-fi
-
-"$PING" -c 1 -W 2 -I "$ETH" 1.0.0.1 >/dev/null 2>&1
-PING_CF=$?
-
-"$PING" -c 1 -W 2 -I "$ETH" 77.88.8.1 >/dev/null 2>&1
-PING_YA=$?
+wg_probe_paths
 
 CLASS="UNKNOWN"
 
@@ -635,27 +651,27 @@ elif [ -z "$ADDRESS" ] || \
 then
     CLASS="DHCP_FAILURE"
 
-elif { [ "$PING_CF" -eq 0 ] || [ "$PING_YA" -eq 0 ]; } && \
+elif { [ "$PING_CF" = 0 ] || [ "$PING_YA" = 0 ]; } && \
      [ "$DNS_ACCESSIBLE" != "true" ]
 then
     CLASS="DNS_ONLY_FAILURE"
 
 elif [ "$INTERNET" = "true" ] && \
-     { [ "$PING_CF" -eq 0 ] || \
-       [ "$PING_YA" -eq 0 ] || \
+     { [ "$PING_CF" = 0 ] || \
+       [ "$PING_YA" = 0 ] || \
        [ "$GW_ACCESSIBLE" = "true" ]; }
 then
     CLASS="HEALTHY"
 
-elif [ "$PING_GW" -ne 0 ] && \
+elif [ "$PING_GW" != 0 ] && \
      [ "$GW_ACCESSIBLE" != "true" ] && \
-     [ "$PING_CF" -ne 0 ] && \
-     [ "$PING_YA" -ne 0 ]
+     [ "$PING_CF" != 0 ] && \
+     [ "$PING_YA" != 0 ]
 then
     CLASS="GATEWAY_FAILURE"
 
-elif [ "$PING_CF" -ne 0 ] && \
-     [ "$PING_YA" -ne 0 ] && \
+elif [ "$PING_CF" != 0 ] && \
+     [ "$PING_YA" != 0 ] && \
      [ "$INTERNET" != "true" ]
 then
     CLASS="INTERNET_FAILURE"

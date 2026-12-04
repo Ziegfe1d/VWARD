@@ -146,7 +146,7 @@ exit 0
     # Keenetic has applied down, and the reply is still in flight when the
     # calling process disappears. A second job must wait for that command.
     guard_source = GUARD.read_text()
-    guard_functions = ["wg_num", "wg_reset_fail", "wg_reset_all", "wg_bucket_count", "wg_bucket_inc", "wan_recover"]
+    guard_functions = ["wg_recovery_dir", "wg_num", "wg_reset_fail", "wg_reset_all", "wg_bucket_count", "wg_bucket_inc", "wan_recover"]
     automatic = """
 . "$VWARD_PROFILE_LIB"; vward_profile_load
 . "$VWARD_ADMISSION_LIB"
