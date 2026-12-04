@@ -33,7 +33,9 @@ cleanup()
 
     # Other maintenance helpers can use the same library during this run.
     vlg_claim=$SUPERVISOR_TICKET
-    vward_lock_gate_leave "$LOCK"
+    vlg_boot=${SUPERVISOR_TICKET##*/}
+    vlg_boot=${vlg_boot%%.*}
+    vward_lock_gate_quiet "$vlg_claim" && vward_lock_gate_leave "$LOCK"
 }
 
 trap cleanup EXIT
@@ -54,14 +56,13 @@ recover_critical()
 {
     # VWARD switched off as a whole: cron and the Panel only.
     [ ! -e "$OFF_FLAG" ] || return 0
-    /opt/etc/init.d/S91vward-route-engine start \
-        >/dev/null 2>&1
 
-    /opt/bin/vward-tunnel-health.sh \
-        >/dev/null 2>&1
-
-    /opt/bin/vward-tunnel-guard.sh \
-        >/dev/null 2>&1
+    /opt/bin/vward-tunnel-health.sh >/dev/null 2>&1 || return 0
+    # A slow check must not start a new guard after S92 stopped its supervisor.
+    CROND_OWNER=${SUPERVISOR_TICKET##*/}
+    vlg_boot=${CROND_OWNER%%.*}
+    vward_lock_gate_live "$CROND_OWNER" && [ ! -e "$OFF_FLAG" ] || return 0
+    /opt/bin/vward-tunnel-guard.sh >/dev/null 2>&1
 }
 
 
@@ -397,21 +398,37 @@ recover_interrupted_requests()
     done
 }
 
-# Claim the current request before acting. A new request for the same command
-# can then occupy the pending slot without being removed by this action.
+agent_process_request()
+(
+    # S92 stops the supervisor by PID. A worker already executing a request
+    # holds both the startup ticket and the update admission until it finishes.
+    # Catch signals in the worker so the programs it executes still receive them.
+    trap ':' HUP INT TERM
+    vlg_claim=$SUPERVISOR_TICKET
+    vlg_key=${vlg_claim##*/}
+    vlg_boot=${vlg_key%%.*}
+    vward_lock_gate_pin || exit 75
+    RQ_LEASE=$vlg_exec_file
+    trap 'vward_admission_leave 2>/dev/null || :; rm -f "$RQ_LEASE"' EXIT
+    VWARD_FOREGROUND=1 vward_admission_enter agent-request self || exit $?
+
+    RQ_NAME=${1##*/}
+    RQ_RUNNING=$REQ_DIR/.running.$RQ_NAME
+    [ ! -e "$RQ_RUNNING" ] && mv -f "$1" "$RQ_RUNNING" 2>/dev/null || exit 0
+    RQ_BY=; [ ! -s "$RQ_RUNNING" ] || read -r RQ_BY < "$RQ_RUNNING" || :
+    RQ_BY=${RQ_BY:-unknown}
+    VWARD_ACTOR="components-agent asked-by=$RQ_BY"
+    [ -e "$OFF_FLAG" ] || agent_do "$RQ_NAME"
+    rm -f "$RQ_RUNNING"
+)
+
+# Claim an admitted request before taking action, so a newer request can
+# occupy the pending slot. A pending update leaves the original slot intact.
 process_requests()
 {
     for RQ in "$REQ_DIR"/*; do
         [ -f "$RQ" ] || continue
-        RQ_NAME=${RQ##*/}
-        RQ_RUNNING=$REQ_DIR/.running.$RQ_NAME
-        [ ! -e "$RQ_RUNNING" ] && mv -f "$RQ" "$RQ_RUNNING" 2>/dev/null || continue
-        RQ_BY=; [ ! -s "$RQ_RUNNING" ] || read -r RQ_BY < "$RQ_RUNNING" || :
-        RQ_BY=${RQ_BY:-unknown}
-        VWARD_ACTOR="components-agent asked-by=$RQ_BY"
-        [ -e "$OFF_FLAG" ] || agent_do "$RQ_NAME"
-        VWARD_ACTOR=components-agent
-        rm -f "$RQ_RUNNING"
+        agent_process_request "$RQ" || return 0
     done
 }
 
@@ -930,6 +947,7 @@ log_event "SUPERVISOR_START|pid=$$"
 recover_interrupted_requests
 SUP_STARTED=$(date +%s)
 DOH_SKIP=0 DOH_WAIT=1 DOH_FAILS=0
+CROND_RECOVERY_PID=0 CROND_RECOVERY_START=
 TICK=0
 
 
@@ -937,6 +955,7 @@ while :; do
 
     date > "$HEARTBEAT"
 
+    CROND_RECOVERED=0
     PIDS=$(pidof crond 2>/dev/null)
     CNT=$(echo "$PIDS" | wc -w)
 
@@ -956,7 +975,7 @@ while :; do
 
             log_event "CROND_RESTARTED|pid=$PIDS"
 
-            recover_critical
+            CROND_RECOVERED=1
 
         else
             log_event "CROND_RESTART_FAILED|count=$CNT|pids=$PIDS"
@@ -970,6 +989,15 @@ while :; do
 
     TICK=$((TICK + 1))
     [ -e "$OFF_FLAG" ] || keep_route_engine
+    # The tunnel guard can send a request and wait for this supervisor.
+    # Keep processing its queue while the missed tunnel checks run.
+    if [ "$CROND_RECOVERED" -ne 0 ] &&
+       { ! vward_pid_start_var "$CROND_RECOVERY_PID" || [ "$VA_PS" != "$CROND_RECOVERY_START" ]; }; then
+        recover_critical </dev/null &
+        CROND_RECOVERY_PID=$!
+        CROND_RECOVERY_START=
+        ! vward_pid_start_var "$CROND_RECOVERY_PID" || CROND_RECOVERY_START=$VA_PS
+    fi
     # Once a minute, not on the first round: at boot S93 starts the Panel just after.
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick

@@ -281,6 +281,7 @@ python3 tests/repository/check-route-engine-restore.py || fail "AdaptiveAuto res
 python3 tests/repository/check-route-engine-start-reads.py || fail "engine start reads the configuration once (31.10 START_FAILED loop)"
 python3 tests/repository/check-route-engine-start-wait.py || fail "slow healthy engine start is waited for; a passing second core does not restart"
 python3 tests/repository/check-route-engine-watchdog.py || fail "Watchdog counts engine cores, not subshells"
+python3 tests/repository/check-crond-recovery.py || fail "One rate-limited route engine check after crond recovery"
 python3 tests/repository/check-route-engine-bind-workers.py || fail "DNS workers remain children; real duplicate detected"
 python3 tests/repository/check-keenetic-cache-owner.py || fail "Dead config reader does not delay restart"
 python3 tests/repository/check-keenetic-cache-race.py || fail "A dropped Keenetic config copy is read again, never answered empty"

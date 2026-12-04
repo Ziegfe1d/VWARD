@@ -291,16 +291,27 @@ vward_admission_leave() {
     va_owner= va_saved_start=
     [ -r "$va_slot/pid" ] && read -r va_owner < "$va_slot/pid" || return 1
     [ -r "$va_slot/pid_start" ] && read -r va_saved_start < "$va_slot/pid_start" || return 1
-    vward_pid_start_var $$ || return 1
-    [ "$va_owner" = "$$" ] && [ "$va_saved_start" = "$VA_PS" ] || return 1
+    va_self=$$
+    if [ "${VWARD_ADMISSION_SELF:-}" = self ]; then
+        IFS=' ' read -r va_self _ < /proc/self/stat || return 1
+    fi
+    vward_pid_start_var "$va_self" || return 1
+    [ "$va_owner" = "$va_self" ] && [ "$va_saved_start" = "$VA_PS" ] || return 1
     rm -f "$va_slot/pid" "$va_slot/pid_start" "$va_slot/component" 2>/dev/null || return 1
     rmdir "$va_slot" 2>/dev/null || return 1
     VWARD_ADMISSION_OWNED=0
     VWARD_ADMISSION_SLOT=
+    VWARD_ADMISSION_SELF=
 }
 
+# A shell worker uses "self" if its actual PID differs from $$.
 vward_admission_enter() {
     va_component=${1:-runtime}
+    va_self=$$
+    va_self_mode=${2:-}
+    if [ "$va_self_mode" = self ]; then
+        IFS=' ' read -r va_self _ < /proc/self/stat || return 1
+    fi
     VWARD_ADMISSION_COMPONENT=$va_component
     vward_background
     case "$va_component" in ''|*[!A-Za-z0-9_.-]*) return 64 ;; esac
@@ -327,13 +338,13 @@ vward_admission_enter() {
     else
         [ -O "$va_active" ] || return 1
     fi
-    vward_pid_start_var $$ || return 1
+    vward_pid_start_var "$va_self" || return 1
     va_start=$VA_PS
-    va_slot="$va_active/$va_component.$$.$va_start"
+    va_slot="$va_active/$va_component.$va_self.$va_start"
     (umask 077; mkdir "$va_slot") 2>/dev/null || return 1
     # Written under umask 077: the files are 0600 without a chmod.
     if ! (umask 077
-          printf '%s\n' "$$" > "$va_slot/pid" &&
+          printf '%s\n' "$va_self" > "$va_slot/pid" &&
           printf '%s\n' "$va_start" > "$va_slot/pid_start" &&
           printf '%s\n' "$va_component" > "$va_slot/component") 2>/dev/null; then
         rm -f "$va_slot/pid" "$va_slot/pid_start" "$va_slot/component" 2>/dev/null
@@ -341,6 +352,7 @@ vward_admission_enter() {
         return 1
     fi
     VWARD_ADMISSION_SLOT=$va_slot
+    VWARD_ADMISSION_SELF=$va_self_mode
     VWARD_ADMISSION_OWNED=1
     [ "${VWARD_ADMISSION_TEST_REQUEST_AFTER_REGISTER:-0}" != 1 ] || printf 'test-request\n' > "$va_request"
     if [ -e "$va_request" ] || [ -L "$va_request" ] || [ -e "$va_barrier" ] || [ -L "$va_barrier" ]; then
@@ -416,19 +428,23 @@ vward_lock_gate_number() {
     [ "${#vlg_n}" -le 10 ] && [ "$vlg_n" -lt 2147483647 ] || return 2
     printf '%s\n' "$vlg_n"
 }
-# A final filesystem utility may outlive the shell which called it. Its own
-# actual identity is registered before exec, just as for DATA publication.
-vward_lock_gate_exec() (
-    # Final mkdir must create a private lock independently of the caller's
-    # ambient umask; this affects only the leased utility's own process.
-    umask 077
+# Register the actual worker identity before starting the protected work.
+vward_lock_gate_pin() {
     vward_lock_gate_dir "$vlg_claim" && vward_lock_gate_live "$vlg_key" || return 75
     IFS=' ' read -r vlg_exec_pid _ < /proc/self/stat || return 75
     vward_pid_start_var "$vlg_exec_pid" || return 75;vlg_exec_start=$VA_PS
-    (umask 077;printf '%s\n' "$vlg_boot" > "$vlg_claim/exec.$vlg_exec_pid.$vlg_exec_start") || return 75
+    vlg_exec_file=$vlg_claim/exec.$vlg_exec_pid.$vlg_exec_start
+    (umask 077;printf '%s\n' "$vlg_boot" > "$vlg_exec_file") || return 75
     # If the parent died before registration, no write may start. If it dies
     # after this test, contenders see this actual exec PID until it is gone.
     vward_lock_gate_dir "$vlg_claim" && vward_lock_gate_live "$vlg_key" || return 75
+}
+
+# A final filesystem utility may outlive the shell which called it.
+vward_lock_gate_exec() (
+    # Keep mkdir private independently of the caller's ambient umask.
+    umask 077
+    vward_lock_gate_pin || return 75
     exec "$@"
 )
 vward_lock_gate_quiet() {
