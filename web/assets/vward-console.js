@@ -1772,7 +1772,7 @@ function routeSourcesRow(r) {
 }
 function routeSourceDetails({ source, data, enabled, status }) {
   const lines = [];
-  if (!enabled) lines.push('Обновление выключено · ' + (source.ip ? 'IP-категории' : 'Инструменты маршрутов'));
+  if (!enabled) lines.push('Источник не обновляется. ' + (source.ip ? 'IP-категории выключены.' : 'Инструменты маршрутов выключены.'));
   if (status === 'unknown') return lines.concat('Нет данных о загрузке');
   const labels = { ok: 'Данные обновлены', unchanged: 'Данные без изменений', fail: 'Не удалось обновить' };
   lines.push('Попытка ' + fmtStamp(data.ts) + ' · ' + labels[status]);

@@ -70,11 +70,18 @@ assert.equal(routeSourcesRow({sources: ROUTE_SOURCES.map(x => ({id:x.id,ts:10,ok
 """
 page_start = JS.index("  'd-rsources'() {")
 page_end = JS.index("  'd-adaptive'() {", page_start)
-ui += "const pages = {\n" + JS[page_start:page_end] + "};\n" + """
+ui += "const pages = {\n" + JS[page_start:page_end] + "};\n" + r"""
 const S = { route: data, services: { ok: true, services: [{id:'test'}] } };
 const esc = String, catalogStamp = String, panel = (title, body) => '<section title="' + title + '">' + body + '</section>';
 const loadError = () => '', kv = () => '', btn = () => '', resultBox = () => '', ico = () => '';
 const page = pages['d-rsources']();
+const disabledReason = 'Источник не обновляется. IP-категории выключены.';
+assert.ok(!page.includes(disabledReason));
+ipOn = false;
+const disabledPage = pages['d-rsources']();
+assert.equal(disabledPage.split(disabledReason).length - 1, 3);
+assert.match(disabledPage, /Официальные подсети сервисов.*Источник не обновляется\. IP-категории выключены\..*Попытка T21/);
+ipOn = true;
 assert.equal((page.split('</section>')[0].match(/<li class="row">/g) || []).length, 7);
 assert.match(page, /<section title="Сервисы">.*Каталог сервисов iplist/);
 delete S.services;
