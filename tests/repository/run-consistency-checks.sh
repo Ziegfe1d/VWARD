@@ -221,6 +221,7 @@ python3 tests/repository/check-console-tunnels.py || fail "VPN list and tunnel p
 python3 tests/repository/check-console-tunnel-status.py || fail "Tunnel statuses: owner switch-off quiet, agent switch-off with time and reason"
 python3 tests/repository/check-agents-watch.py || fail "agents observation mode"
 python3 tests/repository/check-console-overview-cards.py || fail "Overview cards: three lines, honest values"
+python3 tests/repository/check-console-wan-status.py || fail "Panel WAN: verified cable status and stale data"
 python3 tests/repository/check-console-components.py || fail "«Компоненты»: groups, one state model, nothing green unconfirmed"
 python3 tests/repository/check-console-lists-center.py || fail "r-lists: domain lists center, managed lists only"
 python3 tests/repository/check-console-ads-ui.py || fail "ads-ui: order, honest statuses, exact share"

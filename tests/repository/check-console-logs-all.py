@@ -4,9 +4,11 @@ journal in one timeline (times with and without a zone), a line without a time s
 with its entry, and each entry is marked with its journal; copy, share and save take
 what is shown."""
 
+import io
 import json
 import os
 import subprocess
+import tarfile
 from datetime import datetime
 from pathlib import Path
 
@@ -142,6 +144,21 @@ with tempfile.TemporaryDirectory() as tmp:
     (log / "vward/archive/vward-tunnel-guard.log.20261111-000000.gz").write_text("old")
     e = os.environ | {"REQUEST_METHOD": "GET", "QUERY_STRING": "action=log&name=all&count=20", "VWARD_ROOT_PREFIX": str(tmp), "JQ": jq or "jq",
                       "VWARD_PROFILE_LIB": str(tmp / "none")}
+    def archive(root):
+        return subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], capture_output=True, timeout=30,
+                              env=e | {"VWARD_ROOT_PREFIX": str(root), "VWARD_LOG_ROOT": str(root / "opt/var/log"),
+                                       "QUERY_STRING": "action=log-archive"}).stdout
+
+    archive_head, archive_data = archive(tmp).split(b"\n\n", 1)
+    if b"Content-Type: application/gzip" not in archive_head or b"Content-Disposition: attachment" not in archive_head:
+        fail(f"archive must be streamed as a download: {archive_head!r}")
+    with tarfile.open(fileobj=io.BytesIO(archive_data), mode="r:gz") as tar:
+        names = tar.getnames()
+        if "vward-wan-guard.log" not in names or "vward/archive/vward-tunnel-guard.log.20261111-000000.gz" not in names:
+            fail(f"archive omitted a live or retained journal: {names!r}")
+    missing_head, _ = archive(tmp / "no-logs").split(b"\n\n", 1)
+    if b"Status: 404 Not Found" not in missing_head or b"Content-Disposition: attachment" in missing_head:
+        fail(f"an unavailable archive must be an HTTP failure, not a downloaded error document: {missing_head!r}")
     out = subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], env=e, capture_output=True, text=True).stdout.split("\n\n", 1)[-1]
     heads = re.findall(r"^@@VWARD-LOG ([a-z]+)$", out, re.M)
     if heads != all_api or "class=HEALTHY" not in out or out.count("|OK") != 20 or "10:39:00|OK" not in out:

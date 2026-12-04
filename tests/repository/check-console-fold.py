@@ -51,9 +51,34 @@ if "folded" in o["otherPage"] or "BODY" not in o["otherPage"]:
     fail("a fold on one page does not fold a block of the same title on another")
 if JS.count("{ fixed: true,") != 2:
     fail("both address checks stay open")
-for need in ("const fold = e.target.closest('[data-fold]');", "foldToggle(fold.dataset.fold); render(); return;"):
-    if need not in JS:
-        fail(f"the click lacks {need}")
+start = JS.index("  const fold = e.target.closest('[data-fold]');")
+handler = JS[start:JS.index("  const opt = e.target.closest('.dd-opt');", start)]
+keyboard = r"""
+const assert = require('node:assert/strict');
+let active, folded, rendered, focus;
+const button = { dataset: { fold: 'vpn|Туннели' }, classList: { contains: () => true } };
+const replacement = { dataset: button.dataset, focus: options => { focus = options; } };
+const another = { dataset: { fold: 'vpn|Другой блок' }, focus: () => assert.fail('focused another block') };
+const document = { get activeElement() { return active; }, querySelectorAll: () => [another, replacement] };
+const foldToggle = key => { folded = key; };
+const render = () => { rendered = true; active = null; };
+function click(e) {
+""" + handler + """
+}
+const e = { target: { closest: () => button }, stopPropagation: () => {} };
+active = button;
+click(e);
+assert.equal(folded, button.dataset.fold);
+assert.equal(rendered, true);
+assert.deepEqual(focus, { preventScroll: true });
+active = another;
+focus = undefined;
+click(e);
+assert.equal(focus, undefined, 'folding must not steal focus');
+"""
+r = subprocess.run(["node", "-e", keyboard], text=True, capture_output=True)
+if r.returncode:
+    fail(r.stderr)
 if ".block.folded .block-toggle .icon{transform:rotate(90deg)}" not in CSS or "@media (hover:hover){.block-toggle:hover" not in CSS:
     fail("the arrow turns, and no sticky hover on phones")
 print("CONSOLE_FOLD=PASS")
