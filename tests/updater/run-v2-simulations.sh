@@ -403,11 +403,75 @@ rm -f "$FILES/$(jq -r '.signed.files[0].sha256' "$MANIFEST")"
 runw --apply; rc=$?
 check 'per-file failing: the whole package instead, no error' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-whole-fallback ]' sh "$rc" "$ROOT"
 check 'the fallback is in the log' grep -q 'Per-file update failed; the whole package instead' "$WORK/last.out"
-new_root wrongid
-make_manifest wrongid 0.2.0-rc.2 10 "$CUR_ENGINE"; whole_release wrongid
-jq '.signed.sequence = 11' "$MANIFEST" > "$MANIFEST.x" && mv "$MANIFEST.x" "$MANIFEST"
+
+# The v1 manifest is valid and current, but the CDN no longer serves its tarball.
+download_bin=$WORK/download-bin
+mkdir "$download_bin"
+cat > "$download_bin/curl" <<'EOF'
+#!/bin/sh
+for arg do
+    case "$arg" in
+        https://example.invalid/whole.tar.gz) echo 'fixture: archive unavailable' >&2; exit 22 ;;
+    esac
+done
+exit 99
+EOF
+chmod +x "$download_bin/curl"
+new_root archive-unavailable
+make_manifest archive-unavailable 0.2.0-rc.2 10 "$CUR_ENGINE"; whole_release archive-unavailable
+PATH="$download_bin:$PATH" VWARD_TEST_WHOLE_MANIFEST=$WHOLE run --apply; rc=$?
+check 'unavailable full archive: the signed per-file update is installed' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-archive-unavailable ]' sh "$rc" "$ROOT"
+check 'the archive request actually failed before fallback' grep -q 'fixture: archive unavailable' "$WORK/last.out"
+check 'fallback records the files method' grep -qx 'last_method=files' "$ROOT/opt/var/lib/vward/updater/method.state"
+signed_digest=$(jq -cS '.signed' "$MANIFEST" | sha256sum | awk '{print $1}')
+check 'fallback commits the hash of the original signed manifest' grep -Fxq "manifest_hash=$signed_digest" "$ROOT/opt/var/lib/vward/updater/committed.state"
+
+new_root stale-archive
+make_manifest stale-archive 0.2.0-rc.2 10 "$CUR_ENGINE"; whole_release stale-archive
+mkdir -p "$ROOT/opt/var/lib/vward/updater/pending"
+printf '%s\n' 'cached package of another release' > "$ROOT/opt/var/lib/vward/updater/pending/package.tar.gz"
 runw --apply; rc=$?
-check 'a whole package of another release is not taken' sh -c '[ "$(cat "$1/opt/bin/vward-route.sh")" != route-whole-wrongid ]' sh "$ROOT"
+check 'a stale archive cache does not block the valid full archive' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-whole-stale-archive ]' sh "$rc" "$ROOT"
+
+new_root archive-and-file-unavailable
+make_manifest archive-and-file-unavailable 0.2.0-rc.2 10 "$CUR_ENGINE"; whole_release archive-and-file-unavailable
+rm -f "$FILES/$(jq -r '.signed.files[0].sha256' "$MANIFEST")"
+PATH="$download_bin:$PATH" VWARD_TEST_WHOLE_MANIFEST=$WHOLE run --apply; rc=$?
+check 'both download methods fail without changing installed files' sh -c '[ "$1" -ne 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ ! -e "$2/tmp/vward-update-requested" ]' sh "$rc" "$ROOT"
+
+new_root wrongid
+make_manifest other-release 0.2.0-rc.2 11 "$CUR_ENGINE"; whole_release wrongid
+make_manifest wrongid 0.2.0-rc.2 10 "$CUR_ENGINE"
+runw --apply; rc=$?
+check 'a valid signature on a different whole release does not authorize its package' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-wrongid ]' sh "$rc" "$ROOT"
+
+# Programs stay installed and a second attempt can proceed after automatic DNS quiesces.
+new_root dns-quiesce
+make_manifest dns-quiesce 0.2.0-rc.2 10 "$CUR_ENGINE"
+dns_state=$ROOT/opt/var/lib/vward/dns-pilot/auto
+mkdir -p "$dns_state"
+touch "$dns_state/media-owned" "$dns_state/media-enabled"
+cat > "$ROOT/opt/bin/vward-dns-media.sh" <<'EOF'
+#!/bin/sh
+[ "$1" = auto-suspend ] && [ -n "$VWARD_DNS_AUTO_UPDATE_TOKEN" ] || exit 99
+dns_state=$VWARD_ROOT_PREFIX/opt/var/lib/vward/dns-pilot/auto
+if [ ! -e "$dns_state/can-restore" ]; then
+    echo 'error=dns_restore_unverified' >&2
+    echo 'fixture-private-dns-configuration' >&2
+    exit 1
+fi
+rm -f "$dns_state/media-owned" "$dns_state/media-enabled"
+EOF
+chmod +x "$ROOT/opt/bin/vward-dns-media.sh"
+run --apply; rc=$?
+check 'unverified DNS restore blocks the update before installing' sh -c '[ "$1" -eq 33 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ ! -e "$2/opt/var/lib/vward/updater/committed.state" ]' sh "$rc" "$ROOT"
+check 'the barrier records the DNS controller reason' grep -q 'Could not remove automatic DNS bindings.*dns_restore_unverified' "$WORK/last.out"
+check 'the Panel notes say what could not be verified' grep -q 'Не удалось подтвердить восстановление исходных правил DNS' "$ROOT/opt/var/lib/vward/console/notes.tsv"
+check 'the barrier excludes arbitrary controller output from the log' sh -c '! grep -q fixture-private-dns-configuration "$1"' sh "$WORK/last.out"
+check 'the refusal releases update admission and leaves DNS ownership intact' sh -c '[ ! -e "$1/tmp/vward-update.lock" ] && [ ! -e "$1/tmp/vward-update-requested" ] && [ -f "$2/media-owned" ]' sh "$ROOT" "$dns_state"
+touch "$dns_state/can-restore"
+run --apply; rc=$?
+check 'a retry after a confirmed DNS restore can install and commit' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-dns-quiesce ] && [ ! -e "$3/media-owned" ]' sh "$rc" "$ROOT" "$dns_state"
 
 printf 'v2 simulations: %s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

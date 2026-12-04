@@ -155,7 +155,9 @@ vu_whole_manifest() {
         case "$manifest_url" in https://*/update-manifest.json) ;; *) return 1 ;; esac
         vu_fetch_feed "$manifest_url" "$VU_WHOLE_MANIFEST" "$max_manifest_size" || return 1
     fi
-    vu_manifest_validate_any "$VU_WHOLE_MANIFEST" && vu_manifest_verify_signature "$VU_WHOLE_MANIFEST" || return 1
+    # Verification uses a shell variable named manifest. Keep the caller's
+    # verified schema-2 manifest selected until whole-package staging succeeds.
+    (vu_manifest_validate_any "$VU_WHOLE_MANIFEST" && vu_manifest_verify_signature "$VU_WHOLE_MANIFEST") || return 1
     [ "$(vu_manifest_schema "$VU_WHOLE_MANIFEST")" = 1 ] || return 1
     [ "$(jq -r '.signed.update_id' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.update_id' "$whole_v2")" ] &&
         [ "$(jq -r '.signed.sequence' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.sequence' "$whole_v2")" ]
@@ -238,7 +240,7 @@ vu_v2_stage() {
     jq --slurpfile p "$package_dir/package-manifest.json" \
         '.signed.affected_components = ([$p[0].files[].component] | unique)' "$manifest" > "$VU_VIEW_MANIFEST" || return 1
     if [ "$VU_CHANGED_FILES" -gt 0 ]; then
-        vu_package_validate "$package_dir" "$VU_VIEW_MANIFEST" || return 1
+        (vu_package_validate "$package_dir" "$VU_VIEW_MANIFEST") || return 1
     fi
     VU_PACKAGE_DIR=$package_dir
     VU_FULL_DIR=$full_dir
