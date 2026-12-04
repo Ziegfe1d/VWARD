@@ -146,7 +146,7 @@ restore() {
                 compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" &&
                 [ ! -s "$WORK/saved" ] || return 1
         fi
-        rm -f "$RECOVERY"
+        [ "${1:-}" = keep-record ] || rm -f "$RECOVERY"
         return $?
     fi
     compare_rules -23 "$WORK/current" "$WORK/allowed" > "$WORK/diff" && [ ! -s "$WORK/diff" ] || return 1
@@ -166,7 +166,7 @@ restore() {
     if ! wait_live_rules "$WORK/before"; then
         [ -s "$WORK/before" ] && repair_legacy_live || return 1
     fi
-    rm -f "$RECOVERY"
+    [ "${1:-}" = keep-record ] || rm -f "$RECOVERY"
 }
 
 cleanup() {
@@ -414,8 +414,10 @@ media_disable() {
     if present "$MEDIA_ENABLED"; then
         rm -f "$MEDIA_ENABLED" && sync || fail cannot_disable_media_dns
     fi
-    restore || fail dns_restore_unverified
+    # Keep ownership visible to the updater until the listener is stopped.
+    restore keep-record || fail dns_restore_unverified
     media_stop || fail resolver_stop_unverified
+    rm -f "$RECOVERY" || fail cannot_clear_recovery_record
     rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked"
     echo "result=original_dns_configuration_restored"
 }
@@ -501,25 +503,34 @@ auto_sync() {
     auto_targets=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
     auto_switch=${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off
     auto_lock=$ROOT/tmp/vward-dns-auto-sync.lock
-    [ -r "$ADMISSION" ] || exit 1
+    [ -r "$ADMISSION" ] || fail admission_library_missing
     . "$ADMISSION"
+    auto_updating=0
     if [ "$1" = auto-suspend ] && [ -n "${VWARD_DNS_AUTO_UPDATE_TOKEN:-}" ]; then
-        auto_update_owner || exit 1
+        auto_update_owner || fail updater_busy
+        auto_updating=1
     else
         vward_admission_enter dns-auto || exit 1
     fi
-    if ! vward_lock_take "$auto_lock"; then vward_admission_leave; exit 0; fi
+    if ! vward_lock_take "$auto_lock"; then
+        vward_admission_leave
+        [ "$auto_updating" = 0 ] || fail dns_auto_sync_busy
+        exit 0
+    fi
     auto_tmp=
     trap '[ -z "$auto_tmp" ] || rm -rf "$auto_tmp"; vward_lock_release "$auto_lock"; vward_admission_leave' EXIT
     trap 'exit 130' HUP INT TERM
-    auto_tmp=$(mktemp -d "$ROOT/tmp/vward-dns-auto.XXXXXX") || exit 1
+    auto_tmp=$(mktemp -d "$ROOT/tmp/vward-dns-auto.XXXXXX") || fail work_directory
     auto_call() {
         VWARD_DNS_AUTO_ROLE=1 VWARD_DNS_AUTO_SCOPE="$auto_tmp/scope" \
             VWARD_DNS_AUTO_PROOF="$auto_tmp/targets" VWARD_DNS_AUTO_TUNNEL="${auto_device:-}" \
             VWARD_DNS_PILOT_STATE="$auto_state" "$0" "$1"
     }
     auto_owned() { present "$auto_state/media-owned" || present "$auto_state/media-enabled"; }
-    [ ! -e "$TRIAL_PENDING" ] || exit 0
+    if [ -e "$TRIAL_PENDING" ]; then
+        [ "$auto_updating" = 0 ] || fail prior_trial_requires_restore
+        exit 0
+    fi
 
     # This path is written atomically by the Go core. A missing or incomplete
     # routing snapshot cannot authorize a new attachment.

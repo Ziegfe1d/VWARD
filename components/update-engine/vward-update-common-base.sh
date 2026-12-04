@@ -53,7 +53,7 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.12
+VU_ENGINE_VERSION=2.0.14
 minimum_updater_version=$VU_ENGINE_VERSION
 manifest_v2_url=
 
@@ -236,6 +236,17 @@ vu_committed_write() {
 }
 
 vu_journal_set() { vu_state_set "$1" "$2" "$VU_JOURNAL_FILE"; }
+
+# These phases may already have changed package files. Only recovery or
+# rollback may advance the transaction from one of them.
+vu_recovery_phase() {
+    vu_rp_phase=$(vu_state_get phase "$VU_JOURNAL_FILE" 2>/dev/null || :)
+    case "$vu_rp_phase" in
+        INSTALLING|VERIFYING|COMMIT_PREPARED|ROLLING_BACK|RECOVERY_REQUIRED)
+            printf '%s\n' "$vu_rp_phase" ;;
+        *) return 1 ;;
+    esac
+}
 
 vu_transition() {
     next=$1
@@ -1282,13 +1293,25 @@ vu_barrier_request_publish() {
 }
 
 vu_dns_auto_quiesce() {
+    VU_DNS_QUIESCE_WHY=
     vu_da_state=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}/auto
     for vu_da_file in "$vu_da_state/media-owned" "$vu_da_state/media-enabled"; do
         if [ -e "$vu_da_file" ] || [ -L "$vu_da_file" ]; then
-            VWARD_DNS_AUTO_UPDATE_TOKEN="$VU_LOCK_TOKEN" \
-                "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" auto-suspend || return 1
+            vu_da_controller=$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh
+            [ -x "$vu_da_controller" ] || { VU_DNS_QUIESCE_WHY=controller_missing; return 1; }
+            if ! vu_da_output=$(VWARD_DNS_AUTO_UPDATE_TOKEN="$VU_LOCK_TOKEN" "$vu_da_controller" auto-suspend 2>&1); then
+                # The controller may also print device diagnostics. Only known
+                # error codes may leave this call and reach persistent logs.
+                VU_DNS_QUIESCE_WHY=$(printf '%s\n' "$vu_da_output" | awk '
+                    /^error=(dns_auto_sync_busy|route_change_busy|updater_busy|prior_trial_requires_restore|routing_journal_present|admission_library_missing|work_directory|profile_missing|profile_unavailable|unsafe_state_directory|missing_recovery_record|invalid_recovery_record|invalid_media_dns_state|cannot_disable_media_dns|dns_restore_unverified|resolver_stop_unverified|cannot_clear_recovery_record)$/ {
+                        print substr($0, 7); exit
+                    }')
+                VU_DNS_QUIESCE_WHY=${VU_DNS_QUIESCE_WHY:-controller_failed}
+                return 1
+            fi
             [ ! -e "$vu_da_state/media-owned" ] && [ ! -L "$vu_da_state/media-owned" ] &&
-                [ ! -e "$vu_da_state/media-enabled" ] && [ ! -L "$vu_da_state/media-enabled" ] || return 1
+                [ ! -e "$vu_da_state/media-enabled" ] && [ ! -L "$vu_da_state/media-enabled" ] ||
+                { VU_DNS_QUIESCE_WHY=ownership_still_present; return 1; }
             break
         fi
     done
@@ -1312,7 +1335,18 @@ vu_barrier_enter() {
         sed -i "s#^manifest_url=.*#manifest_url=$VWARD_TEST_FEED_BEFORE_BARRIER#" "$VU_CONFIG"
     vu_activity_clear || return 1
     vu_routing_quiet_check || return 1
-    vu_dns_auto_quiesce || { vu_log ERROR "Could not remove automatic DNS bindings before changing package files"; return 1; }
+    if ! vu_dns_auto_quiesce; then
+        vu_log ERROR "Could not remove automatic DNS bindings before changing package files: $VU_DNS_QUIESCE_WHY"
+        case "$VU_DNS_QUIESCE_WHY" in
+            dns_auto_sync_busy|route_change_busy) vu_da_message='В этот момент менялись правила DNS или маршруты' ;;
+            dns_restore_unverified) vu_da_message='Не удалось подтвердить восстановление исходных правил DNS' ;;
+            resolver_stop_unverified) vu_da_message='Не удалось подтвердить остановку авто-DNS' ;;
+            prior_trial_requires_restore) vu_da_message='Сначала требуется восстановить DNS после диагностической пробы' ;;
+            *) vu_da_message="Не удалось приостановить авто-DNS ($VU_DNS_QUIESCE_WHY)" ;;
+        esac
+        vu_note warn 'Обновлятор остановлен при подготовке DNS' "$vu_da_message"
+        return 1
+    fi
     return 0
 }
 

@@ -126,12 +126,18 @@ esac
     # A real process for the listener so the controller verifies /proc and the
     # start time exactly as on the router.
     fixture_c = fake / "resolver.c"
-    fixture_c.write_text(r"""#include <stdio.h>
+    fixture_c.write_text(r"""#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "serve") == 0) {
+        if (getenv("PILOT_IGNORE_TERM")) {
+            signal(SIGTERM, SIG_IGN);
+            puts("ready");
+            fflush(stdout);
+        }
         for (;;) pause();
     }
     char path[4096];
@@ -517,11 +523,41 @@ int main(int argc, char **argv) {
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(token + "\n")
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN="wrong:vward-update")
-        assert r.returncode and (fake / "mutations").read_text() == before, r
+        assert r.returncode and "error=updater_busy" in r.stderr and (fake / "mutations").read_text() == before, r
+        auto_lock = fake / "tmp/vward-dns-auto-sync.lock"
+        auto_lock.mkdir()
+        (auto_lock / "pid").write_text(f"{os.getpid()}\n")
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode and "error=dns_auto_sync_busy" in r.stderr and auto_owned.exists(), r
+        assert (fake / "mutations").read_text() == before
+        shutil.rmtree(auto_lock)
+        pending.touch()
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode and "error=prior_trial_requires_restore" in r.stderr and auto_owned.exists(), r
+        assert (fake / "mutations").read_text() == before
+        pending.unlink()
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token, PILOT_STARTUP_REPLY="invalid")
         assert r.returncode and "error=dns_restore_unverified" in r.stderr and auto_owned.exists(), r
         assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
         assert (fake / "mutations").read_text()[len(before):].splitlines() == ["no " + auto_rule]
+
+        auto_pid = fake / "tmp/vward-dns-auto/pid"
+        os.kill(int(auto_pid.read_text().split()[0]), signal.SIGTERM)
+        stubborn = subprocess.Popen([str(packaged), "serve"], env=env | {"PILOT_IGNORE_TERM": "1"},
+                                    stdout=subprocess.PIPE, text=True)
+        try:
+            assert select.select([stubborn.stdout], [], [], 5)[0] and stubborn.stdout.readline().strip() == "ready"
+            started = Path(f"/proc/{stubborn.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            auto_pid.write_text(f"{stubborn.pid} {started}\n")
+            for _ in range(2):
+                r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+                assert r.returncode and "error=resolver_stop_unverified" in r.stderr and auto_owned.exists(), r
+                assert stubborn.poll() is None
+                assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        finally:
+            stubborn.kill()
+            stubborn.wait(timeout=5)
+            stubborn.stdout.close()
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
         assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
         assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])
