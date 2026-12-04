@@ -53,7 +53,7 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.13
+VU_ENGINE_VERSION=2.0.14
 minimum_updater_version=$VU_ENGINE_VERSION
 manifest_v2_url=
 
@@ -236,6 +236,17 @@ vu_committed_write() {
 }
 
 vu_journal_set() { vu_state_set "$1" "$2" "$VU_JOURNAL_FILE"; }
+
+# These phases may already have changed package files. Only recovery or
+# rollback may advance the transaction from one of them.
+vu_recovery_phase() {
+    vu_rp_phase=$(vu_state_get phase "$VU_JOURNAL_FILE" 2>/dev/null || :)
+    case "$vu_rp_phase" in
+        INSTALLING|VERIFYING|COMMIT_PREPARED|ROLLING_BACK|RECOVERY_REQUIRED)
+            printf '%s\n' "$vu_rp_phase" ;;
+        *) return 1 ;;
+    esac
+}
 
 vu_transition() {
     next=$1

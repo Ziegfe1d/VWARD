@@ -510,9 +510,22 @@ esac
 
 [ "$update_enabled" = 1 ] || vu_die "$VU_DEFERRED" "Updater is disabled"
 vu_lock_acquire || vu_die "$VU_DEFERRED" "Another updater process is active"
-trap cleanup EXIT
+trap 'if [ "$command" = --dry-run ]; then cleanup; else vu_lock_release || :; fi' EXIT
 trap 'exit 1' HUP INT TERM
-vu_barrier_recover_stale || vu_die "$VU_SAFETY_ERROR" "Stale or foreign update barrier cannot be recovered safely"
+if recovery_phase=$(vu_recovery_phase); then
+    vu_die "$VU_SAFETY_ERROR" "Update recovery required ($recovery_phase)"
+fi
+trap cleanup EXIT
+if [ "$command" = --dry-run ]; then
+    # This command holds only its private lock. Recovery of the shared
+    # request or barrier belongs to the owner of the production lock.
+    if [ -e "$VU_REQUEST_MARKER" ] || [ -L "$VU_REQUEST_MARKER" ] ||
+       [ -e "$VU_BARRIER_LOCK" ] || [ -L "$VU_BARRIER_LOCK" ]; then
+        vu_die "$VU_SAFETY_ERROR" "Update request or barrier present during dry run"
+    fi
+else
+    vu_barrier_recover_stale || vu_die "$VU_SAFETY_ERROR" "Stale or foreign update barrier cannot be recovered safely"
+fi
 vu_staging_cleanup_orphans || vu_die "$VU_SAFETY_ERROR" "Cannot clean stale updater staging"
 [ "$command" = --dry-run ] || vu_transition CHECKING
 
