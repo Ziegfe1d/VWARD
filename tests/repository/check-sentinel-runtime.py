@@ -159,8 +159,15 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # The components agent carries the requests out: its functions, from the supervisor itself.
     sup_src = (ROOT / "components/runtime/scripts/vward-cron-supervisor.sh").read_text()
-    funcs = "".join(re.search(rf"^{n}\(\)\n\{{\n.*?^\}}\n", sup_src, re.S | re.M).group(0)
-                    for n in ("pidfile_of", "start_of", "engine_of", "agh_keep", "restart_allowed", "agent_do", "process_requests"))
+    def supervisor_function(name):
+        opening, closing = ("(", ")") if name == "agent_process_request" else ("{", "}")
+        match = re.search(rf"^{name}\(\)\n{re.escape(opening)}\n.*?^{re.escape(closing)}\n", sup_src, re.S | re.M)
+        if not match:
+            fail(f"missing supervisor function {name}")
+        return match[0]
+
+    funcs = "".join(map(supervisor_function, ("pidfile_of", "start_of", "engine_of", "agh_keep", "restart_allowed",
+                                                "agent_do", "agent_process_request", "process_requests")))
     victim = subprocess.Popen(["sleep", "60"])
     (run / "panel.pid").write_text(f"{victim.pid}\n")
     req.mkdir(exist_ok=True)
@@ -169,12 +176,27 @@ with tempfile.TemporaryDirectory() as tmp:
     # The request names who asked (vward_agent_ask writes VWARD_ACTOR into it).
     (req / "start:route-engine").write_text("realtime-agent\n")
     (tmp / "done").unlink(missing_ok=True)
-    script = (f'RUN_DIR={run}; CONSOLE_PIDFILE={run}/panel.pid; CONSOLE_INIT={initd}/S93vward-console; INITD={initd}; BIN_DIR={obin}\n'
+    (tmp / "tmp").mkdir()
+    agent_config = tmp / "agents.conf"
+    agent_config.write_text("components=act\n")
+    agent_env = aenv | {"VWARD_ROOT_PREFIX": str(tmp), "VWARD_AGENTS_CONF": str(agent_config)}
+    script = ('. "$VWARD_ADMISSION_LIB" || exit 1\n'
+              f'vward_lock_gate_enter "{tmp}/supervisor.lock" || exit 75\n'
+              f'SUPERVISOR_TICKET=$vlg_claim\ntrap \'vward_lock_gate_leave "{tmp}/supervisor.lock"\' EXIT\n'
+              f'RUN_DIR={run}; CONSOLE_PIDFILE={run}/panel.pid; CONSOLE_INIT={initd}/S93vward-console; INITD={initd}; BIN_DIR={obin}\n'
               f'AGH_INIT={initd}/S99adguardhome; REQ_DIR={req}; OFF_FLAG={tmp}/no-off; UNNICE=; RESTART_DIR={tmp}/restarts; RESTART_MAX=5\n'
               f'log_event() {{ echo "$*" >> {tmp}/agent.log; }}\n'
               'vward_agh_ensure() { "$1" start; return 10; }\nagh_watched() { :; }\n' + funcs + "process_requests\n")
-    r = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=60)
-    victim.wait(timeout=10)
+    try:
+        r = subprocess.run(["sh", "-c", script], env=agent_env, text=True, capture_output=True, timeout=60)
+        try:
+            victim.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            fail(f"the components agent did not stop the panel: {r.returncode} {r.stderr}")
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+            victim.wait()
     done = (tmp / "done").read_text().splitlines() if (tmp / "done").exists() else []
     if r.returncode != 0 or sorted(done) != ["S91vward-route-engine start", "S93vward-console start", "S99adguardhome start"] or victim.returncode is None:
         fail(f"the components agent: start, restart (stopped first), AdGuard Home: {r.returncode} {done} {r.stderr}")
@@ -186,8 +208,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # While VWARD is switched off: nothing starts, the requests go.
     (req / "start:route-engine").write_text(""); (tmp / "no-off").write_text("")
     (tmp / "done").unlink(missing_ok=True)
-    subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=60)
-    if (tmp / "done").exists() or list(req.iterdir()):
+    disabled = subprocess.run(["sh", "-c", script], env=agent_env, text=True, capture_output=True, timeout=60)
+    if disabled.returncode or (tmp / "done").exists() or list(req.iterdir()):
         fail("VWARD switched off: requests are dropped, nothing starts")
     # AdGuard Home silent in the chain: the DNS guard's tick first (the redirect off at once: the
     # ads scheduler runs every 5 minutes since 08.11), then it takes it out (it checks again itself).
