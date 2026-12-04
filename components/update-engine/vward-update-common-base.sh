@@ -1109,6 +1109,29 @@ vu_crond_start() {
     pidof crond >/dev/null 2>&1
 }
 
+# An older supervisor executes a VPN request without an admission record.
+# Its worker may still be running after S92 has stopped that supervisor.
+# Once the producers are stopped, only observe these jobs and let them finish.
+vu_legacy_vpn_quiet() {
+    for vu_vq_proc in "${1:-/proc}"/[0-9]*; do
+        { IFS= read -r vu_vq_comm < "$vu_vq_proc/comm"; } 2>/dev/null || continue
+        case "$vu_vq_comm" in vward-awg*|vward-vless*|sh|ash|dash|bash|busybox) ;; *) continue ;; esac
+        [ -r "$vu_vq_proc/cmdline" ] || continue
+        if { tr '\000' '\n' < "$vu_vq_proc/cmdline"; } 2>/dev/null | awk '
+            function engine(arg) { return arg == "/opt/bin/vward-awg-engine.sh" || arg == "/opt/bin/vward-vless-engine.sh" }
+            function changes(arg) { return arg == "restart" || arg == "kick" || arg == "failover" }
+            NR == 1 { direct = engine($0); next }
+            NR == 2 { if (direct) { active = changes($0); exit } script = engine($0); next }
+            NR == 3 { active = script && changes($0); exit }
+            END { exit active ? 0 : 1 }
+        '; then
+            VU_ACTIVITY_WHY=legacy-vpn-worker
+            return 1
+        fi
+    done
+    return 0
+}
+
 vu_runtime_quiesce() {
     [ "$VU_RUNTIME_QUIESCED" = 0 ] || return 0
 
@@ -1141,11 +1164,11 @@ vu_runtime_quiesce() {
     fi
 
     waited=0
-    while ! vu_activity_clear && [ "$waited" -lt "$request_timeout_seconds" ]; do
+    while ! { vu_activity_clear && vu_legacy_vpn_quiet; } && [ "$waited" -lt "$request_timeout_seconds" ]; do
         sleep 1
         waited=$((waited + 1))
     done
-    vu_activity_clear || { VU_QUIESCE_WHY="busy ${VU_ACTIVITY_WHY:-unknown} after ${waited}s"; return 1; }
+    { vu_activity_clear && vu_legacy_vpn_quiet; } || { VU_QUIESCE_WHY="busy ${VU_ACTIVITY_WHY:-unknown} after ${waited}s"; return 1; }
     pidof crond >/dev/null 2>&1 && { VU_QUIESCE_WHY=crond-running; return 1; }
 
     VU_RUNTIME_QUIESCED=1
