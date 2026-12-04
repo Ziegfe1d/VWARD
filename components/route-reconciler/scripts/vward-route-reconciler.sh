@@ -4,19 +4,25 @@ PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+[ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
+. "$VWARD_ADMISSION_LIB"
+# Autopodbor in Go takes names out of AdaptiveAuto itself (owner 11.11.2026): one writer.
+reconciler_needed()
+{
+    vward_component_gate route-reconciler
+    if command -v vward_core_adaptive_pid >/dev/null 2>&1 && vward_core_adaptive_pid >/dev/null; then
+        echo "Autopodbor in Go runs: it reconciles AdaptiveAuto itself"
+        exit 0
+    fi
+}
+reconciler_needed
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 [ -r "$VWARD_PROFILE_LIB" ] || { echo "VWARD device profile library is unavailable" >&2; exit 1; }
 . "$VWARD_PROFILE_LIB"
 vward_profile_load || exit 1
-VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-[ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
-. "$VWARD_ADMISSION_LIB"
-vward_component_gate route-reconciler
-# Autopodbor in Go takes names out of AdaptiveAuto itself (owner 11.11.2026): one writer.
-if command -v vward_core_adaptive_pid >/dev/null 2>&1 && vward_core_adaptive_pid >/dev/null; then
-    echo "Autopodbor in Go runs: it reconciles AdaptiveAuto itself"
-    exit 0
-fi
+# Go may have started while the router profile was discovered.
+reconciler_needed
 # fix.33.2 (WP-C): started by cron, 35 s after the minute's agents; upkeep waits while Keenetic
 # answers slowly (at most 30 minutes in a row).
 command -v vward_spread >/dev/null 2>&1 && vward_spread "${VWARD_RECONCILER_SPREAD:-35}"
