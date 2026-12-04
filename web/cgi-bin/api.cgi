@@ -1016,11 +1016,11 @@ fi
 # log-archive: every journal, the archived ones included, in one .tar.gz, streamed as it is
 # made (nothing is gathered in the router's memory first).
 if [ "$ACTION" = log-archive ]; then
-    [ "${REQUEST_METHOD:-GET}" = GET ] || { header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
-    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo 'Status: 405 Method Not Allowed'; echo 'Allow: GET'; header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { echo 'Status: 503 Service Unavailable'; header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -f "$LA_LIST"' EXIT
     journal_files > "$LA_LIST"
-    [ -s "$LA_LIST" ] || { header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
+    [ -s "$LA_LIST" ] || { echo 'Status: 404 Not Found'; header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
     echo 'Content-Type: application/gzip'
     echo "Content-Disposition: attachment; filename=\"vward-journals-$(date '+%Y%m%d-%H%M').tar.gz\""
     echo 'Cache-Control: no-store'

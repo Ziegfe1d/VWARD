@@ -1462,7 +1462,7 @@ function notifications() {
   const offComps = compsOffUnexpected();
   if (offComps.length) n.push({ sev: 'warn', title: 'Выключено компонентов: ' + offComps.length, text: offComps.map(x => compName(x.id)).join(', '), to: 'utils' });
   if (S.config && S.config.wan_guard && S.config.wan_guard.enabled === false) n.push({ sev: 'warn', title: 'Восстановление интернета выключено', text: 'при сбое интернет не восстановится автоматически', to: 'wan' });
-  if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Агент VPN выключен', text: 'при падении туннеля сайты из списков VPN будут недоступны', to: 'vpn' });
+  if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Автовосстановление VPN выключено', to: 'vpn' });
   const ads = S[adsStatusKey()];
   if (ads && ads.paused) n.push({ sev: 'warn', title: 'Блокировка рекламы на паузе', text: 'реклама не блокируется', to: 'ads' });
   if (awgLost().length) n.push({ sev: 'warn', title: 'Туннели не подключатся', text: awgLost().map(x => x.description || x.name).join(', ') + ': загрузите их файлы - VWARD поднимет их в модуле', to: 'vpn' });
@@ -5214,9 +5214,19 @@ function loadLog(tab, force, auto) {
 const logFailed = x => /^Журнал недоступен/.test(String(x || '').trim());
 // logFull TAB: the whole live journal of a source; «Все» - every source in one timeline, as on the screen.
 async function logFull(tab) {
-  if (tab !== 'all') return apiText('log', { name: tab, full: 1 });
+  if (tab !== 'all') {
+    const text = await apiText('log', { name: tab, full: 1 });
+    if (logFailed(text)) throw new Error(text.trim());
+    return text;
+  }
   const got = logSplit(await apiText('log', { name: 'all', full: 1 }));
-  return mergeLogs(LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => ({ label: tb.label, text: got[tb.id] || '' })), logNewest, null, 0);
+  const parts = LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => {
+    const text = got[tb.id];
+    if (text == null) throw new Error('ответ неполный, нет журнала «' + tb.label + '»');
+    if (logFailed(text)) throw new Error('«' + tb.label + '»: ' + text.trim());
+    return { label: tb.label, text };
+  });
+  return mergeLogs(parts, logNewest, null, 0);
 }
 async function loadLogOnce(tab) {
   const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -5348,7 +5358,7 @@ const noteItem = (x, cls, when) => '<' + (x.to ? 'button type="button" data-go="
 // «Требует внимания»: what is wrong at this moment, goes by itself. «История»: what popped up, newest first, unread marked.
 let NOTES_CLEAR = false;
 function openNotes() {
-  const n = notifications(), nt = S.notes || {}, hist = nt.items || [], unread = notesUnread().length;
+  const n = notifications(), nt = S.notes || {}, hist = noteHistory(), unread = notesUnread(hist).length;
   const now = n.length ? '<div class="result-group">Требует внимания</div>' + n.map(x => noteItem(x)).join('') : '';
   const head = '<div class="notes-bar"><span>' + (unread ? 'Непрочитанных: ' + unread : hist.length ? 'Всё прочитано' : '') + '</span>' + (unread ? '<button class="link-btn" type="button" data-act="notes-read">Прочитать все</button>' : '') +
     (hist.length && !NOTES_CLEAR ? '<button class="link-btn" type="button" data-act="notes-clear">Очистить</button>' : '') + '</div>' +
@@ -5388,7 +5398,7 @@ function renderResults(q) {
    history on the router (the last 200, «Прочитать все»; owner 2026-10-12). Nothing at the
    bottom of the screen; a wrong input is said under its field (fieldErr). */
 // What only answers a click here and now is not kept in the history.
-const NOTE_QUIET = /^(Данные обновлены|Журнал скопирован|Текст выделен|Карточки сброшены|Архив журналов скачивается|На панели помещается|Оставьте хотя бы|«Поделиться»|Поделиться не удалось|Вы вышли|Тема: )/;
+const NOTE_QUIET = /^(Данные обновлены|Журнал скопирован|Текст выделен|Карточки сброшены|На панели помещается|Оставьте хотя бы|«Поделиться»|Поделиться не удалось|Вы вышли|Тема: )/;
 const NOTE_ICON = { ok: 'check', err: 'alert', crit: 'alert', warn: 'alert', news: 'bell', info: 'bell' };
 const noteSev = msg => /^(Ошибка|Не |Нет |Файл больше)/.test(msg) ? 'err' : 'ok';
 // A short stable key of a warning: the same one is kept once, however many Panels are open.
@@ -5472,11 +5482,17 @@ function notesWatch(list) {
   // The VPN agent writes its own switch-off to the history (own): the Panel only shows it.
   fresh.forEach(n => { if (seen) popup(n); if (!n.own) noteKeep(Object.assign({}, n, { key: noteKey(n) }), true); });
 }
+// Old Panels wrote these progress and VPN setting notices as history.
+function noteHistory() {
+  return ((S.notes && S.notes.items) || []).filter(x => x.title !== 'Журнал скачивается' &&
+    x.title !== 'Архив журналов скачивается' && !(x.to === 'vpn' && x.title === 'Агент VPN выключен' &&
+      x.text === 'при падении туннеля сайты из списков VPN будут недоступны'));
+}
 // The history's unread: newer than «Прочитать все». The bell counts them (a warning is written
 // to the history when it appears, so it is counted too until read).
-function notesUnread() {
+function notesUnread(items = noteHistory()) {
   const nt = S.notes || {};
-  return (nt.items || []).filter(x => x.at > (nt.read_at || 0));
+  return items.filter(x => x.at > (nt.read_at || 0));
 }
 // An input error stays under its field until the field is changed (owner 2026-10-12).
 let FERR = null;
@@ -5998,10 +6014,10 @@ document.addEventListener('click', e => {
   // «Скачать» saves the whole live journal of the source (owner 13.11.2026: it saved only the entries
   // shown, «Показать ещё» is for the eyes): one quiet request, the page is not redrawn (owner 12.11.2026).
   else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt';
-    toast('Журнал скачивается');
-    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message)); }
+    toast('Скачиваем журнал…', 'info');
+    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message, 'err')); }
   // The whole history, the archived journals included: the router packs it as it sends it.
-  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Архив журналов скачивается'); }
+  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Запрашиваем архив журналов…', 'info'); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeLayer();
