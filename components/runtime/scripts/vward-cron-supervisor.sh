@@ -14,25 +14,15 @@ HEARTBEAT="/tmp/vward-cron-supervisor.last"
 INTERVAL=10
 
 mkdir -p /opt/var/run/vward /opt/var/log
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+[ -r "$VWARD_ADMISSION_LIB" ] || { echo "supervisor: runtime admission library unavailable" >&2; exit 1; }
+. "$VWARD_ADMISSION_LIB"
 
-
-if ! mkdir "$LOCK" 2>/dev/null; then
-
-    OLD=$(cat "$LOCK/pid" 2>/dev/null)
-
-    if [ -n "$OLD" ] &&
-       kill -0 "$OLD" 2>/dev/null; then
-        exit 0
-    fi
-
-    rm -rf "${LOCK:?}"
-    mkdir "$LOCK" || exit 1
-fi
-
-
-echo $$ > "$LOCK/pid"
-echo $$ > "$PIDFILE"
-
+# Keep the live election ticket for the lifetime of the daemon. Its identity
+# is in the ticket name, so a crash before PID publication leaves no
+# ownerless runtime lock that the next launch would have to trust.
+vward_lock_gate_enter "$LOCK" || exit 0
+SUPERVISOR_TICKET=$vlg_claim
 
 cleanup()
 {
@@ -41,11 +31,14 @@ cleanup()
     [ "$CUR" = "$$" ] &&
         rm -f "$PIDFILE"
 
-    rm -rf "${LOCK:?}"
+    # Other maintenance helpers can use the same library during this run.
+    vlg_claim=$SUPERVISOR_TICKET
+    vward_lock_gate_leave "$LOCK"
 }
 
 trap cleanup EXIT
 trap 'exit 0' INT TERM
+echo $$ > "$PIDFILE" || exit 1
 
 
 log_event()
@@ -89,8 +82,6 @@ CONFIG_BIN=${VWARD_CONSOLE_CONFIG_BIN:-/opt/bin/vward-console-config.sh}
 COMP_STATE_DIR=${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}
 COMP_PENDING_FILE=${VWARD_COMPONENT_PENDING:-/opt/etc/vward/component-ops/pending}
 AGH_OFF_FILE=${VWARD_AGH_DISABLED:-$COMP_STATE_DIR/adguardhome.disabled}
-VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-[ ! -r "$VWARD_ADMISSION_LIB" ] || . "$VWARD_ADMISSION_LIB"
 # An admission library of an older release: every optional part on, as before.
 command -v vward_extra >/dev/null 2>&1 || vward_extra() { return 0; }
 UPTIME_FILE=${VWARD_UPTIME_FILE:-/proc/uptime}
@@ -395,17 +386,32 @@ agent_do()
     esac
 }
 
-# Requests in the order they came; while VWARD is switched off nothing starts (they go).
+# After a crash the outcome of an in-progress action is unknown. A new
+# pending request for the same key remains available for the next check.
+recover_interrupted_requests()
+{
+    for RQ in "$REQ_DIR"/.running.*; do
+        [ -f "$RQ" ] || continue
+        log_event "AGENT_REQUEST_INTERRUPTED|${RQ##*/.running.}"
+        rm -f "$RQ"
+    done
+}
+
+# Claim the current request before acting. A new request for the same command
+# can then occupy the pending slot without being removed by this action.
 process_requests()
 {
     for RQ in "$REQ_DIR"/*; do
         [ -f "$RQ" ] || continue
-        RQ_BY=; [ ! -s "$RQ" ] || read -r RQ_BY < "$RQ" || :
+        RQ_NAME=${RQ##*/}
+        RQ_RUNNING=$REQ_DIR/.running.$RQ_NAME
+        [ ! -e "$RQ_RUNNING" ] && mv -f "$RQ" "$RQ_RUNNING" 2>/dev/null || continue
+        RQ_BY=; [ ! -s "$RQ_RUNNING" ] || read -r RQ_BY < "$RQ_RUNNING" || :
         RQ_BY=${RQ_BY:-unknown}
         VWARD_ACTOR="components-agent asked-by=$RQ_BY"
-        [ -e "$OFF_FLAG" ] || agent_do "${RQ##*/}"
+        [ -e "$OFF_FLAG" ] || agent_do "$RQ_NAME"
         VWARD_ACTOR=components-agent
-        rm -f "$RQ"
+        rm -f "$RQ_RUNNING"
     done
 }
 
@@ -921,6 +927,7 @@ watch_services()
 
 
 log_event "SUPERVISOR_START|pid=$$"
+recover_interrupted_requests
 SUP_STARTED=$(date +%s)
 DOH_SKIP=0 DOH_WAIT=1 DOH_FAILS=0
 TICK=0
