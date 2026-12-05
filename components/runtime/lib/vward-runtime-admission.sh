@@ -702,6 +702,91 @@ vward_route_sources_publish()
     ' "$vrsp_old" "$2" > "$vrsp_tmp" && mv -f "$vrsp_tmp" "$1"
 )
 
+# vward_wan_bounce_step LOCK MARKER NDMC INTERFACE down|up
+# A separate shell owns the short mutation gate until it has the router's
+# reply and has updated the marker. A new job cannot overtake the command
+# when the calling job dies.
+vward_wan_bounce_step() (
+    vwb_lock=$1 vwb_marker=$2 vwb_ndmc=$3 vwb_iface=$4 vwb_step=$5
+    trap '' HUP INT TERM
+    vward_lock_gate_enter "$vwb_lock" || exit 75
+    vwb_pending=
+    trap '
+        if [ -n "$vwb_pending" ]; then rm -f "$vwb_pending" "$vwb_pending.reply"; fi
+        vward_lock_gate_leave "$vwb_lock" || :
+    ' EXIT
+    vward_lock_gate_decimal_var "$vwb_lock/pid" && [ "$vlg_dec" = "$$" ] || exit 75
+    vward_lock_gate_decimal_var "$vwb_lock/pid_start" || exit 75
+    vwb_owner=$vlg_boot.$$.$vlg_dec
+    vward_lock_gate_live "$vwb_owner" || exit 75
+    vward_wan_recovery_dir_ok "${vwb_marker%/*}" || exit 2
+    umask 077
+    if [ "$vwb_step" = up ]; then
+        vward_wan_marker_ok "$vwb_marker" &&
+            IFS= read -r vwb_record < "$vwb_marker" && [ "$vwb_record" = "$vwb_iface" ] || exit 2
+        vwb_pending=$(mktemp "$vwb_marker.up.XXXXXX") || exit 2
+        vwb_up_rc=0
+        vward_wan_bounce_up "$vwb_ndmc" "$vwb_iface" "$vwb_pending.reply" &&
+            vward_lock_gate_exec rm -f "$vwb_marker" || vwb_up_rc=1
+        printf '%s\n' "$vwb_try"
+        exit "$vwb_up_rc"
+    fi
+    [ "$vwb_step" = down ] || exit 2
+    # A pre-existing administrative shutdown belongs to the owner.
+    vwb_state=$(vward_interface_state "$vwb_iface") || exit 3
+    case "$vwb_state" in up|up'
+'*) ;; *) exit 3 ;; esac
+
+    [ ! -e "$vwb_marker" ] && [ ! -L "$vwb_marker" ] || exit 75
+    vwb_pending=$(mktemp "$vwb_marker.pending.XXXXXX") || exit 2
+    printf '%s\n' "$vwb_iface" > "$vwb_pending" || exit 2
+    vward_lock_gate_live "$vwb_owner" || exit 75
+    vwb_down_rc=0
+    LD_LIBRARY_PATH= vward_lock_gate_exec "$vwb_ndmc" -c "interface $vwb_iface down" \
+        > "$vwb_pending.reply" 2>&1 || vwb_down_rc=$?
+    if [ "$vwb_down_rc" -ne 0 ]; then
+        # A transport failure is indeterminate. Keep the attempt for
+        # diagnostics without authorizing up from it.
+        vward_lock_gate_exec mv -f "$vwb_pending" "$vwb_marker.unverified" || :
+        exit 4
+    fi
+    vward_wan_ndmc_reply_ok "$vwb_pending.reply" || exit 1
+    if ! vward_lock_gate_exec mv -f "$vwb_pending" "$vwb_marker"; then
+        # Acknowledged down with a failed marker publish: compensate while
+        # still owning the gate.
+        vward_wan_bounce_up "$vwb_ndmc" "$vwb_iface" "$vwb_pending.reply" ||
+            vward_lock_gate_exec mv -f "$vwb_pending" "$vwb_marker.unverified" || :
+        exit 2
+    fi
+    vward_lock_gate_exec rm -f "$vwb_marker.unverified" || :
+)
+
+vward_wan_bounce_up() {
+    for vwb_try in 1 2 3; do
+        LD_LIBRARY_PATH= vward_lock_gate_exec "$1" -c "interface $2 up" > "$3" 2>&1 &&
+            vward_wan_ndmc_reply_ok "$3" && return 0
+        [ "$vwb_try" = 3 ] || sleep 2
+    done
+    return 1
+}
+
+vward_wan_recovery_dir_ok() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" || return 1
+    case "$vl_lsmode" in d???[r-]-[xsS-][r-]-[xtT-]) return 0 ;; esac
+    return 1
+}
+
+vward_wan_marker_ok() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" || return 1
+    case "$vl_lsmode $vl_lslinks" in '-rw-'[r-]'--'[r-]'-- 1') return 0 ;; esac
+    return 1
+}
+
+vward_wan_ndmc_reply_ok() {
+    grep -Eqi '(^|[^a-z])(error|failed|invalid|unknown command)' "$1" && return 1
+    [ "$?" -eq 1 ]
+}
+
 # Sweep and take participate in the SAME short election. The stale test is
 # inside it; a stale value observed before entering grants no deletion right.
 vward_locks_sweep() {
