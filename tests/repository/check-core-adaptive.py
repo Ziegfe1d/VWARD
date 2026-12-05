@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -50,24 +51,32 @@ for arch, s in sums.items():
         fail(f"{gz.name} is not the pinned build")
 
 # 2. S91's core block.
-BLOCK = S91[S91.index("# ---- Autopodbor in Go"):S91.index('\ncase "$1" in')]
+GATE_START = S91.index("route_engine_enabled()\n")
+GATE_END = S91.index("\n}\n", GATE_START) + 3
+BLOCK = S91[GATE_START:GATE_END] + S91[S91.index("# ---- Autopodbor in Go"):S91.index('\ncase "$1" in')]
 
 
-def run(tmp: Path, script: str, stale=False) -> str:
+def run(tmp: Path, script: str, stale=False, pinned=None) -> str:
     # The pinned sum: the stand-in core's own (the build this release wants) or another one.
-    pinned = "echo 0000" if stale else 'sha256sum "$VWARD_CORE_BIN" 2>/dev/null | cut -d" " -f1'
+    if stale:
+        pinned = "0" * 64
+    sum_cmd = f"echo {pinned}" if pinned else (
+        'if [ -x "$VWARD_CORE_BIN" ]; then sha256sum "$VWARD_CORE_BIN" | cut -d" " -f1; '
+        f'else echo {"9" * 64}; fi'
+    )
     h = tmp / "h.sh"
     h.write_text(f"""EVENT_LOG="{tmp}/events.log"
 VWARD_CORE_BIN="{tmp}/share/vward-core" VWARD_CORE_SELF="{tmp}/install.sh"
 VWARD_CORE_LOG="{tmp}/core.log" VWARD_CORE_FALLBACK="{tmp}/fallback" VWARD_CORE_FETCH_TRY="{tmp}/try"
 VWARD_ROUTE_ENGINE_ETC="{tmp}/etc" VWARD_CORE_PIDFILE="{tmp}/run/core.pid"
+VWARD_ROOT_PREFIX="{tmp}/root"
 VWARD_LAN_DEVICE=br0 VWARD_WAN_DEVICE=ppp0 VWARD_TUNNEL_DEVICE=opkgtun4
 stop_service() {{ echo shell-stop >> "{tmp}/calls"; }}
 start_service() {{ echo shell-start >> "{tmp}/calls"; }}
 . "{LIB}"
 {BLOCK}
 core_arch() {{ echo test; }}
-core_sum() {{ {pinned}; }}
+core_sum() {{ {sum_cmd}; }}
 {script}
 """)
     return subprocess.run(["sh", str(h)], capture_output=True, text=True, timeout=60).stdout
@@ -80,12 +89,69 @@ def calls(tmp):
     return out
 
 
+def requested_installs(tmp):
+    p = tmp / "installed"
+    return [line.split()[0] for line in p.read_text().splitlines()] if p.exists() else []
+
+
 def fake_core(tmp: Path, dies=False):
     (tmp / "share").mkdir(exist_ok=True)
     c = tmp / "share/vward-core"
     body = "exit 3" if dies else 'echo "$@" > "%s/args"; sleep 60' % tmp
     c.write_text(f"#!/bin/sh\n[ \"$1\" = adaptive ] || exit 0\n{body}\n")
     c.chmod(0o755)
+
+
+def running_core(tmp: Path):
+    """Run a host executable from the core's path and record its actual PID."""
+    core = tmp / "share/vward-core"
+    core.parent.mkdir(exist_ok=True)
+    shutil.copyfile("/bin/sh", core)
+    core.chmod(0o755)
+    (tmp / "run").mkdir(exist_ok=True)
+    proc = subprocess.Popen([f"{core} adaptive", "-c", "read hold"], executable=core, stdin=subprocess.PIPE)
+    (tmp / "run/core.pid").write_text(f"{proc.pid}\n")
+    return proc
+
+
+with tempfile.TemporaryDirectory() as t:
+    tmp = Path(t)
+    (tmp / "etc").mkdir()
+    (tmp / "install.sh").write_text(f'#!/bin/sh\necho "$@" >> "{tmp}/installed"\n')
+    (tmp / "install.sh").chmod(0o755)
+    old_pin, new_pin = "1" * 64, "2" * 64
+    (tmp / "try").write_text(f"{old_pin}\n")
+    proc = running_core(tmp)
+    try:
+        core = tmp / "share/vward-core"
+        sum_file = core.with_suffix(".sum")
+        sum_file.write_text(f"{hashlib.sha256(core.read_bytes()).hexdigest()}\n")
+        out = run(tmp, "core_check_running", pinned=new_pin)
+        if "result=fetching" not in out:
+            fail(f"a fresh pin bypasses a previous release's recent fetch marker: {out!r}")
+        out = run(tmp, "core_check_running", pinned=new_pin)
+        if "result=fetch_pending" not in out:
+            fail(f"a second check of the same pin respects its retry window: {out!r}")
+        out = run(tmp, "core_status", pinned=new_pin)
+        if out.splitlines() != [f"expected_sha256={new_pin}", "installed=outdated", "running=outdated"]:
+            fail(f"an old disk and running core are visible against a new pin: {out!r}")
+        candidate = tmp / "candidate"
+        shutil.copyfile("/bin/true", candidate)
+        candidate.chmod(0o755)
+        new_pin = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        candidate.replace(core)
+        sum_file.write_text(f"{new_pin}\n")
+        out = run(tmp, f'sha256sum() {{ touch "{tmp}/status-hashed"; }}; core_status', pinned=new_pin)
+        if out.splitlines() != [f"expected_sha256={new_pin}", "installed=current", "running=outdated"]:
+            fail(f"a replaced disk still has an older running image: {out!r}")
+        if (tmp / "status-hashed").exists():
+            fail("core_status must not hash an executable")
+        out = run(tmp, "core_check_running", pinned=new_pin)
+        if "result=activating" not in out:
+            fail(f"retry activation when disk is already current: {out!r}")
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
 
 
 with tempfile.TemporaryDirectory() as t:
@@ -96,7 +162,7 @@ with tempfile.TemporaryDirectory() as t:
     # No core: fetched in the background, the shell engine runs.
     run(tmp, "engine_start")
     time.sleep(0.5)
-    if calls(tmp) != ["shell-start"] or (tmp / "installed").read_text().split() != ["core-install"]:
+    if calls(tmp) != ["shell-start"] or requested_installs(tmp) != ["core-install"]:
         fail("no core: the shell engine and one background fetch")
     run(tmp, "engine_start")
     time.sleep(0.5)
@@ -165,7 +231,7 @@ with tempfile.TemporaryDirectory() as t:
         args = (tmp / "args").read_text().split()
         if "--observe-if" in args or "--ads-sandbox-if" in args or "--ads-on-if" in args or "--dnsblock-off-if" in args or "--apply" in args:
             fail(f"an older build gets only the options it knows (Autopodbor off: no --apply): {args}")
-        if (tmp / "installed").read_text().split() != ["core-install", "core-install"]:
+        if requested_installs(tmp) != ["core-install", "core-install"]:
             fail("an older build: the pinned one is fetched in the background")
         run(tmp, "core_stop")
         (tmp / "etc/adaptive.disabled").unlink()
@@ -202,9 +268,9 @@ with tempfile.TemporaryDirectory() as t:
     (tmp / "install.sh").chmod(0o755)
     if "result=not_running" not in run(tmp, "core_check_running"):
         fail("no core running: nothing to check")
-    fake_core(tmp)
-    run(tmp, "engine_start")
-    calls(tmp)
+    proc = running_core(tmp)
+    core = tmp / "share/vward-core"
+    core.with_suffix(".sum").write_text(f"{hashlib.sha256(core.read_bytes()).hexdigest()}\n")
     try:
         out = run(tmp, "core_check_running")
         if "result=unchanged" not in out or (tmp / "installed").exists():
@@ -212,20 +278,20 @@ with tempfile.TemporaryDirectory() as t:
         (tmp / "try").unlink(missing_ok=True)
         out = run(tmp, "core_check_running", stale=True)
         time.sleep(0.5)
-        if "result=fetching" not in out or (tmp / "installed").read_text().split() != ["core-install"]:
+        if "result=fetching" not in out or requested_installs(tmp) != ["core-install"]:
             fail(f"another build running: the pinned one fetched: {out!r}")
         if "|CORE_OUTDATED|" not in (tmp / "events.log").read_text():
             fail("CORE_OUTDATED not logged")
         out = run(tmp, "core_check_running", stale=True)
         time.sleep(0.5)
-        if "result=fetch_pending" not in out or len((tmp / "installed").read_text().split()) != 1:
+        if "result=fetch_pending" not in out or requested_installs(tmp) != ["core-install"]:
             fail(f"within the hour the fetch is not started again: {out!r}")
         if (tmp / "events.log").read_text().count("|CORE_OUTDATED|") != 1:
             fail("CORE_OUTDATED once, not every check")
-        run(tmp, "core_stop")
     finally:
-        subprocess.run(["pkill", "-f", f"{tmp}/share/vward-core"], capture_output=True)
-for word in ("    core-check)\n        core_check_running", "|core-install|core-check}"):
+        proc.stdin.close()
+        proc.wait(timeout=5)
+for word in ("    core-check)\n        core_check_running", "|core-install|core-check|core-status}"):
     if word not in S91:
         fail(f"S91 core-check: {word!r} missing")
 
@@ -273,14 +339,29 @@ with tempfile.TemporaryDirectory() as t:
     good = hashlib.sha256(raw).hexdigest()
     (dist / "vward-core-linux-mipsle.gz").write_bytes((ROOT / "tools/vward-core/dist/vward-core-linux-mipsle.gz").read_bytes())
 
-    def install(arch, extra=""):
+    def install(arch, extra="", worker_pin="", self_pin=None, blocked=False, activate=False, lock_busy=False):
+        worker = tmp / "S91vward-route-engine"
+        worker.write_text(f"#!/bin/sh\necho {good if self_pin is None else self_pin}\n")
+        worker.chmod(0o755)
         h = tmp / "i.sh"
         h.write_text(f"""EVENT_LOG="{tmp}/events.log" VWARD_CORE_BIN="{tmp}/share/vward-core" VWARD_CORE_URL="file://{dist}"
 VWARD_CORE_ARCH={arch}
+VWARD_CORE_SELF="{worker}" VWARD_CORE_FALLBACK="{tmp}/fallback" COMPONENT_ENABLED={int(activate)}
+VWARD_CORE_PIDFILE="{tmp}/run/core.pid" PLANNED_FLAG="{tmp}/planned"
+vward_update_pending() {{ return {0 if blocked else 1}; }}
+vward_component_enabled() {{ return 0; }}
+vward_admission_enter() {{ return 0; }}
+vward_admission_leave() {{ return 0; }}
+control_lock() {{ return {int(lock_busy)}; }}
+control_unlock() {{ return 0; }}
+stop_request() {{ :; }}
+stop_service() {{ :; }}
+start_service() {{ echo shell-start >> "{tmp}/calls"; }}
 vward_fetch() {{ curl "$@"; }}
 {BLOCK}
+core_start() {{ echo core-start >> "{tmp}/calls"; }}
 {extra}
-core_install
+core_install "{worker_pin}"
 """)
         return subprocess.run(["sh", str(h)], capture_output=True, text=True, timeout=120).stdout.strip()
 
@@ -296,6 +377,41 @@ core_install
             fail(f"the core does not know {opt}")
     if install("amd64", sum_amd64) != "result=unchanged":
         fail("core_install: the same build again is unchanged")
+    disk = tmp / "share/vward-core"
+    disk.unlink()
+    proc = running_core(tmp)
+    try:
+        if install("amd64", sum_amd64) != "result=changed" or proc.poll() is not None:
+            fail("an installed artifact alone does not prove that the running process changed")
+        if install("amd64", sum_amd64, activate=True, lock_busy=True) != "error=control_busy" or proc.poll() is not None:
+            fail("a busy control lock leaves the old process available for a later activation")
+        if install("amd64", sum_amd64, activate=True) != "result=unchanged" or calls(tmp) != ["core-start"]:
+            fail("core-install retries activation even if the on-disk pin no longer needs a download")
+        proc.wait(timeout=5)
+        if (tmp / "planned").exists():
+            fail("completed activation clears the planned restart flag")
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+    newer = raw + b"\x00"
+    newer_sum = hashlib.sha256(newer).hexdigest()
+    sum_newer = f'core_sum() {{ [ "$1" = amd64 ] && echo {newer_sum}; }}'
+    (dist / "vward-core-linux-amd64.gz").write_bytes(gzip.compress(newer))
+    if install("amd64", sum_newer, worker_pin=good, self_pin=newer_sum) != "result=superseded" or disk.read_bytes() != raw:
+        fail("a worker from the previous release cannot switch this release's core")
+    if install("amd64", sum_newer, self_pin=good) != "result=superseded" or disk.read_bytes() != raw:
+        fail("a pin that changes during download leaves the existing binary intact")
+    if install("amd64", sum_newer, self_pin=newer_sum, blocked=True) != "error=update_pending" or disk.read_bytes() != raw:
+        fail("core_install obeys the update barrier")
+    if install("amd64", sum_newer, self_pin=newer_sum) != "result=changed" or disk.read_bytes() != newer:
+        fail("core_install installs a new verified pin")
+    if install("amd64", sum_amd64) != "result=changed" or disk.read_bytes() != raw:
+        fail("core_install restores the verified prior pin while dev serves the newer one")
+    retained = disk.with_name(f"{disk.name}.previous.{newer_sum}")
+    retained.write_bytes(newer + b"corrupt")
+    (dist / "vward-core-linux-amd64.gz").write_bytes(gzip.compress(raw))
+    if install("amd64", sum_newer, self_pin=newer_sum) != "error=checksum_mismatch" or disk.read_bytes() != raw:
+        fail("core_install refuses a retained copy whose hash differs from its pin")
     (dist / "vward-core-linux-amd64.gz").write_bytes(gzip.compress(raw + b"x"))
     (tmp / "share/vward-core").write_bytes(b"#!/bin/sh\n")
     (tmp / "share/vward-core").chmod(0o755)

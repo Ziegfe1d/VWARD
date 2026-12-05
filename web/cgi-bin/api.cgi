@@ -1907,12 +1907,34 @@ EOF_ISTATS
             *) MEDIA_DNS=unverified ;;
         esac
     fi
+    AUTO_DNS=unverified
+    AUTO_DNS_RESULT="$("$MEDIA_DNS_HELPER" auto-status 2>/dev/null)"
+    case "$AUTO_DNS_RESULT" in
+        state=off|state=idle|state=ready|state=waiting_vpn|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
+            AUTO_DNS=${AUTO_DNS_RESULT#state=} ;;
+    esac
+    ROUTE_CORE_INIT=${VWARD_ROUTE_INIT:-${VWARD_ROOT_PREFIX:-}/opt/etc/init.d/S91vward-route-engine}
+    ROUTE_CORE_INSTALLED=unknown ROUTE_CORE_RUNNING=unknown
+    if [ -x "$ROUTE_CORE_INIT" ]; then
+        CORE_RESULT="$("$ROUTE_CORE_INIT" core-status 2>/dev/null)"
+        while IFS='=' read -r CORE_KEY CORE_VALUE; do
+            case "$CORE_KEY=$CORE_VALUE" in
+                installed=current|installed=outdated|installed=missing) ROUTE_CORE_INSTALLED=$CORE_VALUE ;;
+                running=current|running=outdated|running=not_running) ROUTE_CORE_RUNNING=$CORE_VALUE ;;
+            esac
+        done <<EOF
+$CORE_RESULT
+EOF
+    fi
 
     "$JQ" -n \
       --arg ts "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
       --arg hint_last "$HINT_LAST" \
       --arg ip_last "$IP_LAST" \
       --arg media_dns "$MEDIA_DNS" \
+      --arg auto_dns "$AUTO_DNS" \
+      --arg core_installed "$ROUTE_CORE_INSTALLED" \
+      --arg core_running "$ROUTE_CORE_RUNNING" \
       --argjson domain_rows "$DOMAIN_ROWS" \
       --argjson domain_unique "$DOMAIN_UNIQUE" \
       --argjson domain_categories "$DOMAIN_CATEGORIES" \
@@ -1947,6 +1969,8 @@ EOF_ISTATS
         },
         adaptive:{count:$adaptive_count,recent:$adaptive_recent,names:$adaptive_names},
         media_dns:{state:$media_dns},
+        auto_dns:{state:$auto_dns},
+        core:{installed:$core_installed,running:$core_running},
         ip:{
             categories:$ip_categories,
             cidr_total:$ip_cidr_total,
@@ -2567,7 +2591,8 @@ if [ "$ACTION" = "route-probe" ]; then
     trap 'exit 1' HUP INT TERM
 
     # A look that changes nothing: the shared copy too.
-    ndm_cached running "$CONFIG_TTL" "show running-config" > "$RUNCFG" 2>/dev/null
+    RP_CONFIG_READ=false
+    ndm_cached running "$CONFIG_TTL" "show running-config" > "$RUNCFG" 2>/dev/null && RP_CONFIG_READ=true
 
     valid_ipv4()
     {
@@ -2633,14 +2658,24 @@ if [ "$ACTION" = "route-probe" ]; then
             [ -r "$ADAPTIVE_PERSIST" ] && grep -Fxiq "$VALUE" "$ADAPTIVE_PERSIST" && ADAPTIVE=true
 
             # A list takes a domain with its subdomains, unless an exclude takes it out.
-            GROUPS="$(awk -v h="$VALUE" '
+            if [ "$RP_CONFIG_READ" = true ] && GROUPS="$(awk -v h="$VALUE" '
                 function under(d) {d = tolower(d); return h == d || (length(h) > length(d) && substr(h, length(h) - length(d)) == "." d)}
-                /^object-group fqdn /{g=$3;next}
-                /^!/{g="";next}
+                /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {failed=1;next}
+                /^(interface[[:space:]]|dns-proxy[[:space:]]*$)/ {section=1}
+                /^object-group fqdn /{g=$3;section=1;next}
+                /^![[:space:]]*$/{g="";separator=1;next}
                 g!="" && $1=="include" && under($2) {inc[g]=1}
                 g!="" && $1=="exclude" && under($2) {exc[g]=1}
-                END {for (g in inc) if (!(g in exc)) print g}
-            ' "$RUNCFG" | sort -u)"
+                END {
+                    if (!section || !separator || failed) exit 1
+                    for (g in inc) if (!(g in exc)) print g
+                }
+            ' "$RUNCFG")"; then
+                GROUPS="$(printf '%s\n' "$GROUPS" | sort -u)"
+            else
+                RP_CONFIG_READ=false
+                GROUPS=""
+            fi
             GROUPS_JSON="$(printf '%s\n' "$GROUPS" | "$JQ" -Rsc 'split("\n")|map(select(length>0))')"
             ROUTES_JSON="$(
                 printf '%s\n' "$GROUPS" | while IFS= read -r G; do
@@ -2654,10 +2689,10 @@ if [ "$ACTION" = "route-probe" ]; then
             rm -f "$RUNCFG.routes"
             [ -n "$NAMES_JSON" ] || NAMES_JSON='{}'
 
-            "$JQ" -n --arg type domain --arg value "$VALUE" \
+            "$JQ" -n --arg type domain --arg value "$VALUE" --argjson config_read "$RP_CONFIG_READ" \
               --argjson ips "$IPS_JSON" --argjson hints "$HINTS_JSON" \
               --argjson adaptive "$ADAPTIVE" --argjson groups "$GROUPS_JSON" --argjson routes "$ROUTES_JSON" --argjson names "$NAMES_JSON" --argjson router_routes "$ROUTER_ROUTES_JSON" \
-              '{ok:true,type:$type,value:$value,dns:{ipv4:$ips,source:"probe_dns"},hints:$hints,adaptive_auto:$adaptive,groups:$groups,routes:$routes,names:$names,router_routes:$router_routes,client_path_verified:false}'
+              '{ok:true,type:$type,value:$value,config_read:$config_read,dns:{ipv4:$ips,source:"probe_dns"},hints:$hints,adaptive_auto:$adaptive,groups:$groups,routes:$routes,names:$names,router_routes:$router_routes,client_path_verified:false}'
             ;;
         ip)
             valid_ipv4 "$VALUE" || {

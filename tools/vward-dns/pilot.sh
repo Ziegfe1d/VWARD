@@ -126,6 +126,9 @@ restore() {
             compare_rules -12 "$WORK/remaining" "$WORK/pilot" > "$WORK/duplicates" &&
             [ ! -s "$WORK/duplicates" ] || return 1
         compare_rules -12 "$WORK/pilot" "$WORK/current" > "$WORK/remove" || return 1
+        if [ -s "$WORK/remove" ]; then
+            auto_event detach "${VWARD_DNS_AUTO_DISABLE_REASON:-rollback}" "$WORK/remove"
+        fi
         while IFS= read -r rule; do ndm "no $rule" || :; done < "$WORK/remove"
         snapshot "$WORK/current" && cmp -s "$WORK/current" "$WORK/remaining" || return 1
         live_left=5
@@ -184,8 +187,12 @@ cleanup() {
     fi
     if [ "$RECOVERY" = "$MEDIA_OWNED" ] && [ "$LOCKED" = 1 ] &&
        [ -d "$MEDIA_RUN" ] && [ ! -L "$MEDIA_RUN" ] && [ -O "$MEDIA_RUN" ]; then
-        if [ "$status" != 0 ]; then printf '%s\n' "${MEDIA_REASON:-unverified}" >"$MEDIA_RUN/status"
-        else printf '%s\n' "${MEDIA_STATUS:-off}" >"$MEDIA_RUN/status"; fi
+        if [ "$status" != 0 ]; then
+            rm -f "$MEDIA_RUN/interface"
+            printf '%s\n' "${MEDIA_REASON:-unverified}" >"$MEDIA_RUN/status"
+        else
+            printf '%s\n' "${MEDIA_STATUS:-off}" >"$MEDIA_RUN/status"
+        fi
     fi
     [ "$LOCKED" = 0 ] || vward_lock_release "$LOCK" || status=1
     [ -z "$WORK" ] || rm -rf "${WORK:?}"
@@ -225,12 +232,19 @@ read_live_rules() {
     LC_ALL=C sort "$WORK/live-unsorted" > "$WORK/live"
 }
 
-# Automatic overrides require a known default DNS path. A local forwarder
-# can give negative answers as policy, so leave those answers intact.
+auto_event() {
+    [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
+    auto_event_count=$(awk 'END {print NR}' "$3") || return 0
+    logger -t vward-dns-auto "action=$1 reason=$2 rules=$auto_event_count" 2>/dev/null || :
+}
+
+# Success is a known non-local default; 2 means a confirmed local default;
+# 1 means the live file did not prove either state.
+# A local forwarder can give negative answers as policy.
 auto_default_dns_unfiltered() {
     for auto_live in ${VWARD_NDNPROXY_CONF:-/var/ndnproxymain.conf /tmp/ndnproxymain.conf}; do
         [ -r "$auto_live" ] || continue
-        awk -v router="$PILOT_ADDRESS" '
+        auto_default=$(awk -v router="$PILOT_ADDRESS" '
             $1 == "dns_server" && $2 == "=" && (NF == 3 || $4 == ".") {
                 seen=1
                 endpoint=$3
@@ -238,9 +252,13 @@ auto_default_dns_unfiltered() {
                 if (endpoint ~ /^127\./ || endpoint ~ /^::1(:|$)/ ||
                     endpoint == router || index(endpoint, router ":") == 1) local_dns=1
             }
-            END {exit !seen || local_dns}
-        ' "$auto_live"
-        return $?
+            END {if (local_dns) print "local"; else if (seen) print "nonlocal"}
+        ' "$auto_live") || return 1
+        case "$auto_default" in
+            nonlocal) return 0 ;;
+            local) return 2 ;;
+            *) return 1 ;;
+        esac
     done
     return 1
 }
@@ -249,6 +267,39 @@ auto_routes_current() {
     [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
     "${VWARD_CORE_BIN:-$ROOT/opt/share/vward/core/vward-core}" dns-auto-verify "$DEVICE" "$DOMAINS" < "$WORK/config" &&
         date +%s > "$WORK/route-checked" && mv -f "$WORK/route-checked" "$MEDIA_RUN/route-checked"
+}
+
+copy_auto_proof() {
+    owned_file "$1" && dd if="$1" bs=9000 count=1 > "$2" 2>/dev/null &&
+        [ "$(wc -c < "$2")" -lt 9000 ] && [ "$(tail -c 1 "$2" | wc -l)" -eq 1 ]
+}
+
+validate_auto_proof() {
+    {
+        IFS= read -r proof_header && IFS= read -r proof_owner && IFS= read -r proof_observed
+    } < "$1" || return 1
+    [ "$proof_header" = "tunnel=$2" ] || return 1
+    case "$proof_owner" in owner=*) proof_owner=${proof_owner#owner=} ;; *) return 1 ;; esac
+    proof_pid=${proof_owner%% *}
+    proof_started=${proof_owner#* }
+    [ "$proof_owner" = "$proof_pid $proof_started" ] || return 1
+    case "$proof_observed" in observed=*) proof_observed=${proof_observed#observed=} ;; *) return 1 ;; esac
+    case "$proof_pid:$proof_started:$proof_observed" in *[!0-9:]*|:*|*::*|*:) return 1 ;; esac
+    proof_now=$(date +%s) || return 1
+    [ "$proof_observed" -le "$proof_now" ] && [ "$proof_observed" -gt "$((proof_now - 900))" ] &&
+        [ "$proof_pid" -gt 1 ] && vward_pid_start_var "$proof_pid" && [ "$VA_PS" = "$proof_started" ] || return 1
+    case "$va_rest" in Z\ *|X\ *|x\ *) return 1 ;; esac
+}
+
+auto_snapshot_current() {
+    [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
+    auto_current=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
+    # A fresh observation can renew an unchanged owner, tunnel and scope.
+    copy_auto_proof "$auto_current" "$WORK/auto-targets" &&
+        validate_auto_proof "$WORK/auto-targets" "$DEVICE" &&
+        sed '3d' "${VWARD_DNS_AUTO_PROOF:-/dev/null}" > "$WORK/auto-before" &&
+        sed '3d' "$WORK/auto-targets" > "$WORK/auto-current" &&
+        cmp -s "$WORK/auto-before" "$WORK/auto-current"
 }
 
 auto_route_proof_fresh() {
@@ -353,7 +404,7 @@ media_stop() {
 }
 
 media_health() {
-    "$BIN" health -port "$PORT" -address "$PILOT_ADDRESS"
+    "$BIN" health -port "$PORT" -address "$PILOT_ADDRESS" -forwarding
 }
 
 media_probe() {
@@ -433,7 +484,14 @@ media_interface() {
 }
 
 media_ready() {
-    printf '%s\n' "$MEDIA_INTERFACE" >"$MEDIA_RUN/interface" || fail media_interface_unverified
+    media_pid && media_interface 2>/dev/null || fail media_interface_unverified
+    media_proof_identity="$MEDIA_INTERFACE $MEDIA_PID $media_start_time"
+    media_prove_forwarded
+    media_pid && media_interface 2>/dev/null &&
+        [ "$media_proof_identity" = "$MEDIA_INTERFACE $MEDIA_PID $media_start_time" ] ||
+        fail media_interface_unverified
+    printf '%s %s %s\n' "$media_proof_identity" "${counts_after##* }" "$DEVICE" >"$MEDIA_RUN/interface" ||
+        fail media_interface_unverified
     MEDIA_STATUS=ready
 }
 
@@ -442,10 +500,13 @@ media_reconcile() {
     [ "$MEDIA_TUNNEL" = "$TUNNEL" ] || fail media_tunnel_changed
     # A legacy filter assigned since activation may be absent from narrow RCI.
     # Reuse a recent full proof during healthy one-minute checks.
-    if ! auto_route_proof_fresh && { ! snapshot "$WORK/current" || ! auto_routes_current; }; then
-        MEDIA_STATUS=dns_auto_route_unverified
-        media_disable
-        return
+    if ! auto_route_proof_fresh; then
+        snapshot "$WORK/current" || fail media_dns_snapshot_unverified
+        if ! auto_routes_current; then
+            MEDIA_STATUS=dns_auto_route_unverified
+            VWARD_DNS_AUTO_DISABLE_REASON=route_unverified media_disable
+            return
+        fi
     fi
     if ! media_interface 2>/dev/null; then
         rm -f "$MEDIA_RUN/interface"
@@ -453,11 +514,11 @@ media_reconcile() {
         echo "result=media_dns_waiting_vpn"
         return 0
     fi
-    # A healthy listener and matching live rules need no Keenetic CLI reads.
-    if media_pid && media_health >/dev/null 2>&1 &&
+    # Reuse proof for the same listener and tunnel until forwarding fails.
+    if media_pid && media_counts=$(media_health 2>/dev/null) &&
        read_live_rules && cmp -s "$WORK/live" "$WORK/pilot"; then
-        if [ "$(cat "$MEDIA_RUN/interface" 2>/dev/null)" != "$MEDIA_INTERFACE" ]; then
-            media_prove_forwarded
+        if [ "$(cat "$MEDIA_RUN/interface" 2>/dev/null)" != \
+             "$MEDIA_INTERFACE $MEDIA_PID $media_start_time ${media_counts##* } $DEVICE" ]; then
             media_ready
         fi
         MEDIA_STATUS=ready
@@ -482,16 +543,19 @@ media_reconcile() {
         cp "$WORK/live" "$WORK/live-before" && read_live_rules &&
         cmp -s "$WORK/live" "$WORK/live-before" || fail media_dns_snapshot_changed
     if ! auto_routes_current; then
-        media_disable
+        MEDIA_STATUS=dns_auto_route_unverified
+        VWARD_DNS_AUTO_DISABLE_REASON=route_unverified media_disable
         return
     fi
+    auto_snapshot_current || fail dns_auto_snapshot_changed
+    if [ -s "$WORK/missing" ]; then auto_event attach missing_config "$WORK/missing"; fi
+    if [ -s "$WORK/reapply" ]; then auto_event reapply missing_live "$WORK/reapply"; fi
     while IFS= read -r rule; do ndm "$rule" || fail attach_failed; done <"$WORK/missing"
     while IFS= read -r rule; do
         ndm "no $rule" && ndm "$rule" || fail attach_failed
     done <"$WORK/reapply"
     snapshot "$WORK/current" && cmp -s "$WORK/current" "$WORK/pilot" &&
         wait_live_rules "$WORK/pilot" || fail live_dns_attachment_unverified
-    media_prove_forwarded
     media_ready
     echo "result=media_dns_recovered"
 }
@@ -524,7 +588,7 @@ auto_sync() {
     auto_call() {
         VWARD_DNS_AUTO_ROLE=1 VWARD_DNS_AUTO_SCOPE="$auto_tmp/scope" \
             VWARD_DNS_AUTO_PROOF="$auto_tmp/targets" VWARD_DNS_AUTO_TUNNEL="${auto_device:-}" \
-            VWARD_DNS_PILOT_STATE="$auto_state" "$0" "$1"
+            VWARD_DNS_AUTO_DISABLE_REASON="${2:-}" VWARD_DNS_PILOT_STATE="$auto_state" "$0" "$1"
     }
     auto_owned() { present "$auto_state/media-owned" || present "$auto_state/media-enabled"; }
     if [ -e "$TRIAL_PENDING" ]; then
@@ -534,8 +598,14 @@ auto_sync() {
 
     # This path is written atomically by the Go core. A missing or incomplete
     # routing snapshot cannot authorize a new attachment.
-    if [ "$1" = auto-suspend ] || present "$auto_switch" || present "$MEDIA_OFF" || ! owned_file "$auto_targets"; then
-        if auto_owned; then auto_call media-disable; fi
+    auto_disable_reason=
+    if [ "$auto_updating" = 1 ]; then auto_disable_reason=updater
+    elif [ "$1" = auto-suspend ]; then auto_disable_reason=requested_suspend
+    elif present "$auto_switch" || present "$MEDIA_OFF"; then auto_disable_reason=disabled
+    elif ! owned_file "$auto_targets"; then auto_disable_reason=snapshot_unavailable
+    fi
+    if [ -n "$auto_disable_reason" ]; then
+        if auto_owned; then auto_call media-disable "$auto_disable_reason"; fi
         exit $?
     fi
     [ -r "$PROFILE" ] || exit 1
@@ -543,21 +613,9 @@ auto_sync() {
     vward_profile_load || exit 1
     auto_device=${VWARD_TUNNEL_DEVICE:-}
     case "$auto_device" in opkgtun[0-9]) ;; *) exit 1 ;; esac
-    dd if="$auto_targets" bs=9000 count=1 > "$auto_tmp/targets" 2>/dev/null || exit 1
-    [ "$(wc -c < "$auto_tmp/targets")" -lt 9000 ] || exit 1
-    {
-        IFS= read -r auto_header && IFS= read -r auto_owner && IFS= read -r auto_observed
-    } < "$auto_tmp/targets" || exit 1
-    auto_owner=${auto_owner#owner=}
-    auto_pid=${auto_owner%% *}
-    auto_started=${auto_owner#* }
-    auto_observed=${auto_observed#observed=}
-    case "$auto_pid:$auto_observed" in *[!0-9:]*|:*|*:) exit 1 ;; esac
-    auto_now=$(date +%s) || exit 1
-    if [ "$auto_header" != "tunnel=$auto_device" ] ||
-       ! vward_pid_start_var "$auto_pid" || [ "$VA_PS" != "$auto_started" ] ||
-       [ "$auto_observed" -gt "$auto_now" ] || [ "$((auto_now-auto_observed))" -ge 900 ]; then
-        if auto_owned; then auto_call media-disable; fi
+    if ! copy_auto_proof "$auto_targets" "$auto_tmp/targets" ||
+       ! validate_auto_proof "$auto_tmp/targets" "$auto_device"; then
+        if auto_owned; then auto_call media-disable snapshot_invalid; fi
         exit $?
     fi
 
@@ -588,7 +646,7 @@ auto_sync() {
         }
     ' "$auto_tmp/manual" "$auto_tmp/targets" >"$auto_tmp/scope" || exit 1
     if [ ! -s "$auto_tmp/scope" ]; then
-        if auto_owned; then auto_call media-disable; fi
+        if auto_owned; then auto_call media-disable scope_empty; fi
         exit $?
     fi
     if auto_owned; then
@@ -598,7 +656,7 @@ auto_sync() {
             auto_call media-reconcile
             exit $?
         fi
-        auto_call media-disable || exit 1
+        auto_call media-disable scope_changed || exit 1
     fi
     if auto_call media-enable; then exit 0; fi
     # Restore the previous scope only when it remains a subset of the
@@ -615,9 +673,81 @@ auto_sync() {
     exit 1
 }
 
+# Packaged installs select the signed binary for their CPU. Portable pilot
+# bundles continue to use their adjacent executable.
+media_select_binary() {
+    [ -z "${VWARD_DNS_BIN:-}" ] || return 0
+    case "$(uname -m)" in
+        aarch64|arm64) media_arch=arm64 ;;
+        x86_64|amd64) media_arch=amd64 ;;
+        mips*)
+            if [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" = "$(printf '\002')" ]; then
+                media_arch=mips
+            else
+                media_arch=mipsle
+            fi ;;
+        *) return 0 ;;
+    esac
+    media_packaged=$ROOT/opt/share/vward/dns-media/vward-dns-linux-$media_arch
+    if [ -x "$media_packaged" ] || [ "${0##*/}" = vward-dns-media.sh ]; then
+        BIN=$media_packaged
+    fi
+}
+
+auto_status() {
+    status_run=$ROOT/tmp/vward-dns-auto
+    status_owned=$STATE/auto/media-owned
+    status_enabled=$STATE/auto/media-enabled
+    status_result=idle
+    if present "$MEDIA_OFF" || present "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off"; then
+        status_result=off
+        if present "$status_owned" || present "$status_enabled"; then status_result=recovery_required; fi
+    else
+        status_last=
+        [ ! -r "$status_run/status" ] || read -r status_last < "$status_run/status"
+        if present "$status_owned" || present "$status_enabled"; then
+            status_result=recovery_required
+            if owned_file "$status_owned" && owned_file "$status_enabled" && cmp -s "$status_owned" "$status_enabled"; then
+                status_result=recovering
+                case "$status_last" in
+                    waiting_vpn) status_result=waiting_vpn ;;
+                    ready)
+                        MEDIA_RUN=$status_run
+                        media_select_binary
+                        MEDIA_EXE=$(readlink -f "$BIN") || MEDIA_EXE=$BIN
+                        if [ -r "$ADMISSION" ] && owned_file "$MEDIA_RUN/interface" &&
+                           read -r status_index status_pid status_start status_failures DEVICE < "$MEDIA_RUN/interface"; then
+                            case "$DEVICE" in ''|*[!a-zA-Z0-9._-]*) ;; *)
+                                . "$ADMISSION"
+                                if ! media_interface 2>/dev/null; then
+                                    status_result=waiting_vpn
+                                elif [ "$MEDIA_INTERFACE" = "$status_index" ] && media_pid &&
+                                     [ "$MEDIA_PID $media_start_time" = "$status_pid $status_start" ]; then
+                                    status_result=ready
+                                fi ;;
+                            esac
+                        fi
+                        ;;
+                esac
+            fi
+        fi
+        if [ "$status_result" = idle ] || [ "$status_result" = recovering ]; then
+            case "$status_last" in
+                dns_auto_route_unverified|media_dns_snapshot_unverified|dns_auto_local_filter_unverified)
+                    status_result=route_unverified ;;
+                dns_auto_snapshot_changed) status_result=snapshot_changed ;;
+                local_resolver_failed|keenetic_probe_failed|local_health_unverified|media_interface_unverified|queries_not_seen_by_vward_dns)
+                    status_result=resolver_unavailable ;;
+            esac
+        fi
+    fi
+    printf 'state=%s\n' "$status_result"
+}
+
 [ "$#" = 1 ] || fail usage
 case "$1" in
     auto-sync|auto-suspend) auto_sync "$1"; exit $? ;;
+    auto-status) auto_status; exit $? ;;
     media-status)
         if present "$MEDIA_ENABLED" && present "$MEDIA_OWNED"; then
             media_result=recovering
@@ -643,29 +773,7 @@ if [ "$1" = trial ]; then
     case "$HOLD_SECONDS" in *[!0-9]*) fail invalid_hold_seconds ;; esac
     [ "$HOLD_SECONDS" -le 180 ] 2>/dev/null || fail invalid_hold_seconds
 fi
-# The signed VWARD package includes the resolver for each supported CPU.
-# Temporary pilot bundles still use their adjacent binary.
-case "$1" in media-enable|media-reconcile|media-disable)
-    if [ -z "${VWARD_DNS_BIN:-}" ]; then
-        case "$(uname -m)" in
-            aarch64|arm64) media_arch=arm64 ;;
-            x86_64|amd64) media_arch=amd64 ;;
-            mips*)
-                if [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" = "$(printf '\002')" ]; then
-                    media_arch=mips
-                else
-                    media_arch=mipsle
-                fi ;;
-            *) media_arch= ;;
-        esac
-        if [ -n "$media_arch" ]; then
-            media_packaged=$ROOT/opt/share/vward/dns-media/vward-dns-linux-$media_arch
-            if [ -x "$media_packaged" ] || [ "${0##*/}" = vward-dns-media.sh ]; then
-                BIN=$media_packaged
-            fi
-        fi
-    fi ;;
-esac
+case "$1" in media-enable|media-reconcile|media-disable) media_select_binary ;; esac
 case "$1" in
     media-disable|media-reconcile|restore) ;;
     *) [ -x "$BIN" ] || fail binary_missing ;;
@@ -827,15 +935,32 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             owned_file "$RECOVERY" || fail missing_recovery_record
             : >"$WORK/before" && prepare_recovery &&
                 cmp -s "$WORK/recovery" "$RECOVERY" || fail invalid_recovery_record
-            if [ "$1" = media-disable ] || ! present "$MEDIA_ENABLED" ||
-               { [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] &&
-                 { present "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off" ||
-                   ! auto_default_dns_unfiltered; }; }; then
-                media_disable
-            else
-                [ ! -e "$MEDIA_OFF" ] || fail vward_is_off
-                media_reconcile
+            if [ "$1" = media-disable ]; then
+                VWARD_DNS_AUTO_DISABLE_REASON=${VWARD_DNS_AUTO_DISABLE_REASON:-requested_disable} media_disable
+                exit $?
             fi
+            if ! present "$MEDIA_ENABLED"; then
+                VWARD_DNS_AUTO_DISABLE_REASON=incomplete_enable media_disable
+                exit $?
+            fi
+            if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
+                if present "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off"; then
+                    VWARD_DNS_AUTO_DISABLE_REASON=disabled media_disable
+                    exit $?
+                fi
+                auto_default_rc=0
+                auto_default_dns_unfiltered || auto_default_rc=$?
+                case "$auto_default_rc" in
+                    0) ;;
+                    2)
+                        MEDIA_STATUS=dns_auto_route_unverified
+                        VWARD_DNS_AUTO_DISABLE_REASON=local_default_dns media_disable
+                        exit $? ;;
+                    *) fail dns_auto_local_filter_unverified ;;
+                esac
+            fi
+            [ ! -e "$MEDIA_OFF" ] || fail vward_is_off
+            media_reconcile
             exit $?
             ;;
         media-enable)
@@ -860,16 +985,15 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             capture_baseline
             [ ! -s "$WORK/before" ] || fail media_dns_requires_zero_rules
             if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
-                auto_current=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
-                owned_file "$auto_current" && cmp -s "${VWARD_DNS_AUTO_PROOF:-}" "$auto_current" || fail dns_auto_snapshot_changed
                 auto_routes_current || fail dns_auto_route_unverified
+                auto_snapshot_current || fail dns_auto_snapshot_changed
             fi
             record "$WORK/recovery" "$RECOVERY" || fail cannot_record_restore
             UNDO=1
+            auto_event attach enable "$WORK/pilot"
             while IFS= read -r rule; do ndm "$rule" || fail attach_failed; done <"$WORK/pilot"
             snapshot "$WORK/current" && cmp -s "$WORK/current" "$WORK/pilot" &&
                 wait_live_rules "$WORK/pilot" || fail live_dns_attachment_unverified
-            media_prove_forwarded
             media_ready
             record "$WORK/recovery" "$MEDIA_ENABLED" || fail cannot_commit_media_dns
             echo "result=media_dns_enabled"

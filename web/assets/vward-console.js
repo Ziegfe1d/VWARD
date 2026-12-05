@@ -603,10 +603,12 @@ function probeText(r) {
   const hints = [...new Set((x.hints || []).map(h => h.category))];
   const s = siteState(r);
   const head2 = s.blocked ? esc(x.value) + ': заблокирован в AdGuard Home' : s.smart && !routes.length ? esc(x.value) + ': настроен Smart DNS' : head;
-  // One line says it: «claude.ai: напрямую - не входит ни в один список» (no «Основание» repeating it).
-  const head3 = !routes.length && !(x.groups || []).length && !s.blocked && !s.smart ? esc(x.value) + ': напрямую - не входит ни в один список' : head2;
+  const configAvailable = x.config_read !== false;
+  const noListMatch = !routes.length && !(x.groups || []).length;
+  const head3 = !s.blocked && !s.smart && (!configAvailable || noListMatch)
+    ? esc(x.value) + (configAvailable ? ': совпадений в доменных списках не найдено' : ': настройки доменных списков недоступны') : head2;
   return '<p class="probe-verdict ' + (routes.length || s.blocked ? 'vpn' : '') + '">' + head3 + '</p>' + kv([
-    head3 === head2 ? ['Основание', why] : null,
+    configAvailable && head3 === head2 ? ['Основание', why] : null,
     s.smart ? ['Smart DNS', s.smartOwn ? 'задан для домена' : 'задан для родительского домена'] : null,
     s.agh ? ['AdGuard Home', s.blocked ? (s.userBlock ? 'блокировка пользовательским правилом' : 'блокировка списком фильтрации') : 'не фильтруется'] : null,
     hints.length ? ['В каталоге сервисов', hints.slice(0, 3).join(', ')] : null
@@ -2555,6 +2557,17 @@ const RENDER = {
     const nAd = (ad.names || []).length || (S.config ? (cfgRoute().adaptive || []).length : num(ad.count) || 0);
     const auto = cfgRoute().adaptive_enabled !== false;
     const mediaDns = (r.media_dns || {}).state;
+    const autoDns = (r.auto_dns || {}).state;
+    const autoDnsLabel = {
+      off: 'Выключен', idle: 'Ожидает подтверждённых доменов', ready: 'Пересылка подтверждена',
+      waiting_vpn: 'Ожидает VPN', recovering: 'Проверяется', recovery_required: 'Требуется восстановление',
+      route_unverified: 'Маршрут через VPN не подтверждён', snapshot_changed: 'Ожидает сверки целей',
+      resolver_unavailable: 'Нет подтверждённого DNS-ответа', unverified: 'Состояние не подтверждено'
+    }[autoDns];
+    const core = r.core;
+    const coreLabel = core && (core.running === 'outdated' ? 'Запущена прежняя сборка' :
+      core.installed === 'outdated' ? 'Ожидает загрузки новой сборки' : core.installed === 'missing' ? 'Не установлен' :
+      core.running === 'current' ? 'Актуальная сборка запущена' : core.running === 'not_running' ? 'Не запущено' : 'Состояние не подтверждено');
     const mediaDnsLabel = {
       ready: 'Подключён',
       waiting_vpn: 'Ожидает VPN',
@@ -2565,7 +2578,11 @@ const RENDER = {
     return loadError(['route']) + sitePanel() +
       panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
         cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
-        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>') +
+        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>' + kv([
+          autoDnsLabel ? ['Состояние авторежима', autoDnsLabel, /^(ready|off|idle)$/.test(autoDns) ? '' : 'warn'] : null,
+          coreLabel ? ['Ядро маршрутизации', coreLabel, core.running === 'current' ? '' : 'warn'] : null,
+          ['DNS в Chrome', 'Безопасный DNS', '', null, '', 'Если сайт открывается в других приложениях, а Chrome показывает NXDOMAIN, проверь «Безопасный DNS» в Chrome. Этот режим может отправлять DNS-запросы мимо Keenetic.']
+        ])) +
       panel('Домены через VPN', kv([
         ['Доменные списки', lists ? fmtInt(lists.length) + ' ' + plural(lists.length, 'список', 'списка', 'списков') : '—', '', 'lists', '', lists ? fmtInt(doms) + ' ' + plural(doms, 'домен', 'домена', 'доменов') : ''],
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',

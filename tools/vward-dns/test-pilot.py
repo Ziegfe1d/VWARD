@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the Keenetic trial and rollback against a local synthetic CLI."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -32,12 +33,36 @@ with tempfile.TemporaryDirectory() as temp:
     state, live = fake / "state", fake / "live"
     ndmc = fake / "ndmc"
     ndmc.write_text(r"""#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 from pathlib import Path
 d = Path(os.environ['PILOT_FIXTURE'])
 state = d / 'state'
 rules = set(state.read_text().splitlines())
 cmd = sys.argv[2]
+if cmd == 'fixture-refresh-auto-targets':
+    snapshot = d / 'tmp/vward-dns-auto.targets'
+    lines = snapshot.read_text().splitlines()
+    change = os.environ['PILOT_REFRESH_AUTO_SNAPSHOT']
+    if change == 'timestamp':
+        lines[2] = 'observed=' + str(int(time.time()))
+    elif change == 'stale':
+        lines[2] = 'observed=1'
+    elif change == 'future':
+        lines[2] = 'observed=' + str(int(time.time()) + 600)
+    elif change == 'identity':
+        owner, start = lines[1].split()
+        lines[1] = owner + ' ' + str(int(start) + 1)
+    elif change == 'owner':
+        lines[1] = 'owner=' + (d / 'tmp/vward-dns-auto/pid').read_text().strip()
+    elif change == 'tunnel':
+        lines[0] = 'tunnel=opkgtun1'
+    elif change == 'scope':
+        lines[-1] = 'another.example.org'
+    updated = snapshot.with_suffix('.new')
+    updated.write_text('\n'.join(lines) + ('' if change == 'partial' else '\n'))
+    updated.chmod(0o600)
+    updated.replace(snapshot)
+    sys.exit()
 if cmd in ('show running-config', 'show startup-config', 'more flash:startup-config'):
     with (d / 'reads').open('a') as stream:
         print(cmd, file=stream)
@@ -59,8 +84,17 @@ if cmd in ('show running-config', 'show startup-config', 'more flash:startup-con
         print('interface Home\n!')
         print(saved.read_text() if saved.exists() else '')
         sys.exit(0)
+    failed_read = d / 'fail-next-running-read'
+    if failed_read.exists():
+        failed_read.unlink()
+        sys.exit(1)
     print('interface OpkgTun0\n!')
-    print('object-group fqdn AutoFixture\n include auto.example.edu\n!\ndns-proxy')
+    print('object-group fqdn AutoFixture\n include auto.example.edu')
+    extra_auto_names = d / 'extra-auto-names'
+    if extra_auto_names.exists():
+        for name in extra_auto_names.read_text().splitlines():
+            print(' include ' + name)
+    print('!\ndns-proxy')
     print(' rebind-protect auto\n filter profile Fixture\n filter profile Fixture description Test')
     print(' filter profile Fixture dns53 upstream 192.0.2.53\n filter profile Fixture intercept enable')
     if os.environ.get('PILOT_ACTIVE_FILTER') == '1':
@@ -116,10 +150,17 @@ case "$1:$3" in
                   n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
                   echo "$((n+1))" > "$PILOT_FIXTURE/forwarded"
               fi ;;
-    probe:65153|probe:65154) [ "${{PILOT_BAD_LOCAL_PROBE:-0}}" != 1 ] && {{ [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ]; }} ;;
+    probe:65153|probe:65154) if [ "$3" = 65154 ] && [ -n "${{PILOT_REFRESH_AUTO_SNAPSHOT:-}}" ]; then
+                  "$VWARD_NDMC" -c fixture-refresh-auto-targets || exit 1
+              fi
+              [ "${{PILOT_BAD_LOCAL_PROBE:-0}}" != 1 ] && {{ [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ]; }} ;;
     health:65153|health:65154) [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ] || exit 1
                  n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
-                 echo "$n $n" ;;
+                 if [ "${{6:-}}" = -forwarding ]; then
+                     printf '%s %s %s\n' "$n" "$n" "${{PILOT_RECORDED_FAILURES:-0}}"
+                 else
+                     echo "$n $n"
+                 fi ;;
     *) exit 1 ;;
 esac
 """)
@@ -388,6 +429,19 @@ int main(int argc, char **argv) {
         assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
         assert (fake / "reads").read_text() == reads, "healthy minute reread Keenetic"
 
+        # A quick bounce may leave the same interface index and resolver PID.
+        # A failed forwarded query invalidates cached proof without touching bindings.
+        before = (fake / "mutations").read_text()
+        listener = pidfile.read_text()
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1", PILOT_BAD_PROBE="1")
+        assert r.returncode and "keenetic_probe_failed" in r.stderr, r
+        assert call("media-status").stdout.strip() == "state=keenetic_probe_failed"
+        forwarded = (fake / "forwarded").read_text()
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        assert (fake / "forwarded").read_text() != forwarded
+        assert (fake / "mutations").read_text() == before and pidfile.read_text() == listener
+
         # Losing the tunnel alone changes no DNS rule. On link return, require
         # fresh forwarding proof even if the listener and rules never moved.
         (net / "flags").write_text("0x10\n")
@@ -473,11 +527,13 @@ int main(int argc, char **argv) {
         shutil.copy2(ROOT / "components/update-engine/vward-update-common-base.sh", updater)
         auto_rule = "ip name-server 192.168.1.1:65154 auto.example.edu"
         identity = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
-        proof = f"owner={os.getpid()} {identity}\nobserved={int(time.time())}\n"
-        targets.write_text("tunnel=opkgtun0\n" + proof + "www.example.org\nauto.example.edu\n")
+        proof = f"owner={os.getpid()} {identity}\nobserved={int(time.time()) - 60}\n"
+        target_snapshot = "tunnel=opkgtun0\n" + proof + "www.example.org\nauto.example.edu\n"
+        targets.write_text(target_snapshot)
         targets.chmod(0o600)
         before = (fake / "mutations").read_text()
         auto_owned = pending.with_name("auto") / "media-owned"
+        assert call("auto-status").stdout.strip() == "state=idle"
         for reply in ("not_config", "invalid", "failed"):
             r = call("auto-sync", PILOT_STARTUP_REPLY=reply)
             assert r.returncode and "error=startup_dns_unverified" in r.stderr, r
@@ -488,15 +544,91 @@ int main(int argc, char **argv) {
             assert r.returncode and "error=dns_auto_route_unverified" in r.stderr, r
             assert (fake / "mutations").read_text() == before
             assert not auto_owned.exists()
-        r = call("auto-sync")
+            assert call("auto-status").stdout.strip() == "state=route_unverified"
+        for change in ("stale", "future", "identity", "owner", "tunnel", "scope", "partial"):
+            targets.write_text(target_snapshot)
+            r = call("auto-sync", PILOT_REFRESH_AUTO_SNAPSHOT=change)
+            assert r.returncode and "error=dns_auto_snapshot_changed" in r.stderr, r
+            assert (fake / "mutations").read_text() == before and not auto_owned.exists()
+            assert call("auto-status").stdout.strip() == "state=snapshot_changed"
+        targets.write_text(target_snapshot)
+        r = call("auto-sync", PILOT_REFRESH_AUTO_SNAPSHOT="timestamp")
         assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
         assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
+        assert call("auto-status").stdout.strip() == "state=ready"
+        (net / "flags").write_text("0x10\n")
+        assert call("auto-status").stdout.strip() == "state=waiting_vpn"
+        (net / "flags").write_text("0x11\n")
+        (net / "ifindex").write_text("15\n")
+        assert call("auto-status").stdout.strip() == "state=recovering"
+        (net / "ifindex").write_text("14\n")
         before = (fake / "mutations").read_text()
         reads = (fake / "reads").read_text()
         r = call("auto-sync")
         assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
         assert (fake / "mutations").read_text() == before
         assert (fake / "reads").read_text() == reads, "recent automatic route proof was reread"
+
+        # A failed read during ndnproxy reload does not justify removing
+        # active bindings. A later successful read is not proof of a conflict.
+        route_checked = fake / "tmp/vward-dns-auto/route-checked"
+        route_checked.write_text(f"{int(time.time()) - 301}\n")
+        (fake / "fail-next-running-read").touch()
+        r = call("auto-sync")
+        assert r.returncode and "error=media_dns_snapshot_unverified" in r.stderr, r
+        assert (fake / "mutations").read_text() == before and auto_owned.exists()
+        assert call("auto-status").stdout.strip() == "state=route_unverified"
+
+        # ndnproxy may momentarily omit the default row during reload.
+        live_rules = live.read_text()
+        live.write_text("".join(row for row in live_rules.splitlines(keepends=True)
+                                if not row.endswith(" .\n")))
+        r = call("auto-sync")
+        assert r.returncode and "error=dns_auto_local_filter_unverified" in r.stderr, r
+        assert (fake / "mutations").read_text() == before and auto_owned.exists()
+        assert call("auto-status").stdout.strip() == "state=route_unverified"
+        live.write_text(live_rules)
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        assert (fake / "mutations").read_text() == before
+
+        # Keep the same eight names through three reloads with overlapping
+        # auto-sync calls. The manual binding and the foreign rule must stay.
+        extra_names = [f"zone{i}.example.edu" for i in range(7)]
+        extra_file = fake / "extra-auto-names"
+        extra_file.write_text("\n".join(extra_names) + "\n")
+        targets.write_text(target_snapshot + extra_file.read_text())
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        before_reload = (fake / "mutations").read_text()
+        eight_rules = sorted([unrelated, custom_rule, auto_rule] +
+                             [f"ip name-server 192.168.1.1:65154 {name}" for name in extra_names])
+        assert sorted(state.read_text().splitlines()) == eight_rules
+        live_rules = live.read_text()
+        for _ in range(3):
+            live.write_text("".join(row for row in live_rules.splitlines(keepends=True)
+                                    if not row.endswith(" .\n")))
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                attempts = [workers.submit(call, "auto-sync") for _ in range(2)]
+                results = [attempt.result() for attempt in attempts]
+            assert any(r.returncode and "dns_auto_local_filter_unverified" in r.stderr for r in results), results
+            assert sorted(state.read_text().splitlines()) == eight_rules
+            assert call("auto-status").stdout.strip() == "state=route_unverified"
+            live.write_text(live_rules)
+            r = call("auto-sync")
+            assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+            assert (fake / "mutations").read_text() == before_reload
+
+        # A positively identified local forwarder still requires withdrawal.
+        live.write_text(live_rules.replace("192.0.2.53:53 .", "127.0.0.1:5300 ."))
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
+        assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        extra_file.unlink()
+        targets.write_text(target_snapshot)
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        before = (fake / "mutations").read_text()
 
         # A filter assigned later may only be observable in running-config.
         route_checked = fake / "tmp/vward-dns-auto/route-checked"
