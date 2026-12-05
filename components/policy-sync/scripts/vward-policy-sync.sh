@@ -71,6 +71,7 @@ HINT_INCLUDES="/opt/etc/vward/route-engine/hints-includes.tsv"
 
 LOG="/opt/var/log/vward-policy-sync-sync.log"
 WORK="$STATE/work.$$"
+SOURCE_CATALOG_READY=0
 
 ITDOG_ARCH="$WORK/itdog.tar.gz"
 LOYAL_JSON="$WORK/loyal.json"
@@ -92,6 +93,7 @@ mkdir -p "$WORK"
 
 cleanup()
 {
+    vward_route_sources_publish "$SOURCES_STATUS" "$WORK/source-results.tsv" "$SOURCE_CATALOG_READY" || :
     rm -rf "${WORK:?}" "${LOCK:?}"
     vward_admission_leave 2>/dev/null || true
 }
@@ -270,12 +272,26 @@ ndm()
     return 0
 }
 
+source_dir_unchanged()
+{
+    [ -d "$2" ] || return 1
+    for ss_file in "$1"/*.cidr; do
+        [ -f "$ss_file" ] || continue
+        cmp -s "$ss_file" "$2/${ss_file##*/}" || return 1
+    done
+    for ss_file in "$2"/*.cidr; do
+        [ ! -f "$ss_file" ] || [ -f "$1/${ss_file##*/}" ] || return 1
+    done
+}
+
 replace_source_dir()
 {
     NEW="$1"
     DEST="$2"
 
     OLD="${DEST}.old.$$"
+    SOURCE_EQUAL=0
+    ! source_dir_unchanged "$NEW" "$DEST" || SOURCE_EQUAL=1
     rm -rf "${OLD:?}"
 
     if [ -d "$DEST" ]; then
@@ -425,10 +441,13 @@ update_official_catalog()
 # source_status ID ok|fail DIR: the result and the subnets the source keeps.
 source_status()
 {
+    ss_copy=missing ss_result=$2
+    for ss_file in "$3"/*.cidr; do
+        [ ! -s "$ss_file" ] || { ss_copy=retained; break; }
+    done
     ss_n="$(cat "$3"/*.cidr 2>/dev/null | wc -l | tr -d ' ')"
-    mkdir -p "$(dirname "$SOURCES_STATUS")" 2>/dev/null
-    { [ ! -r "$SOURCES_STATUS" ] || awk -F'|' -v id="$1" '$1 != id' "$SOURCES_STATUS"
-      echo "$1|$(date +%s)|$2|${ss_n:-0}"; } > "$SOURCES_STATUS.tmp.$$" && mv -f "$SOURCES_STATUS.tmp.$$" "$SOURCES_STATUS"
+    [ "$ss_result:${SOURCE_EQUAL:-0}" != ok:1 ] || ss_result=unchanged
+    printf '%s|%s|%s|%s|%s\n' "$1" "$(date +%s)" "$ss_result" "${ss_n:-0}" "$ss_copy" >> "$WORK/source-results.tsv"
 }
 
 build_catalog()
@@ -981,6 +1000,7 @@ case "$MODE" in
             echo "SUBNET_SYNC=CATALOG_FAILED"
             exit 1
         }
+        SOURCE_CATALOG_READY=1
         ;;
     --reconcile|--confirm-shrink|--restore-last-good)
         [ "$MODE" != --confirm-shrink ] || SHRINK_CONFIRMED=1

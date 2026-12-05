@@ -1016,11 +1016,11 @@ fi
 # log-archive: every journal, the archived ones included, in one .tar.gz, streamed as it is
 # made (nothing is gathered in the router's memory first).
 if [ "$ACTION" = log-archive ]; then
-    [ "${REQUEST_METHOD:-GET}" = GET ] || { header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
-    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo 'Status: 405 Method Not Allowed'; echo 'Allow: GET'; header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { echo 'Status: 503 Service Unavailable'; header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -f "$LA_LIST"' EXIT
     journal_files > "$LA_LIST"
-    [ -s "$LA_LIST" ] || { header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
+    [ -s "$LA_LIST" ] || { echo 'Status: 404 Not Found'; header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
     echo 'Content-Type: application/gzip'
     echo "Content-Disposition: attachment; filename=\"vward-journals-$(date '+%Y%m%d-%H%M').tar.gz\""
     echo 'Cache-Control: no-store'
@@ -1951,8 +1951,12 @@ EOF
       --argjson itdog_ip_categories "$ITDOG_IP_CATEGORIES" \
       --argjson loyal_ip_categories "$LOYAL_IP_CATEGORIES" \
       --argjson ip_index "$IP_INDEX_JSON" --argjson smartdns_held "$SD_HELD_JSON" --argjson services "$SERVICES_JSON" \
-      --argjson route_sources "$(awk -F'|' 'NF >= 4 && $1 ~ /^[a-z0-9-]+$/ {print $1 "\t" $2 "\t" $3 "\t" $4}' "${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}" 2>/dev/null |
-          "$JQ" -Rn '[inputs | split("\t") | {id: .[0], ts: (.[1] | tonumber? // 0), ok: (.[2] == "ok"), count: (.[3] | tonumber? // 0)}]' 2>/dev/null || echo '[]')" \
+      --argjson route_sources "$(awk -F'|' 'NF >= 4 && $1 ~ /^[a-z0-9-]+$/ {print}' "${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}" 2>/dev/null |
+          "$JQ" -Rn '[inputs | split("|") | (.[1] | tonumber? // 0) as $ts |
+            {id: .[0], ts: $ts, ok: (.[2] == "ok"), count: (.[3] | tonumber? // 0),
+             status: (if .[2] == "fail" then "fail" elif .[2] == "ok" then (if .[6] == "unchanged" then "unchanged" else "ok" end) else "unknown" end),
+             last_success: ((.[4] | tonumber?) // (if .[2] == "ok" and $ts > 0 then $ts else null end)),
+             copy: (if .[5] == "catalog" or .[5] == "retained" or .[5] == "missing" then .[5] else null end)}]' 2>/dev/null || echo '[]')" \
       '{
         ok:true,
         ts:$ts,
@@ -4281,6 +4285,8 @@ header_json
   --argjson isp "$ISP" \
   --argjson inet "$INET" \
   --argjson wg_interfaces "$WG_INTERFACES" \
+  --arg wan_interface "${VWARD_WAN_INTERFACE:-}" \
+  --arg wan_device "${VWARD_WAN_DEVICE:-}" \
   --arg managed_tunnel "${VWARD_TUNNEL_DEVICE:-}" \
   --arg gv "$GVERSION" \
   --arg gm "$GMODE" \
@@ -4400,6 +4406,8 @@ header_json
     mode:$gm,
     action:$ga,
 
+    interface:$wan_interface,
+    device:$wan_device,
     link:($isp.link // ""),
     connected:($isp.connected // ""),
     state:($isp.state // ""),
@@ -4407,15 +4415,16 @@ header_json
     address:($isp.address // ""),
     gateway:($inet.gateway.address // ""),
 
-    speed:($isp.port.speed // ""),
-    duplex:($isp.port.duplex // ""),
+    port_link:(($isp.port | objects | .link) // null | if . == "up" or . == "down" then . else null end),
+    speed:(($isp.port | objects | .speed) // ""),
+    duplex:(($isp.port | objects | .duplex) // ""),
     carrier:$carrier,
 
     gateway_accessible:
-      ($inet["gateway-accessible"] // false),
+      ($inet["gateway-accessible"] | if type == "boolean" then . else null end),
 
     dns_accessible:
-      ($inet["dns-accessible"] // false),
+      ($inet["dns-accessible"] | if type == "boolean" then . else null end),
 
     # Keenetic busy past the time limit answers nothing: unknown (null), not «no internet» (a Viva
     # 2026-10-13: «Нет интернета» while the provider never dropped).

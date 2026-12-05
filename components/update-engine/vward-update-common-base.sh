@@ -53,7 +53,7 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.12
+VU_ENGINE_VERSION=2.0.14
 minimum_updater_version=$VU_ENGINE_VERSION
 manifest_v2_url=
 
@@ -236,6 +236,17 @@ vu_committed_write() {
 }
 
 vu_journal_set() { vu_state_set "$1" "$2" "$VU_JOURNAL_FILE"; }
+
+# These phases may already have changed package files. Only recovery or
+# rollback may advance the transaction from one of them.
+vu_recovery_phase() {
+    vu_rp_phase=$(vu_state_get phase "$VU_JOURNAL_FILE" 2>/dev/null || :)
+    case "$vu_rp_phase" in
+        INSTALLING|VERIFYING|COMMIT_PREPARED|ROLLING_BACK|RECOVERY_REQUIRED)
+            printf '%s\n' "$vu_rp_phase" ;;
+        *) return 1 ;;
+    esac
+}
 
 vu_transition() {
     next=$1
@@ -1098,6 +1109,29 @@ vu_crond_start() {
     pidof crond >/dev/null 2>&1
 }
 
+# An older supervisor executes a VPN request without an admission record.
+# Its worker may still be running after S92 has stopped that supervisor.
+# Once the producers are stopped, only observe these jobs and let them finish.
+vu_legacy_vpn_quiet() {
+    for vu_vq_proc in "${1:-/proc}"/[0-9]*; do
+        { IFS= read -r vu_vq_comm < "$vu_vq_proc/comm"; } 2>/dev/null || continue
+        case "$vu_vq_comm" in vward-awg*|vward-vless*|sh|ash|dash|bash|busybox) ;; *) continue ;; esac
+        [ -r "$vu_vq_proc/cmdline" ] || continue
+        if { tr '\000' '\n' < "$vu_vq_proc/cmdline"; } 2>/dev/null | awk '
+            function engine(arg) { return arg == "/opt/bin/vward-awg-engine.sh" || arg == "/opt/bin/vward-vless-engine.sh" }
+            function changes(arg) { return arg == "restart" || arg == "kick" || arg == "failover" || arg == "supervise" }
+            NR == 1 { direct = engine($0); next }
+            NR == 2 { if (direct) { active = changes($0); exit } script = engine($0); next }
+            NR == 3 { active = script && changes($0); exit }
+            END { exit active ? 0 : 1 }
+        '; then
+            VU_ACTIVITY_WHY=legacy-vpn-worker
+            return 1
+        fi
+    done
+    return 0
+}
+
 vu_runtime_quiesce() {
     [ "$VU_RUNTIME_QUIESCED" = 0 ] || return 0
 
@@ -1130,11 +1164,11 @@ vu_runtime_quiesce() {
     fi
 
     waited=0
-    while ! vu_activity_clear && [ "$waited" -lt "$request_timeout_seconds" ]; do
+    while ! { vu_activity_clear && vu_legacy_vpn_quiet; } && [ "$waited" -lt "$request_timeout_seconds" ]; do
         sleep 1
         waited=$((waited + 1))
     done
-    vu_activity_clear || { VU_QUIESCE_WHY="busy ${VU_ACTIVITY_WHY:-unknown} after ${waited}s"; return 1; }
+    { vu_activity_clear && vu_legacy_vpn_quiet; } || { VU_QUIESCE_WHY="busy ${VU_ACTIVITY_WHY:-unknown} after ${waited}s"; return 1; }
     pidof crond >/dev/null 2>&1 && { VU_QUIESCE_WHY=crond-running; return 1; }
 
     VU_RUNTIME_QUIESCED=1
@@ -1282,13 +1316,25 @@ vu_barrier_request_publish() {
 }
 
 vu_dns_auto_quiesce() {
+    VU_DNS_QUIESCE_WHY=
     vu_da_state=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}/auto
     for vu_da_file in "$vu_da_state/media-owned" "$vu_da_state/media-enabled"; do
         if [ -e "$vu_da_file" ] || [ -L "$vu_da_file" ]; then
-            VWARD_DNS_AUTO_UPDATE_TOKEN="$VU_LOCK_TOKEN" \
-                "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" auto-suspend || return 1
+            vu_da_controller=$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh
+            [ -x "$vu_da_controller" ] || { VU_DNS_QUIESCE_WHY=controller_missing; return 1; }
+            if ! vu_da_output=$(VWARD_DNS_AUTO_UPDATE_TOKEN="$VU_LOCK_TOKEN" "$vu_da_controller" auto-suspend 2>&1); then
+                # The controller may also print device diagnostics. Only known
+                # error codes may leave this call and reach persistent logs.
+                VU_DNS_QUIESCE_WHY=$(printf '%s\n' "$vu_da_output" | awk '
+                    /^error=(dns_auto_sync_busy|route_change_busy|updater_busy|prior_trial_requires_restore|routing_journal_present|admission_library_missing|work_directory|profile_missing|profile_unavailable|unsafe_state_directory|missing_recovery_record|invalid_recovery_record|invalid_media_dns_state|cannot_disable_media_dns|dns_restore_unverified|resolver_stop_unverified|cannot_clear_recovery_record)$/ {
+                        print substr($0, 7); exit
+                    }')
+                VU_DNS_QUIESCE_WHY=${VU_DNS_QUIESCE_WHY:-controller_failed}
+                return 1
+            fi
             [ ! -e "$vu_da_state/media-owned" ] && [ ! -L "$vu_da_state/media-owned" ] &&
-                [ ! -e "$vu_da_state/media-enabled" ] && [ ! -L "$vu_da_state/media-enabled" ] || return 1
+                [ ! -e "$vu_da_state/media-enabled" ] && [ ! -L "$vu_da_state/media-enabled" ] ||
+                { VU_DNS_QUIESCE_WHY=ownership_still_present; return 1; }
             break
         fi
     done
@@ -1312,7 +1358,18 @@ vu_barrier_enter() {
         sed -i "s#^manifest_url=.*#manifest_url=$VWARD_TEST_FEED_BEFORE_BARRIER#" "$VU_CONFIG"
     vu_activity_clear || return 1
     vu_routing_quiet_check || return 1
-    vu_dns_auto_quiesce || { vu_log ERROR "Could not remove automatic DNS bindings before changing package files"; return 1; }
+    if ! vu_dns_auto_quiesce; then
+        vu_log ERROR "Could not remove automatic DNS bindings before changing package files: $VU_DNS_QUIESCE_WHY"
+        case "$VU_DNS_QUIESCE_WHY" in
+            dns_auto_sync_busy|route_change_busy) vu_da_message='В этот момент менялись правила DNS или маршруты' ;;
+            dns_restore_unverified) vu_da_message='Не удалось подтвердить восстановление исходных правил DNS' ;;
+            resolver_stop_unverified) vu_da_message='Не удалось подтвердить остановку авто-DNS' ;;
+            prior_trial_requires_restore) vu_da_message='Сначала требуется восстановить DNS после диагностической пробы' ;;
+            *) vu_da_message="Не удалось приостановить авто-DNS ($VU_DNS_QUIESCE_WHY)" ;;
+        esac
+        vu_note warn 'Обновлятор остановлен при подготовке DNS' "$vu_da_message"
+        return 1
+    fi
     return 0
 }
 

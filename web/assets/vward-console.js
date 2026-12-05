@@ -651,18 +651,24 @@ const LOADERS = {
 const CACHE_KEYS = ['tq', 'status', 'route', 'lists', 'update', 'security', 'ads', 'adsOverview', 'config', 'adsstats', 'agh', 'backups', 'cron', 'awg', 'ext', 'diag', 'adspub', 'services', 'notes', 'journal'];
 const CACHE_TTL = 86400000, CACHE_MAX = 400000;
 S.cached = {};
+let lastWan = null;
+function rememberWan(status, at) {
+  const wan = status && status.wan;
+  if (wan && typeof wan.internet === 'boolean') lastWan = { internet: wan.internet, at };
+}
 function cacheRead() {
   CACHE_KEYS.forEach(k => {
     const c = store.get('vward-cache-' + k, null);
     if (c && c.d && Date.now() - c.t < CACHE_TTL && !resourceError(k, c.d)) { S[k] = c.d; S.cached[k] = c.t; }
   });
+  rememberWan(S.status, S.cached.status);
 }
 function cacheWrite(k) {
   if (!CACHE_KEYS.includes(k)) return;
   const v = JSON.stringify({ t: Date.now(), d: S[k] });
   if (v.length < CACHE_MAX) { try { localStorage.setItem('vward-cache-' + k, v); } catch (e) { /* хранилище браузера недоступно */ } }
 }
-function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; }
+function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; lastWan = null; }
 const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
@@ -743,7 +749,10 @@ async function load(key, force, afterWrite) {
       delete S.cached[key];
       delete resourceRetries[key];
       cacheWrite(key);
-      if (key === 'status') panelVerWatch();
+      if (key === 'status') {
+        rememberWan(value, S.loadedAt.status);
+        panelVerWatch();
+      }
     } catch (e) {
       if (applies()) {
         S.errors[key] = e.message;
@@ -1245,7 +1254,7 @@ const HEAD_ICONS = [
   [/^Подсети через VPN/, 'route'], [/^Списки и правила/, 'filter'], [/^Агенты$/, 'auto'], [/^Обслуживание$/, 'tools'], [/^Состояние$/, 'pulse'],
   [/^Устройство$/, 'cpu'], [/^Действия$/, 'tools'], [/^Оформление$/, 'sun'], [/^Меню$/, 'list'], [/^Задания$/, 'list'], [/^Восстановление интернета/, 'undo'],
   // Each section its own sign (owner 02.11: one «i» for different sections).
-  [/Хранение журнал/, 'archive'], [/^Исключени/, 'filter'], [/^Режим/, 'sliders'], [/События и реакции/, 'pulse'],
+  [/Хранение журнал/, 'archive'], [/^Исключени/, 'filter'], [/^Режим/, 'sliders'], [/Сценарии агентов/, 'pulse'],
   [/Удален|Корзин/, 'trash'], [/Очистк/, 'broom'], [/Сброс/, 'reset'], [/Аварийн/, 'power'], [/Резервн/, 'archive'],
   [/Сертификат/, 'cert'], [/ИИ-сервис/, 'spark'], [/Управлени/, 'sliders'], [/Агент|Работают всегда|Решения агента|Предполагаем/, 'shield'],
   [/Сервер|Страны/, 'server'], [/Smart DNS|DNS/, 'dns'], [/AdGuard|Фильтр|Блокиров|Заблокир|Разрешено|Правил|На проверке/, 'block'],
@@ -1464,7 +1473,7 @@ function notifications() {
   const offComps = compsOffUnexpected();
   if (offComps.length) n.push({ sev: 'warn', title: 'Выключено компонентов: ' + offComps.length, text: offComps.map(x => compName(x.id)).join(', '), to: 'utils' });
   if (S.config && S.config.wan_guard && S.config.wan_guard.enabled === false) n.push({ sev: 'warn', title: 'Восстановление интернета выключено', text: 'при сбое интернет не восстановится автоматически', to: 'wan' });
-  if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Агент VPN выключен', text: 'при падении туннеля сайты из списков VPN будут недоступны', to: 'vpn' });
+  if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Автовосстановление VPN выключено', to: 'vpn' });
   const ads = S[adsStatusKey()];
   if (ads && ads.paused) n.push({ sev: 'warn', title: 'Блокировка рекламы на паузе', text: 'реклама не блокируется', to: 'ads' });
   if (awgLost().length) n.push({ sev: 'warn', title: 'Туннели не подключатся', text: awgLost().map(x => x.description || x.name).join(', ') + ': загрузите их файлы - VWARD поднимет их в модуле', to: 'vpn' });
@@ -1616,8 +1625,31 @@ function updateSummary() {
   return { phase, failed: ['FAILED', 'RECOVERY_REQUIRED'].includes(phase), idle: ['IDLE', 'COMMITTED', undefined, null, ''].includes(phase),
     running: ['VERIFIED', 'BACKING_UP', 'INSTALLING', 'VERIFYING', 'COMMIT_PREPARED', 'ROLLING_BACK'].includes(phase) };
 }
+const wanAt = at => new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+function overviewWan(wan) {
+  const card = { icon: 'globe', title: 'Интернет', to: 'wan', value: 'Проверяем…', sub: '', pill: ['', ''] };
+  const w = wan || {}, known = typeof w.internet === 'boolean', pending = !!inflight.status;
+  const stale = S.cached.status, failed = S.errors.status || (S.loadedAt.status && !known);
+  const last = known ? { internet: w.internet, at: stale || S.loadedAt.status } : lastWan;
+  const knownValue = last && (last.internet ? 'В сети' : 'Нет связи');
+  card.sub = w.speed ? 'порт ' + fmtSpeed(w.speed) : w.address || '';
+  if (pending) {
+    if (knownValue) {
+      card.value = knownValue;
+      card.sub = (last.at ? 'На ' + wanAt(last.at) + ' · ' : '') + 'Обновляем…';
+    }
+  } else if (failed) {
+    card.value = 'Не удалось проверить';
+    if (last && last.at) card.sub = 'На ' + wanAt(last.at) + ' · ' + knownValue;
+  } else if (knownValue) {
+    card.value = knownValue;
+    if (stale) card.sub = 'Данные на ' + wanAt(stale);
+    else card.pill = w.internet ? ['ok', 'Работает'] : ['crit', 'Не работает'];
+  }
+  return card;
+}
 function cardData(id) {
-  const s = st(), p = plat(), w = s.wan || {}, wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {};
+  const s = st(), p = plat(), wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {};
   const listsAt = (visibleLists() || {}).stale_at;
   const listsAge = listsAt ? ['warn', 'Данные на ' + fmtStamp(listsAt)] : null;
   const tunnels = wg.interfaces || [], up = tunnels.filter(t => isTrue(t.connected)).length;
@@ -1629,7 +1661,7 @@ function cardData(id) {
       // One short line on a phone: the components are on the System page.
       sub: vm ? vm[2] : comps ? comps + ' ' + plural(comps, 'компонент', 'компонента', 'компонентов') : 'версия VWARD', pill: p.version ? ['ok', 'Работает'] : ['', '—'] }; }
     case 'updates': { const us = updateSummary(); return { icon: 'refresh', title: 'Обновления', to: 'u-vward', value: us.idle ? 'Новых нет' : phaseText(us.phase), sub: num(p.feed_ok_at) != null ? 'проверено ' + fmtStamp(p.feed_ok_at) : 'канал ' + (p.channel || '—'), pill: us.failed ? ['crit', 'Ошибка'] : ['', ''] }; }
-    case 'wan': return { icon: 'globe', title: 'Интернет', to: 'wan', value: w.internet ? 'В сети' : w.internet === false ? 'Нет связи' : s.wan ? 'Роутер отвечает медленно' : '—', sub: w.speed ? 'порт ' + fmtSpeed(w.speed) : w.address || 'адрес не получен', pill: w.internet ? ['ok', 'Работает'] : w.internet === false ? ['crit', 'Не работает'] : s.wan ? ['warn', 'Нет ответа'] : ['', '—'] };
+    case 'wan': return overviewWan(s.wan);
     // Only switched-on tunnels count: one the owner switched off is not a fault (owner 2026-10-12).
     case 'vpn': {
       const vs = vpnSummary(), on = vs.on, off = vs.off, upOn = vs.up.length, gOff = vs.guardOff[0];
@@ -1750,10 +1782,44 @@ const ROUTE_SOURCES = [
   { id: 'loyalsoldier', title: 'Loyalsoldier geoip', url: 'https://github.com/Loyalsoldier/geoip', unit: 'подсетей', what: 'Диапазоны адресов сервисов', why: 'Маршруты IP-категорий', ip: true },
   { id: 'official', title: 'Официальные подсети сервисов', url: 'https://core.telegram.org/resources/cidr.txt', unit: 'подсетей', what: 'Подсети, которые публикует сам сервис (Telegram)', why: 'Маршруты IP-категорий - точнее любых сборок', ip: true }
 ];
+function routeSourceStates(r) {
+  const got = new Map((r.sources || []).map(x => [x.id, x]));
+  const domainsOn = compOn('route-tools'), ipOn = compOn('policy-sync');
+  return ROUTE_SOURCES.map(source => {
+    const data = got.get(source.id) || {};
+    const enabled = source.ip ? ipOn : domainsOn;
+    const status = data.ts > 0 && (data.status || (data.ok === true ? 'ok' : data.ok === false ? 'fail' : 'unknown'));
+    return { source, data, enabled, status: ['ok', 'unchanged', 'fail'].includes(status) ? status : 'unknown' };
+  });
+}
 function routeSourcesRow(r) {
-  const got = r.sources || [], bad = got.filter(x => !x.ok).length;
-  // The number on the right, the rest under the name: a long value wrapped on a phone.
-  return ['Источники', String(ROUTE_SOURCES.length), bad ? 'warn' : '', 'd-rsources', '', bad ? bad + ' ' + plural(bad, 'не скачался', 'не скачались', 'не скачались') : !got.length ? 'обновление в 00:10' : 'все обновлены'];
+  const states = routeSourceStates(r), active = states.filter(x => x.enabled);
+  const bad = active.filter(x => x.status === 'fail').length;
+  const unknown = active.filter(x => x.status === 'unknown').length;
+  const unchanged = active.filter(x => x.status === 'unchanged').length;
+  const off = states.length - active.length, notes = [];
+  if (bad) notes.push(bad + ' из ' + active.length + ' ' + (bad === 1 ? 'не обновился' : 'не обновились'));
+  if (unknown) notes.push('для ' + unknown + ' нет данных');
+  if (unchanged) notes.push(unchanged + ' без изменений');
+  if (off) notes.push(off + (off === 1 ? ' выключен' : ' выключены'));
+  return ['Источники', String(states.length), bad ? 'warn' : '', 'd-rsources', '', notes.join(' · ') || 'все обновлены'];
+}
+function routeSourceDetails({ source, data, enabled, status }) {
+  const lines = [];
+  if (!enabled) lines.push('Источник не обновляется. ' + (source.ip ? 'IP-категории выключены.' : 'Инструменты маршрутов выключены.'));
+  if (status === 'unknown') return lines.concat('Нет данных о загрузке');
+  const labels = { ok: 'Данные обновлены', unchanged: 'Данные без изменений', fail: 'Не удалось обновить' };
+  lines.push('Попытка ' + fmtStamp(data.ts) + ' · ' + labels[status]);
+  if (status === 'fail') {
+    lines.push(data.last_success > 0 ? 'Последняя успешная загрузка ' + fmtStamp(data.last_success) : 'Нет даты последней успешной загрузки');
+  }
+  const count = data.count > 0 ? ' · ' + fmtInt(data.count) + ' ' + source.unit : '';
+  if (data.copy === 'catalog') lines.push((status === 'fail' ? 'Предыдущая копия' : 'Копия') + ' использована при сборке каталога' + count);
+  else if (data.copy === 'retained') lines.push('Копия есть · использование при сборке не подтверждено' + count);
+  else if (data.copy === 'missing') lines.push('Локальной копии нет');
+  else if (status === 'fail') lines.push('Использование предыдущей копии не подтверждено');
+  else if (count) lines.push(fmtInt(data.count) + ' ' + source.unit);
+  return lines;
 }
 // Addresses Keenetic learned for one list, by domain (list-addrs).
 function addrPage(name) {
@@ -2352,19 +2418,18 @@ function modeSlider(agent, cur, label) {
   return '<div class="seg-slider two' + (on ? '' : ' off') + '" role="radiogroup" aria-label="' + esc(label) + '" data-i="' + from + '" data-to="' + to + '"><i class="seg-thumb"></i>' +
     ops.map(o => '<button type="button" role="radio" data-agent-mode="' + agent + '" data-mode="' + o[0] + '" aria-checked="' + (o[0] === cur) + '"' + (on ? '' : ' disabled') + '>' + o[1] + '</button>').join('') + '</div>';
 }
-// The agents' protocols: each known case, how the agent sees it and the one safe action it
-// takes (or, watching, writes down). The same cases as vward_agent_acts in their scripts.
+// Reference scenarios. Runtime checks and permissions determine which action is available.
 const AGENT_PROTOCOLS = [
-  ['network', 'Туннель не отвечает', 'проверки через туннель не проходят несколько минут', 'выключить туннель, списки - на резервный канал'],
-  ['network', 'Туннель снова отвечает', 'резервный канал держится, основной туннель ответил', 'вернуть списки на туннель'],
-  ['network', 'Интернет не отвечает', 'провайдер не отвечает подряд несколько проверок', 'заново получить адрес, затем переподключить'],
+  ['network', 'Отказ VPN-туннеля', 'несколько проверок через туннель подряд завершились неудачей', 'перевести списки на разрешённый резервный маршрут'],
+  ['network', 'Восстановление VPN-туннеля', 'основной туннель снова отвечает, пока работает резервный маршрут', 'вернуть списки на основной туннель'],
+  ['network', 'Потеря доступа к интернету', 'несколько проверок подключения провайдера подряд завершились неудачей', 'обновить адрес у провайдера или переподключить интерфейс'],
   ['components', 'Программа занимает много памяти', 'память выше предела несколько проверок подряд', 'перезапустить программу', 'memory-watch'],
-  ['components', 'Запуск завис', 'задание работает дольше своего предела', 'остановить зависший запуск'],
-  ['components', 'Программа просит перезапуск', 'другой агент сообщил о сбое', 'перезапустить программу'],
+  ['components', 'Зависшее задание', 'время выполнения задания превысило допустимое', 'остановить задание'],
+  ['components', 'Запрос на перезапуск', 'агент отправил запрос на перезапуск программы', 'перезапустить программу, если это разрешено'],
   ['components', 'AdGuard Home не запускается', 'программа падает с «Illegal instruction»', 'поставить официальную сборку той же версии', 'agh'],
-  ['updates', 'Доступно обновление пакета', 'новая версия в Entware или у AdGuard', 'установить с копией и откатом'],
+  ['updates', 'Обновление стороннего пакета', 'доступна новая версия и включены сторонние обновления', 'установить обновление с резервной копией'],
   ['maintenance', 'Программа падает', 'клиент DoH или curl падают при запуске', 'сверить пакеты с Entware и переустановить испорченные', 'repair'],
-  ['maintenance', 'Ошибки на USB-накопителе', 'сверка файлов нашла изменённые без записи программой', 'переустановить испорченные пакеты']
+  ['maintenance', 'Целостность файлов на USB', 'контрольная сумма файла пакета изменилась без зарегистрированной записи', 'сверить пакет с Entware и переустановить его, если повреждение подтвердилось']
 ];
 // «Предполагаемые действия» (owner 02.11): grouped by agent, the same action folded («× 3, последняя
 // …»), a short bold title and the time, the proposal below; tunnels by their Panel names; the
@@ -2416,10 +2481,12 @@ const RENDER = {
   ai() { return aiPage(); },
   overview() {
     const list = cardOrder.filter(id => editing || !hiddenCards.includes(id));
-    const at = S.cached.status || S.loadedAt.status, ts = at ? new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '—', busy = busyOn('overview');
+    const at = S.cached.status || S.loadedAt.status, ts = at ? wanAt(at) : '—', busy = busyOn('overview');
     // While the page loads the icon spins; the text stays short so the bar never overflows.
-    const line = busy ? (pageBusy.slow ? 'Роутер отвечает медленно…' : 'Обновление…') : S.errors.status ? (at ? 'Данные на ' + ts + ' · нет ответа роутера' : 'Нет ответа роутера') : 'Обновлено ' + ts;
-    let html = '<div class="overview-bar"><span class="ob-time' + (busy && pageBusy.slow ? ' slow' : '') + '">' + line + '</span><button class="icon-btn' + (busy ? ' spinning' : '') + '" type="button" data-act="reload" aria-label="' + (busy ? 'Данные обновляются' : 'Обновить данные') + '">' + ico('refresh') + '</button><span class="spacer"></span>' +
+    const slow = busy && pageBusy.slow;
+    const line = busy ? (slow ? 'Проверка занимает больше времени…' : 'Обновление…') : S.errors.status ? 'Не удалось обновить данные' : at ? 'Обновлено ' + ts : 'Проверяем…';
+    const reloadLabel = busy ? 'Данные обновляются' : S.errors.status ? 'Повторить обновление' : 'Обновить данные';
+    let html = '<div class="overview-bar"><span class="ob-time' + (slow ? ' slow' : '') + '" title="' + line + '">' + line + '</span><button class="icon-btn' + (busy ? ' spinning' : '') + '" type="button" data-act="reload" aria-label="' + reloadLabel + '">' + ico('refresh') + '</button><span class="spacer"></span>' +
       (editing ? btn('edit', 'check', 'Готово', 'small primary') : btn('edit', 'edit', 'Настроить', 'small')) + '</div>';
     if (editing) html += '<div class="edit-bar"><span>Вид</span><div class="segmented" role="group" aria-label="Вид карточек"><button type="button" data-view="grid" aria-pressed="' + (cardView === 'grid') + '">' + ico('platform') + 'Плитки</button><button type="button" data-view="list" aria-pressed="' + (cardView === 'list') + '">' + ico('logs') + 'Список</button></div><button class="link-btn" type="button" data-act="cards-reset">Сбросить</button></div>';
     html += '<div class="cards' + (editing ? ' editing' : '') + '" data-view="' + cardView + '">' + list.map((id, n) => {
@@ -2436,16 +2503,26 @@ const RENDER = {
 
   wan() {
     const w = st().wan || {}, pr = prof(), stage = num(w.recovery_stage) || 0, guardOn = wanOn();
+    const checking = !!inflight.status || (busyOn('wan') && (S.loadedAt.status || 0) < pageBusy.at);
+    const at = S.cached.status || S.loadedAt.status;
+    const stale = at && (checking || S.cached.status || S.errors.status);
+    const dev = w.interface ? w.device : pr.wan_device;
+    const down = w.port_link === 'down';
+    const waiting = checking || (!at && !S.errors.status);
+    const cable = w.port_link === 'up' ? 'Подключён' + (w.speed ? ' · ' + fmtSpeed(w.speed) : '') :
+      down ? 'Нет сигнала' : waiting ? 'Проверяем…' : 'Не удалось определить';
+    const gatewayState = w.gateway_accessible === true ? ' · доступен' : w.gateway_accessible === false ? ' · недоступен' : '';
+    const dns = w.dns_accessible === true ? 'отвечает' : w.dns_accessible === false ? 'не отвечает' : 'Нет данных';
     const STAGE = { 1: 'сбой замечен, проверяем ещё раз', 2: 'запрошен новый адрес у провайдера', 3: 'интернет переподключается' };
     // The address check is the routing's (one place: «Маршрутизация», owner 2026-10-12).
     return loadError(['status']) +
       panel('Подключение', kv([
-        ['Интерфейс', (pr.wan_interface || '—') + (pr.wan_device ? ' (' + pr.wan_device + ')' : '')],
-        ['Кабель', isTrue(w.carrier) ? 'подключён' + (w.speed ? ' · ' + fmtSpeed(w.speed) : '') : 'нет сигнала'],
-        ['IPv4', w.address || '—'],
-        ['Шлюз', (w.gateway || '—') + (w.gateway ? (w.gateway_accessible ? ' · доступен' : ' · недоступен') : '')],
-        ['DNS', w.dns_accessible ? 'отвечает' : 'не отвечает']
-      ]), { right: st().wan && w.internet === false ? headPill('crit', 'Нет связи') : '' }) +
+        ['Интерфейс', (w.interface || pr.wan_interface || '—') + (dev ? ' (' + dev + ')' : '')],
+        ['Кабель', cable],
+        ['IPv4', down ? '—' : w.address || '—'],
+        ['Шлюз системы', !down && w.gateway ? w.gateway + gatewayState : '—'],
+        ['DNS системы', down ? '—' : dns]
+      ]), { desc: stale ? 'Данные на ' + fmtTime(at) : '', right: !stale && w.internet === false ? headPill('crit', 'Нет связи') : '' }) +
       panel('Восстановление интернета', '<dl class="kv">' +
         ctrlRow('Восстанавливать автоматически', sw('data-cfg-wg', guardOn, 'Восстанавливать интернет автоматически', !cfgOk()), guardOn ? '' : 'выключено: при сбое воспользуйтесь кнопками ниже') +
         (guardOn ? ctrlRow('Проверять', segSel('data-cfg-wanp="CHECK_INTERVAL_MIN"' + (cfgOk() ? '' : ' disabled'), 'Как часто проверять интернет', [[1, '1 мин'], [5, '5 мин'], [15, '15 мин'], [30, '30 мин']], ((cfg().wan_guard || {}).params || {}).CHECK_INTERVAL_MIN || 1), 'при сбое - каждую минуту, пока связь не вернётся') : '') + '</dl>' +
@@ -2454,7 +2531,7 @@ const RENDER = {
         // The manual buttons in the same section: two sections of one name were one too many (owner 2026-10-17).
         wanNowRows() +
         kv([['История подключения', '', '', 'a-wan'], ['Дополнительно', '', '', 'd-wanrec', '', 'когда начинать, как часто переподключать, история']]),
-        { desc: 'Пропал интернет - VWARD переподключит.' });
+        { desc: guardOn ? 'При сбое VWARD переподключит интернет автоматически.' : 'При сбое подключение можно восстановить вручную.' });
   },
 
   vpn() {
@@ -2718,15 +2795,22 @@ const RENDER = {
   },
   'd-agents'() {
     const am = agentsMode(), pr = ((S.config && S.config.agents) || {}).proposed || [];
+    const scenarios = agentList().map(a => {
+      const entries = AGENT_PROTOCOLS.filter(r => r[0] === a[0] && agentRowShown(r[4]));
+      if (!entries.length) return '';
+      return '<h3 class="result-group">' + esc(a[1]) + ' · ' + (am[a[0]] === 'act' ? 'Вкл' : 'Песочница') + '</h3>' +
+        '<ul class="rows" role="list">' + entries.map(([, title, condition, reaction]) =>
+          '<li class="row"><div class="row-main"><b>' + esc(title) + '</b><small><strong>Условие</strong> · ' + esc(condition) +
+          '</small><small><strong>Реакция</strong> · ' + esc(reaction) + '</small></div></li>').join('') + '</ul>';
+    }).join('');
     return loadError(['config']) + agentsPanel() +
       panel('Режим', '<p class="panel-desc">Песочница: агент работает, но только пишет в журнал, что сделал бы. Вкл: сам исправляет.</p>' +
         '<dl class="kv">' + ctrlRow('Все агенты', modeSlider('all', agentList().every(a => am[a[0]] === 'watch') ? 'watch' : 'act', 'Режим всех агентов'), '', 'stack') + '</dl>' +
         // fix.38.1 (owner 12.11.2026): one switch an agent, on - «Вкл», off - «Песочница»; no stack of sliders.
         '<dl class="kv">' + agentList().map(a => ctrlRow(a[1], sw('data-agent-act="' + a[0] + '"', am[a[0]] === 'act', a[1] + ': сам исправляет', !cfgOk()), am[a[0]] === 'act' ? 'вкл: сам исправляет' : 'песочница: записывает, что сделал бы')).join('') + '</dl>' + resultBox('agents')) +
-      // Events by agent, the mode once in the agent's line (owner 13.11.2026: not «Песочница» on every row).
-      panel('События и реакции', agentList().map(a => { const ev = AGENT_PROTOCOLS.filter(r => r[0] === a[0] && agentRowShown(r[4]));
-          return ev.length ? '<div class="result-group">' + esc(a[1]) + ' · ' + (am[a[0]] === 'act' ? 'Вкл' : 'Песочница') + '</div>' + kv(ev.map(r => [r[1], '', '', null, '', r[2] + ' → ' + r[3]])) : ''; }).join(''),
-        { desc: 'Что агент замечает и что делает. В песочнице он только записывает это в журнал.' }) +
+      panel('Сценарии агентов', scenarios ?
+        '<p class="panel-desc">Возможные действия в режиме «Вкл». В «Песочнице» агент записывает предложение в журнал.</p>' + scenarios :
+        empty('Нет данных об агентах'), { desc: 'Справочник. Записи о работе агентов находятся в «Журналах».' }) +
       // Always on: no «Включено» on each row (they cannot be off); the agent under each.
       panel('Работают всегда', kv(AGENT_LOCKED.filter(r => agentRowShown(r[2])).map(r => [r[0], '', '', null, '', agentName(r[1])])),
         { desc: 'Без этого роутер может остаться без интернета или без доступа к Панели, поэтому песочница их не останавливает.' }) +
@@ -3112,23 +3196,22 @@ const RENDER = {
       { desc: 'Включённый сервис идёт через VPN. В Keenetic он появится доменным списком со своим названием.' });
   },
   'd-rsources'() {
-    const got = ((S.route && S.route.sources) || []).reduce((m, x) => (m[x.id] = x, m), {});
-    const row = x => {
-      // The subnets are downloaded by the night run of «IP-категории»: switched off, they stay as they were
-      // (owner 16.11.2026 could not tell which sources still update).
-      const g = got[x.id], ipOff = x.ip && !compOn('policy-sync'), state = (!g ? 'ещё не обновлялся' : g.ok ? 'обновлён ' + fmtStamp(g.ts) + ' · ' + fmtInt(g.count) + ' ' + x.unit
-        : 'не скачался ' + fmtStamp(g.ts) + (g.count ? ' · работает прошлая копия: ' + fmtInt(g.count) + ' ' + x.unit : '')) + (ipOff ? ' · не обновляется: IP-категории выключены' : '');
+    const row = entry => {
+      const x = entry.source, warning = entry.enabled && entry.status === 'fail';
+      const details = routeSourceDetails(entry).map((line, i) => '<small class="st' + (i === 0 && warning ? ' warn' : '') + '">' +
+        (i === 0 && warning ? ico('alert') : '') + esc(line) + '</small>').join('');
       return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + esc(x.what) + '</small><small>' + esc(x.why) + '</small>' +
-        '<small class="st' + (g && !g.ok ? ' warn' : '') + '">' + (g && !g.ok ? ico('alert') : '') + esc(state) + '</small></div>' +
+        details + '</div>' +
         '<span class="row-acts"><a class="icon-btn" href="' + esc(x.url) + '" target="_blank" rel="noopener" aria-label="Открыть источник ' + esc(x.title) + '" title="Открыть источник">' + ico('external') + '</a></span></li>';
     };
     const V = S.services, svcRow = V && V.ok ? '<li class="row"><div class="row-main"><b>Каталог сервисов iplist</b><small>Домены сервисов для страницы «Сервисы», по категориям.</small>' +
         '<small class="st">' + esc((V.from === 'daily' ? 'обновлён ' + fmtStamp(V.checked) : 'копия из обновления VWARD') + ' · ' + fmtInt((V.services || []).length) + ' сервисов') + '</small></div>' +
         '<span class="row-acts"><a class="icon-btn" href="' + esc(V.source_url || 'https://github.com/rekryt/iplist') + '" target="_blank" rel="noopener" aria-label="Открыть источник iplist" title="Открыть источник">' + ico('external') + '</a></span></li>' : '';
-    return loadError(['route']) + panel('Источники', '<ul class="rows">' + ROUTE_SOURCES.map(row).join('') + svcRow + '</ul>' +
-      kv([['Каталог обновлён', catalogStamp(((S.route && S.route.domains) || {}).last_update)]]) +
+    return loadError(['route']) + panel('Источники', '<ul class="rows">' + routeSourceStates(S.route || {}).map(row).join('') + '</ul>' +
+      kv([['Сборка каталога доменных подсказок', catalogStamp(((S.route && S.route.domains) || {}).last_update)]]) +
       '<div class="panel-actions">' + btn('refresh-hints', 'refresh', 'Обновить сейчас') + '</div>' + resultBox('routes'),
-      { desc: 'Списки доменов - подсказки для автоподбора, обновляются ежедневно в 04:25 («Инструменты маршрутов»); решение по домену принимает автоподбор. Подсети - для IP-категорий, обновляются их ночной сверкой.' });
+      { desc: 'Доменные списки обновляют «Инструменты маршрутов» ежедневно в 04:25. Подсети обновляются при ночной сверке IP-категорий. Применение маршрутов отображается в разделе «IP-категории».' }) +
+      (svcRow ? panel('Сервисы', '<ul class="rows">' + svcRow + '</ul>') : '');
   },
   'd-adaptive'() {
     // fix.38 (owner 12.11.2026, mock-up v3/v4): the switch; «Сейчас» - what autopick does, live while
@@ -5065,7 +5148,15 @@ document.addEventListener('click', e => {
 document.addEventListener('click', e => {
   const fold = e.target.closest('[data-fold]');
   if (fold && (fold.classList.contains('block-toggle') || !e.target.closest('a, button, input, select, [data-go]'))) {
-    e.stopPropagation(); foldToggle(fold.dataset.fold); render(); return;
+    const key = fold.dataset.fold, restoreFocus = document.activeElement === fold;
+    e.stopPropagation();
+    foldToggle(key);
+    render();
+    if (restoreFocus) {
+      const button = [...document.querySelectorAll('.block-toggle[data-fold]')].find(b => b.dataset.fold === key);
+      if (button) button.focus({ preventScroll: true });
+    }
+    return;
   }
   const opt = e.target.closest('.dd-opt');
   if (opt) { e.stopPropagation(); ddPick(Number(opt.dataset.ddI)); return; }
@@ -5151,7 +5242,7 @@ let pageBusy = null;
 function busyStart(id, keys) {
   // The same page still loading (the first answers, then the rest): the same 3 seconds.
   if (pageBusy && pageBusy.id === id) return pageBusy;
-  const b = pageBusy = { id: id, slow: false };
+  const b = pageBusy = { id: id, slow: false, at: Date.now() };
   document.body.classList.add('loading'); document.body.classList.remove('slow');
   // «Обзор» says it in its own line under the title; other pages - under the top bar.
   // fix.38.1 (owner 12.11.2026, «роутер медленно отвечает» on every page): a page whose data is
@@ -5231,9 +5322,19 @@ function loadLog(tab, force, auto) {
 const logFailed = x => /^Журнал недоступен/.test(String(x || '').trim());
 // logFull TAB: the whole live journal of a source; «Все» - every source in one timeline, as on the screen.
 async function logFull(tab) {
-  if (tab !== 'all') return apiText('log', { name: tab, full: 1 });
+  if (tab !== 'all') {
+    const text = await apiText('log', { name: tab, full: 1 });
+    if (logFailed(text)) throw new Error(text.trim());
+    return text;
+  }
   const got = logSplit(await apiText('log', { name: 'all', full: 1 }));
-  return mergeLogs(LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => ({ label: tb.label, text: got[tb.id] || '' })), logNewest, null, 0);
+  const parts = LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => {
+    const text = got[tb.id];
+    if (text == null) throw new Error('ответ неполный, нет журнала «' + tb.label + '»');
+    if (logFailed(text)) throw new Error('«' + tb.label + '»: ' + text.trim());
+    return { label: tb.label, text };
+  });
+  return mergeLogs(parts, logNewest, null, 0);
 }
 async function loadLogOnce(tab) {
   const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -5365,7 +5466,7 @@ const noteItem = (x, cls, when) => '<' + (x.to ? 'button type="button" data-go="
 // «Требует внимания»: what is wrong at this moment, goes by itself. «История»: what popped up, newest first, unread marked.
 let NOTES_CLEAR = false;
 function openNotes() {
-  const n = notifications(), nt = S.notes || {}, hist = nt.items || [], unread = notesUnread().length;
+  const n = notifications(), nt = S.notes || {}, hist = noteHistory(), unread = notesUnread(hist).length;
   const now = n.length ? '<div class="result-group">Требует внимания</div>' + n.map(x => noteItem(x)).join('') : '';
   const head = '<div class="notes-bar"><span>' + (unread ? 'Непрочитанных: ' + unread : hist.length ? 'Всё прочитано' : '') + '</span>' + (unread ? '<button class="link-btn" type="button" data-act="notes-read">Прочитать все</button>' : '') +
     (hist.length && !NOTES_CLEAR ? '<button class="link-btn" type="button" data-act="notes-clear">Очистить</button>' : '') + '</div>' +
@@ -5378,7 +5479,7 @@ function openNotes() {
 }
 const SEARCH_INDEX = [
   ['system', 'Модель'], ['system', 'KeeneticOS'], ['system', 'Веб-интерфейс Keenetic'], ['system', 'VWARD'], ['system', 'Диагностика'], ['system', 'Файлы VWARD'], ['system', 'Свободно'],
-  ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
+  ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз системы'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
   ['settings', 'Только зарегистрированные устройства'], ['vpn', 'Агент VPN'], ['vpn', 'Маршрутизация списков'], ['vpn', 'История агента VPN'],
   ['d-smartdns', 'Агент Smart DNS'],
   ['routes', 'Автоподбор доменов'], ['routes', 'Доменные списки'], ['routes', 'Источники'], ['vpn', 'IP-категории'],
@@ -5405,7 +5506,7 @@ function renderResults(q) {
    history on the router (the last 200, «Прочитать все»; owner 2026-10-12). Nothing at the
    bottom of the screen; a wrong input is said under its field (fieldErr). */
 // What only answers a click here and now is not kept in the history.
-const NOTE_QUIET = /^(Данные обновлены|Журнал скопирован|Текст выделен|Карточки сброшены|Архив журналов скачивается|На панели помещается|Оставьте хотя бы|«Поделиться»|Поделиться не удалось|Вы вышли|Тема: )/;
+const NOTE_QUIET = /^(Данные обновлены|Журнал скопирован|Текст выделен|Карточки сброшены|На панели помещается|Оставьте хотя бы|«Поделиться»|Поделиться не удалось|Вы вышли|Тема: )/;
 const NOTE_ICON = { ok: 'check', err: 'alert', crit: 'alert', warn: 'alert', news: 'bell', info: 'bell' };
 const noteSev = msg => /^(Ошибка|Не |Нет |Файл больше)/.test(msg) ? 'err' : 'ok';
 // A short stable key of a warning: the same one is kept once, however many Panels are open.
@@ -5489,11 +5590,17 @@ function notesWatch(list) {
   // The VPN agent writes its own switch-off to the history (own): the Panel only shows it.
   fresh.forEach(n => { if (seen) popup(n); if (!n.own) noteKeep(Object.assign({}, n, { key: noteKey(n) }), true); });
 }
+// Old Panels wrote these progress and VPN setting notices as history.
+function noteHistory() {
+  return ((S.notes && S.notes.items) || []).filter(x => x.title !== 'Журнал скачивается' &&
+    x.title !== 'Архив журналов скачивается' && !(x.to === 'vpn' && x.title === 'Агент VPN выключен' &&
+      x.text === 'при падении туннеля сайты из списков VPN будут недоступны'));
+}
 // The history's unread: newer than «Прочитать все». The bell counts them (a warning is written
 // to the history when it appears, so it is counted too until read).
-function notesUnread() {
+function notesUnread(items = noteHistory()) {
   const nt = S.notes || {};
-  return (nt.items || []).filter(x => x.at > (nt.read_at || 0));
+  return items.filter(x => x.at > (nt.read_at || 0));
 }
 // An input error stays under its field until the field is changed (owner 2026-10-12).
 let FERR = null;
@@ -5907,7 +6014,19 @@ document.addEventListener('click', e => {
     S.notes = Object.assign({}, S.notes || {}, { read_at: Math.floor(Date.now() / 1000) }); renderNav(); openNotes();
     apiPost('notes', { op: 'read' }).then(x => { if (x && x.ok) { S.notes = x; cacheWrite('notes'); renderNav(); } }, () => {});
   }
-  else if (a === 'reload') { const b = busyStart(current); render(); Promise.all(DATA_FOR(current).map(k => load(k, true))).then(() => { busyEnd(b); render(); }); }
+  else if (a === 'reload') {
+    const id = current, b = busyStart(id);
+    const requests = DATA_FOR(id).map(k => {
+      const request = load(k, true);
+      return id === 'overview' ? request.then(() => schedulePageDraw(id)) : request;
+    });
+    render();
+    Promise.all(requests).then(() => {
+      busyEnd(b);
+      if (id === 'overview' && !editing) schedulePageDraw(id);
+      else render();
+    });
+  }
   else if (a === 'edit') { editing = !editing; render(); }
   else if (a === 'tc-mode') {
     const f = t.closest('form'), m = t.dataset.m;
@@ -6015,10 +6134,10 @@ document.addEventListener('click', e => {
   // «Скачать» saves the whole live journal of the source (owner 13.11.2026: it saved only the entries
   // shown, «Показать ещё» is for the eyes): one quiet request, the page is not redrawn (owner 12.11.2026).
   else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt';
-    toast('Журнал скачивается');
-    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message)); }
+    toast('Скачиваем журнал…', 'info');
+    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message, 'err')); }
   // The whole history, the archived journals included: the router packs it as it sends it.
-  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Архив журналов скачивается'); }
+  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Запрашиваем архив журналов…', 'info'); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeLayer();
@@ -6374,7 +6493,10 @@ function tick() {
   if (theme === 'time') applyTheme();
   if (current !== 'logs') refreshPage(false, true);
   if (current === 'd-adaptive' && !ADV.paused) adFeedLoad();
-  load('status', true).then(renderNav);
+  load('status', true).then(() => {
+    renderNav();
+    if (current === 'overview') schedulePageDraw(current);
+  });
 }
 function restartTimer() {
   if (timer) clearInterval(timer);
