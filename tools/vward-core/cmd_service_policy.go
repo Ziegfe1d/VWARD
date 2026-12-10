@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
+
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/plan"
@@ -15,6 +17,12 @@ import (
 // servicePolicyPlan runs the same policy decision for saved or synthetic inputs.
 // It does not open an RCI connection or create an ownership record.
 func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) error {
+	return servicePolicyPlanFrom(catalogPath, input, output, nil, nil)
+}
+
+// The fresh path accepts policy hypotheses on stdin and gets configuration
+// and ownership from the router and the local journal.
+func servicePolicyPlanFrom(catalogPath string, input io.Reader, output io.Writer, read func() (*ndm.Model, error), j *journal.Journal) error {
 	index, err := readServiceCatalog(catalogPath)
 	if err != nil {
 		return err
@@ -30,6 +38,9 @@ func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) er
 	if err := decodeServicePlan(input, &request); err != nil {
 		return fmt.Errorf("service policy input: %w", err)
 	}
+	if read != nil && (request.NativeConfig != "" || request.Owned != nil || request.OwnedPolicy != "") {
+		return errors.New("fresh service plan takes configuration and ownership from the router")
+	}
 	var decision adaptive.ServicePolicyDecision
 	if request.Observation != nil {
 		decision, err = index.DecideObserved(request.ServicePolicyInput, *request.Observation)
@@ -39,8 +50,23 @@ func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) er
 	if err != nil {
 		return err
 	}
-	if request.NativeConfig != "" {
-		model := ndm.ParseRunning(request.NativeConfig)
+	if request.NativeConfig != "" || read != nil {
+		var model *ndm.Model
+		if read == nil {
+			model = ndm.ParseRunning(request.NativeConfig)
+		} else {
+			model, err = read()
+			if err != nil {
+				return err
+			}
+			record, err := adaptive.RecoverServiceRouteOwnership(j, model, request.Service)
+			if err != nil {
+				return err
+			}
+			if record != nil {
+				request.Owned, request.OwnedPolicy = &record.Image, record.Policy
+			}
+		}
 		var transaction *plan.Plan
 		if decision.Policy == adaptive.ServicePerDomain && request.Owned != nil {
 			transaction, err = adaptive.BuildServiceModeWithdrawal(model, request.Service,

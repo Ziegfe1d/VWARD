@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 )
@@ -132,5 +133,25 @@ func TestTrustedServiceRequiresSelectedRouteAndOwnership(t *testing.T) {
 	if err != nil || decision.Policy != adaptive.ServiceTrustedVPN ||
 		!slices.Equal(decision.Domains, []string{"media.example.com", "video.example.com"}) {
 		t.Fatalf("startup ignored trusted policy: %+v %v", decisions, err)
+	}
+}
+
+func TestFreshServicePlanUsesRouterSnapshotOnly(t *testing.T) {
+	const catalog = "../../components/console/data/services-catalog.json"
+	const request = `{"service":"instagram.com","policy":"trusted_vpn","tunnel":"OpkgTun0",
+	  "dependencies":[{"host":"instagram.com","required":true}]`
+	var output bytes.Buffer
+	reads := 0
+	read := func() (*ndm.Model, error) {
+		reads++
+		return ndm.ParseRunning("interface OpkgTun0\n!\n"), nil
+	}
+	j := &journal.Journal{Dir: t.TempDir()}
+	if err := servicePolicyPlanFrom(catalog, strings.NewReader(request+`,"native_config":"fake"}`), &output, read, j); err == nil || reads != 0 {
+		t.Fatalf("caller supplied the configuration: reads=%d err=%v", reads, err)
+	}
+	if err := servicePolicyPlanFrom(catalog, strings.NewReader(request+"}"), &output, read, j); err != nil || reads != 1 ||
+		!strings.Contains(output.String(), "include instagram.com") {
+		t.Fatalf("fresh plan: reads=%d output=%s err=%v", reads, output.String(), err)
 	}
 }

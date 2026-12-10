@@ -492,9 +492,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 271eb33a01cc9037e57fd09ebcc95b11be1caf41c5aff15cbb408e14a1ed6e45 ;;
-        mips) echo 93dc2e76bd571a73cd7df7cc3497255dd7b1fa4b0f07d9dca815bc41117edced ;;
-        arm64) echo e27c37eda954d36c136e398fbcefce81ea2f39412148667afe4d44dc9ea96b0f ;;
+        mipsle) echo ce77fd68b3c792aa9438300355f6bfa42443d89ccf29ea8daf18efafb4776a1f ;;
+        mips) echo e454438caa6548e30de5a5f9dc1b0acdf29f66e43bae21f7c77628895c8c2160 ;;
+        arm64) echo 61bbd691f4a4ae7c5a5d8f7b20d824e2f8bc44db731c8f61a281b2d249787a13 ;;
         *) return 1 ;;
     esac
 }
@@ -664,6 +664,27 @@ engine_start()
     start_service
 }
 
+# Read the current native state under the same admission and route lock as
+# configuration operations. The core command has a read-only RCI client.
+core_service_plan()
+(
+    command -v vward_admission_enter >/dev/null 2>&1 || exit 75
+    [ "$COMPONENT_ENABLED" = 1 ] && core_current || exit 75
+    VWARD_ADMISSION_SLOT= VWARD_ADMISSION_OWNED=0
+    vward_admission_enter route-engine self || exit 75
+    CSP_LOCK=${VWARD_ROUTE_CHANGE_LOCK:-${VWARD_ROOT_PREFIX:-}/tmp/vward-route-change.lock}
+    CSP_HELD=0
+    trap '[ "$CSP_HELD" = 0 ] || vward_lock_release "$CSP_LOCK"; vward_admission_leave' EXIT
+    vward_lock_take "$CSP_LOCK" || exit 75
+    CSP_HELD=1
+    [ ! -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] &&
+        [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] &&
+        [ ! -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] &&
+        [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] || exit 75
+    "$CORE_BIN" service-route-plan-fresh /opt/share/vward/console/services-catalog.json
+)
+
+
 case "$1" in
 
     core-install)
@@ -672,6 +693,10 @@ case "$1" in
         echo "$CI_OUT"
         [ "$CI_OUT" != "result=changed" ] || exec "$0" restart
         case "$CI_OUT" in result=*) exit 0 ;; *) exit 1 ;; esac
+        ;;
+
+    core-service-plan)
+        core_service_plan
         ;;
 
     core-check)
@@ -725,7 +750,7 @@ case "$1" in
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|core-install|core-check}"
+        echo "Usage: $0 {start|stop|restart|status|core-install|core-check|core-service-plan}"
         exit 1
         ;;
 esac

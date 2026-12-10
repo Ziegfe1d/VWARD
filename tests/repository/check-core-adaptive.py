@@ -225,7 +225,7 @@ with tempfile.TemporaryDirectory() as t:
         run(tmp, "core_stop")
     finally:
         subprocess.run(["pkill", "-f", f"{tmp}/share/vward-core"], capture_output=True)
-for word in ("    core-check)\n        core_check_running", "|core-install|core-check}"):
+for word in ("    core-check)\n        core_check_running", "|core-install|core-check|core-service-plan}"):
     if word not in S91:
         fail(f"S91 core-check: {word!r} missing")
 
@@ -340,4 +340,35 @@ if "echo /opt/var/log/vward-core-adaptive.log" not in API or "{ id: 'core', labe
     fail("the core's journal is not a Panel journal")
 if '"2006-01-02T15:04:05-0700"' not in CMD or 'log.put("STATS"' not in CMD:
     fail("the core's journal: the zone in every line and an hourly summary")
+# Fresh service plans use the established admission slot and route lock. The
+# core receives a read-only request only while both are held.
+with tempfile.TemporaryDirectory() as t:
+    tmp = Path(t)
+    (tmp / "tmp").mkdir()
+    (tmp / "share").mkdir()
+    core = tmp / "share/vward-core"
+    core.write_text("""#!/bin/sh
+[ "$1" = service-route-plan-fresh ] || exit 2
+[ -d "$VWARD_ROOT_PREFIX/tmp/vward-route-change.lock" ] || exit 3
+set -- "$VWARD_ROOT_PREFIX/tmp/vward-runtime-active/"route-engine.*
+[ -d "$1" ] || exit 4
+printf '%s\n' plan
+""")
+    core.chmod(0o755)
+    prefix = f'export VWARD_ROOT_PREFIX="{tmp}"\nCOMPONENT_ENABLED=1\n'
+    result = run(tmp, prefix + 'core_service_plan; echo "rc=$?"', stale=False)
+    if result.splitlines() != ["plan", "rc=0"]:
+        fail(f"fresh planner lacks admission or the route lock: {result!r}")
+    if (tmp / "tmp/vward-route-change.lock").exists() or any((tmp / "tmp/vward-runtime-active").glob("route-engine.*")):
+        fail("fresh planner did not release its admission and route lock")
+    result = run(tmp, prefix + 'vward_lock_take "$VWARD_ROOT_PREFIX/tmp/vward-route-change.lock" || exit 1\n'
+                 'core_service_plan; echo "rc=$?"\n'
+                 'vward_lock_release "$VWARD_ROOT_PREFIX/tmp/vward-route-change.lock"', stale=False)
+    if result.splitlines() != ["rc=75"]:
+        fail(f"fresh planner bypassed a live route lock: {result!r}")
+    (tmp / "tmp/vward-update-requested").touch()
+    result = run(tmp, prefix + 'core_service_plan; echo "rc=$?"', stale=False)
+    if result.splitlines() != ["rc=75"]:
+        fail(f"fresh planner bypassed updater admission: {result!r}")
+
 print("CORE_ADAPTIVE=PASS")
