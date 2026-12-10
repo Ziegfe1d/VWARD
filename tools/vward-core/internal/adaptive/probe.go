@@ -259,7 +259,7 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 		return ProbeResult{Blocked, "not http"}
 	}
 	if f[1] == "451" {
-		return ProbeResult{Blocked, "http 451"}
+		return ProbeResult{Blocked, "http 451" + wrongCert}
 	}
 	// A 403 that names the country is a refusal of the country (owner's router 16.11.2026:
 	// api.openai.com «unsupported_country_region_territory»; Cloudflare's 1009 «banned the
@@ -275,7 +275,7 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 			}
 		}
 		if RegionRefusal(string(body)) {
-			return ProbeResult{Blocked, "http 403 region"}
+			return ProbeResult{Blocked, "http 403 region" + wrongCert}
 		}
 	}
 	// A redirect to a «not available in your region» page is the site refusing this country:
@@ -289,12 +289,11 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 				break
 			}
 			if k, v, ok := strings.Cut(h, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "location") && GeoBlockPage(v) {
-				return ProbeResult{Blocked, "http " + f[1] + " region"}
+				return ProbeResult{Blocked, "http " + f[1] + " region" + wrongCert}
 			}
 		}
 	}
-	// The refusals above come first (a block is a block whatever the certificate); an answer
-	// with a certificate for another name says so, and one that froze after its first kilobytes.
+	// Also report certificates for another name and answers that froze after their first kilobytes.
 	stall := ""
 	if !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
 		stall = " stall"

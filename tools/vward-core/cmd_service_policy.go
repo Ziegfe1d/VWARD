@@ -35,17 +35,30 @@ func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) er
 		NativeConfig string                      `json:"native_config"`
 		Tunnel       string                      `json:"tunnel"`
 		Owned        *adaptive.ServiceRouteImage `json:"owned"`
+		OwnedPolicy  adaptive.ServicePolicy      `json:"owned_policy"`
+		Observation  *adaptive.Result            `json:"observation"`
 	}
 	if err := decodeServicePlan(input, &request); err != nil {
 		return fmt.Errorf("service policy input: %w", err)
 	}
-	decision, err := index.Decide(request.ServicePolicyInput)
+	var decision adaptive.ServicePolicyDecision
+	if request.Observation != nil {
+		decision, err = index.DecideObserved(request.ServicePolicyInput, *request.Observation)
+	} else {
+		decision, err = index.Decide(request.ServicePolicyInput)
+	}
 	if err != nil {
 		return err
 	}
 	if request.NativeConfig != "" {
-		transaction, err := adaptive.BuildServiceRoute(ndm.ParseRunning(request.NativeConfig),
-			request.Service, request.Tunnel, decision, request.Owned)
+		model := ndm.ParseRunning(request.NativeConfig)
+		var transaction *plan.Plan
+		if decision.Policy == adaptive.ServicePerDomain && request.Owned != nil {
+			transaction, err = adaptive.BuildServiceModeWithdrawal(model, request.Service,
+				adaptive.OwnedServiceRoute{Policy: request.OwnedPolicy, Image: *request.Owned})
+		} else {
+			transaction, err = adaptive.BuildServiceRoute(model, request.Service, request.Tunnel, decision, request.Owned)
+		}
 		if err != nil {
 			return err
 		}

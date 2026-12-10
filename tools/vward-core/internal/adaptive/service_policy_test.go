@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -78,6 +79,9 @@ func TestServiceEvidenceAndNightlyRecovery(t *testing.T) {
 		{Direct: ProbeResult{Open, "http 200 wrong-cert"}, VPN: ok},
 		{Direct: ProbeResult{Blocked, "http 451"}, VPN: ProbeResult{Open, "http 503"}},
 		{Direct: ProbeResult{Blocked, "http 451"}, VPN: ProbeResult{Open, "http 404"}},
+		{Direct: ProbeResult{Blocked, "http 451"}, VPN: ProbeResult{Open, "http 302"}},
+		{Direct: ProbeResult{Blocked, "http 451 wrong-cert"}, VPN: ok},
+		{Direct: ProbeResult{Blocked, "tls: timeout"}, DirectRetry: ProbeResult{Blocked, "http 451 wrong-cert"}, VPN: ok, VPNRetry: ok, DirectControl: true},
 	} {
 		input.Probes = map[string]ServiceEvidence{"video.example.com": evidence}
 		got, err := index.Decide(input)
@@ -109,12 +113,97 @@ func TestServiceEvidenceAndNightlyRecovery(t *testing.T) {
 		if err != nil || got.Policy != want {
 			t.Fatalf("got %+v (%v), want %s", got, err, want)
 		}
-		input.DirectStreak, input.LastSuccess = got.DirectStreak, got.LastSuccess
+		input.RecoveryScope, input.DirectStreak, input.LastSuccess = got.RecoveryScope, got.DirectStreak, got.LastSuccess
 		input.CheckedAt = input.CheckedAt.Add(4 * time.Minute)
 	}
 	input.Policy = ServiceManualVPN
 	got, err := index.Decide(input)
 	if err != nil || got.Policy != ServiceManualVPN {
 		t.Fatalf("changed manual policy: %+v %v", got, err)
+	}
+}
+
+func TestServiceRecoveryCannotReuseEvidenceAfterRequiredScopeChanges(t *testing.T) {
+	index, err := NewServiceCatalog([]CatalogService{{ID: "video.example.com",
+		Domains: []string{"video.example.com", "media.example.com"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := ServiceEvidence{Direct: ProbeResult{Open, "http 200"}}
+	input := ServicePolicyInput{
+		Service: "video.example.com", Policy: ServiceAutomaticVPN, Nightly: true,
+		Dependencies: []ServiceDependency{{Host: "video.example.com", Required: true}},
+		Probes:       map[string]ServiceEvidence{"video.example.com": good, "media.example.com": good},
+		CheckedAt:    time.Unix(1000, 0), DirectStreak: 2, LastSuccess: time.Unix(700, 0),
+		RecoveryScope: "old-scope",
+	}
+	out, err := index.Decide(input)
+	if err != nil || out.Policy != ServiceAutomaticVPN || out.DirectStreak != 1 {
+		t.Fatalf("scope change reused previous checks: %+v %v", out, err)
+	}
+	input.RecoveryScope, input.DirectStreak, input.LastSuccess = out.RecoveryScope, 2, out.LastSuccess
+	input.CheckedAt = input.CheckedAt.Add(4 * time.Minute)
+	input.Dependencies = append(input.Dependencies, ServiceDependency{Host: "media.example.com", Required: true, Excluded: true})
+	out, err = index.Decide(input)
+	if err != nil || out.Policy != ServiceAutomaticVPN || out.DirectStreak != 0 {
+		t.Fatalf("excluded mandatory dependency counted as recovered: %+v %v", out, err)
+	}
+}
+
+func TestServiceCatalogUniqueBinding(t *testing.T) {
+	index, err := NewServiceCatalog([]CatalogService{
+		{ID: "video.example.com", Domains: []string{"video.example.com", "media.example.com", "shared.example.com"}},
+		{ID: "other.example.com", Domains: []string{"other.example.com", "cdn.shared.example.com", "cloudfront.net"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{
+		"www.video.example.com":  "video.example.com",
+		"api.media.example.com":  "video.example.com",
+		"shared.example.com":     "",
+		"cdn.shared.example.com": "",
+		"cdn.cloudfront.net":     "",
+		"video.example.com.test": "",
+	} {
+		if got := index.ServiceForHost(host); got != want {
+			t.Errorf("%s matched %q, want %q", host, got, want)
+		}
+	}
+}
+
+func TestServiceDecisionConsumesCapturedProbeEvidence(t *testing.T) {
+	answers := serviceProbeScript{
+		"ppp0 api.video.example.com":     {Blocked, "http 451"},
+		"opkgtun4 api.video.example.com": {Open, "http 200"},
+		"ppp0 ya.ru":                     {Open, "http 200"},
+	}
+	cfg := DefaultConfig()
+	cfg.WanDev, cfg.TunnelDev, cfg.Retry = "ppp0", "opkgtun4", time.Millisecond
+	e := New(cfg, answers)
+	index, err := NewServiceCatalog([]CatalogService{{ID: "video.example.com",
+		Domains: []string{"video.example.com", "media.example.com"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := ServicePolicyInput{Service: "video.example.com", Dependencies: []ServiceDependency{
+		{Host: "api.video.example.com", Required: true}, {Host: "media.example.com", Required: true},
+	}}
+	result := e.Check(context.Background(), "api.video.example.com")
+	got, err := index.DecideObserved(in, result)
+	if err != nil || got.Policy != ServiceAutomaticVPN ||
+		!slices.Equal(got.Domains, []string{"api.video.example.com", "media.example.com"}) {
+		t.Fatalf("capture did not propose the complete group: %+v %v", got, err)
+	}
+	in.PerDomain = true
+	got, err = index.DecideObserved(in, result)
+	if err != nil || got.Policy != ServicePerDomain || len(got.Domains) != 0 {
+		t.Fatalf("per-domain mode took a service decision: %+v %v", got, err)
+	}
+	in.PerDomain = false
+	result.Host = "other.video.example.com"
+	got, err = index.DecideObserved(in, result)
+	if err != nil || got.Policy != ServiceUnknown {
+		t.Fatalf("unconfirmed dependency changed the service: %+v %v", got, err)
 	}
 }

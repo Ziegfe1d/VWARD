@@ -211,3 +211,30 @@ func TestRouterOwnNamesStayOnTheProvider(t *testing.T) {
 		t.Fatalf("KeenDNS name checked: %+v", r)
 	}
 }
+
+func TestServiceEvidenceRequiresRepeatedProbesForTimeouts(t *testing.T) {
+	const host = "service.example.org"
+	answers := serviceProbeScript{
+		"ppp0 " + host:     {Blocked, "connect: timeout"},
+		"opkgtun4 " + host: {Open, "http 200"},
+		"ppp0 ya.ru":       {Open, "http 200"},
+	}
+	cfg := DefaultConfig()
+	cfg.WanDev, cfg.TunnelDev, cfg.Retry = "ppp0", "opkgtun4", time.Millisecond
+	for _, hinted := range []bool{false, true} {
+		e := New(cfg, answers)
+		if hinted {
+			e.SetHints(map[string]bool{host: true})
+		}
+		got := e.Check(context.Background(), host)
+		if got.Outcome != Add || got.ServiceEvidence.requiresVPN() == hinted {
+			t.Fatalf("hinted=%v: %+v", hinted, got)
+		}
+	}
+}
+
+type serviceProbeScript map[string]ProbeResult
+
+func (s serviceProbeScript) Probe(_ context.Context, host, dev string) ProbeResult {
+	return s[dev+" "+host]
+}

@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
@@ -37,6 +38,25 @@ func NewServiceCatalog(services []CatalogService) (*ServiceCatalog, error) {
 		index.domains[service.ID] = names
 	}
 	return index, nil
+}
+
+// ServiceForHost maps a captured DNS name to at most one service. A catalog
+// match establishes scope eligibility, independently of probes and policy.
+func (c *ServiceCatalog) ServiceForHost(raw string) string {
+	host := normalizeName(raw)
+	if host == "" || routerOwn(host) || ruZone(host) || AdName(host) != "" || SharedCDN(host) != "" {
+		return ""
+	}
+	for domain := host; domain != ""; {
+		if owners := c.owners[domain]; len(owners) != 0 {
+			if len(owners) == 1 && !c.conflicts(owners[0], domain) {
+				return owners[0]
+			}
+			return ""
+		}
+		_, domain, _ = strings.Cut(domain, ".")
+	}
+	return ""
 }
 
 type ServicePolicy string
@@ -79,18 +99,20 @@ type ServicePolicyInput struct {
 	CheckedAt         time.Time                  `json:"checked_at"`
 	LastSuccess       time.Time                  `json:"last_success"`
 	DirectStreak      int                        `json:"direct_streak"`
+	RecoveryScope     string                     `json:"recovery_scope,omitempty"`
 }
 
 type ServicePolicyDecision struct {
-	Policy       ServicePolicy `json:"policy"`
-	Domains      []string      `json:"domains,omitempty"`
-	Exclude      []string      `json:"exclude,omitempty"`
-	Unresolved   []string      `json:"unresolved,omitempty"`
-	EvidenceHost string        `json:"evidence_host,omitempty"`
-	RequireVPN   bool          `json:"require_vpn"`
-	BlockWAN     bool          `json:"block_wan"`
-	DirectStreak int           `json:"direct_streak"`
-	LastSuccess  time.Time     `json:"last_success"`
+	Policy        ServicePolicy `json:"policy"`
+	Domains       []string      `json:"domains,omitempty"`
+	Exclude       []string      `json:"exclude,omitempty"`
+	Unresolved    []string      `json:"unresolved,omitempty"`
+	EvidenceHost  string        `json:"evidence_host,omitempty"`
+	RequireVPN    bool          `json:"require_vpn"`
+	BlockWAN      bool          `json:"block_wan"`
+	DirectStreak  int           `json:"direct_streak"`
+	LastSuccess   time.Time     `json:"last_success"`
+	RecoveryScope string        `json:"recovery_scope,omitempty"`
 }
 
 func vpnPolicy(policy ServicePolicy) bool {
@@ -99,19 +121,18 @@ func vpnPolicy(policy ServicePolicy) bool {
 
 func serviceResponds(result ProbeResult) bool {
 	code := HTTPCode(result.Why)
-	return result.Verdict == Open && len(code) == 3 && (code[0] == '2' || code[0] == '3') &&
-		!Suspect(result) && !GeoBlockPage(result.Why)
+	return result.Verdict == Open && len(code) == 3 && code[0] == '2' && !Suspect(result)
 }
 
 func (e ServiceEvidence) requiresVPN() bool {
-	if !serviceResponds(e.VPN) || WrongCert(e.Direct) {
+	if !serviceResponds(e.VPN) || WrongCert(e.Direct) || WrongCert(e.DirectRetry) {
 		return false
 	}
 	if e.DNSBlocked {
 		return true
 	}
 	if e.Direct.Verdict == Blocked &&
-		(HTTPCode(e.Direct.Why) == "451" || e.Direct.Why == "http 403 region") {
+		(HTTPCode(e.Direct.Why) == "451" || hasMark(e.Direct.Why, "region")) {
 		return true
 	}
 	return e.DirectControl && e.Direct.Verdict == Blocked && e.DirectRetry.Verdict == Blocked &&
@@ -138,10 +159,24 @@ func (c *ServiceCatalog) conflicts(service, host string) bool {
 	return false
 }
 
+// DecideObserved is the foreground path for a captured name. Its evidence is
+// used once and only for that known member. The round collecting evidence
+// across required functions uses Decide directly.
+func (c *ServiceCatalog) DecideObserved(in ServicePolicyInput, observed Result) (ServicePolicyDecision, error) {
+	if in.Nightly {
+		return ServicePolicyDecision{}, fmt.Errorf("a captured name cannot complete a service recovery round")
+	}
+	in.Probes = nil
+	if c.ServiceForHost(observed.Host) == in.Service && observed.Outcome == Add {
+		in.Probes = map[string]ServiceEvidence{normalizeName(observed.Host): observed.ServiceEvidence}
+	}
+	return c.Decide(in)
+}
+
 // Decide produces a proposed policy from explicit functional evidence. A caller
 // still has to verify ownership, route capabilities and commit the whole change.
 func (c *ServiceCatalog) Decide(in ServicePolicyInput) (ServicePolicyDecision, error) {
-	out := ServicePolicyDecision{Policy: in.Policy, DirectStreak: in.DirectStreak, LastSuccess: in.LastSuccess}
+	out := ServicePolicyDecision{Policy: in.Policy, DirectStreak: in.DirectStreak, LastSuccess: in.LastSuccess, RecoveryScope: in.RecoveryScope}
 	catalog, ok := c.domains[in.Service]
 	if !ok {
 		return out, fmt.Errorf("unknown catalog service %q", in.Service)
@@ -161,16 +196,20 @@ func (c *ServiceCatalog) Decide(in ServicePolicyInput) (ServicePolicyDecision, e
 
 	excluded := make(map[string]bool)
 	dependencies := make(map[string]bool)
+	mandatory := make(map[string]bool)
 	for _, entry := range in.Dependencies {
 		host := normalizeName(entry.Host)
 		if host == "" {
 			return out, fmt.Errorf("invalid dependency %q", entry.Host)
 		}
+		if entry.Required {
+			mandatory[host] = true
+		}
 		if entry.Excluded || AdName(host) != "" {
 			excluded[host] = true
 			continue
 		}
-		dependencies[host] = dependencies[host] || entry.Required
+		dependencies[host] = true
 	}
 	var required []string
 	var domains []string
@@ -182,10 +221,10 @@ func (c *ServiceCatalog) Decide(in ServicePolicyInput) (ServicePolicyDecision, e
 		}
 		conflicts = append(conflicts, name)
 	}
-	for host, mandatory := range dependencies {
-		if mandatory && coveredBy(host, excluded) == "" {
-			required = append(required, host)
-		}
+	for host := range mandatory {
+		required = append(required, host)
+	}
+	for host := range dependencies {
 		foreign := false
 		for _, name := range conflicts {
 			foreign = foreign || domainsOverlap(host, name)
@@ -242,6 +281,10 @@ func requiredInScope(required, domains []string) bool {
 }
 
 func reconcileService(out *ServicePolicyDecision, in ServicePolicyInput, required, domains []string) {
+	scope := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(required, "\n"))))
+	if out.RecoveryScope != scope {
+		out.RecoveryScope, out.DirectStreak, out.LastSuccess = scope, 0, time.Time{}
+	}
 	complete := requiredInScope(required, domains)
 	for _, host := range required {
 		complete = complete && serviceResponds(in.Probes[host].Direct)

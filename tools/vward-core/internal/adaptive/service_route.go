@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/exec"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/plan"
 )
@@ -16,6 +18,73 @@ import (
 type ServiceRouteImage struct {
 	Group string `json:"group"`
 	Route string `json:"route"`
+}
+
+type OwnedServiceRoute struct {
+	Policy ServicePolicy     `json:"policy"`
+	Image  ServiceRouteImage `json:"image"`
+}
+
+// BuildServiceModeWithdrawal removes a grouped automatic assignment when the
+// owner returns to per-domain routing, or before downgrading it. An explicit
+// VPN policy retains its route.
+func BuildServiceModeWithdrawal(model *ndm.Model, service string, record OwnedServiceRoute) (*plan.Plan, error) {
+	if record.Policy != ServiceAutomaticVPN {
+		return &plan.Plan{}, nil
+	}
+	return BuildServiceRoute(model, service, "", ServicePolicyDecision{Policy: ServiceDirect}, &record.Image)
+}
+
+// CommitServiceRoute uses the full configuration reader and the existing
+// journal. The caller serializes running-config changes and keeps the returned
+// record. exclusiveVerified must apply to the requested tunnel on this firmware.
+func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel string, decision ServicePolicyDecision, record *OwnedServiceRoute, exclusiveVerified bool) (*OwnedServiceRoute, error) {
+	if decision.RequireVPN && !exclusiveVerified {
+		return record, fmt.Errorf("service route: exclusive routing is unverified")
+	}
+	var image *ServiceRouteImage
+	if record != nil {
+		image = &record.Image
+	}
+	build := func(m *ndm.Model) (*plan.Plan, error) {
+		if decision.Policy == ServicePerDomain && record != nil {
+			return BuildServiceModeWithdrawal(m, service, *record)
+		}
+		return BuildServiceRoute(m, service, tunnel, decision, image)
+	}
+	scope := []string{"groups", "routes", "interfaces", "doh", "nameservers"}
+	model, err := r.Read(scope)
+	if err != nil {
+		return record, err
+	}
+	p, err := build(model)
+	if err != nil || len(p.Steps) == 0 {
+		return record, err
+	}
+	post := model.Clone()
+	for _, step := range p.Steps {
+		if err := post.Apply(step.Cmd); err != nil {
+			return record, err
+		}
+	}
+	outcome, err := exec.RunWith(r, j, op, model, p, exec.Options{
+		BeforeWriteRead: scope,
+		BeforeWrite: func(current *ndm.Model) error {
+			_, err := build(current)
+			return err
+		},
+	})
+	if err != nil {
+		return record, err
+	}
+	if outcome.Outcome.State != "done" || !outcome.Outcome.Saved {
+		return record, fmt.Errorf("service route: operation %s state %s, saved=%t", op, outcome.Outcome.State, outcome.Outcome.Saved)
+	}
+	group := ServiceRouteGroup(service)
+	if post.Groups[group] == nil {
+		return nil, nil
+	}
+	return &OwnedServiceRoute{Policy: decision.Policy, Image: ServiceRouteImageFor(post, group)}, nil
 }
 
 func ServiceRouteGroup(service string) string {

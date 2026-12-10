@@ -314,11 +314,29 @@ with tempfile.TemporaryDirectory() as tmp:
     upd.write_text(text.replace("https://raw.githubusercontent.com", "https://mirror.example"))
     run("update-feed", "main", expect="error=custom_manifest_url")
     upd.write_text(text)
-    # Routing switches: AdaptiveAuto additions, classifier, excluded IP categories.
-    run("adaptive-mode", "0", expect="result=changed")
-    if not (etc / "route-engine/adaptive.disabled").exists():
-        fail("AdaptiveAuto switch must create its flag")
-    run("adaptive-mode", "1", expect="result=changed")
+    # The per-domain switch is independent of the legacy automatic write lock.
+    mode = etc / "route-engine/adaptive-per-domain.on"
+    legacy = etc / "route-engine/adaptive.disabled"
+    rules = (etc / "route-engine/force-vpn.conf").read_bytes()
+    native = cfg.read_bytes()
+    for previous_disable in (False, True):
+        if previous_disable:
+            legacy.write_bytes(b"legacy owner choice\n")
+            legacy.chmod(0o600)
+        run("adaptive-mode", "0", expect="result=unchanged")
+        run("adaptive-mode", "1", expect="result=changed")
+        if not mode.is_file():
+            fail("per-domain mode must have its own marker")
+        run("adaptive-mode", "1", expect="result=unchanged")
+        run("adaptive-mode", "0", expect="result=changed")
+        if mode.exists() or legacy.exists() != previous_disable:
+            fail("switching mode changed the legacy lock")
+        if previous_disable and (legacy.read_bytes() != b"legacy owner choice\n"
+                                 or stat.S_IMODE(legacy.stat().st_mode) != 0o600):
+            fail("legacy rollback marker changed")
+    if cfg.read_bytes() != native or (etc / "route-engine/force-vpn.conf").read_bytes() != rules:
+        fail("switching mode changed existing manual routes")
+    legacy.unlink()
     # fix.39 «Реклама и счётчики»: off | sandbox | on (the core reads the files itself).
     run("adaptive-ads", "sandbox", expect="result=changed")
     if not (etc / "route-engine/ads.sandbox").exists():

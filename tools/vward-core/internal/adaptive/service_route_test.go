@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/exec"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
@@ -116,5 +117,113 @@ func TestServiceRoutePartialBatchRollsBack(t *testing.T) {
 	if err != nil || outcome.Outcome.State != "failed" || !strings.Contains(outcome.Outcome.Reason, "compensated") ||
 		r.m.Groups[ServiceRouteGroup("video.example.com")] != nil {
 		t.Fatalf("partial batch was not rolled back: %+v %v", outcome, err)
+	}
+}
+
+func TestServiceModeWithdrawalKeepsTrustedAndManualPolicy(t *testing.T) {
+	r := &modelRouter{m: ndm.ParseRunning(serviceRouteConfig)}
+	j := &journal.Journal{Dir: t.TempDir()}
+	group := ServiceRouteGroup("video.example.com")
+	for _, policy := range []ServicePolicy{ServiceAutomaticVPN, ServiceTrustedVPN, ServiceManualVPN} {
+		in := ServicePolicyDecision{Policy: policy, RequireVPN: true, Domains: []string{"media.example.com"}}
+		p, err := BuildServiceRoute(r.m, "video.example.com", "OpkgTun0", in, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := exec.Run(r, j, "enter-"+string(policy), r.m.Clone(), p); err != nil || result.Outcome.State != "done" {
+			t.Fatalf("entry: %+v %v", result, err)
+		}
+		record := OwnedServiceRoute{Policy: policy, Image: ServiceRouteImageFor(r.m, group)}
+		p, err = BuildServiceModeWithdrawal(r.m, "video.example.com", record)
+		if err != nil || (len(p.Steps) != 0) != (policy == ServiceAutomaticVPN) {
+			t.Fatalf("withdrawal of %s: %+v %v", policy, p, err)
+		}
+		r.m = ndm.ParseRunning(serviceRouteConfig)
+	}
+}
+
+func TestServiceModeCapturedFailureToCompleteNightlyReturn(t *testing.T) {
+	const service = "video.example.com"
+	const api = "api.video.example.com"
+	const media = "media.example.com"
+	index, err := NewServiceCatalog([]CatalogService{{ID: service, Domains: []string{service, media}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &modelRouter{m: ndm.ParseRunning(serviceRouteConfig)}
+	j := &journal.Journal{Dir: t.TempDir()}
+	in := ServicePolicyInput{Service: service, Dependencies: []ServiceDependency{
+		{Host: api, Required: true}, {Host: media, Required: true},
+	}}
+	ok := ProbeResult{Open, "http 200"}
+	d, err := index.DecideObserved(in, Result{Host: api, Outcome: Add, ServiceEvidence: ServiceEvidence{
+		Direct: ProbeResult{Blocked, "http 451"}, VPN: ok,
+	}})
+	if err != nil || d.Policy != ServiceAutomaticVPN {
+		t.Fatalf("entry decision: %+v %v", d, err)
+	}
+	apply := func(op string, decision ServicePolicyDecision, image *ServiceRouteImage) {
+		t.Helper()
+		p, err := BuildServiceRoute(r.m, service, "OpkgTun0", decision, image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Run(r, j, op, r.m.Clone(), p)
+		if err != nil || out.Outcome.State != "done" || !out.Outcome.Saved {
+			t.Fatalf("%s: %+v %v", op, out, err)
+		}
+	}
+	apply("group-enter", d, nil)
+	group := ServiceRouteGroup(service)
+	image := ServiceRouteImageFor(r.m, group)
+	in.Policy, in.Nightly = ServiceAutomaticVPN, true
+	in.CheckedAt = time.Unix(1000, 0)
+	in.Probes = map[string]ServiceEvidence{media: {Direct: ok}}
+	for i := 0; i < 4; i++ {
+		d, err = index.Decide(in)
+		if err != nil || d.Policy != ServiceAutomaticVPN || d.DirectStreak != 0 {
+			t.Fatalf("partial round %d: %+v %v", i, d, err)
+		}
+		in.CheckedAt = in.CheckedAt.Add(time.Hour)
+	}
+	in.Probes[api] = ServiceEvidence{Direct: ok}
+	for i := 0; i < 3; i++ {
+		d, err = index.Decide(in)
+		if err != nil || (d.Policy == ServiceDirect) != (i == 2) {
+			t.Fatalf("complete round %d: %+v %v", i, d, err)
+		}
+		in.RecoveryScope, in.DirectStreak, in.LastSuccess = d.RecoveryScope, d.DirectStreak, d.LastSuccess
+		in.CheckedAt = in.CheckedAt.Add(time.Hour)
+	}
+	apply("group-return", d, &image)
+	if r.m.Groups[group] != nil || len(r.m.RoutesOf(group)) != 0 || len(r.m.RoutesOf("owner")) != 1 {
+		t.Fatal("nightly return did not release only the automatic service")
+	}
+}
+
+func TestServiceCommitRequiresExclusiveSupportAndChecksFreshRules(t *testing.T) {
+	r := &modelRouter{m: ndm.ParseRunning(serviceRouteConfig)}
+	j := &journal.Journal{Dir: t.TempDir()}
+	in := ServicePolicyDecision{Policy: ServiceAutomaticVPN, RequireVPN: true, Domains: []string{"api.video.example.com"}}
+	const service = "video.example.com"
+	if _, err := CommitServiceRoute(r, j, "unverified", service, "OpkgTun0", in, nil, false); err == nil || len(r.batches) != 0 {
+		t.Fatalf("unverified exclusive route touched router: %v %v", err, r.batches)
+	}
+	record, err := CommitServiceRoute(r, j, "verified", service, "OpkgTun0", in, nil, true)
+	if err != nil || record == nil || record.Policy != ServiceAutomaticVPN ||
+		record.Image != ServiceRouteImageFor(r.m, ServiceRouteGroup(service)) {
+		t.Fatalf("saved route ownership: %+v %v", record, err)
+	}
+	r.m = ndm.ParseRunning(serviceRouteConfig)
+	n := len(r.batches)
+	reads := 0
+	r.before = func() {
+		reads++
+		if reads == 2 {
+			_ = r.m.Apply("object-group fqdn owner include video.example.com")
+		}
+	}
+	if _, err = CommitServiceRoute(r, j, "overlap", service, "OpkgTun0", in, nil, true); err == nil || len(r.batches) != n {
+		t.Fatalf("fresh foreign edit was not preserved: %v %v", err, r.batches[n:])
 	}
 }
