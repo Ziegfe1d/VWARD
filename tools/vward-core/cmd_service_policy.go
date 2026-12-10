@@ -8,6 +8,8 @@ import (
 	"os"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/plan"
 )
 
 // servicePolicyPlan runs the same policy decision for saved or synthetic inputs.
@@ -28,13 +30,29 @@ func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) er
 	if err != nil {
 		return err
 	}
-	var request adaptive.ServicePolicyInput
+	var request struct {
+		adaptive.ServicePolicyInput
+		NativeConfig string                      `json:"native_config"`
+		Tunnel       string                      `json:"tunnel"`
+		Owned        *adaptive.ServiceRouteImage `json:"owned"`
+	}
 	if err := decodeServicePlan(input, &request); err != nil {
 		return fmt.Errorf("service policy input: %w", err)
 	}
-	decision, err := index.Decide(request)
+	decision, err := index.Decide(request.ServicePolicyInput)
 	if err != nil {
 		return err
+	}
+	if request.NativeConfig != "" {
+		transaction, err := adaptive.BuildServiceRoute(ndm.ParseRunning(request.NativeConfig),
+			request.Service, request.Tunnel, decision, request.Owned)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(output).Encode(struct {
+			adaptive.ServicePolicyDecision
+			Steps []plan.Step `json:"steps"`
+		}{decision, transaction.Steps})
 	}
 	return json.NewEncoder(output).Encode(decision)
 }
