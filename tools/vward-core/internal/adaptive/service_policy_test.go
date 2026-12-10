@@ -207,3 +207,41 @@ func TestServiceDecisionConsumesCapturedProbeEvidence(t *testing.T) {
 		t.Fatalf("unconfirmed dependency changed the service: %+v %v", got, err)
 	}
 }
+
+func TestNightlyServiceChecksOnlyRequiredWANFunctions(t *testing.T) {
+	index, err := NewServiceCatalog([]CatalogService{{ID: "video.example.com",
+		Domains: []string{"video.example.com", "media.example.com"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := ServicePolicyInput{
+		Service: "video.example.com", Policy: ServiceAutomaticVPN, CheckedAt: time.Unix(1000, 0),
+		Dependencies: []ServiceDependency{
+			{Host: "video.example.com", Required: true, ProbePath: "/feed"},
+			{Host: "media.example.com", Required: true, ProbePath: "/test-video"},
+			{Host: "img.media.example.com"},
+		},
+	}
+	var calls []string
+	probe := func(_ context.Context, host, path string) ProbeResult {
+		calls = append(calls, host+path)
+		return ProbeResult{Open, "http 200"}
+	}
+	out, err := index.RecheckService(context.Background(), in, probe)
+	if err != nil || out.DirectStreak != 1 || !slices.Equal(calls, []string{"media.example.com/test-video", "video.example.com/feed"}) {
+		t.Fatalf("nightly round used wrong functional probes: %v %+v %v", calls, out, err)
+	}
+	in.RecoveryScope, in.LastSuccess, in.DirectStreak = out.RecoveryScope, out.LastSuccess, 2
+	in.CheckedAt = in.CheckedAt.Add(time.Hour)
+	in.Dependencies[1].ProbePath = ""
+	out, err = index.RecheckService(context.Background(), in, probe)
+	if err != nil || out.Policy != ServiceAutomaticVPN || out.DirectStreak != 0 {
+		t.Fatalf("missing functional endpoint allowed WAN: %+v %v", out, err)
+	}
+	in.Policy = ServiceManualVPN
+	n := len(calls)
+	out, err = index.RecheckService(context.Background(), in, probe)
+	if err != nil || out.Policy != ServiceManualVPN || len(calls) != n {
+		t.Fatalf("nightly checked a manual pin: %+v %v %v", out, err, calls[n:])
+	}
+}

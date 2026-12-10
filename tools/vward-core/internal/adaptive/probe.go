@@ -141,7 +141,7 @@ func (p *NetProber) Probe(ctx context.Context, host, dev string) ProbeResult {
 	if err != nil || len(ips) == 0 {
 		return ProbeResult{Unknown, "no address"}
 	}
-	return p.probeAt(ctx, host, dev, ips)
+	return p.probeAt(ctx, host, dev, "/", ips)
 }
 
 // NameMissing distinguishes a negative DNS answer from a timeout or
@@ -200,10 +200,23 @@ func (p *NetProber) ProbeAt(ctx context.Context, host, dev string, ips []net.IP)
 	if len(ips) == 0 {
 		return ProbeResult{Unknown, "no address"}
 	}
-	return p.probeAt(ctx, host, dev, ips)
+	return p.probeAt(ctx, host, dev, "/", ips)
 }
 
-func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP) ProbeResult {
+// ProbeWANFunction uses a fresh WAN-bound DNS answer and HTTPS connection.
+// It never borrows the router resolver's cached tunnel answer.
+func (p *NetProber) ProbeWANFunction(ctx context.Context, host, dev, path string) ProbeResult {
+	if normalizeName(host) != host || host == "" || !pathOK(path) || dev == "" {
+		return ProbeResult{Unknown, "WAN function is not configured"}
+	}
+	ips := p.LookupVia(ctx, host, dev)
+	if len(ips) == 0 {
+		return ProbeResult{Unknown, "direct DNS not independently confirmed"}
+	}
+	return p.probeAt(ctx, host, dev, path, ips)
+}
+
+func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []net.IP) ProbeResult {
 	// 0.0.0.0 from DNS: a DNS filter blocks the name (AdGuard Home, the provider) -
 	// an advert or a tracker, not a site VPN would open: never a reason for a route
 	// (ad.doubleclick.net, api.mixpanel.com in the owner's autopick, 12.11.2026).
@@ -246,7 +259,7 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 	}
 	// GET, not HEAD (fix.39.2): a refusal of the country is said in the body of a 403 (only that
 	// body is read; any other answer is closed after its headers).
-	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")); err != nil {
+	if _, err := conn.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")); err != nil {
 		return classify(err, "write")
 	}
 	br := bufio.NewReader(conn)

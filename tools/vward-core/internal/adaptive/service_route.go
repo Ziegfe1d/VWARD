@@ -36,11 +36,20 @@ func BuildServiceModeWithdrawal(model *ndm.Model, service string, record OwnedSe
 }
 
 // CommitServiceRoute uses the full configuration reader and the existing
-// journal. The caller serializes running-config changes and keeps the returned
-// record. exclusiveVerified must apply to the requested tunnel on this firmware.
-func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel string, decision ServicePolicyDecision, record *OwnedServiceRoute, exclusiveVerified bool) (*OwnedServiceRoute, error) {
+// journal. The caller serializes running-config changes. exclusiveVerified
+// must apply to the requested tunnel on this firmware.
+func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel string, decision ServicePolicyDecision, exclusiveVerified bool) (*OwnedServiceRoute, error) {
 	if decision.RequireVPN && !exclusiveVerified {
-		return record, fmt.Errorf("service route: exclusive routing is unverified")
+		return nil, fmt.Errorf("service route: exclusive routing is unverified")
+	}
+	scope := []string{"groups", "routes", "interfaces", "doh", "nameservers"}
+	model, err := r.Read(scope)
+	if err != nil {
+		return nil, err
+	}
+	record, err := RecoverServiceRouteOwnership(j, model, service)
+	if err != nil {
+		return nil, err
 	}
 	var image *ServiceRouteImage
 	if record != nil {
@@ -52,11 +61,6 @@ func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 		}
 		return BuildServiceRoute(m, service, tunnel, decision, image)
 	}
-	scope := []string{"groups", "routes", "interfaces", "doh", "nameservers"}
-	model, err := r.Read(scope)
-	if err != nil {
-		return record, err
-	}
 	p, err := build(model)
 	if err != nil || len(p.Steps) == 0 {
 		return record, err
@@ -66,6 +70,20 @@ func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 		if err := post.Apply(step.Cmd); err != nil {
 			return record, err
 		}
+	}
+	group := ServiceRouteGroup(service)
+	var next *OwnedServiceRoute
+	if post.Groups[group] != nil {
+		next = &OwnedServiceRoute{Policy: decision.Policy, Image: ServiceRouteImageFor(post, group)}
+	}
+	if j.State(op) != "absent" {
+		return record, journal.ErrReused
+	}
+	if err := j.Gate(); err != nil {
+		return record, err
+	}
+	if err := saveServiceOwnership(j, service, serviceRouteOwnership{Operation: op, Before: record, After: next}); err != nil {
+		return record, err
 	}
 	outcome, err := exec.RunWith(r, j, op, model, p, exec.Options{
 		BeforeWriteRead: scope,
@@ -77,14 +95,10 @@ func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 	if err != nil {
 		return record, err
 	}
-	if outcome.Outcome.State != "done" || !outcome.Outcome.Saved {
+	if outcome.Outcome.State != "done" || !j.Saved(op) {
 		return record, fmt.Errorf("service route: operation %s state %s, saved=%t", op, outcome.Outcome.State, outcome.Outcome.Saved)
 	}
-	group := ServiceRouteGroup(service)
-	if post.Groups[group] == nil {
-		return nil, nil
-	}
-	return &OwnedServiceRoute{Policy: decision.Policy, Image: ServiceRouteImageFor(post, group)}, nil
+	return next, nil
 }
 
 func ServiceRouteGroup(service string) string {

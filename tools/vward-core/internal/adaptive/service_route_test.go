@@ -206,16 +206,17 @@ func TestServiceCommitRequiresExclusiveSupportAndChecksFreshRules(t *testing.T) 
 	j := &journal.Journal{Dir: t.TempDir()}
 	in := ServicePolicyDecision{Policy: ServiceAutomaticVPN, RequireVPN: true, Domains: []string{"api.video.example.com"}}
 	const service = "video.example.com"
-	if _, err := CommitServiceRoute(r, j, "unverified", service, "OpkgTun0", in, nil, false); err == nil || len(r.batches) != 0 {
+	if _, err := CommitServiceRoute(r, j, "unverified", service, "OpkgTun0", in, false); err == nil || len(r.batches) != 0 {
 		t.Fatalf("unverified exclusive route touched router: %v %v", err, r.batches)
 	}
-	record, err := CommitServiceRoute(r, j, "verified", service, "OpkgTun0", in, nil, true)
+	record, err := CommitServiceRoute(r, j, "verified", service, "OpkgTun0", in, true)
 	if err != nil || record == nil || record.Policy != ServiceAutomaticVPN ||
 		record.Image != ServiceRouteImageFor(r.m, ServiceRouteGroup(service)) {
 		t.Fatalf("saved route ownership: %+v %v", record, err)
 	}
 	r.m = ndm.ParseRunning(serviceRouteConfig)
 	n := len(r.batches)
+	j = &journal.Journal{Dir: t.TempDir()}
 	reads := 0
 	r.before = func() {
 		reads++
@@ -223,7 +224,37 @@ func TestServiceCommitRequiresExclusiveSupportAndChecksFreshRules(t *testing.T) 
 			_ = r.m.Apply("object-group fqdn owner include video.example.com")
 		}
 	}
-	if _, err = CommitServiceRoute(r, j, "overlap", service, "OpkgTun0", in, nil, true); err == nil || len(r.batches) != n {
+	if _, err = CommitServiceRoute(r, j, "overlap", service, "OpkgTun0", in, true); err == nil || len(r.batches) != n {
 		t.Fatalf("fresh foreign edit was not preserved: %v %v", err, r.batches[n:])
+	}
+}
+
+func TestServiceCommitOwnershipSurvivesProcessRestart(t *testing.T) {
+	r := &modelRouter{m: ndm.ParseRunning(serviceRouteConfig)}
+	path := t.TempDir()
+	j := &journal.Journal{Dir: path}
+	const service = "video.example.com"
+	in := ServicePolicyDecision{Policy: ServiceAutomaticVPN, RequireVPN: true, Domains: []string{"media.example.com"}}
+	if _, err := CommitServiceRoute(r, j, "enter", service, "OpkgTun0", in, true); err != nil {
+		t.Fatal(err)
+	}
+	j = &journal.Journal{Dir: path}
+	owned, err := RecoverServiceRouteOwnership(j, r.m, service)
+	if err != nil || owned == nil || owned.Policy != ServiceAutomaticVPN {
+		t.Fatalf("committed route lost its proof: %+v %v", owned, err)
+	}
+	edit := r.m.Clone()
+	if err := edit.Apply("object-group fqdn " + ServiceRouteGroup(service) + " include foreign.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecoverServiceRouteOwnership(j, edit, service); err == nil {
+		t.Fatal("restart adopted an independently edited group")
+	}
+	leave := ServicePolicyDecision{Policy: ServicePerDomain}
+	if _, err := CommitServiceRoute(r, j, "leave", service, "OpkgTun0", leave, false); err != nil {
+		t.Fatal(err)
+	}
+	if owned, err := RecoverServiceRouteOwnership(j, r.m, service); err != nil || owned != nil {
+		t.Fatalf("obsolete ownership survived withdrawal: %+v %v", owned, err)
 	}
 }

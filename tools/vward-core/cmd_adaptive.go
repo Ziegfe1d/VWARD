@@ -15,6 +15,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/rci"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
@@ -95,6 +96,7 @@ type adaptiveFlags struct {
 	rciAddr, lan, wan, tunDev, group, jdir, logPath, dns      string
 	ownedPath, shellPersist, observeIf, adsIf, adsOnIf, hints string
 	dnsBlockOff, dnsAutoPath, dnsAutoOff                      string
+	serviceCatalog, serviceBindings, perDomainIf              string
 	apply, reconcile                                          bool
 	workers, limit                                            int
 	batch, saveEvery, refresh, timeout, reconcileTick         time.Duration
@@ -119,6 +121,9 @@ func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
 	fs.StringVar(&f.dnsAutoPath, "dns-auto-state", "", "atomic list of confirmed DNS-through-VPN names")
 	fs.StringVar(&f.dnsAutoOff, "dns-auto-off-if", "", "file disabling automatic DNS through VPN")
 	fs.StringVar(&f.hints, "hints", "/opt/etc/vward/route-engine/hints-catalog.tsv", "the domain sources of blocked sites (itdog, Re:filter, antifilter; v2fly left out); empty: none")
+	fs.StringVar(&f.serviceCatalog, "service-catalog", "/opt/share/vward/console/services-catalog.json", "service membership catalog")
+	fs.StringVar(&f.serviceBindings, "service-bindings", "", "verified functional bindings for read-only service decisions")
+	fs.StringVar(&f.perDomainIf, "per-domain-if", "", "file selecting legacy per-domain routing")
 	fs.BoolVar(&f.reconcile, "reconcile", true, "take names out again once they open directly (3 checks in a row)")
 	fs.StringVar(&f.ownedPath, "owned", "/opt/var/lib/vward/core-adaptive/owned.json", "the names Autopodbor added itself")
 	fs.StringVar(&f.shellPersist, "shell-persist", "/opt/var/lib/vward/route-engine/adaptive-persist.txt", "the shell engine's list, taken over once")
@@ -344,6 +349,21 @@ func runAdaptive(args []string) {
 	omu.Lock()
 	syncAds()
 	omu.Unlock()
+	serviceInputs, err := loadServiceInputs(f.serviceCatalog, f.serviceBindings)
+	if err != nil {
+		log.put("SERVICE_BINDINGS_UNREAD", "-", err.Error())
+	}
+	if serviceInputs != nil && (f.perDomainIf == "" || !anyExists([]string{f.perDomainIf})) {
+		if model, err := r.Read([]string{"groups", "routes"}); err != nil {
+			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
+		} else if decisions, err := serviceInputs.trusted(own.Default(), model, f.tunDev); err != nil {
+			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
+		} else {
+			for id, decision := range decisions {
+				log.put("WOULD_ROUTE_SERVICE", id, fmt.Sprintf("policy=%s domains=%d", decision.Policy, len(decision.Domains)))
+			}
+		}
+	}
 	openCapture := func() (dnsCapture, error) {
 		capture, err := adaptive.OpenCapture(f.lan)
 		if err != nil {
@@ -415,6 +435,13 @@ func runAdaptive(args []string) {
 				case n := <-names:
 					res := e.Check(ctx, n)
 					count("seen", 1)
+					if serviceInputs != nil && res.Outcome == adaptive.Add {
+						if id, proposal, err := serviceInputs.observe(res, f.perDomainIf != "" && anyExists([]string{f.perDomainIf}), !applyOn.Load()); err != nil {
+							log.put("SERVICE_POLICY_UNREAD", id, err.Error())
+						} else if proposal.RequireVPN {
+							log.put("WOULD_ROUTE_SERVICE", id, fmt.Sprintf("evidence=%s domains=%d", proposal.EvidenceHost, len(proposal.Domains)))
+						}
+					}
 					switch res.Outcome {
 					case adaptive.Skip, adaptive.Known:
 						if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, res.Host) {

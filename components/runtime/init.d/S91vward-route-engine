@@ -492,9 +492,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 1941f5a0d5cdc6f9f187921dd56ccdc38fdcb8edd2a8868366a79b3187d5f050 ;;
-        mips) echo 08e93cf976c8012d939ca34113fbd01382573af20820308d48636394c77ccae9 ;;
-        arm64) echo 6390fcb52c406c46b430ca814db3d56eec67ba04dab0e8fc080e061c1970d635 ;;
+        mipsle) echo 271eb33a01cc9037e57fd09ebcc95b11be1caf41c5aff15cbb408e14a1ed6e45 ;;
+        mips) echo 93dc2e76bd571a73cd7df7cc3497255dd7b1fa4b0f07d9dca815bc41117edced ;;
+        arm64) echo e27c37eda954d36c136e398fbcefce81ea2f39412148667afe4d44dc9ea96b0f ;;
         *) return 1 ;;
     esac
 }
@@ -627,7 +627,8 @@ core_start()
         [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=
         set -- --observe-if "$CORE_ETC/adaptive.disabled" --ads-sandbox-if "$CORE_ETC/ads.sandbox" --ads-on-if "$CORE_ETC/ads.on" \
             --dnsblock-off-if "$CORE_ETC/dnsblock.off" \
-            --dns-auto-state "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" --dns-auto-off-if "$CORE_ETC/dns-auto.off"
+            --dns-auto-state "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" --dns-auto-off-if "$CORE_ETC/dns-auto.off" \
+            --service-bindings "$CORE_ETC/service-bindings.json" --per-domain-if "$CORE_ETC/adaptive-per-domain.on"
     else
         # An older build knows only the options of its own release.
         [ ! -e "$CORE_ETC/adaptive.disabled" ] && [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=

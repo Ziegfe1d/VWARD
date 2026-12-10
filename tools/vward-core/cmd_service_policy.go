@@ -15,18 +15,7 @@ import (
 // servicePolicyPlan runs the same policy decision for saved or synthetic inputs.
 // It does not open an RCI connection or create an ownership record.
 func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) error {
-	catalogFile, err := os.Open(catalogPath)
-	if err != nil {
-		return err
-	}
-	defer catalogFile.Close()
-	var catalog struct {
-		Services []adaptive.CatalogService `json:"services"`
-	}
-	if err := decodeServicePlan(catalogFile, &catalog); err != nil {
-		return fmt.Errorf("service catalog: %w", err)
-	}
-	index, err := adaptive.NewServiceCatalog(catalog.Services)
+	index, err := readServiceCatalog(catalogPath)
 	if err != nil {
 		return err
 	}
@@ -68,6 +57,21 @@ func servicePolicyPlan(catalogPath string, input io.Reader, output io.Writer) er
 		}{decision, transaction.Steps})
 	}
 	return json.NewEncoder(output).Encode(decision)
+}
+
+func readServiceCatalog(catalogPath string) (*adaptive.ServiceCatalog, error) {
+	catalogFile, err := os.Open(catalogPath)
+	if err != nil {
+		return nil, err
+	}
+	defer catalogFile.Close()
+	var catalog struct {
+		Services []adaptive.CatalogService `json:"services"`
+	}
+	if err := decodeServicePlan(catalogFile, &catalog); err != nil {
+		return nil, fmt.Errorf("service catalog: %w", err)
+	}
+	return adaptive.NewServiceCatalog(catalog.Services)
 }
 
 func decodeServicePlan(r io.Reader, value any) error {

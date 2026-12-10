@@ -1,8 +1,10 @@
 package adaptive
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -72,9 +74,10 @@ const (
 )
 
 type ServiceDependency struct {
-	Host     string `json:"host"`
-	Required bool   `json:"required"`
-	Excluded bool   `json:"excluded"`
+	Host      string `json:"host"`
+	Required  bool   `json:"required"`
+	Excluded  bool   `json:"excluded"`
+	ProbePath string `json:"probe_path,omitempty"`
 }
 
 type ServiceEvidence struct {
@@ -171,6 +174,58 @@ func (c *ServiceCatalog) DecideObserved(in ServicePolicyInput, observed Result) 
 		in.Probes = map[string]ServiceEvidence{normalizeName(observed.Host): observed.ServiceEvidence}
 	}
 	return c.Decide(in)
+}
+
+// RecheckService obtains one independent WAN observation for each mandatory
+// function. The caller supplies a WAN-bound probe and invokes this once for a
+// complete scheduled round.
+func (c *ServiceCatalog) RecheckService(ctx context.Context, in ServicePolicyInput, probe func(context.Context, string, string) ProbeResult) (ServicePolicyDecision, error) {
+	in.Nightly = true
+	in.Probes = make(map[string]ServiceEvidence)
+	out, err := c.Decide(in)
+	if err != nil || in.PerDomain || in.Policy != ServiceAutomaticVPN {
+		return out, err
+	}
+	for _, endpoint := range serviceEndpoints(in.Dependencies) {
+		host, path, _ := strings.Cut(endpoint, "\x00")
+		if !containsDomain(out.Domains, host) {
+			continue
+		}
+		prior, checked := in.Probes[host]
+		if checked && !serviceResponds(prior.Direct) {
+			continue
+		}
+		result := ProbeResult{Unknown, "functional endpoint unavailable"}
+		if pathOK(path) && ctx.Err() == nil {
+			result = probe(ctx, host, path)
+		}
+		in.Probes[host] = ServiceEvidence{Direct: result}
+	}
+	return c.Decide(in)
+}
+
+func serviceEndpoints(dependencies []ServiceDependency) []string {
+	endpoints := make(map[string]bool)
+	for _, entry := range dependencies {
+		if entry.Required {
+			endpoints[normalizeName(entry.Host)+"\x00"+entry.ProbePath] = true
+		}
+	}
+	sorted := make([]string, 0, len(endpoints))
+	for key := range endpoints {
+		sorted = append(sorted, key)
+	}
+	sort.Strings(sorted)
+	return sorted
+}
+
+func pathOK(path string) bool {
+	if len(path) == 0 || len(path) > 512 || path[0] != '/' || strings.HasPrefix(path, "//") ||
+		strings.ContainsAny(path, "\r\n\t ") {
+		return false
+	}
+	u, err := url.ParseRequestURI(path)
+	return err == nil && u.Host == "" && u.Fragment == ""
 }
 
 // Decide produces a proposed policy from explicit functional evidence. A caller
@@ -281,7 +336,7 @@ func requiredInScope(required, domains []string) bool {
 }
 
 func reconcileService(out *ServicePolicyDecision, in ServicePolicyInput, required, domains []string) {
-	scope := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(required, "\n"))))
+	scope := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(serviceEndpoints(in.Dependencies), "\n"))))
 	if out.RecoveryScope != scope {
 		out.RecoveryScope, out.DirectStreak, out.LastSuccess = scope, 0, time.Time{}
 	}
