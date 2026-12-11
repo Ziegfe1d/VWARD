@@ -636,23 +636,31 @@ NET_JSON="$(wg_rci_get "$RCI_NET")"
 # One jq per answer instead of one per field: this runs every minute.
 US=$(printf '\037')
 
-ISP_FIELDS="$(printf '%s' "$ISP_JSON" | "$JQ" -r '
-    select(type == "object") |
-    [.link // "unknown", .port.link // "unknown", .connected // "unknown",
-     .state // "unknown", .address // "", .defaultgw // false,
-     .summary.layer.ipv4 // "unknown"] | map(tostring) | join("\u001f")' 2>/dev/null)"
+# Require explicit link values and keep record delimiters out of all fields.
+ISP_FIELDS="$(printf '%s' "$ISP_JSON" | "$JQ" -ers '
+    def known_link: . == "up" or . == "down";
+    select(length == 1) | .[0] | select(type == "object") |
+    select((.link | known_link) and (.port.link | known_link)) |
+    select(.address | type == "string" or type == "null") |
+    [.link, .port.link, .connected // "unknown", .state // "unknown",
+     (if has("address") then .address // "" else "unknown" end),
+     (.defaultgw | if type == "boolean" then . else "unknown" end),
+     (.summary.layer.ipv4 | if type == "string" and length > 0 then . else "unknown" end)] |
+    map(tostring) | select(all(explode | all(. > 31))) | join("\u001f")' 2>/dev/null)" || ISP_FIELDS=""
 
-if [ -z "$ISP_JSON" ] || [ -z "$ISP_FIELDS" ]; then
+if [ -z "$ISP_FIELDS" ]; then
     wg_rci_missing isp_rci_unavailable
 fi
 
-NET_FIELDS="$(printf '%s' "$NET_JSON" | "$JQ" -r '
-    select(type == "object") |
-    [.gateway.address // "", ."gateway-accessible" // false,
-     ."dns-accessible" // false, .internet // false, .reliable // false] |
-    map(tostring) | join("\u001f")' 2>/dev/null)"
+NET_FIELDS="$(printf '%s' "$NET_JSON" | "$JQ" -ers '
+    select(length == 1) | .[0] | select(type == "object") |
+    select(.gateway.address | type == "string" or type == "null") |
+    select([."gateway-accessible", ."dns-accessible", .internet] | all(type == "boolean")) |
+    [.gateway.address // "", ."gateway-accessible", ."dns-accessible", .internet,
+     .reliable // false] |
+    map(tostring) | select(all(explode | all(. > 31))) | join("\u001f")' 2>/dev/null)" || NET_FIELDS=""
 
-if [ -z "$NET_JSON" ] || [ -z "$NET_FIELDS" ]; then
+if [ -z "$NET_FIELDS" ]; then
     wg_rci_missing internet_rci_unavailable
 fi
 
@@ -693,11 +701,18 @@ PING_YA=$?
 
 CLASS="UNKNOWN"
 
-if [ "$CARRIER" != "1" ] || \
-   [ "$LINK" != "up" ] || \
-   [ "$PORT_LINK" != "up" ]
+if [ "$CARRIER" != "0" ] && [ "$CARRIER" != "1" ]
+then
+    CLASS="UNKNOWN"
+
+elif [ "$CARRIER" = "0" ] || [ "$LINK" = "down" ] || [ "$PORT_LINK" = "down" ]
 then
     CLASS="PHY_DOWN"
+
+elif [ "$DEFAULTGW" = "unknown" ] || [ "$LAYER_IPV4" = "unknown" ] || \
+     { [ "$ADDRESS" = "unknown" ] && [ "$DEFAULTGW" = "true" ] && [ "$LAYER_IPV4" = "running" ]; }
+then
+    CLASS="UNKNOWN"
 
 elif [ -z "$ADDRESS" ] || \
      [ "$ADDRESS" = "null" ] || \
