@@ -38,14 +38,43 @@ d = Path(os.environ['PILOT_FIXTURE'])
 state = d / 'state'
 rules = set(state.read_text().splitlines())
 cmd = sys.argv[2]
-if cmd == 'show running-config':
+if cmd in ('show running-config', 'show startup-config', 'more flash:startup-config'):
     with (d / 'reads').open('a') as stream:
         print(cmd, file=stream)
+    if cmd == 'show startup-config':
+        print('Command::Base error: unknown command')
+        sys.exit(0)
+    if cmd == 'more flash:startup-config':
+        if os.environ.get('PILOT_STARTUP_REPLY') == 'not_config':
+            print('!')
+            sys.exit(0)
+        if os.environ.get('PILOT_STARTUP_REPLY') == 'invalid':
+            print('interface Home\n!')
+            print('Command::Base error[123]: incomplete startup-config', file=sys.stderr)
+            sys.exit(0)
+        if os.environ.get('PILOT_STARTUP_REPLY') == 'failed':
+            print('interface Home\n!')
+            sys.exit(1)
+        saved = d / 'startup'
+        print('interface Home\n!')
+        print(saved.read_text() if saved.exists() else '')
+        sys.exit(0)
     print('interface OpkgTun0\n!')
+    print('object-group fqdn AutoFixture\n include auto.example.edu\n!\ndns-proxy')
+    print(' rebind-protect auto\n filter profile Fixture\n filter profile Fixture description Test')
+    print(' filter profile Fixture dns53 upstream 192.0.2.53\n filter profile Fixture intercept enable')
+    if os.environ.get('PILOT_ACTIVE_FILTER') == '1':
+        print(' filter engine public\n filter assign interface profile Home Fixture')
+    print(' route object-group AutoFixture ' + os.environ.get('PILOT_AUTO_ROUTE_TARGET', 'OpkgTun0') + ' auto\n!')
+    if os.environ.get('PILOT_LEGACY_FILTER') == '1':
+        print('ip hotspot\n host 02:00:00:00:00:01 filter profile Fixture\n!')
     print('\n'.join(sorted(rules)))
     sys.exit()
 with (d / 'mutations').open('a') as stream:
     print(cmd, file=stream)
+if cmd == 'system configuration save':
+    (d / 'startup').write_text(state.read_text())
+    sys.exit()
 if cmd.startswith('ip name-server 127.0.0.1:65153 '):
     print('Dns::Manager error[22544486]: invalid IP address: 127.0.0.1.')
     sys.exit(122)
@@ -87,8 +116,8 @@ case "$1:$3" in
                   n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
                   echo "$((n+1))" > "$PILOT_FIXTURE/forwarded"
               fi ;;
-    probe:65153) [ "${{PILOT_BAD_LOCAL_PROBE:-0}}" != 1 ] && {{ [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ]; }} ;;
-    health:65153) [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ] || exit 1
+    probe:65153|probe:65154) [ "${{PILOT_BAD_LOCAL_PROBE:-0}}" != 1 ] && {{ [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ]; }} ;;
+    health:65153|health:65154) [ -z "$4" ] || [ "$4:$5" = '-address:192.168.1.1' ] || exit 1
                  n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
                  echo "$n $n" ;;
     *) exit 1 ;;
@@ -97,12 +126,18 @@ esac
     # A real process for the listener so the controller verifies /proc and the
     # start time exactly as on the router.
     fixture_c = fake / "resolver.c"
-    fixture_c.write_text(r"""#include <stdio.h>
+    fixture_c.write_text(r"""#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "serve") == 0) {
+        if (getenv("PILOT_IGNORE_TERM")) {
+            signal(SIGTERM, SIG_IGN);
+            puts("ready");
+            fflush(stdout);
+        }
         for (;;) pause();
     }
     char path[4096];
@@ -132,7 +167,7 @@ int main(int argc, char **argv) {
     installed_pilot = None
 
     def call(action, **settings):
-        if installed_pilot is not None and action.startswith("media-"):
+        if installed_pilot is not None and action.startswith(("media-", "auto-")):
             return subprocess.run(installed_pilot + [action], env=env | settings | {"VWARD_DNS_BIN": ""},
                                   text=True, capture_output=True, timeout=60)
         return subprocess.run(pilot + [action], env=env | settings, text=True, capture_output=True, timeout=60)
@@ -429,6 +464,125 @@ int main(int argc, char **argv) {
         assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
         assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule])
         assert owned.read_text().endswith(scope.read_text())
+        targets = fake / "tmp/vward-dns-auto.targets"
+        core = fake / "vward-core"
+        subprocess.run(["go", "build", "-o", str(core), "."], cwd=ROOT / "tools/vward-core", check=True)
+        env["VWARD_CORE_BIN"] = str(core)
+        updater = fake / "opt/share/vward/updater/current"
+        updater.mkdir(parents=True)
+        shutil.copy2(ROOT / "components/update-engine/vward-update-common-base.sh", updater)
+        auto_rule = "ip name-server 192.168.1.1:65154 auto.example.edu"
+        identity = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+        proof = f"owner={os.getpid()} {identity}\nobserved={int(time.time())}\n"
+        targets.write_text("tunnel=opkgtun0\n" + proof + "www.example.org\nauto.example.edu\n")
+        targets.chmod(0o600)
+        before = (fake / "mutations").read_text()
+        auto_owned = pending.with_name("auto") / "media-owned"
+        for reply in ("not_config", "invalid", "failed"):
+            r = call("auto-sync", PILOT_STARTUP_REPLY=reply)
+            assert r.returncode and "error=startup_dns_unverified" in r.stderr, r
+            assert (fake / "mutations").read_text() == before
+            assert not auto_owned.exists()
+        for conflict in ({"PILOT_AUTO_ROUTE_TARGET": "OpkgTun1"}, {"PILOT_ACTIVE_FILTER": "1"}):
+            r = call("auto-sync", **conflict)
+            assert r.returncode and "error=dns_auto_route_unverified" in r.stderr, r
+            assert (fake / "mutations").read_text() == before
+            assert not auto_owned.exists()
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
+        before = (fake / "mutations").read_text()
+        reads = (fake / "reads").read_text()
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        assert (fake / "mutations").read_text() == before
+        assert (fake / "reads").read_text() == reads, "recent automatic route proof was reread"
+
+        # A filter assigned later may only be observable in running-config.
+        route_checked = fake / "tmp/vward-dns-auto/route-checked"
+        route_checked.write_text(f"{int(time.time()) - 301}\n")
+        (net / "flags").write_text("0x10\n")
+        r = call("auto-sync", PILOT_LEGACY_FILTER="1")
+        assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
+        assert (fake / "mutations").read_text()[len(before):].splitlines() == ["no " + auto_rule]
+        assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        assert not auto_owned.exists() and not route_checked.exists()
+        (net / "flags").write_text("0x11\n")
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        before = (fake / "mutations").read_text()
+
+        # The updater can remove live and saved automatic rules before
+        # rollback. A caller without the established barrier cannot act.
+        startup = fake / "startup"
+        startup.write_text(state.read_text())
+        token = f"{os.getpid()}:{int(time.time())}:vward-update"
+        markers = (fake / "tmp/vward-update-requested", fake / "tmp/vward-update.lock/owner",
+                   fake / "opt/var/run/vward/updater.lock/owner")
+        for marker in markers:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(token + "\n")
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN="wrong:vward-update")
+        assert r.returncode and "error=updater_busy" in r.stderr and (fake / "mutations").read_text() == before, r
+        auto_lock = fake / "tmp/vward-dns-auto-sync.lock"
+        auto_lock.mkdir()
+        (auto_lock / "pid").write_text(f"{os.getpid()}\n")
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode and "error=dns_auto_sync_busy" in r.stderr and auto_owned.exists(), r
+        assert (fake / "mutations").read_text() == before
+        shutil.rmtree(auto_lock)
+        pending.touch()
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode and "error=prior_trial_requires_restore" in r.stderr and auto_owned.exists(), r
+        assert (fake / "mutations").read_text() == before
+        pending.unlink()
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token, PILOT_STARTUP_REPLY="invalid")
+        assert r.returncode and "error=dns_restore_unverified" in r.stderr and auto_owned.exists(), r
+        assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
+        assert (fake / "mutations").read_text()[len(before):].splitlines() == ["no " + auto_rule]
+
+        auto_pid = fake / "tmp/vward-dns-auto/pid"
+        os.kill(int(auto_pid.read_text().split()[0]), signal.SIGTERM)
+        stubborn = subprocess.Popen([str(packaged), "serve"], env=env | {"PILOT_IGNORE_TERM": "1"},
+                                    stdout=subprocess.PIPE, text=True)
+        try:
+            assert select.select([stubborn.stdout], [], [], 5)[0] and stubborn.stdout.readline().strip() == "ready"
+            started = Path(f"/proc/{stubborn.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            auto_pid.write_text(f"{stubborn.pid} {started}\n")
+            for _ in range(2):
+                r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+                assert r.returncode and "error=resolver_stop_unverified" in r.stderr and auto_owned.exists(), r
+                assert stubborn.poll() is None
+                assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        finally:
+            stubborn.kill()
+            stubborn.wait(timeout=5)
+            stubborn.stdout.close()
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
+        assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        assert not auto_owned.exists()
+        for marker in markers:
+            marker.unlink()
+        markers[1].parent.rmdir()
+        markers[2].parent.rmdir()
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+
+        switch = fake / "opt/etc/vward/route-engine/dns-auto.off"
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.touch()
+        foreign_auto = "ip name-server 9.9.9.9 child.auto.example.edu"
+        set_rules([unrelated, custom_rule, auto_rule, foreign_auto])
+        r = call("auto-sync")
+        assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
+        assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule, foreign_auto])
+        set_rules([unrelated, custom_rule])
+        switch.unlink()
+        targets.write_text("tunnel=opkgtun1\n" + proof + "auto.example.edu\n")
+        r = call("auto-sync")
+        assert r.returncode == 0 and sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule]), r
+        targets.unlink()
         # Emulate a process left by an interrupted enable before ownership
         # was recorded. Changing the scope must replace that process.
         orphan = pidfile.read_text()

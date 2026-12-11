@@ -42,6 +42,11 @@ feed_note() {
 }
 
 run_once() {
+    if recovery_phase=$(vu_recovery_phase); then
+        feed_tried=0
+        vu_log WARN "Update recovery required ($recovery_phase)"
+        return "$VU_SAFETY_ERROR"
+    fi
     [ -n "$manifest_url" ] || return "$VU_CONFIG_ERROR"
     feed_tried=1
     if [ -n "$VU_ROOT_PREFIX" ] && [ -n "${VWARD_TEST_WATCH_ATTEMPT_FILE:-}" ]; then
@@ -149,7 +154,10 @@ while :; do
         sleep "$delay"
         delay=$((delay * 2))
     done
-    feed_note "$result"
+    # Recovery may have become necessary while the feed was being fetched.
+    if [ "$feed_tried" = 1 ] && ! vu_recovery_phase >/dev/null; then
+        feed_note "$result"
+    fi
     [ "$watch_once" = 1 ] && exit "$result"
     sleep "$check_interval_seconds"
 done

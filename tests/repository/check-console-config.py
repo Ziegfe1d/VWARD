@@ -162,9 +162,19 @@ with tempfile.TemporaryDirectory() as tmp:
     # The change lock is honoured and released.
     lock = tmp / "change.lock"; lock.mkdir(); (lock / "pid").write_text(f"{os.getpid()}\n")
     run("route-domain", "add", "locked.example", expect="error=route_change_busy", rc=75)
+    run("adaptive-dns-auto", "0", expect="error=route_change_busy", rc=75)
     (lock / "pid").unlink(); lock.rmdir()
     if lock.exists():
         fail("change lock must be released")
+
+    dns_auto_off = etc / "route-engine" / "dns-auto.off"
+    dns_log = (tmp / "running.cfg.log").read_text()
+    run("adaptive-dns-auto", "0", expect="result=changed", rc=0)
+    if not dns_auto_off.is_file():
+        fail("the DNS auto switch must persist opt-out")
+    run("adaptive-dns-auto", "1", expect="result=changed", rc=0)
+    if dns_auto_off.exists() or (tmp / "running.cfg.log").read_text() != dns_log:
+        fail("the DNS auto switch must clear opt-out without calling Keenetic")
 
     # Owner 08.11: a setting no routing step reads does not wait for a routing change (its own lock).
     elock = tmp / "edit.lock"; elock.mkdir(); (elock / "pid").write_text(f"{os.getpid()}\n")

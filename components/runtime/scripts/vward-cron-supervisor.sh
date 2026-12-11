@@ -14,25 +14,15 @@ HEARTBEAT="/tmp/vward-cron-supervisor.last"
 INTERVAL=10
 
 mkdir -p /opt/var/run/vward /opt/var/log
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+[ -r "$VWARD_ADMISSION_LIB" ] || { echo "supervisor: runtime admission library unavailable" >&2; exit 1; }
+. "$VWARD_ADMISSION_LIB"
 
-
-if ! mkdir "$LOCK" 2>/dev/null; then
-
-    OLD=$(cat "$LOCK/pid" 2>/dev/null)
-
-    if [ -n "$OLD" ] &&
-       kill -0 "$OLD" 2>/dev/null; then
-        exit 0
-    fi
-
-    rm -rf "${LOCK:?}"
-    mkdir "$LOCK" || exit 1
-fi
-
-
-echo $$ > "$LOCK/pid"
-echo $$ > "$PIDFILE"
-
+# Keep the live election ticket for the lifetime of the daemon. Its identity
+# is in the ticket name, so a crash before PID publication leaves no
+# ownerless runtime lock that the next launch would have to trust.
+vward_lock_gate_enter "$LOCK" || exit 0
+SUPERVISOR_TICKET=$vlg_claim
 
 cleanup()
 {
@@ -41,11 +31,16 @@ cleanup()
     [ "$CUR" = "$$" ] &&
         rm -f "$PIDFILE"
 
-    rm -rf "${LOCK:?}"
+    # Other maintenance helpers can use the same library during this run.
+    vlg_claim=$SUPERVISOR_TICKET
+    vlg_boot=${SUPERVISOR_TICKET##*/}
+    vlg_boot=${vlg_boot%%.*}
+    vward_lock_gate_quiet "$vlg_claim" && vward_lock_gate_leave "$LOCK"
 }
 
 trap cleanup EXIT
 trap 'exit 0' INT TERM
+echo $$ > "$PIDFILE" || exit 1
 
 
 log_event()
@@ -61,14 +56,13 @@ recover_critical()
 {
     # VWARD switched off as a whole: cron and the Panel only.
     [ ! -e "$OFF_FLAG" ] || return 0
-    /opt/etc/init.d/S91vward-route-engine start \
-        >/dev/null 2>&1
 
-    /opt/bin/vward-tunnel-health.sh \
-        >/dev/null 2>&1
-
-    /opt/bin/vward-tunnel-guard.sh \
-        >/dev/null 2>&1
+    /opt/bin/vward-tunnel-health.sh >/dev/null 2>&1 || return 0
+    # A slow check must not start a new guard after S92 stopped its supervisor.
+    CROND_OWNER=${SUPERVISOR_TICKET##*/}
+    vlg_boot=${CROND_OWNER%%.*}
+    vward_lock_gate_live "$CROND_OWNER" && [ ! -e "$OFF_FLAG" ] || return 0
+    /opt/bin/vward-tunnel-guard.sh >/dev/null 2>&1
 }
 
 
@@ -89,8 +83,6 @@ CONFIG_BIN=${VWARD_CONSOLE_CONFIG_BIN:-/opt/bin/vward-console-config.sh}
 COMP_STATE_DIR=${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}
 COMP_PENDING_FILE=${VWARD_COMPONENT_PENDING:-/opt/etc/vward/component-ops/pending}
 AGH_OFF_FILE=${VWARD_AGH_DISABLED:-$COMP_STATE_DIR/adguardhome.disabled}
-VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-[ ! -r "$VWARD_ADMISSION_LIB" ] || . "$VWARD_ADMISSION_LIB"
 # An admission library of an older release: every optional part on, as before.
 command -v vward_extra >/dev/null 2>&1 || vward_extra() { return 0; }
 UPTIME_FILE=${VWARD_UPTIME_FILE:-/proc/uptime}
@@ -395,17 +387,48 @@ agent_do()
     esac
 }
 
-# Requests in the order they came; while VWARD is switched off nothing starts (they go).
+# After a crash the outcome of an in-progress action is unknown. A new
+# pending request for the same key remains available for the next check.
+recover_interrupted_requests()
+{
+    for RQ in "$REQ_DIR"/.running.*; do
+        [ -f "$RQ" ] || continue
+        log_event "AGENT_REQUEST_INTERRUPTED|${RQ##*/.running.}"
+        rm -f "$RQ"
+    done
+}
+
+agent_process_request()
+(
+    # S92 stops the supervisor by PID. A worker already executing a request
+    # holds both the startup ticket and the update admission until it finishes.
+    # Catch signals in the worker so the programs it executes still receive them.
+    trap ':' HUP INT TERM
+    vlg_claim=$SUPERVISOR_TICKET
+    vlg_key=${vlg_claim##*/}
+    vlg_boot=${vlg_key%%.*}
+    vward_lock_gate_pin || exit 75
+    RQ_LEASE=$vlg_exec_file
+    trap 'vward_admission_leave 2>/dev/null || :; rm -f "$RQ_LEASE"' EXIT
+    VWARD_FOREGROUND=1 vward_admission_enter agent-request self || exit $?
+
+    RQ_NAME=${1##*/}
+    RQ_RUNNING=$REQ_DIR/.running.$RQ_NAME
+    [ ! -e "$RQ_RUNNING" ] && mv -f "$1" "$RQ_RUNNING" 2>/dev/null || exit 0
+    RQ_BY=; [ ! -s "$RQ_RUNNING" ] || read -r RQ_BY < "$RQ_RUNNING" || :
+    RQ_BY=${RQ_BY:-unknown}
+    VWARD_ACTOR="components-agent asked-by=$RQ_BY"
+    [ -e "$OFF_FLAG" ] || agent_do "$RQ_NAME"
+    rm -f "$RQ_RUNNING"
+)
+
+# Claim an admitted request before taking action, so a newer request can
+# occupy the pending slot. A pending update leaves the original slot intact.
 process_requests()
 {
     for RQ in "$REQ_DIR"/*; do
         [ -f "$RQ" ] || continue
-        RQ_BY=; [ ! -s "$RQ" ] || read -r RQ_BY < "$RQ" || :
-        RQ_BY=${RQ_BY:-unknown}
-        VWARD_ACTOR="components-agent asked-by=$RQ_BY"
-        [ -e "$OFF_FLAG" ] || agent_do "${RQ##*/}"
-        VWARD_ACTOR=components-agent
-        rm -f "$RQ"
+        agent_process_request "$RQ" || return 0
     done
 }
 
@@ -469,6 +492,18 @@ dns_media_tick()
     DMT_ACTION=media-reconcile
     [ ! -e "$OFF_FLAG" ] || DMT_ACTION=media-disable
     ( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )
+}
+
+dns_auto_tick()
+{
+    [ -x "$DNS_MEDIA_BIN" ] || return 0
+    if [ ! -e "$DNS_MEDIA_STATE/auto/media-owned" ] && [ ! -e "$DNS_MEDIA_STATE/auto/media-enabled" ]; then
+        [ ! -e "$OFF_FLAG" ] && [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}/dns-auto.off" ] || return 0
+        [ -r "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" ] || return 0
+        { IFS= read -r DMT_HEADER && IFS= read -r DMT_OWNER && IFS= read -r DMT_OBSERVED && IFS= read -r DMT_NAME; } < "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" || return 0
+        [ -n "$DMT_NAME" ] || return 0
+    fi
+    ( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )
 }
 
 keep_route_engine()
@@ -909,8 +944,10 @@ watch_services()
 
 
 log_event "SUPERVISOR_START|pid=$$"
+recover_interrupted_requests
 SUP_STARTED=$(date +%s)
 DOH_SKIP=0 DOH_WAIT=1 DOH_FAILS=0
+CROND_RECOVERY_PID=0 CROND_RECOVERY_START=
 TICK=0
 
 
@@ -918,6 +955,7 @@ while :; do
 
     date > "$HEARTBEAT"
 
+    CROND_RECOVERED=0
     PIDS=$(pidof crond 2>/dev/null)
     CNT=$(echo "$PIDS" | wc -w)
 
@@ -937,7 +975,7 @@ while :; do
 
             log_event "CROND_RESTARTED|pid=$PIDS"
 
-            recover_critical
+            CROND_RECOVERED=1
 
         else
             log_event "CROND_RESTART_FAILED|count=$CNT|pids=$PIDS"
@@ -951,10 +989,22 @@ while :; do
 
     TICK=$((TICK + 1))
     [ -e "$OFF_FLAG" ] || keep_route_engine
+    # The tunnel guard can send a request and wait for this supervisor.
+    # Keep processing its queue while the missed tunnel checks run.
+    if [ "$CROND_RECOVERED" -ne 0 ] &&
+       { ! vward_pid_start_var "$CROND_RECOVERY_PID" || [ "$VA_PS" != "$CROND_RECOVERY_START" ]; }; then
+        recover_critical </dev/null &
+        CROND_RECOVERY_PID=$!
+        CROND_RECOVERY_START=
+        ! vward_pid_start_var "$CROND_RECOVERY_PID" || CROND_RECOVERY_START=$VA_PS
+    fi
     # Once a minute, not on the first round: at boot S93 starts the Panel just after.
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick
-    [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_media_tick
+    if [ $((TICK % WATCH_EVERY)) -eq 0 ]; then
+        dns_media_tick
+        dns_auto_tick
+    fi
 
     # Until the next round; what another agent asks is done at once, the rounds keep their time.
     if [ "$WAIT_PIPE" = 1 ]; then

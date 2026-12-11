@@ -24,6 +24,7 @@ type Owned struct {
 const RefuseFor = 30 * 24 * time.Hour
 
 type Name struct {
+	DNSVia  string    `json:"dns_via,omitempty"` // independently confirmed DNS through the tunnel, identifies the tunnel
 	Added   time.Time `json:"added"`
 	Streak  int       `json:"streak"`            // direct checks in a row that opened
 	LastOK  time.Time `json:"last_ok,omitempty"` // the last of them

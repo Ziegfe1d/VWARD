@@ -46,6 +46,10 @@ var ErrNoGroup = errors.New("adaptive: the group or its VPN route is missing")
 
 // Add: one batch of names. now names the operation.
 func (w *Writer) Add(hosts []string, now time.Time) (*Batch, error) {
+	return w.AddForTunnel(hosts, now, "")
+}
+
+func (w *Writer) AddForTunnel(hosts []string, now time.Time, tunnel string) (*Batch, error) {
 	b := &Batch{}
 	cur, err := w.R.Read([]string{"groups", "routes"})
 	if err != nil {
@@ -60,6 +64,10 @@ func (w *Writer) Add(hosts []string, now time.Time) (*Batch, error) {
 	}
 	if len(routes) > 1 {
 		b.Why = w.Group + " has more than one route: not changed"
+		return b, ErrNoGroup
+	}
+	if tunnel != "" && !strings.EqualFold(routes[0].Target, tunnel) {
+		b.Why = w.Group + " is not routed to the tunnel that answered DNS"
 		return b, ErrNoGroup
 	}
 	have := map[string]bool{}

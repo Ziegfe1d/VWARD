@@ -4,9 +4,11 @@ journal in one timeline (times with and without a zone), a line without a time s
 with its entry, and each entry is marked with its journal; copy, share and save take
 what is shown."""
 
+import io
 import json
 import os
 import subprocess
+import tarfile
 from datetime import datetime
 from pathlib import Path
 
@@ -131,6 +133,10 @@ with tempfile.TemporaryDirectory() as tmp:
         "2026-11-12 00:11:08 CHAIN_ABORT audit_summary_not_confirmed\n"
         "2026-11-12 00:12:09 CHAIN_ABORT signal=TERM\n"
         "2026-11-12 00:13:09 CHAIN_ABORT signal=private.example\n"
+        "2026-11-12 01:10:04 SUBNET_SYNC_START\n"
+        "2026-11-12 01:10:06 SUBNET_SYNC_FINISHED rc=0\n"
+        "2026-11-12 01:12:06 SUBNET_SYNC_FINISHED rc=75\n"
+        "2026-11-12 01:14:06 SUBNET_SYNC_FINISHED rc=75 private.example\n"
         "untimestamped https://private.example/\n")
     (log / "vward-policy-audit-summary.log").write_text(
         "2026-11-11 00:10:12|SKIPPED_TUNNEL_DOWN|tunnel=OpkgTun0|health=none\n"
@@ -138,6 +144,21 @@ with tempfile.TemporaryDirectory() as tmp:
     (log / "vward/archive/vward-tunnel-guard.log.20261111-000000.gz").write_text("old")
     e = os.environ | {"REQUEST_METHOD": "GET", "QUERY_STRING": "action=log&name=all&count=20", "VWARD_ROOT_PREFIX": str(tmp), "JQ": jq or "jq",
                       "VWARD_PROFILE_LIB": str(tmp / "none")}
+    def archive(root):
+        return subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], capture_output=True, timeout=30,
+                              env=e | {"VWARD_ROOT_PREFIX": str(root), "VWARD_LOG_ROOT": str(root / "opt/var/log"),
+                                       "QUERY_STRING": "action=log-archive"}).stdout
+
+    archive_head, archive_data = archive(tmp).split(b"\n\n", 1)
+    if b"Content-Type: application/gzip" not in archive_head or b"Content-Disposition: attachment" not in archive_head:
+        fail(f"archive must be streamed as a download: {archive_head!r}")
+    with tarfile.open(fileobj=io.BytesIO(archive_data), mode="r:gz") as tar:
+        names = tar.getnames()
+        if "vward-wan-guard.log" not in names or "vward/archive/vward-tunnel-guard.log.20261111-000000.gz" not in names:
+            fail(f"archive omitted a live or retained journal: {names!r}")
+    missing_head, _ = archive(tmp / "no-logs").split(b"\n\n", 1)
+    if b"Status: 404 Not Found" not in missing_head or b"Content-Disposition: attachment" in missing_head:
+        fail(f"an unavailable archive must be an HTTP failure, not a downloaded error document: {missing_head!r}")
     out = subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], env=e, capture_output=True, text=True).stdout.split("\n\n", 1)[-1]
     heads = re.findall(r"^@@VWARD-LOG ([a-z]+)$", out, re.M)
     if heads != all_api or "class=HEALTHY" not in out or out.count("|OK") != 20 or "10:39:00|OK" not in out:
@@ -151,6 +172,9 @@ with tempfile.TemporaryDirectory() as tmp:
         "00:10:09|POLICY_SCAN_ABORT|audit_rc=1",
         "00:11:08|POLICY_SCAN_ABORT|reason=summary_unconfirmed",
         "00:12:09|POLICY_SCAN_ABORT|signal=TERM",
+        "01:10:04|POLICY_SYNC_START",
+        "01:10:06|POLICY_SYNC_RESULT|rc=0",
+        "01:12:06|POLICY_SYNC_RESULT|rc=75",
         "|SKIPPED_TUNNEL_DOWN|",
         "|duration=1785s|targets=538|checked=538|ok=23",
     ]
@@ -179,6 +203,22 @@ with tempfile.TemporaryDirectory() as tmp:
         fail(f"RED: full=1 must answer the whole live journal: {out.count('|OK')} entries")
     check_diagnostics(out)
     if jq:
+        parts = tmp / "parts"
+        parts.mkdir()
+        (parts / "vward.off").touch()
+        audit_file = log / "vward/console-audit.log"
+        audit_env = e | {"VWARD_COMPONENT_STATE": str(parts), "VWARD_CONSOLE_AUDIT_LOG": str(audit_file),
+                         "VWARD_ACTOR": "components-agent asked-by=private.example"}
+        helper = ROOT / "components/console/scripts/vward-console-config.sh"
+        for service in ("example-service", "https://private.example/path"):
+            refused = subprocess.run(["sh", str(helper), "service", "on", service, "auto"],
+                                     env=audit_env, capture_output=True, text=True, timeout=10)
+            if refused.returncode != 75 or refused.stdout.strip() != "error=vward_off":
+                fail(f"failed service call's result changed: {refused.stdout!r}")
+        audit = audit_file.read_text()
+        if "|service on example-service error=vward_off|actor=components-agent" not in audit or "private.example" in audit:
+            fail(f"failed service audit must name its safe id and actor only: {audit!r}")
+
         def clear(value, confirm="LOG_CLEAR"):
             body = f"op=journal&target=clear&value={value}" + (f"&confirm={confirm}" if confirm else "")
             e2 = os.environ | {"REQUEST_METHOD": "POST", "QUERY_STRING": "action=config", "HTTP_X_VWARD_REQUEST": "console",

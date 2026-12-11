@@ -39,6 +39,7 @@ ADAPTIVE_ADS_FLAG="$ETC/route-engine/ads.sandbox"
 ADAPTIVE_ADS_ON="$ETC/route-engine/ads.on"
 # «Обход блокировки по имени» (16.11.2026): the sandbox is on unless this file exists.
 ADAPTIVE_DNSBLOCK_OFF="$ETC/route-engine/dnsblock.off"
+ADAPTIVE_DNS_AUTO_OFF="$ETC/route-engine/dns-auto.off"
 CLASSIFIER_FILE="$ETC/route-engine/domain-classifier.conf"
 IP_EXCLUDED=${VWARD_POLICY_EXCLUDED:-$ETC/policy-sync/excluded.categories}
 AUTH_CONF=${VWARD_CONSOLE_AUTH_CONF:-$ETC/console/auth.conf}
@@ -111,7 +112,15 @@ die() {
     # The journal keeps every refusal with the router's answer (fix.30: a failed tunnel
     # creation left only «rc=1»).
     die_r=${die_r:-${RELAY_REASON:-}}
-    audit "${OP:-helper} ${ARG1:-} error=$1${die_r:+ reason=$die_r}"
+    die_target=
+    case "${OP:-}:${ARG1:-}" in
+        service:on|service:off|service:tunnel|service:reference)
+            case "${ARG2:-}" in
+                ''|[!a-z0-9]*|*[!a-z0-9.@_-]*) ;;
+                *) [ "${#ARG2}" -gt 63 ] || die_target=" $ARG2" ;;
+            esac ;;
+    esac
+    audit "${OP:-helper} ${ARG1:-}$die_target error=$1${die_r:+ reason=$die_r}"
     printf 'error=%s\n' "$1"; exit "${2:-1}"
 }
 
@@ -190,7 +199,13 @@ trap 'exit 1' HUP INT TERM
 
 audit() {
     mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null
-    printf '%s|CONSOLE_CONFIG|%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$AUDIT_LOG" 2>/dev/null
+    # An agent can include its requester in VWARD_ACTOR. Keep just the known role.
+    audit_actor=${VWARD_ACTOR%% *}
+    case "$audit_actor" in
+        panel-owner|components-agent|network-agent|maintenance-agent|realtime-agent|vward-off) ;;
+        *) audit_actor=unknown ;;
+    esac
+    printf '%s|CONSOLE_CONFIG|%s|actor=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" "$audit_actor" >> "$AUDIT_LOG" 2>/dev/null
     return 0
 }
 
@@ -5998,7 +6013,7 @@ fi
 [ "$#" -ge 2 ] && [ "$#" -le 5 ] || die usage 64
 OP=$1; shift
 case "$OP" in
-    tunnel-guard|tunnel-fallback|tunnel-return|wan-guard|update-feed|adaptive-mode|adaptive-ads|adaptive-dnsblock|classifier|console-auth|console-devices|smartdns-guard|backup-create|backup-restore|backup-delete|backup-period|ext-check|ext-daily|ext-agh-official|policy-group|services-refresh|cleanup|reset|smartdns-server|smartdns-store|smartdns-feature|routing-root) [ "$#" -eq 1 ] || die usage 64 ;;
+    tunnel-guard|tunnel-fallback|tunnel-return|wan-guard|update-feed|adaptive-mode|adaptive-ads|adaptive-dnsblock|adaptive-dns-auto|classifier|console-auth|console-devices|smartdns-guard|backup-create|backup-restore|backup-delete|backup-period|ext-check|ext-daily|ext-agh-official|policy-group|services-refresh|cleanup|reset|smartdns-server|smartdns-store|smartdns-feature|routing-root) [ "$#" -eq 1 ] || die usage 64 ;;
     tunnel) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
     tunnel-conf) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
     tunnel-subnet|list-domain) [ "$#" -eq 3 ] || die usage 64 ;;
@@ -6048,6 +6063,7 @@ if [ -n "${VWARD_AI_CHILD_DIR:-}" ]; then
 fi
 
 case "$OP" in
+    adaptive-dns-auto) change_lock ;;
     force-vpn|domain-category|tunnel-guard|tunnel-fallback|tunnel-return|tunnel-auto|component|\
     adaptive-mode|classifier|ip-category|domain-list-watch|list-adopt|\
     smartdns-guard|smartdns-domain|smartdns-server|smartdns-store|wifi|update|wan-param|wifi-host|service|service-category|services-refresh|firmware|cleanup|reset|package-install)
@@ -6084,6 +6100,7 @@ case "$OP" in
     adaptive-mode) op_guard_flag adaptive "$ADAPTIVE_FLAG" "$ARG1" ;;
     adaptive-ads) op_adaptive_ads "$ARG1" ;;
     adaptive-dnsblock) op_adaptive_dnsblock "$ARG1" ;;
+    adaptive-dns-auto) op_guard_flag adaptive-dns-auto "$ADAPTIVE_DNS_AUTO_OFF" "$ARG1" ;;
     classifier) case "$ARG1" in 0|1) ;; *) die invalid_value 64 ;; esac
         set_kv "$CLASSIFIER_FILE" CLASSIFIER_ENABLED "$ARG1" 0600 || done_ok "classifier enabled=$ARG1" unchanged
         done_ok "classifier enabled=$ARG1" changed ;;

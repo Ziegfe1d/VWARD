@@ -126,7 +126,9 @@ async function apiJson(r) {
 }
 async function apiGet(action, params) {
   const q = new URLSearchParams(Object.assign({ action: action }, params || {}));
-  return apiJson(await apiFetch(API + '?' + q.toString()));
+  const value = await apiJson(await apiFetch(API + '?' + q.toString()));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('неверный формат ответа роутера');
+  return value;
 }
 // A journal text: an HTTP error, a JSON error instead of the text or a body that stops coming are
 // failures, never an empty journal (fix.35.3: apiFetch's 20 s end with the headers, not the body).
@@ -628,6 +630,7 @@ const LOADERS = {
   status: () => apiGet('status'), route: () => apiGet('route-data'), update: () => apiGet('update-data'), lists: () => apiGet('lists-data'),
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
+  adsOverview: () => apiGet('ads-data', { view: 'summary' }),
   ads: () => apiGet('ads-data'), https: () => apiGet('ads-https-data'), config: () => apiGet('config-data'),
   adsstats: () => apiGet('ads-view', { view: 'stats' }), agh: () => apiGet('ads-view', { view: 'agh' }), backups: () => apiGet('backup-data'), ext: () => apiGet('ext-update-data'),
   wanhist: () => apiText('log', { name: 'recovery', count: 100 }).then(t => ({ ok: true, text: t })),
@@ -643,26 +646,32 @@ const LOADERS = {
 // The last answers are kept in the browser: a reopened console shows them at once
 // and refreshes from the router in the background.  Nothing secret is in them;
 // a login prompt or «Выйти» drops them.
-const CACHE_KEYS = ['tq', 'status', 'route', 'lists', 'update', 'security', 'ads', 'config', 'adsstats', 'agh', 'backups', 'cron', 'awg', 'ext', 'diag', 'adspub', 'services', 'notes', 'journal'];
+const CACHE_KEYS = ['tq', 'status', 'route', 'lists', 'update', 'security', 'ads', 'adsOverview', 'config', 'adsstats', 'agh', 'backups', 'cron', 'awg', 'ext', 'diag', 'adspub', 'services', 'notes', 'journal'];
 const CACHE_TTL = 86400000, CACHE_MAX = 400000;
 S.cached = {};
+let lastWan = null;
+function rememberWan(status, at) {
+  const wan = status && status.wan;
+  if (wan && typeof wan.internet === 'boolean') lastWan = { internet: wan.internet, at };
+}
 function cacheRead() {
   CACHE_KEYS.forEach(k => {
     const c = store.get('vward-cache-' + k, null);
-    if (c && c.d && Date.now() - c.t < CACHE_TTL) { S[k] = c.d; S.cached[k] = c.t; }
+    if (c && c.d && Date.now() - c.t < CACHE_TTL && !resourceError(k, c.d)) { S[k] = c.d; S.cached[k] = c.t; }
   });
+  rememberWan(S.status, S.cached.status);
 }
 function cacheWrite(k) {
   if (!CACHE_KEYS.includes(k)) return;
   const v = JSON.stringify({ t: Date.now(), d: S[k] });
   if (v.length < CACHE_MAX) { try { localStorage.setItem('vward-cache-' + k, v); } catch (e) { /* хранилище браузера недоступно */ } }
 }
-function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; }
+function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; lastWan = null; }
 const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
 // asking them every 15 seconds only loaded the router. An action reloads what it changed.
-const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
+const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
   https: 290, security: 290, services: 290, update: 110, ext: 590, backups: 290, cron: 110, listsOverview: 110, awgOverview: 25 };
 // «Запустить проверку»: the progress, the result or the error stay on the page (the bell is only
 // an extra channel). load() keeps errors in S.errors, so a failed run is not reported as done.
@@ -685,37 +694,69 @@ const diagRunNote = () => {
   return r.error ? '<p class="result-note warn" role="status">Проверка не выполнена в ' + at + ': ' + esc(r.error) + '</p>'
                  : '<p class="result-note" role="status">Проверка выполнена в ' + at + ': в норме ' + r.ok + ' из ' + r.n + '.</p>';
 };
-const scopedResources = new Set(['listd', 'laddr', 'svcd']);
+const scopedResources = new Set(['listd', 'laddr', 'svcd', 'files', 'qlog', 'blocked', 'allowed']);
 const resourceTargets = {};
+const resourceRetries = {};
+const resourceArrays = { cron: 'jobs', files: 'entries', laddr: 'entries', qlog: 'entries', review: 'entries', blocked: 'entries', allowed: 'entries', svcd: 'domains' };
+function resourceError(key, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'неверный формат ответа роутера';
+  if (value.ok === false) return errText(value);
+  if (key === 'adsOverview' && (typeof value.component_enabled !== 'boolean' || typeof value.paused !== 'boolean' ||
+      !value.dns_guard || typeof value.dns_guard !== 'object' || Array.isArray(value.dns_guard))) return 'роутер ответил без данных';
+  const field = resourceArrays[key];
+  if (!Object.keys(value).length || (field && !Array.isArray(value[field]))) return 'роутер ответил без данных';
+  return '';
+}
 function resourceRequestKey(key) {
+  if (key === 'files') return JSON.stringify([key, FILES.root, FILES.path]);
+  if (key === 'qlog') return JSON.stringify([key, ADSV.filter, ADSV.search]);
+  if (key === 'blocked') return JSON.stringify([key, ADSV.blockedSearch]);
+  if (key === 'allowed') return JSON.stringify([key, ADSV.allowedSearch]);
   return scopedResources.has(key) ? key + ':' + current : key;
 }
 function resourceData(key) {
   return !scopedResources.has(key) || resourceTargets[key] === resourceRequestKey(key) ? S[key] : null;
 }
-const freshResource = key => resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
+function resourceIssue(key) {
+  const retry = resourceRetries[key];
+  return !scopedResources.has(key) || (retry && retry.target === resourceRequestKey(key)) ? S.errors[key] : null;
+}
+function freshResource(key) {
+  const retry = resourceRetries[key];
+  // An error must not extend the lifetime of the last good data. Back off
+  // briefly so that navigating between pages does not hammer a busy router.
+  if (retry && retry.target === resourceRequestKey(key)) return Date.now() < retry.at;
+  return resourceData(key) && Date.now() - (S.loadedAt[key] || 0) < (KEY_TTL[key] || 5) * 1000;
+}
 async function load(key, force, afterWrite) {
   const requestKey = resourceRequestKey(key);
   if (!afterWrite && inflight[requestKey]) return inflight[requestKey].promise;
-  if (!force && !afterWrite && freshResource(key)) return S[key];
+  if (!force && !afterWrite && freshResource(key)) return resourceData(key);
   const flight = inflight[requestKey] = {};
   const applies = () => inflight[requestKey] === flight && resourceRequestKey(key) === requestKey;
   flight.promise = (async () => {
     try {
       const value = await LOADERS[key]();
       if (!applies()) return value;
+      const error = value && resourceError(key, value);
+      if (error) throw new Error(error);
       S[key] = value;
       if (scopedResources.has(key)) resourceTargets[key] = requestKey;
       S.errors[key] = null;
+      S.loadedAt[key] = Date.now();
       delete S.cached[key];
+      delete resourceRetries[key];
       cacheWrite(key);
-      if (key === 'status') panelVerWatch();
-    } catch (e) {
-      if (applies()) S.errors[key] = e.message;
-    } finally {
-      if (applies() && (!scopedResources.has(key) || resourceTargets[key] === requestKey)) {
-        S.loadedAt[key] = Date.now();
+      if (key === 'status') {
+        rememberWan(value, S.loadedAt.status);
+        panelVerWatch();
       }
+    } catch (e) {
+      if (applies()) {
+        S.errors[key] = e.message;
+        resourceRetries[key] = { target: requestKey, at: Date.now() + 10000 };
+      }
+    } finally {
       if (inflight[requestKey] === flight) delete inflight[requestKey];
     }
     return resourceData(key);
@@ -741,12 +782,12 @@ function panelVerWatch() {
 const plat = () => st().platform || {};
 const prof = () => (S.security && S.security.profile) || {};
 const cfg = () => S.config || {};
-const cfgOk = () => !!(S.config && S.config.ok && S.config.writable);
+const cfgOk = () => !!(S.config && S.config.ok && S.config.writable && !resourceIssue('config'));
 const cfgRoute = () => cfg().route || {};
 
 /* ---------- Структура разделов ---------- */
 const PAGES = [
-  { id: 'overview', title: 'Обзор', icon: 'home', group: 'Главное', data: ['status', 'route', 'ads', 'adsstats', 'listsOverview', 'awgOverview', 'tq'] },
+  { id: 'overview', title: 'Обзор', icon: 'home', group: 'Главное', data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq'] },
   { id: 'wan', title: 'Сеть', icon: 'globe', group: 'Сеть', data: ['status', 'security', 'config'] },
   { id: 'vpn', title: 'VPN', icon: 'shield', group: 'Сеть', data: ['status', 'security', 'config', 'route', 'awg', 'ext', 'tq'] },
   { id: 'routes', title: 'Маршруты', icon: 'list', group: 'Сеть', data: ['route', 'security', 'status', 'config', 'lists', 'services'] },
@@ -790,7 +831,7 @@ const compsOffUnexpected = () => compsOff().filter(x => x.off_with !== 'install'
 const compOn = id => { const p = (st().parts && st().parts.list || []).find(x => x.id === id); if (p && p.enabled != null) return p.enabled; const g = graphOf(id); return !g || g.enabled !== false; };
 let adsStatsAsked = false;
 // Ads switched off as a component: its page's own answer, or the registry when that is loaded.
-const adsOff = () => (S.ads && S.ads.component_enabled === false) || !compOn('ads-privacy-guard');
+const adsOff = (a = S.ads) => (a && a.component_enabled === false) || !compOn('ads-privacy-guard');
 /* Что включится или выключится вместе с компонентом - как в vward-console-config.sh. */
 function compCascade(id, off) {
   const g = cfg().components || [];
@@ -888,13 +929,15 @@ const LOG_CODES = {
   MAINT_ISP_PROBE_UNRELIABLE: 'Проверка через провайдера недостоверна: сайты не оцениваются', ADD_ABORT_ISP_UNRELIABLE: 'Не добавлен в VPN: проверка через провайдера недостоверна',
   ADD_SKIP_RU_ZONE: 'Российский домен: не через VPN', ADD_SKIP_ROUTER_OWN: 'Служба роутера (KeenDNS, облако): не через VPN', HINT_SKIP_ROUTER_OWN: 'Служба роутера (KeenDNS, облако): не через VPN', ADD_ABORT_WG_FAIL: 'Не добавлен: VPN тоже не открывает', ADD_ABORT_DIRECT_RECOVERED: 'Не добавлен: открылся напрямую',
   ABORTED_ISP_PROBE_UNRELIABLE: 'Проверка IP-категорий остановлена: проверка через провайдера недостоверна', ABORTED_TUNNEL_DOWN: 'Проверка IP-категорий остановлена: туннель не отвечает',
-  POLICY_SCAN_START: 'Проверка IP-категорий запущена',
+  POLICY_SCAN_START: 'Проверка IP-категорий запущена', POLICY_SYNC_START: 'Синхронизация подсетей запущена',
   AGH_BIND_FULL: 'Нет места для DNS-привязки в Keenetic', AGH_UNBIND: 'DNS-привязка снята', ADAPTIVE_FULL: 'AdaptiveAuto полон'
 };
 const logLevel = t => /ERROR|FAILED\b|_FAIL\b|CRASH|BROKEN|ошибк|не удал/i.test(t) ? 'err' :
   /WARN|UNSTABLE|UNRELIABLE|TIMEOUT|_DOWN\b|RESTART|ABORT|SKIP|FULL\b|не отвечает|DNS_CHAIN_OUT|WOULD_TAKE_OUT/i.test(t) ? 'warn' :
   /_OK\b|\bOK\b|PASS|SUCCESS|RECOVERED|RESTORED|_UP\b|DNS_CHAIN_IN\b/.test(t) ? 'ok' : 'info';
 const LOG_SIGN = { err: 'alert', warn: 'alert', ok: 'check', info: 'info' };
+const LOG_ACTORS = { 'panel-owner': 'Пользователь VWARD', 'components-agent': 'Агент компонентов', 'network-agent': 'Агент сети',
+  'maintenance-agent': 'Агент обслуживания', 'realtime-agent': 'Контроль состояния', 'vward-off': 'Отключение VWARD', unknown: 'неизвестен' };
 const wbr = h => h.replace(/([.\-\/])(?=[A-Za-z0-9А-Яа-я])/g, '$1<wbr>');
 // Reasons the DNS guard writes (DNS_CHAIN_OUT reason=…, WOULD_TAKE_OUT …): words, not codes.
 const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запросы обратно роутеру', loop: 'AdGuard Home перезапускался по кругу', silent: 'AdGuard Home не отвечал',
@@ -931,9 +974,15 @@ function logEntry(raw) {
   // A Panel action says what really happened (fix.35.3: «result=checked» read «изменены»); its
   // technical words go to the details, the raw line stays in copy and export.
   if (code === 'CONSOLE_CONFIG') {
-    const all = parts.join(' '), r = (/\bresult=([a-z_]+)/.exec(all) || [])[1], er = (/\berror=([a-z0-9_]+)/.exec(all) || [])[1];
+    const actor = /^actor=([a-z-]+)$/.exec(parts[parts.length - 1] || '');
+    if (actor) parts.pop();
+    const all = parts.join(' '), outcome = all.split(' reason=', 1)[0];
+    const r = (/\bresult=([a-z_]+)$/.exec(outcome) || [])[1], er = (/\berror=([a-z0-9_]+)$/.exec(outcome) || [])[1];
     const what = r === 'changed' ? 'изменены' : r === 'unchanged' ? 'без изменений' : r === 'checked' ? 'проверены' : er ? 'действие не выполнено' + (API_ERRORS[er] ? ': ' + API_ERRORS[er] : '') : 'действие';
-    return { t: t, src: src, code: code, text: 'Настройки Панели VWARD: ' + what, more: [all].concat(more), level: er ? 'warn' : logLevel(code + ' ' + body) };
+    const details = [all];
+    if (actor) details.push('Исполнитель: ' + (Object.prototype.hasOwnProperty.call(LOG_ACTORS, actor[1]) ? LOG_ACTORS[actor[1]] : LOG_ACTORS.unknown));
+    const level = er ? 'warn' : r === 'changed' || r === 'checked' ? 'ok' : r === 'unchanged' ? 'info' : logLevel(code + ' ' + body);
+    return { t: t, src: src, code: code, text: 'Настройки Панели VWARD: ' + what, more: details.concat(more), level: level };
   }
   // A fork is not a restored VPN channel. Show the attempt as a warning, not
   // a successful recovery; put the technical tunnel identifier in details.
@@ -1001,6 +1050,11 @@ function logEntry(raw) {
     if (/^signal=(HUP|INT|TERM)$/.test(parts[0] || '')) text = 'Проверка IP-категорий прервана';
     return { t: t, src: src, code: code, text: text, more: more, level: 'warn' };
   }
+  if (code === 'POLICY_SYNC_RESULT') {
+    const rc = /^rc=(\d+)$/.exec(parts[0] || '');
+    if (rc) return { t: t, src: src, code: code, more: more, level: rc[1] === '0' ? 'ok' : 'warn',
+      text: rc[1] === '0' ? 'Задание синхронизации подсетей завершено' : 'Синхронизация подсетей завершилась с ошибкой (код ' + rc[1] + ')' };
+  }
   if (code === 'SKIPPED_TUNNEL_DOWN') {
     return { t: t, src: src, code: code, text: 'Проверка IP-категорий пропущена. Доступность VPN не подтверждена',
       more: parts.map(logField).concat(more), level: 'warn' };
@@ -1029,16 +1083,22 @@ function logFeed(text) {
     (rep ? '<small class="log-more">Повторилось ' + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + ' подряд, ' + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
   const out = [];
   let rep = null;
-  raw.map(logEntry).forEach(e => {
+  const flush = () => {
+    if (!rep) return;
+    out.push(card(rep.e, rep.n > 1 ? rep : null));
+    rep = null;
+  };
+  raw.forEach(entry => {
+    const e = logEntry(entry);
     const d = e.t ? new Date(e.t).toLocaleDateString('ru-RU') : '';
     const key = e.src + '\n' + e.level + '\n' + e.text + '\n' + e.more.join(' ');
-    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; out[rep.at] = card(rep.e, rep); return; }
-    rep = null;
+    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; return; }
+    flush();
     if (d && d !== day) { day = d; out.push('<div class="log-day">' + esc(d) + '</div>'); }
     if (logImportant && /^HINT_/.test(e.code) && (e.level === 'info' || e.level === 'ok')) { if (hintAt < 0) { hintAt = out.length; out.push(''); } hints.push(card(e)); return; }
-    rep = { key: key, e: e, n: 1, a: e.t, b: e.t, at: out.length };
-    out.push(card(e));
+    rep = { key: key, e: e, n: 1, a: e.t, b: e.t };
   });
+  flush();
   if (hintAt >= 0) out[hintAt] = '<details class="log-group"><summary>' + ico('route', 'log-sign') + 'Автоподбор: ' + hints.length + ' ' + plural(hints.length, 'проверка', 'проверки', 'проверок') + '</summary>' + hints.join('') + '</details>';
   return out.join('');
 }
@@ -1211,7 +1271,7 @@ const HEAD_ICONS = [
   [/^Подсети через VPN/, 'route'], [/^Списки и правила/, 'filter'], [/^Агенты$/, 'auto'], [/^Обслуживание$/, 'tools'], [/^Состояние$/, 'pulse'],
   [/^Устройство$/, 'cpu'], [/^Действия$/, 'tools'], [/^Оформление$/, 'sun'], [/^Меню$/, 'list'], [/^Задания$/, 'list'], [/^Восстановление интернета/, 'undo'],
   // Each section its own sign (owner 02.11: one «i» for different sections).
-  [/Хранение журнал/, 'archive'], [/^Исключени/, 'filter'], [/^Режим/, 'sliders'], [/События и реакции/, 'pulse'],
+  [/Хранение журнал/, 'archive'], [/^Исключени/, 'filter'], [/^Режим/, 'sliders'], [/Сценарии агентов/, 'pulse'],
   [/Удален|Корзин/, 'trash'], [/Очистк/, 'broom'], [/Сброс/, 'reset'], [/Аварийн/, 'power'], [/Резервн/, 'archive'],
   [/Сертификат/, 'cert'], [/ИИ-сервис/, 'spark'], [/Управлени/, 'sliders'], [/Агент|Работают всегда|Решения агента|Предполагаем/, 'shield'],
   [/Сервер|Страны/, 'server'], [/Smart DNS|DNS/, 'dns'], [/AdGuard|Фильтр|Блокиров|Заблокир|Разрешено|Правил|На проверке/, 'block'],
@@ -1357,7 +1417,7 @@ function resultBox(id) {
   return t ? '<p class="result-note">' + esc(t) + '</p>' : '';
 }
 function loadError(keys) {
-  const errs = keys.map(k => S.errors[k]).filter(Boolean);
+  const errs = keys.map(resourceIssue).filter(Boolean);
   // One short line with a spinner (owner 02.11): it does not grow the page or cover it.
   return errs.length ? '<p class="field-warn retry" title="' + esc(errs[0]) + '"><i class="spin" aria-hidden="true"></i>Часть данных не получена · повторяем…</p>' : '';
 }
@@ -1430,8 +1490,9 @@ function notifications() {
   const offComps = compsOffUnexpected();
   if (offComps.length) n.push({ sev: 'warn', title: 'Выключено компонентов: ' + offComps.length, text: offComps.map(x => compName(x.id)).join(', '), to: 'utils' });
   if (S.config && S.config.wan_guard && S.config.wan_guard.enabled === false) n.push({ sev: 'warn', title: 'Восстановление интернета выключено', text: 'при сбое интернет не восстановится автоматически', to: 'wan' });
-  if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Агент VPN выключен', text: 'при падении туннеля сайты из списков VPN будут недоступны', to: 'vpn' });
-  if (S.ads && S.ads.paused) n.push({ sev: 'warn', title: 'Блокировка рекламы на паузе', text: 'реклама не блокируется', to: 'ads' });
+  if (S.config && S.config.tunnel_guard && S.config.tunnel_guard.enabled === false) n.push({ sev: 'warn', title: 'Автовосстановление VPN выключено', to: 'vpn' });
+  const ads = S[adsStatusKey()];
+  if (ads && ads.paused) n.push({ sev: 'warn', title: 'Блокировка рекламы на паузе', text: 'реклама не блокируется', to: 'ads' });
   if (awgLost().length) n.push({ sev: 'warn', title: 'Туннели не подключатся', text: awgLost().map(x => x.description || x.name).join(', ') + ': загрузите их файлы - VWARD поднимет их в модуле', to: 'vpn' });
   return n;
 }
@@ -1486,7 +1547,15 @@ function wifiWarnText(wf) {
   return wifiName(c.mac) + ': ' + (c.recommendation === 'bind_2g' ? 'лучше 2,4 ГГц' : 'проверить');
 }
 // Which router answer each card is drawn from.
-const CARD_KEY = { system: 'status', updates: 'status', wan: 'status', vpn: 'status', storage: 'status', lists: 'listsOverview', routes: 'route', wifi: 'wifi', ads: 'ads' };
+const CARD_KEY = { system: 'status', updates: 'status', wan: 'status', vpn: 'status', storage: 'status', lists: 'listsOverview', routes: 'route', wifi: 'wifi' };
+// A detailed response after an Ads action can be newer than the Overview's summary.
+function adsStatusKey() {
+  if (!S.ads) return 'adsOverview';
+  if (!S.adsOverview) return 'ads';
+  const adsAt = S.loadedAt.ads || S.cached.ads || 0;
+  const summaryAt = S.loadedAt.adsOverview || S.cached.adsOverview || 0;
+  return adsAt > summaryAt ? 'ads' : 'adsOverview';
+}
 // Little space: under 256 MB, or under a tenth and under 1 GB (a tenth of a big drive is plenty).
 const lowDisk = (total, free) => free < 262144 || (free / total < 0.1 && free < 1048576);
 // The version for people (owner 01.11.2026, ROADMAP §3): «0.2.0 RC2 #36.1.261111» - the stage, the
@@ -1573,8 +1642,31 @@ function updateSummary() {
   return { phase, failed: ['FAILED', 'RECOVERY_REQUIRED'].includes(phase), idle: ['IDLE', 'COMMITTED', undefined, null, ''].includes(phase),
     running: ['VERIFIED', 'BACKING_UP', 'INSTALLING', 'VERIFYING', 'COMMIT_PREPARED', 'ROLLING_BACK'].includes(phase) };
 }
+const wanAt = at => new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+function overviewWan(wan) {
+  const card = { icon: 'globe', title: 'Интернет', to: 'wan', value: 'Проверяем…', sub: '', pill: ['', ''] };
+  const w = wan || {}, known = typeof w.internet === 'boolean', pending = !!inflight.status;
+  const stale = S.cached.status, failed = S.errors.status || (S.loadedAt.status && !known);
+  const last = known ? { internet: w.internet, at: stale || S.loadedAt.status } : lastWan;
+  const knownValue = last && (last.internet ? 'В сети' : 'Нет связи');
+  card.sub = w.speed ? 'порт ' + fmtSpeed(w.speed) : w.address || '';
+  if (pending) {
+    if (knownValue) {
+      card.value = knownValue;
+      card.sub = (last.at ? 'На ' + wanAt(last.at) + ' · ' : '') + 'Обновляем…';
+    }
+  } else if (failed) {
+    card.value = 'Не удалось проверить';
+    if (last && last.at) card.sub = 'На ' + wanAt(last.at) + ' · ' + knownValue;
+  } else if (knownValue) {
+    card.value = knownValue;
+    if (stale) card.sub = 'Данные на ' + wanAt(stale);
+    else card.pill = w.internet ? ['ok', 'Работает'] : ['crit', 'Не работает'];
+  }
+  return card;
+}
 function cardData(id) {
-  const s = st(), p = plat(), w = s.wan || {}, wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {}, a = S.ads || {};
+  const s = st(), p = plat(), wg = s.wg || {}, sv = s.services || {}, g = s.storage || {}, r = S.route || {}, wf = S.wifi || {};
   const listsAt = (visibleLists() || {}).stale_at;
   const listsAge = listsAt ? ['warn', 'Данные на ' + fmtStamp(listsAt)] : null;
   const tunnels = wg.interfaces || [], up = tunnels.filter(t => isTrue(t.connected)).length;
@@ -1586,7 +1678,7 @@ function cardData(id) {
       // One short line on a phone: the components are on the System page.
       sub: vm ? vm[2] : comps ? comps + ' ' + plural(comps, 'компонент', 'компонента', 'компонентов') : 'версия VWARD', pill: p.version ? ['ok', 'Работает'] : ['', '—'] }; }
     case 'updates': { const us = updateSummary(); return { icon: 'refresh', title: 'Обновления', to: 'u-vward', value: us.idle ? 'Новых нет' : phaseText(us.phase), sub: num(p.feed_ok_at) != null ? 'проверено ' + fmtStamp(p.feed_ok_at) : 'канал ' + (p.channel || '—'), pill: us.failed ? ['crit', 'Ошибка'] : ['', ''] }; }
-    case 'wan': return { icon: 'globe', title: 'Интернет', to: 'wan', value: w.internet ? 'В сети' : w.internet === false ? 'Нет связи' : s.wan ? 'Роутер отвечает медленно' : '—', sub: w.speed ? 'порт ' + fmtSpeed(w.speed) : w.address || 'адрес не получен', pill: w.internet ? ['ok', 'Работает'] : w.internet === false ? ['crit', 'Не работает'] : s.wan ? ['warn', 'Нет ответа'] : ['', '—'] };
+    case 'wan': return overviewWan(s.wan);
     // Only switched-on tunnels count: one the owner switched off is not a fault (owner 2026-10-12).
     case 'vpn': {
       const vs = vpnSummary(), on = vs.on, off = vs.off, upOn = vs.up.length, gOff = vs.guardOff[0];
@@ -1615,12 +1707,12 @@ function cardData(id) {
     case 'wifi': return { icon: 'wifi', title: 'Wi-Fi клиенты', to: 'wifi', value: S.wifi && !wf.enabled ? '—' : fmtInt(wf.count) + ' ' + plural(num(wf.count) || 0, 'клиент', 'клиента', 'клиентов'), sub: wf.enabled ? (warnWifi ? wifiWarnText(wf) : 'без замечаний') : 'сбор данных выключен', pill: !S.wifi ? ['', '—'] : warnWifi ? ['warn', 'Внимание'] : wf.enabled ? ['ok', 'Работает'] : ['', 'Выключен'] };
     // What AdGuard Home blocked today (the domains VWARD itself blocked are a handful and read as
     // «almost nothing blocked»: they are on the Ads page).
-    case 'ads': { const q = S.adsstats;
+    case 'ads': { const q = S.adsstats, a = S[adsStatusKey()];
       // The component switched off (the scheduler leaves at its gate): «выключено», not «0 заблокировано».
-      if (adsOff()) return { icon: 'block', title: 'Реклама', to: 'ads', value: 'выключено', sub: 'компонент выключен', pill: ['', 'Выкл'] };
+      if (adsOff(a)) return { icon: 'block', title: 'Реклама', to: 'ads', value: 'выключено', sub: 'компонент выключен', pill: ['', 'Выкл'] };
       return { icon: 'block', title: 'Реклама', to: 'ads', value: q && q.ok ? fmtInt(q.blocked) : '—',
       // «заблокировано за сутки» was cut on a phone (fix.34): a shorter line.
-      sub: q && q.ok ? 'блокировок за сутки' : q ? 'нет статистики' : 'загрузка…', pill: !S.ads ? ['', '—'] : a.paused ? ['warn', 'Пауза'] : ((a.dns_guard || {}).chain_state === 'out') ? ['warn', 'Не фильтруется'] : ['ok', 'Работает'] }; }
+      sub: q && q.ok ? 'блокировок за сутки' : q ? 'нет статистики' : 'загрузка…', pill: !a ? ['', '—'] : a.paused ? ['warn', 'Пауза'] : ((a.dns_guard || {}).chain_state === 'out') ? ['warn', 'Не фильтруется'] : ['ok', 'Работает'] }; }
     case 'storage': { const t = num(g.total_kb), f = num(g.free_kb), used = t ? Math.round((t - f) / t * 100) : null; return { icon: 'storage', title: 'Хранилище', to: 'system', value: t ? fmtKB(t - f) : '—', sub: t ? 'занято из ' + fmtKB(t) : 'нет данных', pill: used == null ? ['', '—'] : lowDisk(t, f) ? ['warn', used + ' %'] : ['ok', used + ' %'], meter: used }; }
   }
   return null;
@@ -1707,20 +1799,53 @@ const ROUTE_SOURCES = [
   { id: 'loyalsoldier', title: 'Loyalsoldier geoip', url: 'https://github.com/Loyalsoldier/geoip', unit: 'подсетей', what: 'Диапазоны адресов сервисов', why: 'Маршруты IP-категорий', ip: true },
   { id: 'official', title: 'Официальные подсети сервисов', url: 'https://core.telegram.org/resources/cidr.txt', unit: 'подсетей', what: 'Подсети, которые публикует сам сервис (Telegram)', why: 'Маршруты IP-категорий - точнее любых сборок', ip: true }
 ];
+function routeSourceStates(r) {
+  const got = new Map((r.sources || []).map(x => [x.id, x]));
+  const domainsOn = compOn('route-tools'), ipOn = compOn('policy-sync');
+  return ROUTE_SOURCES.map(source => {
+    const data = got.get(source.id) || {};
+    const enabled = source.ip ? ipOn : domainsOn;
+    const status = data.ts > 0 && (data.status || (data.ok === true ? 'ok' : data.ok === false ? 'fail' : 'unknown'));
+    return { source, data, enabled, status: ['ok', 'unchanged', 'fail'].includes(status) ? status : 'unknown' };
+  });
+}
 function routeSourcesRow(r) {
-  const got = r.sources || [], bad = got.filter(x => !x.ok).length;
-  // The number on the right, the rest under the name: a long value wrapped on a phone.
-  return ['Источники', String(ROUTE_SOURCES.length), bad ? 'warn' : '', 'd-rsources', '', bad ? bad + ' ' + plural(bad, 'не скачался', 'не скачались', 'не скачались') : !got.length ? 'обновление в 00:10' : 'все обновлены'];
+  const states = routeSourceStates(r), active = states.filter(x => x.enabled);
+  const bad = active.filter(x => x.status === 'fail').length;
+  const unknown = active.filter(x => x.status === 'unknown').length;
+  const unchanged = active.filter(x => x.status === 'unchanged').length;
+  const off = states.length - active.length, notes = [];
+  if (bad) notes.push(bad + ' из ' + active.length + ' ' + (bad === 1 ? 'не обновился' : 'не обновились'));
+  if (unknown) notes.push('для ' + unknown + ' нет данных');
+  if (unchanged) notes.push(unchanged + ' без изменений');
+  if (off) notes.push(off + (off === 1 ? ' выключен' : ' выключены'));
+  return ['Источники', String(states.length), bad ? 'warn' : '', 'd-rsources', '', notes.join(' · ') || 'все обновлены'];
+}
+function routeSourceDetails({ source, data, enabled, status }) {
+  const lines = [];
+  if (!enabled) lines.push('Источник не обновляется. ' + (source.ip ? 'IP-категории выключены.' : 'Инструменты маршрутов выключены.'));
+  if (status === 'unknown') return lines.concat('Нет данных о загрузке');
+  const labels = { ok: 'Данные обновлены', unchanged: 'Данные без изменений', fail: 'Не удалось обновить' };
+  lines.push('Попытка ' + fmtStamp(data.ts) + ' · ' + labels[status]);
+  if (status === 'fail') {
+    lines.push(data.last_success > 0 ? 'Последняя успешная загрузка ' + fmtStamp(data.last_success) : 'Нет даты последней успешной загрузки');
+  }
+  const count = data.count > 0 ? ' · ' + fmtInt(data.count) + ' ' + source.unit : '';
+  if (data.copy === 'catalog') lines.push((status === 'fail' ? 'Предыдущая копия' : 'Копия') + ' использована при сборке каталога' + count);
+  else if (data.copy === 'retained') lines.push('Копия есть · использование при сборке не подтверждено' + count);
+  else if (data.copy === 'missing') lines.push('Локальной копии нет');
+  else if (status === 'fail') lines.push('Использование предыдущей копии не подтверждено');
+  else if (count) lines.push(fmtInt(data.count) + ' ' + source.unit);
+  return lines;
 }
 // Addresses Keenetic learned for one list, by domain (list-addrs).
 function addrPage(name) {
   const a = resourceData('laddr'), fresh = a && a.name === name, l = ((S.lists && S.lists.lists) || []).find(x => x.name === name);
-  if (!fresh && !(a && a.error)) return panel(l ? l.description || l.name : 'Список', empty('Загрузка…'));
-  if (!a.ok) return panel(l ? l.description || l.name : 'Список', empty(errText(a)));
+  if (!fresh) return panel(l ? l.description || l.name : 'Список', empty(resourceIssue('laddr') || 'Загрузка…'));
   const got = a.entries.filter(e => e.v4.length || e.v6.length), none = a.entries.length - got.length;
   const rows = got.map(e => '<li class="row" data-d="' + esc(e.fqdn) + '"><div class="row-main"><b>' + dom(e.fqdn) + '</b><small class="mono">' +
     esc(e.v4.concat(e.v6).join(', ')) + '</small></div></li>').join('');
-  return panel(l ? l.description || l.name : name, kv([['IPv4', fmtInt(a.v4)], ['IPv6', fmtInt(a.v6)]])) +
+  return loadError(['laddr']) + panel(l ? l.description || l.name : name, kv([['IPv4', fmtInt(a.v4)], ['IPv6', fmtInt(a.v6)]])) +
     panel('По доменам', (got.length > 8 ? '<label class="search-field list-filter">' + ico('search') + '<input class="input" type="search" data-list-filter placeholder="Найти домен или адрес" aria-label="Найти домен или адрес" autocomplete="off"></label>' : '') +
       (got.length ? '<ul class="rows" data-list-rows>' + rows + '</ul>' : empty('Адресов пока нет: устройства ещё не открывали эти домены')),
       { desc: none ? 'Доменов без адресов: ' + none + ' - их ещё не открывали.' : 'Адреса обновляются, когда устройства открывают домены.' });
@@ -1790,7 +1915,7 @@ function listPage(name) {
   const rm = (act, v, label) => '<button class="icon-btn" type="button" data-list-dom="' + act + '" data-dom="' + esc(v) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"' + (editOk ? '' : ' disabled') + '>' + ico('close') + '</button>';
   const addF = (kind, ph, label) => inputBar({ form: 'list-add', attrs: ' data-kind="' + kind + '"', label: label, name: 'domain', placeholder: ph, aria: 'Домен', off: !editOk, icon: 'plus', btn: 'Добавить' });
   const inc = fresh ? d.include : [], exc = fresh ? d.exclude : [];
-  return cfgNote() + (fresh || !d || !d.error ? '' : '<p class="field-warn">' + esc(errText(d)) + '</p>') +
+  return cfgNote() + loadError(['listd']) +
     panel(title, '<dl class="kv">' +
       listWayRows(l, tuns, title) + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
       kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов списка']]) +
@@ -1820,8 +1945,8 @@ const cardAlert = p => p && (p[0] === 'warn' || p[0] === 'crit') ? '<span class=
 const CHAIN_WHY = { update: 'VWARD обновляет его', loop: 'он перезапускается по кругу', silent: 'он не отвечает', fast: 'он перестал отвечать',
   loop_upstream: 'его серверы DNS указывают обратно на роутер (петля)', silent_10min: 'он не отвечал 10 минут подряд', absent: 'на его порту никто не отвечает',
   released: 'он выключен в Панели' };
-function chainNotice() {
-  const g = (S.ads && S.ads.dns_guard) || {};
+function chainNotice(a = S.ads) {
+  const g = (a && a.dns_guard) || {};
   if (g.chain_state !== 'out') return '';
   const since = num(g.chain_since), at = since ? ' с ' + new Date(since * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
   return '<p class="field-warn" data-go="d-agh" role="button" tabindex="0">AdGuard Home временно вне цепочки DNS' + at + ': ' + esc(CHAIN_WHY[g.chain_reason] || 'он недоступен') +
@@ -2310,19 +2435,18 @@ function modeSlider(agent, cur, label) {
   return '<div class="seg-slider two' + (on ? '' : ' off') + '" role="radiogroup" aria-label="' + esc(label) + '" data-i="' + from + '" data-to="' + to + '"><i class="seg-thumb"></i>' +
     ops.map(o => '<button type="button" role="radio" data-agent-mode="' + agent + '" data-mode="' + o[0] + '" aria-checked="' + (o[0] === cur) + '"' + (on ? '' : ' disabled') + '>' + o[1] + '</button>').join('') + '</div>';
 }
-// The agents' protocols: each known case, how the agent sees it and the one safe action it
-// takes (or, watching, writes down). The same cases as vward_agent_acts in their scripts.
+// Reference scenarios. Runtime checks and permissions determine which action is available.
 const AGENT_PROTOCOLS = [
-  ['network', 'Туннель не отвечает', 'проверки через туннель не проходят несколько минут', 'выключить туннель, списки - на резервный канал'],
-  ['network', 'Туннель снова отвечает', 'резервный канал держится, основной туннель ответил', 'вернуть списки на туннель'],
-  ['network', 'Интернет не отвечает', 'провайдер не отвечает подряд несколько проверок', 'заново получить адрес, затем переподключить'],
+  ['network', 'Отказ VPN-туннеля', 'несколько проверок через туннель подряд завершились неудачей', 'перевести списки на разрешённый резервный маршрут'],
+  ['network', 'Восстановление VPN-туннеля', 'основной туннель снова отвечает, пока работает резервный маршрут', 'вернуть списки на основной туннель'],
+  ['network', 'Потеря доступа к интернету', 'несколько проверок подключения провайдера подряд завершились неудачей', 'обновить адрес у провайдера или переподключить интерфейс'],
   ['components', 'Программа занимает много памяти', 'память выше предела несколько проверок подряд', 'перезапустить программу', 'memory-watch'],
-  ['components', 'Запуск завис', 'задание работает дольше своего предела', 'остановить зависший запуск'],
-  ['components', 'Программа просит перезапуск', 'другой агент сообщил о сбое', 'перезапустить программу'],
+  ['components', 'Зависшее задание', 'время выполнения задания превысило допустимое', 'остановить задание'],
+  ['components', 'Запрос на перезапуск', 'агент отправил запрос на перезапуск программы', 'перезапустить программу, если это разрешено'],
   ['components', 'AdGuard Home не запускается', 'программа падает с «Illegal instruction»', 'поставить официальную сборку той же версии', 'agh'],
-  ['updates', 'Доступно обновление пакета', 'новая версия в Entware или у AdGuard', 'установить с копией и откатом'],
+  ['updates', 'Обновление стороннего пакета', 'доступна новая версия и включены сторонние обновления', 'установить обновление с резервной копией'],
   ['maintenance', 'Программа падает', 'клиент DoH или curl падают при запуске', 'сверить пакеты с Entware и переустановить испорченные', 'repair'],
-  ['maintenance', 'Ошибки на USB-накопителе', 'сверка файлов нашла изменённые без записи программой', 'переустановить испорченные пакеты']
+  ['maintenance', 'Целостность файлов на USB', 'контрольная сумма файла пакета изменилась без зарегистрированной записи', 'сверить пакет с Entware и переустановить его, если повреждение подтвердилось']
 ];
 // «Предполагаемые действия» (owner 02.11): grouped by agent, the same action folded («× 3, последняя
 // …»), a short bold title and the time, the proposal below; tunnels by their Panel names; the
@@ -2374,14 +2498,16 @@ const RENDER = {
   ai() { return aiPage(); },
   overview() {
     const list = cardOrder.filter(id => editing || !hiddenCards.includes(id));
-    const at = S.cached.status || S.loadedAt.status, ts = at ? new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '—', busy = busyOn('overview');
+    const at = S.cached.status || S.loadedAt.status, ts = at ? wanAt(at) : '—', busy = busyOn('overview');
     // While the page loads the icon spins; the text stays short so the bar never overflows.
-    const line = busy ? (pageBusy.slow ? 'Роутер отвечает медленно…' : 'Обновление…') : S.errors.status ? (at ? 'Данные на ' + ts + ' · нет ответа роутера' : 'Нет ответа роутера') : 'Обновлено ' + ts;
-    let html = '<div class="overview-bar"><span class="ob-time' + (busy && pageBusy.slow ? ' slow' : '') + '">' + line + '</span><button class="icon-btn' + (busy ? ' spinning' : '') + '" type="button" data-act="reload" aria-label="' + (busy ? 'Данные обновляются' : 'Обновить данные') + '">' + ico('refresh') + '</button><span class="spacer"></span>' +
+    const slow = busy && pageBusy.slow;
+    const line = busy ? (slow ? 'Проверка занимает больше времени…' : 'Обновление…') : S.errors.status ? 'Не удалось обновить данные' : at ? 'Обновлено ' + ts : 'Проверяем…';
+    const reloadLabel = busy ? 'Данные обновляются' : S.errors.status ? 'Повторить обновление' : 'Обновить данные';
+    let html = '<div class="overview-bar"><span class="ob-time' + (slow ? ' slow' : '') + '" title="' + line + '">' + line + '</span><button class="icon-btn' + (busy ? ' spinning' : '') + '" type="button" data-act="reload" aria-label="' + reloadLabel + '">' + ico('refresh') + '</button><span class="spacer"></span>' +
       (editing ? btn('edit', 'check', 'Готово', 'small primary') : btn('edit', 'edit', 'Настроить', 'small')) + '</div>';
     if (editing) html += '<div class="edit-bar"><span>Вид</span><div class="segmented" role="group" aria-label="Вид карточек"><button type="button" data-view="grid" aria-pressed="' + (cardView === 'grid') + '">' + ico('platform') + 'Плитки</button><button type="button" data-view="list" aria-pressed="' + (cardView === 'list') + '">' + ico('logs') + 'Список</button></div><button class="link-btn" type="button" data-act="cards-reset">Сбросить</button></div>';
     html += '<div class="cards' + (editing ? ' editing' : '') + '" data-view="' + cardView + '">' + list.map((id, n) => {
-      const c = cardData(id), h = hiddenCards.includes(id), k = CARD_KEY[id];
+      const c = cardData(id), h = hiddenCards.includes(id), k = id === 'ads' ? adsStatusKey() : CARD_KEY[id];
       // Nothing from the router yet: the card's frame with placeholders, filled in as the answer comes.
       if (!editing && S[k] == null && !S.errors[k]) return '<div class="card skel" data-card="' + id + '" aria-busy="true"><div class="card-icon">' + ico(c.icon) + '</div><div class="card-title">' + esc(c.title) + '</div><div class="sk sk-value"></div><div class="sk sk-sub"></div></div>';
       // The browser's copy from the last visit: shown at once, a little faded until the router answers.
@@ -2389,21 +2515,31 @@ const RENDER = {
         (c.meter != null ? '<div class="meter"><i data-width="' + c.meter + '"></i></div>' : '') +
         (editing ? '<div class="card-edit"><button class="icon-btn" type="button" data-card-move="' + id + ':up" aria-label="Выше"' + (n === 0 ? ' disabled' : '') + '>' + ico('up') + '</button><button class="icon-btn" type="button" data-card-move="' + id + ':down" aria-label="Ниже"' + (n === list.length - 1 ? ' disabled' : '') + '>' + ico('down') + '</button><button class="icon-btn" type="button" data-card-toggle="' + id + '" aria-label="' + (h ? 'Показать' : 'Скрыть') + ' карточку">' + ico(h ? 'eyeOff' : 'eye') + '</button></div>' : '') + '</div>';
     }).join('') + '</div>';
-    return loadError(['status']) + chainNotice() + html;
+    return loadError(['status', 'adsOverview']) + chainNotice(S[adsStatusKey()]) + html;
   },
 
   wan() {
     const w = st().wan || {}, pr = prof(), stage = num(w.recovery_stage) || 0, guardOn = wanOn();
+    const checking = !!inflight.status || (busyOn('wan') && (S.loadedAt.status || 0) < pageBusy.at);
+    const at = S.cached.status || S.loadedAt.status;
+    const stale = at && (checking || S.cached.status || S.errors.status);
+    const dev = w.interface ? w.device : pr.wan_device;
+    const down = w.port_link === 'down';
+    const waiting = checking || (!at && !S.errors.status);
+    const cable = w.port_link === 'up' ? 'Подключён' + (w.speed ? ' · ' + fmtSpeed(w.speed) : '') :
+      down ? 'Нет сигнала' : waiting ? 'Проверяем…' : 'Не удалось определить';
+    const gatewayState = w.gateway_accessible === true ? ' · доступен' : w.gateway_accessible === false ? ' · недоступен' : '';
+    const dns = w.dns_accessible === true ? 'отвечает' : w.dns_accessible === false ? 'не отвечает' : 'Нет данных';
     const STAGE = { 1: 'сбой замечен, проверяем ещё раз', 2: 'запрошен новый адрес у провайдера', 3: 'интернет переподключается' };
     // The address check is the routing's (one place: «Маршрутизация», owner 2026-10-12).
     return loadError(['status']) +
       panel('Подключение', kv([
-        ['Интерфейс', (pr.wan_interface || '—') + (pr.wan_device ? ' (' + pr.wan_device + ')' : '')],
-        ['Кабель', isTrue(w.carrier) ? 'подключён' + (w.speed ? ' · ' + fmtSpeed(w.speed) : '') : 'нет сигнала'],
-        ['IPv4', w.address || '—'],
-        ['Шлюз', (w.gateway || '—') + (w.gateway ? (w.gateway_accessible ? ' · доступен' : ' · недоступен') : '')],
-        ['DNS', w.dns_accessible ? 'отвечает' : 'не отвечает']
-      ]), { right: st().wan && w.internet === false ? headPill('crit', 'Нет связи') : '' }) +
+        ['Интерфейс', (w.interface || pr.wan_interface || '—') + (dev ? ' (' + dev + ')' : '')],
+        ['Кабель', cable],
+        ['IPv4', down ? '—' : w.address || '—'],
+        ['Шлюз системы', !down && w.gateway ? w.gateway + gatewayState : '—'],
+        ['DNS системы', down ? '—' : dns]
+      ]), { desc: stale ? 'Данные на ' + fmtTime(at) : '', right: !stale && w.internet === false ? headPill('crit', 'Нет связи') : '' }) +
       panel('Восстановление интернета', '<dl class="kv">' +
         ctrlRow('Восстанавливать автоматически', sw('data-cfg-wg', guardOn, 'Восстанавливать интернет автоматически', !cfgOk()), guardOn ? '' : 'выключено: при сбое воспользуйтесь кнопками ниже') +
         (guardOn ? ctrlRow('Проверять', segSel('data-cfg-wanp="CHECK_INTERVAL_MIN"' + (cfgOk() ? '' : ' disabled'), 'Как часто проверять интернет', [[1, '1 мин'], [5, '5 мин'], [15, '15 мин'], [30, '30 мин']], ((cfg().wan_guard || {}).params || {}).CHECK_INTERVAL_MIN || 1), 'при сбое - каждую минуту, пока связь не вернётся') : '') + '</dl>' +
@@ -2412,7 +2548,7 @@ const RENDER = {
         // The manual buttons in the same section: two sections of one name were one too many (owner 2026-10-17).
         wanNowRows() +
         kv([['История подключения', '', '', 'a-wan'], ['Дополнительно', '', '', 'd-wanrec', '', 'когда начинать, как часто переподключать, история']]),
-        { desc: 'Пропал интернет - VWARD переподключит.' });
+        { desc: guardOn ? 'При сбое VWARD переподключит интернет автоматически.' : 'При сбое подключение можно восстановить вручную.' });
   },
 
   vpn() {
@@ -2446,12 +2582,15 @@ const RENDER = {
       unverified: 'Состояние не подтверждено'
     }[mediaDns];
     return loadError(['route']) + sitePanel() +
+      panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
+        cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
+        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>') +
       panel('Домены через VPN', kv([
         ['Доменные списки', lists ? fmtInt(lists.length) + ' ' + plural(lists.length, 'список', 'списка', 'списков') : '—', '', 'lists', '', lists ? fmtInt(doms) + ' ' + plural(doms, 'домен', 'домена', 'доменов') : ''],
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',
           svc && svc.length ? svc.slice(0, 2).map(e => svcName(e.id || e)).join(', ') + (svc.length > 2 ? ' и другие' : '') : 'YouTube, ChatGPT и другие'],
         ['Автоподбор доменов', auto ? countText(nAd) : 'выключен', auto ? '' : 'warn', 'd-adaptive', '', ''],
-        mediaDnsLabel ? ['DNS через VPN для выбранных зон', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
+        mediaDnsLabel ? ['Ручные DNS-зоны', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
         routeSourcesRow(r)
       ])) +
       panel('Подсети через VPN', kv([
@@ -2658,15 +2797,22 @@ const RENDER = {
   },
   'd-agents'() {
     const am = agentsMode(), pr = ((S.config && S.config.agents) || {}).proposed || [];
+    const scenarios = agentList().map(a => {
+      const entries = AGENT_PROTOCOLS.filter(r => r[0] === a[0] && agentRowShown(r[4]));
+      if (!entries.length) return '';
+      return '<h3 class="result-group">' + esc(a[1]) + ' · ' + (am[a[0]] === 'act' ? 'Вкл' : 'Песочница') + '</h3>' +
+        '<ul class="rows" role="list">' + entries.map(([, title, condition, reaction]) =>
+          '<li class="row"><div class="row-main"><b>' + esc(title) + '</b><small><strong>Условие</strong> · ' + esc(condition) +
+          '</small><small><strong>Реакция</strong> · ' + esc(reaction) + '</small></div></li>').join('') + '</ul>';
+    }).join('');
     return loadError(['config']) + agentsPanel() +
       panel('Режим', '<p class="panel-desc">Песочница: агент работает, но только пишет в журнал, что сделал бы. Вкл: сам исправляет.</p>' +
         '<dl class="kv">' + ctrlRow('Все агенты', modeSlider('all', agentList().every(a => am[a[0]] === 'watch') ? 'watch' : 'act', 'Режим всех агентов'), '', 'stack') + '</dl>' +
         // fix.38.1 (owner 12.11.2026): one switch an agent, on - «Вкл», off - «Песочница»; no stack of sliders.
         '<dl class="kv">' + agentList().map(a => ctrlRow(a[1], sw('data-agent-act="' + a[0] + '"', am[a[0]] === 'act', a[1] + ': сам исправляет', !cfgOk()), am[a[0]] === 'act' ? 'вкл: сам исправляет' : 'песочница: записывает, что сделал бы')).join('') + '</dl>' + resultBox('agents')) +
-      // Events by agent, the mode once in the agent's line (owner 13.11.2026: not «Песочница» on every row).
-      panel('События и реакции', agentList().map(a => { const ev = AGENT_PROTOCOLS.filter(r => r[0] === a[0] && agentRowShown(r[4]));
-          return ev.length ? '<div class="result-group">' + esc(a[1]) + ' · ' + (am[a[0]] === 'act' ? 'Вкл' : 'Песочница') + '</div>' + kv(ev.map(r => [r[1], '', '', null, '', r[2] + ' → ' + r[3]])) : ''; }).join(''),
-        { desc: 'Что агент замечает и что делает. В песочнице он только записывает это в журнал.' }) +
+      panel('Сценарии агентов', scenarios ?
+        '<p class="panel-desc">Возможные действия в режиме «Вкл». В «Песочнице» агент записывает предложение в журнал.</p>' + scenarios :
+        empty('Нет данных об агентах'), { desc: 'Справочник. Записи о работе агентов находятся в «Журналах».' }) +
       // Always on: no «Включено» on each row (they cannot be off); the agent under each.
       panel('Работают всегда', kv(AGENT_LOCKED.filter(r => agentRowShown(r[2])).map(r => [r[0], '', '', null, '', agentName(r[1])])),
         { desc: 'Без этого роутер может остаться без интернета или без доступа к Панели, поэтому песочница их не останавливает.' }) +
@@ -2929,7 +3075,7 @@ const RENDER = {
     const d = S.stab;
     if (!d) return loadError(['stab']) + panel('Стабильность', empty('Загрузка…'));
     if (!d.ok) return panel('Стабильность', empty(errText(d)));
-    const st = d.state || {}, chk = stabChecks(d), day = stabScore(stabRows(d, 86400), chk), week = stabScore(stabRows(d, 7 * 86400));
+    const state = d.state || {}, chk = stabChecks(d), day = stabScore(stabRows(d, 86400), chk), week = stabScore(stabRows(d, 7 * 86400));
     const idx = sc => sc && sc.index != null ? sc.index + '%' : 'не проверено';
     const times = (n, one, few, many) => n + ' ' + plural(n, one, few, many);
     // Load (owner 02.11): the total in hours and minutes, the average of one run and the share of
@@ -2944,9 +3090,9 @@ const RENDER = {
       mem.SwapTotal ? 'swap занят ' + fmtKB(mem.SwapTotal - mem.SwapFree) + ' из ' + fmtKB(mem.SwapTotal) : 'swap нет'] : null;
     const progRows = progs.map(p => [PROG_NAME[p.name] || p.name, fmtKB(p.rss_kb), '', '', '', p.swap_kb ? 'ещё ' + fmtKB(p.swap_kb) + ' в swap' : '']);
     const ev = (d.events || []).map(e => '<li class="row"><div class="row-main"><b>' + esc(stabEvent(e.what)) + '</b><small>' + esc(e.at) + '</small></div></li>').join('');
-    return panel('Итог', kv([
+    return loadError(['stab']) + panel('Итог', kv([
       ['За сутки', idx(day), stabCls(day && day.index)], ['За неделю', idx(week), stabCls(week && week.index)],
-      ['DNS отвечал', day && day.dns != null ? pct(day.dns) : 'не проверено', day && day.dns != null && day.dns < 0.99 ? 'warn' : '', '', '', day ? (day.dnsOk + day.dnsFail) + ' проверок' + (st.dns_ms_avg >= 0 ? ' · в среднем ' + st.dns_ms_avg + ' мс' : '') : ''],
+      ['DNS отвечал', day && day.dns != null ? pct(day.dns) : 'не проверено', day && day.dns != null && day.dns < 0.99 ? 'warn' : '', '', '', day ? (day.dnsOk + day.dnsFail) + ' проверок' + (state.dns_ms_avg >= 0 ? ' · в среднем ' + state.dns_ms_avg + ' мс' : '') : ''],
       ['Починки', day ? (day.ok + day.bad ? day.ok + ' из ' + (day.ok + day.bad) + ' помогли' : 'не понадобились') : '—', day && day.bad ? 'warn' : ''],
       ['Сбои программ VWARD', day ? (day.downs + day.leaks ? [day.downs ? times(day.downs, 'пропадание', 'пропадания', 'пропаданий') : '', day.leaks ? times(day.leaks, 'утечка', 'утечки', 'утечек') : ''].filter(Boolean).join(', ') : 'не было') : '—', day && (day.downs || day.leaks) ? 'warn' : ''],
       ['Часов с нехваткой памяти', day ? String(day.low) : '—', day && day.low ? 'warn' : ''],
@@ -2963,7 +3109,7 @@ const RENDER = {
     const row = x => { const comp = JOB_COMPONENT[x.name] || x.component, on = !comp || compOn(comp), ok = x.rc === 0;
       return '<li class="row' + (comp ? ' link" role="button" tabindex="0" data-go="c-' + esc(comp) : '') + '"><div class="row-main"><b>' + esc(JOB_TAGS[x.tag] || JOB_NAMES[x.name] || x.name) + '</b><small>' + esc(cronText(x.schedule)) + ' · ' + esc(fmtStamp(x.last) || 'ещё не запускалось') + '</small></div>' +
         '<span class="pill ' + (!on ? 'warn' : x.rc == null ? '' : ok ? 'ok' : 'crit') + '">' + (!on ? 'Выкл' : x.rc == null ? 'Нет данных' : ok ? 'Успешно' : 'Ошибка, код ' + x.rc) + '</span>' + (comp ? ico('chevron', 'chev') : '') + '</li>'; };
-    return panel('Планировщик', kv([['Планировщик заданий', sv.crond ? 'Работает' : 'Не работает', sv.crond ? 'ok' : 'crit'], ['Агент компонентов', sv.supervisor ? 'Работает' : 'Не работает', sv.supervisor ? 'ok' : 'crit']])) +
+    return loadError(['cron', 'status']) + panel('Планировщик', kv([['Планировщик заданий', sv.crond ? 'Работает' : 'Не работает', sv.crond ? 'ok' : 'crit'], ['Агент компонентов', sv.supervisor ? 'Работает' : 'Не работает', sv.supervisor ? 'ok' : 'crit']])) +
       panel('Задания', !cr ? empty('Загрузка…') : !cr.ok ? empty(errText(cr)) : jobs.length ? '<ul class="rows">' + jobs.map(row).join('') + '</ul>' : empty('Задания не найдены'),
         { desc: 'Задания VWARD по расписанию.' });
   },
@@ -3052,23 +3198,22 @@ const RENDER = {
       { desc: 'Включённый сервис идёт через VPN. В Keenetic он появится доменным списком со своим названием.' });
   },
   'd-rsources'() {
-    const got = ((S.route && S.route.sources) || []).reduce((m, x) => (m[x.id] = x, m), {});
-    const row = x => {
-      // The subnets are downloaded by the night run of «IP-категории»: switched off, they stay as they were
-      // (owner 16.11.2026 could not tell which sources still update).
-      const g = got[x.id], ipOff = x.ip && !compOn('policy-sync'), state = (!g ? 'ещё не обновлялся' : g.ok ? 'обновлён ' + fmtStamp(g.ts) + ' · ' + fmtInt(g.count) + ' ' + x.unit
-        : 'не скачался ' + fmtStamp(g.ts) + (g.count ? ' · работает прошлая копия: ' + fmtInt(g.count) + ' ' + x.unit : '')) + (ipOff ? ' · не обновляется: IP-категории выключены' : '');
+    const row = entry => {
+      const x = entry.source, warning = entry.enabled && entry.status === 'fail';
+      const details = routeSourceDetails(entry).map((line, i) => '<small class="st' + (i === 0 && warning ? ' warn' : '') + '">' +
+        (i === 0 && warning ? ico('alert') : '') + esc(line) + '</small>').join('');
       return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + esc(x.what) + '</small><small>' + esc(x.why) + '</small>' +
-        '<small class="st' + (g && !g.ok ? ' warn' : '') + '">' + (g && !g.ok ? ico('alert') : '') + esc(state) + '</small></div>' +
+        details + '</div>' +
         '<span class="row-acts"><a class="icon-btn" href="' + esc(x.url) + '" target="_blank" rel="noopener" aria-label="Открыть источник ' + esc(x.title) + '" title="Открыть источник">' + ico('external') + '</a></span></li>';
     };
     const V = S.services, svcRow = V && V.ok ? '<li class="row"><div class="row-main"><b>Каталог сервисов iplist</b><small>Домены сервисов для страницы «Сервисы», по категориям.</small>' +
         '<small class="st">' + esc((V.from === 'daily' ? 'обновлён ' + fmtStamp(V.checked) : 'копия из обновления VWARD') + ' · ' + fmtInt((V.services || []).length) + ' сервисов') + '</small></div>' +
         '<span class="row-acts"><a class="icon-btn" href="' + esc(V.source_url || 'https://github.com/rekryt/iplist') + '" target="_blank" rel="noopener" aria-label="Открыть источник iplist" title="Открыть источник">' + ico('external') + '</a></span></li>' : '';
-    return loadError(['route']) + panel('Источники', '<ul class="rows">' + ROUTE_SOURCES.map(row).join('') + svcRow + '</ul>' +
-      kv([['Каталог обновлён', catalogStamp(((S.route && S.route.domains) || {}).last_update)]]) +
+    return loadError(['route']) + panel('Источники', '<ul class="rows">' + routeSourceStates(S.route || {}).map(row).join('') + '</ul>' +
+      kv([['Сборка каталога доменных подсказок', catalogStamp(((S.route && S.route.domains) || {}).last_update)]]) +
       '<div class="panel-actions">' + btn('refresh-hints', 'refresh', 'Обновить сейчас') + '</div>' + resultBox('routes'),
-      { desc: 'Списки доменов - подсказки для автоподбора, обновляются ежедневно в 04:25 («Инструменты маршрутов»); решение по домену принимает автоподбор. Подсети - для IP-категорий, обновляются их ночной сверкой.' });
+      { desc: 'Доменные списки обновляют «Инструменты маршрутов» ежедневно в 04:25. Подсети обновляются при ночной сверке IP-категорий. Применение маршрутов отображается в разделе «IP-категории».' }) +
+      (svcRow ? panel('Сервисы', '<ul class="rows">' + svcRow + '</ul>') : '');
   },
   'd-adaptive'() {
     // fix.38 (owner 12.11.2026, mock-up v3/v4): the switch; «Сейчас» - what autopick does, live while
@@ -3138,25 +3283,25 @@ const RENDER = {
     const q = S.qlog, f = [['all', 'Все'], ['blocked', 'Заблокированные'], ['allowed', 'Разрешённые'], ['review', 'На проверке']];
     const set = ADSV.filter !== 'all', open = ADSV.filtersOpen || set;
     const fbtn = '<button class="icon-btn filter-btn' + (set ? ' on' : '') + '" type="button" data-act="qfilters" aria-expanded="' + open + '" aria-label="Фильтр" title="Фильтр">' + ico('sliders') + '</button>';
-    return panel('Журнал запросов', searchBar('ads-qsearch', ADSV.search, 'Найти домен', fbtn) +
+    return loadError(['qlog']) + panel('Журнал запросов', searchBar('ads-qsearch', ADSV.search, 'Найти домен', fbtn) +
       (open ? '<div class="chips" role="group" aria-label="Фильтр">' + f.map(x => '<button type="button" data-qfilter="' + x[0] + '" aria-pressed="' + (ADSV.filter === x[0]) + '">' + x[1] + '</button>').join('') + '</div>' : '') +
       (!q ? empty('Загрузка…') : !q.ok ? empty(errText(q)) : q.entries.length ? '<ul class="rows">' + q.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small><span class="st ' + (e.blocked ? 'crit' : 'ok') + '">' + (e.blocked ? 'заблокирован' : 'разрешён') + '</span>' + (e.verdict === 'SUSPECT' ? ' · на проверке' : '') + ' · ' + esc(fmtTime(e.time)) + ' · ' + esc(e.client) + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, e.blocked ? 'allow' : 'block') + '</span></li>').join('') + '</ul>' : empty('Запросов не найдено')),
       { desc: 'Последние запросы устройств.' });
   },
   'd-review'() {
     const r = S.review;
-    return panel('На проверке', !r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + (e.action === 'BLOCK' ? ' · <span class="st crit">пока заблокирован</span>' : '') + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'allow') + adsRuleBtn(e.domain, 'block') + '</span></li>').join('') + '</ul>' : empty('Нечего проверять'),
+    return loadError(['review']) + panel('На проверке', !r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + (e.action === 'BLOCK' ? ' · <span class="st crit">пока заблокирован</span>' : '') + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'allow') + adsRuleBtn(e.domain, 'block') + '</span></li>').join('') + '</ul>' : empty('Нечего проверять'),
       { desc: 'Спорные домены: решите сами.' });
   },
   'd-blocked'() {
     const r = S.blocked;
-    return panel('Заблокировано', searchBar('ads-bsearch', ADSV.blockedSearch, 'Найти домен') +
+    return loadError(['blocked']) + panel('Заблокировано', searchBar('ads-bsearch', ADSV.blockedSearch, 'Найти домен') +
       (!r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'allow') + '</span></li>').join('') + '</ul>' + (r.total > r.entries.length ? '<p class="panel-desc">Показаны ' + r.entries.length + ' из ' + fmtInt(r.total) + ' - уточните поиск.</p>' : '') : empty('Ничего не найдено')),
       { desc: 'Домены, которые VWARD заблокировал автоматически.' });
   },
   'd-allowed'() {
     const r = S.allowed;
-    return panel('Разрешено', searchBar('ads-asearch', ADSV.allowedSearch, 'Найти домен') +
+    return loadError(['allowed']) + panel('Разрешено', searchBar('ads-asearch', ADSV.allowedSearch, 'Найти домен') +
       (!r ? empty('Загрузка…') : !r.ok ? empty(errText(r)) : r.entries.length ? '<ul class="rows">' + r.entries.map(e => '<li class="row"><div class="row-main"><b>' + dom(e.domain) + '</b><small>' + esc(reasonText(e.reason)) + '</small></div><span class="row-acts">' + adsRuleBtn(e.domain, 'block') + '</span></li>').join('') + '</ul>' + (r.total > r.entries.length ? '<p class="panel-desc">Показаны ' + r.entries.length + ' из ' + fmtInt(r.total) + ': уточните поиск.</p>' : '') : empty('Ничего не найдено')),
       { desc: 'Домены, которые VWARD проверил и признал безопасными. Любой можно заблокировать вручную.' });
   },
@@ -3179,14 +3324,14 @@ const RENDER = {
   'd-files'() {
     if (!FILES.root) return panel('Папки VWARD', '<ul class="rows">' + FILE_ROOTS.map(r => '<li class="row link" role="button" tabindex="0" data-files-root="' + r[0] + '"><div class="row-main"><b>' + esc(r[1]) + '</b><small>' + esc(r[2]) + '</small></div>' + ico('chevron', 'chev') + '</li>').join('') + '</ul>',
       { desc: 'Только просмотр, ключи и пароли скрыты.' });
-    const x = S.files, here = x && x.ok && x.root === FILES.root && x.path === FILES.path ? x : null;
+    const here = resourceData('files'), issue = resourceIssue('files');
     const title = [FILE_ROOTS.find(r => r[0] === FILES.root)[1]].concat(FILES.path ? FILES.path.split('/') : []).join(' / ');
     const up = '<li class="row link" role="button" tabindex="0" data-files-up="1"><div class="row-main"><b>..</b><small>' + (FILES.path ? 'на уровень выше' : 'к списку папок') + '</small></div>' + ico('up', 'chev') + '</li>';
-    return panel(title, !here ? (x && !x.ok && !S.errors.files ? '<ul class="rows">' + up + '</ul>' + empty(errText(x)) : empty('Загрузка…')) : '<ul class="rows">' + up + here.entries.map(e => {
+    return (here ? loadError(['files']) : '') + panel(title, '<ul class="rows">' + up + (here ? here.entries.map(e => {
       const dir = e.kind === 'dir', open = !e.closed && (dir || e.kind === 'file');
       return '<li class="row' + (open ? ' link" role="button" tabindex="0" data-files-' + (dir ? 'dir' : 'open') + '="' + esc(e.name) + '"' : '"') + '><div class="row-main"><b>' + esc(e.name) + (dir ? '/' : '') + '</b><small>' + (dir ? 'папка' : fmtBytes(e.size)) + (e.time ? ' · ' + esc(e.time) : '') + '</small></div>' +
         (e.closed ? '<span class="pill">закрыт</span>' : ico(dir ? 'chevron' : 'eye', 'chev')) + '</li>';
-    }).join('') + '</ul>' + (here.entries.length ? '' : empty('Папка пуста')));
+    }).join('') : '') + '</ul>' + (!here ? empty(issue || 'Загрузка…') : here.entries.length ? '' : empty('Папка пуста')));
   },
   'd-notes'() {
     const p = plat(), pend = (S.update && S.update.pending) || {};
@@ -3244,7 +3389,10 @@ const RENDER = {
 const HOURS = Array.from({ length: 24 }, (x, i) => { const h = (i < 10 ? '0' : '') + i + ':00'; return [h, h]; });
 function withCur(opts, v, unit) { return v == null || v === '' || opts.some(o => String(o[0]) === String(v)) ? opts : opts.concat([[v, v + unit]]); }
 function countText(n) { return n + ' ' + plural(n, 'домен', 'домена', 'доменов'); }
-function cfgNote() { return !S.config ? '' : !S.config.writable ? '<p class="field-warn">Изменение настроек из VWARD недоступно: на роутере нет программы настроек VWARD. Установите обновление VWARD.</p>' : ''; }
+function cfgNote() {
+  if (resourceIssue('config')) return loadError(['config']);
+  return S.config && !S.config.writable ? '<p class="field-warn">Изменение настроек из VWARD недоступно: на роутере нет программы настроек VWARD. Установите обновление VWARD.</p>' : '';
+}
 // A search: one field with a magnifier inside, Enter searches; an optional button beside it.
 function searchBar(form, value, placeholder, extra) {
   return '<form class="search-bar" data-form="' + form + '"><label class="search-field">' + ico('search') + '<input class="input" type="search" name="q" value="' + esc(value) + '" placeholder="' + esc(placeholder) + '" aria-label="' + esc(placeholder) + '" autocomplete="off" enterkeyhint="search"></label>' + (extra || '') + '</form>';
@@ -3856,6 +4004,7 @@ function notesHtml(v) {
   const n = NOTES[v];
   if (!n) return empty('Загрузка…');
   if (!n.ok) return empty(n.error === 'notes_unavailable' ? 'Описание этой версии не найдено' : errText(n));
+  if (typeof n.text !== 'string') return empty('Роутер не передал описание версии');
   const fmt = t => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>');
   let html = '', items = [], title = '';
   const flush = () => { if (items.length) { html += '<ul class="notes">' + items.map(i => '<li>' + fmt(i) + '</li>').join('') + '</ul>'; items = []; } };
@@ -4259,7 +4408,7 @@ function servicePage(id) {
   const tuns = (st().wg && st().wg.interfaces) || [], ok = cfgOk() && !SVC.busy;
   const l = e && ((S.lists && S.lists.lists) || []).find(v => v.name === e.group);
   const doms = d && d.ok && d.id === id ? d.domains : null;
-  return cfgNote() + panel(x.title, '<dl class="kv">' +
+  return cfgNote() + loadError(['svcd']) + panel(x.title, '<dl class="kv">' +
       ctrlRow('Через VPN', sw('data-svc="' + esc(id) + '"', !!e, (e ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big), e ? svcVia(e) : 'выключен - идёт напрямую') +
       (e ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
         : sel('data-svc-tun="' + esc(id) + '"' + (ok ? '' : ' disabled'), 'Туннель для ' + x.title, [['auto', 'Автоматически']].concat(tuns.map(t => [t.name, tunLabel(t.name)])), e.tunnel), e.tunnel === 'auto' ? 'автовыбор по проверке туннелей' : 'туннель закреплён') : '') + '</dl>' +
@@ -4845,12 +4994,25 @@ function tabsHtml() {
   return tabIds.map(id => '<button class="tab" type="button" data-tab="' + id + '"' + (id === cur ? ' aria-current="page"' : '') + '>' + ico(page(id).icon) + '<span>' + SHORT[id] + '</span></button>').join('') +
     '<button class="tab" type="button" data-tab="more"' + (tabIds.includes(cur) ? '' : ' aria-current="page"') + '>' + ico('more') + '<span>Ещё</span></button>';
 }
+let tabbarLayout = '';
 function renderNav() {
-  const cur = navId(current), warnPages = new Set(notifications().map(n => navId(n.to)));
-  $('tabbar').innerHTML = tabsHtml();
-  $('tabbar').querySelectorAll('[data-tab]').forEach(t => { if (warnPages.has(t.dataset.tab) && t.dataset.tab !== cur) t.insertAdjacentHTML('beforeend', '<span class="dot" aria-label="Есть уведомление"></span>'); });
-  document.documentElement.style.setProperty('--tabs', WIDE.matches ? barIds().length : tabIds.length + 1);
-  const active = notifications();
+  const bar = $('tabbar'), ids = barIds(), compact = !WIDE.matches;
+  const layout = (compact ? 'compact:' : 'wide:') + ids.join(',');
+  if (layout !== tabbarLayout) {
+    bar.innerHTML = tabsHtml();
+    tabbarLayout = layout;
+    document.documentElement.style.setProperty('--tabs', ids.length + (compact ? 1 : 0));
+  }
+  const cur = navId(current), selected = compact && !ids.includes(cur) ? 'more' : cur;
+  const active = notifications(), warnPages = new Set(active.map(n => navId(n.to)));
+  for (const tab of bar.children) {
+    const id = tab.dataset.tab, isCurrent = tab.hasAttribute('aria-current');
+    if (id === selected && !isCurrent) tab.setAttribute('aria-current', 'page');
+    else if (id !== selected && isCurrent) tab.removeAttribute('aria-current');
+    const dot = tab.querySelector('.dot'), warns = id !== cur && warnPages.has(id);
+    if (warns && !dot) tab.insertAdjacentHTML('beforeend', '<span class="dot" aria-label="Есть уведомление"></span>');
+    else if (!warns && dot) dot.remove();
+  }
   notesWatch(active);
   const unread = notesUnread(), n = unread.length;
   // Nothing wrong among the unread (a new version, a saved setting): a calm accent badge, not the red one.
@@ -4908,7 +5070,12 @@ function patchContent(html, whole, background) {
     if (y0 != null && pulled >= 80) {
       const own = !document.body.classList.contains('loading');
       if (own) document.body.classList.add('loading');
-      Promise.all(DATA_FOR(current).concat('off').map(k => load(k, true))).then(() => { render(); toast('Данные обновлены'); }, render)
+      const id = current, keys = DATA_FOR(id).concat('off');
+      Promise.all(keys.map(k => load(k, true))).then(() => {
+        if (current !== id) return;
+        render();
+        if (!keys.some(resourceIssue)) toast('Данные обновлены');
+      }, render)
         .finally(() => { if (own && !pageBusy) document.body.classList.remove('loading'); reset(); });
       return;
     }
@@ -4983,7 +5150,15 @@ document.addEventListener('click', e => {
 document.addEventListener('click', e => {
   const fold = e.target.closest('[data-fold]');
   if (fold && (fold.classList.contains('block-toggle') || !e.target.closest('a, button, input, select, [data-go]'))) {
-    e.stopPropagation(); foldToggle(fold.dataset.fold); render(); return;
+    const key = fold.dataset.fold, restoreFocus = document.activeElement === fold;
+    e.stopPropagation();
+    foldToggle(key);
+    render();
+    if (restoreFocus) {
+      const button = [...document.querySelectorAll('.block-toggle[data-fold]')].find(b => b.dataset.fold === key);
+      if (button) button.focus({ preventScroll: true });
+    }
+    return;
   }
   const opt = e.target.closest('.dd-opt');
   if (opt) { e.stopPropagation(); ddPick(Number(opt.dataset.ddI)); return; }
@@ -5069,7 +5244,7 @@ let pageBusy = null;
 function busyStart(id, keys) {
   // The same page still loading (the first answers, then the rest): the same 3 seconds.
   if (pageBusy && pageBusy.id === id) return pageBusy;
-  const b = pageBusy = { id: id, slow: false };
+  const b = pageBusy = { id: id, slow: false, at: Date.now() };
   document.body.classList.add('loading'); document.body.classList.remove('slow');
   // «Обзор» says it in its own line under the title; other pages - under the top bar.
   // fix.38.1 (owner 12.11.2026, «роутер медленно отвечает» on every page): a page whose data is
@@ -5149,9 +5324,19 @@ function loadLog(tab, force, auto) {
 const logFailed = x => /^Журнал недоступен/.test(String(x || '').trim());
 // logFull TAB: the whole live journal of a source; «Все» - every source in one timeline, as on the screen.
 async function logFull(tab) {
-  if (tab !== 'all') return apiText('log', { name: tab, full: 1 });
+  if (tab !== 'all') {
+    const text = await apiText('log', { name: tab, full: 1 });
+    if (logFailed(text)) throw new Error(text.trim());
+    return text;
+  }
   const got = logSplit(await apiText('log', { name: 'all', full: 1 }));
-  return mergeLogs(LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => ({ label: tb.label, text: got[tb.id] || '' })), logNewest, null, 0);
+  const parts = LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => {
+    const text = got[tb.id];
+    if (text == null) throw new Error('ответ неполный, нет журнала «' + tb.label + '»');
+    if (logFailed(text)) throw new Error('«' + tb.label + '»: ' + text.trim());
+    return { label: tb.label, text };
+  });
+  return mergeLogs(parts, logNewest, null, 0);
 }
 async function loadLogOnce(tab) {
   const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -5283,7 +5468,7 @@ const noteItem = (x, cls, when) => '<' + (x.to ? 'button type="button" data-go="
 // «Требует внимания»: what is wrong at this moment, goes by itself. «История»: what popped up, newest first, unread marked.
 let NOTES_CLEAR = false;
 function openNotes() {
-  const n = notifications(), nt = S.notes || {}, hist = nt.items || [], unread = notesUnread().length;
+  const n = notifications(), nt = S.notes || {}, hist = noteHistory(), unread = notesUnread(hist).length;
   const now = n.length ? '<div class="result-group">Требует внимания</div>' + n.map(x => noteItem(x)).join('') : '';
   const head = '<div class="notes-bar"><span>' + (unread ? 'Непрочитанных: ' + unread : hist.length ? 'Всё прочитано' : '') + '</span>' + (unread ? '<button class="link-btn" type="button" data-act="notes-read">Прочитать все</button>' : '') +
     (hist.length && !NOTES_CLEAR ? '<button class="link-btn" type="button" data-act="notes-clear">Очистить</button>' : '') + '</div>' +
@@ -5296,7 +5481,7 @@ function openNotes() {
 }
 const SEARCH_INDEX = [
   ['system', 'Модель'], ['system', 'KeeneticOS'], ['system', 'Веб-интерфейс Keenetic'], ['system', 'VWARD'], ['system', 'Диагностика'], ['system', 'Файлы VWARD'], ['system', 'Свободно'],
-  ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
+  ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз системы'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
   ['settings', 'Только зарегистрированные устройства'], ['vpn', 'Агент VPN'], ['vpn', 'Маршрутизация списков'], ['vpn', 'История агента VPN'],
   ['d-smartdns', 'Агент Smart DNS'],
   ['routes', 'Автоподбор доменов'], ['routes', 'Доменные списки'], ['routes', 'Источники'], ['vpn', 'IP-категории'],
@@ -5323,7 +5508,7 @@ function renderResults(q) {
    history on the router (the last 200, «Прочитать все»; owner 2026-10-12). Nothing at the
    bottom of the screen; a wrong input is said under its field (fieldErr). */
 // What only answers a click here and now is not kept in the history.
-const NOTE_QUIET = /^(Данные обновлены|Журнал скопирован|Текст выделен|Карточки сброшены|Архив журналов скачивается|На панели помещается|Оставьте хотя бы|«Поделиться»|Поделиться не удалось|Вы вышли|Тема: )/;
+const NOTE_QUIET = /^(Данные обновлены|Журнал скопирован|Текст выделен|Карточки сброшены|На панели помещается|Оставьте хотя бы|«Поделиться»|Поделиться не удалось|Вы вышли|Тема: )/;
 const NOTE_ICON = { ok: 'check', err: 'alert', crit: 'alert', warn: 'alert', news: 'bell', info: 'bell' };
 const noteSev = msg => /^(Ошибка|Не |Нет |Файл больше)/.test(msg) ? 'err' : 'ok';
 // A short stable key of a warning: the same one is kept once, however many Panels are open.
@@ -5407,11 +5592,17 @@ function notesWatch(list) {
   // The VPN agent writes its own switch-off to the history (own): the Panel only shows it.
   fresh.forEach(n => { if (seen) popup(n); if (!n.own) noteKeep(Object.assign({}, n, { key: noteKey(n) }), true); });
 }
+// Old Panels wrote these progress and VPN setting notices as history.
+function noteHistory() {
+  return ((S.notes && S.notes.items) || []).filter(x => x.title !== 'Журнал скачивается' &&
+    x.title !== 'Архив журналов скачивается' && !(x.to === 'vpn' && x.title === 'Агент VPN выключен' &&
+      x.text === 'при падении туннеля сайты из списков VPN будут недоступны'));
+}
 // The history's unread: newer than «Прочитать все». The bell counts them (a warning is written
 // to the history when it appears, so it is counted too until read).
-function notesUnread() {
+function notesUnread(items = noteHistory()) {
   const nt = S.notes || {};
-  return (nt.items || []).filter(x => x.at > (nt.read_at || 0));
+  return items.filter(x => x.at > (nt.read_at || 0));
 }
 // An input error stays under its field until the field is changed (owner 2026-10-12).
 let FERR = null;
@@ -5825,7 +6016,19 @@ document.addEventListener('click', e => {
     S.notes = Object.assign({}, S.notes || {}, { read_at: Math.floor(Date.now() / 1000) }); renderNav(); openNotes();
     apiPost('notes', { op: 'read' }).then(x => { if (x && x.ok) { S.notes = x; cacheWrite('notes'); renderNav(); } }, () => {});
   }
-  else if (a === 'reload') { const b = busyStart(current); render(); Promise.all(DATA_FOR(current).map(k => load(k, true))).then(() => { busyEnd(b); render(); }); }
+  else if (a === 'reload') {
+    const id = current, b = busyStart(id);
+    const requests = DATA_FOR(id).map(k => {
+      const request = load(k, true);
+      return id === 'overview' ? request.then(() => schedulePageDraw(id)) : request;
+    });
+    render();
+    Promise.all(requests).then(() => {
+      busyEnd(b);
+      if (id === 'overview' && !editing) schedulePageDraw(id);
+      else render();
+    });
+  }
   else if (a === 'edit') { editing = !editing; render(); }
   else if (a === 'tc-mode') {
     const f = t.closest('form'), m = t.dataset.m;
@@ -5933,10 +6136,10 @@ document.addEventListener('click', e => {
   // «Скачать» saves the whole live journal of the source (owner 13.11.2026: it saved only the entries
   // shown, «Показать ещё» is for the eyes): one quiet request, the page is not redrawn (owner 12.11.2026).
   else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt';
-    toast('Журнал скачивается');
-    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message)); }
+    toast('Скачиваем журнал…', 'info');
+    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message, 'err')); }
   // The whole history, the archived journals included: the router packs it as it sends it.
-  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Архив журналов скачивается'); }
+  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Запрашиваем архив журналов…', 'info'); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeLayer();
@@ -6292,7 +6495,10 @@ function tick() {
   if (theme === 'time') applyTheme();
   if (current !== 'logs') refreshPage(false, true);
   if (current === 'd-adaptive' && !ADV.paused) adFeedLoad();
-  load('status', true).then(renderNav);
+  load('status', true).then(() => {
+    renderNav();
+    if (current === 'overview') schedulePageDraw(current);
+  });
 }
 function restartTimer() {
   if (timer) clearInterval(timer);

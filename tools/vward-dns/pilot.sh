@@ -22,6 +22,10 @@ MEDIA_SYS=${VWARD_SYSFS_NET:-$ROOT/sys/class/net}
 LOCK=${VWARD_ROUTE_CHANGE_LOCK:-$ROOT/tmp/vward-route-change.lock}
 NDMC=${VWARD_NDMC:-ndmc}
 PORT=65153
+if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
+    PORT=65154
+    MEDIA_RUN=$ROOT/tmp/vward-dns-auto
+fi
 WORK=
 LOCKED=0
 UNDO=0
@@ -59,18 +63,28 @@ ndmc_timed() {
 # Includes both suffix directions to catch overlapping user bindings, as well
 # as domain-specific encrypted upstreams. The global chain is outside the scope.
 snapshot() {
-    ndmc_timed "show running-config" > "$WORK/config" 2>/dev/null || return 1
-    awk -v domains="$DOMAINS" -v iface="$TUNNEL" "$SCOPE_AWK"'
+    config_kind=${2:-running}
+    case "$config_kind" in
+        running) ndmc_timed 'show running-config' > "$WORK/config" 2>/dev/null ;;
+        # A tunnel can exist in the running configuration before it is saved.
+        startup) ndmc_timed 'more flash:startup-config' > "$WORK/config" 2>&1 ;;
+        *) return 1 ;;
+    esac || return 1
+    awk -v domains="$DOMAINS" -v iface="$TUNNEL" -v kind="$config_kind" "$SCOPE_AWK"'
         {sub(/\r$/, "")}
         $1 == "interface" && $2 == iface {seen_interface = 1}
+        /^interface[[:space:]]/ && NF >= 2 {seen_config_interface = 1}
         $1 == "!" {seen_separator = 1}
+        kind == "startup" && /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {exit 1}
         ($1 == "ip" || $1 == "ipv6") && $2 == "name-server" && NF >= 4 && overlaps($4) {
             $1 = $1; print; next
         }
         $1 == "https" || $1 == "tls" || $1 == "dns-proxy" || $1 == "filter" {
             for (i = 1; i < NF; i++) if ($i == "domain" && overlaps($(i+1))) {print "foreign encrypted DNS rule"; next}
         }
-        END {if (!seen_interface || !seen_separator) exit 1}
+        END {
+            if (!seen_separator || (kind == "startup" ? !seen_config_interface : !seen_interface)) exit 1
+        }
     ' "$WORK/config" > "$WORK/rows" || return 1
     LC_ALL=C sort "$WORK/rows" > "$1"
 }
@@ -105,6 +119,36 @@ restore() {
     [ -f "$RECOVERY" ] && [ ! -L "$RECOVERY" ] || return 1
     cmp -s "$RECOVERY" "$WORK/recovery" || return 1
     snapshot "$WORK/current" || return 1
+    if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
+        # Remove only exact owned rows, even if a foreign rule appeared
+        # after activation. Duplicates are ambiguous and block removal.
+        compare_rules -23 "$WORK/current" "$WORK/pilot" > "$WORK/remaining" &&
+            compare_rules -12 "$WORK/remaining" "$WORK/pilot" > "$WORK/duplicates" &&
+            [ ! -s "$WORK/duplicates" ] || return 1
+        compare_rules -12 "$WORK/pilot" "$WORK/current" > "$WORK/remove" || return 1
+        while IFS= read -r rule; do ndm "no $rule" || :; done < "$WORK/remove"
+        snapshot "$WORK/current" && cmp -s "$WORK/current" "$WORK/remaining" || return 1
+        live_left=5
+        while :; do
+            read_live_rules && compare_rules -12 "$WORK/live" "$WORK/pilot" > "$WORK/left" &&
+                [ ! -s "$WORK/left" ] && break
+            [ "$live_left" -gt 0 ] || return 1
+            live_left=$((live_left - 1))
+            sleep 1
+        done
+        # An unrelated VWARD or Keenetic change may have saved the running
+        # config while the DNS override was active. Remove its saved copy too.
+        snapshot "$WORK/startup" startup &&
+            compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" || return 1
+        if [ -s "$WORK/saved" ]; then
+            ndm 'system configuration save' &&
+                snapshot "$WORK/startup" startup &&
+                compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" &&
+                [ ! -s "$WORK/saved" ] || return 1
+        fi
+        [ "${1:-}" = keep-record ] || rm -f "$RECOVERY"
+        return $?
+    fi
     compare_rules -23 "$WORK/current" "$WORK/allowed" > "$WORK/diff" && [ ! -s "$WORK/diff" ] || return 1
     compare_rules -23 "$WORK/before" "$WORK/current" > "$WORK/diff" || return 1
     while IFS= read -r rule; do ndm "$rule" || :; done < "$WORK/diff"
@@ -122,7 +166,7 @@ restore() {
     if ! wait_live_rules "$WORK/before"; then
         [ -s "$WORK/before" ] && repair_legacy_live || return 1
     fi
-    rm -f "$RECOVERY"
+    [ "${1:-}" = keep-record ] || rm -f "$RECOVERY"
 }
 
 cleanup() {
@@ -179,6 +223,52 @@ read_live_rules() {
         END {if (!seen_default && !seen_scoped) exit 1}
     ' "$live_file" > "$WORK/live-unsorted" || return 1
     LC_ALL=C sort "$WORK/live-unsorted" > "$WORK/live"
+}
+
+# Automatic overrides require a known default DNS path. A local forwarder
+# can give negative answers as policy, so leave those answers intact.
+auto_default_dns_unfiltered() {
+    for auto_live in ${VWARD_NDNPROXY_CONF:-/var/ndnproxymain.conf /tmp/ndnproxymain.conf}; do
+        [ -r "$auto_live" ] || continue
+        awk -v router="$PILOT_ADDRESS" '
+            $1 == "dns_server" && $2 == "=" && (NF == 3 || $4 == ".") {
+                seen=1
+                endpoint=$3
+                gsub(/\[|\]/, "", endpoint)
+                if (endpoint ~ /^127\./ || endpoint ~ /^::1(:|$)/ ||
+                    endpoint == router || index(endpoint, router ":") == 1) local_dns=1
+            }
+            END {exit !seen || local_dns}
+        ' "$auto_live"
+        return $?
+    done
+    return 1
+}
+
+auto_routes_current() {
+    [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
+    "${VWARD_CORE_BIN:-$ROOT/opt/share/vward/core/vward-core}" dns-auto-verify "$DEVICE" "$DOMAINS" < "$WORK/config" &&
+        date +%s > "$WORK/route-checked" && mv -f "$WORK/route-checked" "$MEDIA_RUN/route-checked"
+}
+
+auto_route_proof_fresh() {
+    [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
+    owned_file "$MEDIA_RUN/route-checked" && read -r auto_checked < "$MEDIA_RUN/route-checked" || return 1
+    case "$auto_checked" in ''|*[!0-9]*) return 1 ;; esac
+    auto_check_now=$(date +%s) || return 1
+    [ "$auto_checked" -gt 0 ] && [ "$auto_checked" -le "$auto_check_now" ] &&
+        [ "$((auto_check_now-auto_checked))" -lt 300 ]
+}
+
+auto_update_owner() {
+    auto_token=${VWARD_DNS_AUTO_UPDATE_TOKEN:-}
+    case "$auto_token" in *:vward-update) ;; *) return 1 ;; esac
+    vward_pid_start_var "${auto_token%%:*}" || return 1
+    for auto_marker in "$ROOT/tmp/vward-update-requested" "$ROOT/tmp/vward-update.lock/owner" \
+        "${VWARD_UPDATE_RUN_DIR:-$ROOT/opt/var/run/vward}/updater.lock/owner"; do
+        owned_file "$auto_marker" && read -r auto_marker_owner < "$auto_marker" &&
+            [ "$auto_marker_owner" = "$auto_token" ] || return 1
+    done
 }
 
 wait_live_rules() {
@@ -324,9 +414,11 @@ media_disable() {
     if present "$MEDIA_ENABLED"; then
         rm -f "$MEDIA_ENABLED" && sync || fail cannot_disable_media_dns
     fi
-    restore || fail dns_restore_unverified
+    # Keep ownership visible to the updater until the listener is stopped.
+    restore keep-record || fail dns_restore_unverified
     media_stop || fail resolver_stop_unverified
-    rm -f "$MEDIA_RUN/interface"
+    rm -f "$RECOVERY" || fail cannot_clear_recovery_record
+    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked"
     echo "result=original_dns_configuration_restored"
 }
 
@@ -348,6 +440,13 @@ media_ready() {
 media_reconcile() {
     [ "$PROFILE_LAN" = "$PILOT_ADDRESS" ] || fail media_lan_changed
     [ "$MEDIA_TUNNEL" = "$TUNNEL" ] || fail media_tunnel_changed
+    # A legacy filter assigned since activation may be absent from narrow RCI.
+    # Reuse a recent full proof during healthy one-minute checks.
+    if ! auto_route_proof_fresh && { ! snapshot "$WORK/current" || ! auto_routes_current; }; then
+        MEDIA_STATUS=dns_auto_route_unverified
+        media_disable
+        return
+    fi
     if ! media_interface 2>/dev/null; then
         rm -f "$MEDIA_RUN/interface"
         MEDIA_STATUS=waiting_vpn
@@ -382,6 +481,10 @@ media_reconcile() {
     snapshot "$WORK/recheck" && cmp -s "$WORK/current" "$WORK/recheck" &&
         cp "$WORK/live" "$WORK/live-before" && read_live_rules &&
         cmp -s "$WORK/live" "$WORK/live-before" || fail media_dns_snapshot_changed
+    if ! auto_routes_current; then
+        media_disable
+        return
+    fi
     while IFS= read -r rule; do ndm "$rule" || fail attach_failed; done <"$WORK/missing"
     while IFS= read -r rule; do
         ndm "no $rule" && ndm "$rule" || fail attach_failed
@@ -393,8 +496,128 @@ media_reconcile() {
     echo "result=media_dns_recovered"
 }
 
+# Reconcile a separate scope. A nested invocation uses the existing
+# guarded DNS controller, with its own port, PID and recovery record.
+auto_sync() {
+    auto_state=$STATE/auto
+    auto_targets=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
+    auto_switch=${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off
+    auto_lock=$ROOT/tmp/vward-dns-auto-sync.lock
+    [ -r "$ADMISSION" ] || fail admission_library_missing
+    . "$ADMISSION"
+    auto_updating=0
+    if [ "$1" = auto-suspend ] && [ -n "${VWARD_DNS_AUTO_UPDATE_TOKEN:-}" ]; then
+        auto_update_owner || fail updater_busy
+        auto_updating=1
+    else
+        vward_admission_enter dns-auto || exit 1
+    fi
+    if ! vward_lock_take "$auto_lock"; then
+        vward_admission_leave
+        [ "$auto_updating" = 0 ] || fail dns_auto_sync_busy
+        exit 0
+    fi
+    auto_tmp=
+    trap '[ -z "$auto_tmp" ] || rm -rf "$auto_tmp"; vward_lock_release "$auto_lock"; vward_admission_leave' EXIT
+    trap 'exit 130' HUP INT TERM
+    auto_tmp=$(mktemp -d "$ROOT/tmp/vward-dns-auto.XXXXXX") || fail work_directory
+    auto_call() {
+        VWARD_DNS_AUTO_ROLE=1 VWARD_DNS_AUTO_SCOPE="$auto_tmp/scope" \
+            VWARD_DNS_AUTO_PROOF="$auto_tmp/targets" VWARD_DNS_AUTO_TUNNEL="${auto_device:-}" \
+            VWARD_DNS_PILOT_STATE="$auto_state" "$0" "$1"
+    }
+    auto_owned() { present "$auto_state/media-owned" || present "$auto_state/media-enabled"; }
+    if [ -e "$TRIAL_PENDING" ]; then
+        [ "$auto_updating" = 0 ] || fail prior_trial_requires_restore
+        exit 0
+    fi
+
+    # This path is written atomically by the Go core. A missing or incomplete
+    # routing snapshot cannot authorize a new attachment.
+    if [ "$1" = auto-suspend ] || present "$auto_switch" || present "$MEDIA_OFF" || ! owned_file "$auto_targets"; then
+        if auto_owned; then auto_call media-disable; fi
+        exit $?
+    fi
+    [ -r "$PROFILE" ] || exit 1
+    . "$PROFILE"
+    vward_profile_load || exit 1
+    auto_device=${VWARD_TUNNEL_DEVICE:-}
+    case "$auto_device" in opkgtun[0-9]) ;; *) exit 1 ;; esac
+    dd if="$auto_targets" bs=9000 count=1 > "$auto_tmp/targets" 2>/dev/null || exit 1
+    [ "$(wc -c < "$auto_tmp/targets")" -lt 9000 ] || exit 1
+    {
+        IFS= read -r auto_header && IFS= read -r auto_owner && IFS= read -r auto_observed
+    } < "$auto_tmp/targets" || exit 1
+    auto_owner=${auto_owner#owner=}
+    auto_pid=${auto_owner%% *}
+    auto_started=${auto_owner#* }
+    auto_observed=${auto_observed#observed=}
+    case "$auto_pid:$auto_observed" in *[!0-9:]*|:*|*:) exit 1 ;; esac
+    auto_now=$(date +%s) || exit 1
+    if [ "$auto_header" != "tunnel=$auto_device" ] ||
+       ! vward_pid_start_var "$auto_pid" || [ "$VA_PS" != "$auto_started" ] ||
+       [ "$auto_observed" -gt "$auto_now" ] || [ "$((auto_now-auto_observed))" -ge 900 ]; then
+        if auto_owned; then auto_call media-disable; fi
+        exit $?
+    fi
+
+    # Manual scope takes precedence. Its active journal is immutable even
+    # when the owner edits the configuration file for the next enable.
+    : > "$auto_tmp/manual"
+    if owned_file "$MEDIA_OWNED"; then
+        sed -n '5,$p' "$MEDIA_OWNED" > "$auto_tmp/manual" || exit 1
+        if [ ! -s "$auto_tmp/manual" ]; then
+            auto_domains=$BASE/domains.txt
+            [ -r "$auto_domains" ] || auto_domains=$ROOT/opt/share/vward/dns-media/domains.txt
+            cp "$auto_domains" "$auto_tmp/manual" || exit 1
+        fi
+    elif present "$MEDIA_OWNED"; then
+        exit 1
+    fi
+    awk '
+        function inside(a,b) {
+            return a == b || (length(a)>length(b) && substr(a,length(a)-length(b))=="." b)
+        }
+        FILENAME == ARGV[1] {manual[$0]=1; next}
+        FNR <= 3 {next}
+        {
+            if (FNR > 35 || length($0)>253 || $0 !~ /^[a-z0-9-]+(\.[a-z0-9-]+)+$/) exit 1
+            for (name in manual) if (inside($0,name) || inside(name,$0)) next
+            if (++kept == 1) print "probe=" $0
+            print
+        }
+    ' "$auto_tmp/manual" "$auto_tmp/targets" >"$auto_tmp/scope" || exit 1
+    if [ ! -s "$auto_tmp/scope" ]; then
+        if auto_owned; then auto_call media-disable; fi
+        exit $?
+    fi
+    if auto_owned; then
+        owned_file "$auto_state/media-owned" || exit 1
+        sed '1,3d' "$auto_state/media-owned" > "$auto_tmp/previous" || exit 1
+        if cmp -s "$auto_tmp/scope" "$auto_tmp/previous" && present "$auto_state/media-enabled"; then
+            auto_call media-reconcile
+            exit $?
+        fi
+        auto_call media-disable || exit 1
+    fi
+    if auto_call media-enable; then exit 0; fi
+    # Restore the previous scope only when it remains a subset of the
+    # currently confirmed names.
+    if [ -s "$auto_tmp/previous" ] && ! auto_owned; then
+        sed '1d' "$auto_tmp/previous" > "$auto_tmp/old-zones" || exit 1
+        sed '1d' "$auto_tmp/scope" > "$auto_tmp/new-zones" || exit 1
+        compare_rules -23 "$auto_tmp/old-zones" "$auto_tmp/new-zones" > "$auto_tmp/withdrawn" || exit 1
+        if [ ! -s "$auto_tmp/withdrawn" ]; then
+            cp "$auto_tmp/previous" "$auto_tmp/scope" || exit 1
+            auto_call media-enable || exit 1
+        fi
+    fi
+    exit 1
+}
+
 [ "$#" = 1 ] || fail usage
 case "$1" in
+    auto-sync|auto-suspend) auto_sync "$1"; exit $? ;;
     media-status)
         if present "$MEDIA_ENABLED" && present "$MEDIA_OWNED"; then
             media_result=recovering
@@ -497,6 +720,9 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
         # New records carry their scope. Older records retain the built-in scope.
         sed '1,3d' "$RECOVERY" > "$WORK/scope" || fail invalid_recovery_record
         if [ -s "$WORK/scope" ]; then MEDIA_SCOPE=$WORK/scope; fi
+    elif [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
+        owned_file "${VWARD_DNS_AUTO_SCOPE:-}" || fail unsafe_dns_scope_file
+        MEDIA_SCOPE=$VWARD_DNS_AUTO_SCOPE
     elif present "$MEDIA_CONFIG"; then
         owned_file "$MEDIA_CONFIG" || fail unsafe_dns_scope_file
         case "$(ls -ldn "$MEDIA_CONFIG" 2>/dev/null)" in
@@ -571,13 +797,21 @@ if [ "$1" = plan ]; then
     exit 0
 fi
 
+if [ "$1" = media-enable ] && [ "${VWARD_DNS_AUTO_ROLE:-0}" != 1 ] && ! present "$MEDIA_OWNED" &&
+   present "$STATE/auto/media-owned"; then
+    "$0" auto-suspend || fail auto_scope_release_failed
+fi
 # Reuse VWARD's updater admission and route-change lock. The pilot must not
 # bypass a router where the routing journal already owns native writes.
 [ ! -e "$ROOT/opt/var/lib/vward/routing" ] && [ ! -L "$ROOT/opt/var/lib/vward/routing" ] ||
     fail routing_journal_present
 [ -r "$ADMISSION" ] || fail admission_library_missing
 . "$ADMISSION"
-vward_admission_enter dns-pilot || fail updater_busy
+if [ "$1" = media-disable ] && [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] && [ -n "${VWARD_DNS_AUTO_UPDATE_TOKEN:-}" ]; then
+    auto_update_owner || fail updater_busy
+else
+    vward_admission_enter dns-pilot || fail updater_busy
+fi
 vward_lock_take "$LOCK" || fail route_change_busy
 LOCKED=1
 if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
@@ -593,7 +827,10 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             owned_file "$RECOVERY" || fail missing_recovery_record
             : >"$WORK/before" && prepare_recovery &&
                 cmp -s "$WORK/recovery" "$RECOVERY" || fail invalid_recovery_record
-            if [ "$1" = media-disable ] || ! present "$MEDIA_ENABLED"; then
+            if [ "$1" = media-disable ] || ! present "$MEDIA_ENABLED" ||
+               { [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] &&
+                 { present "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off" ||
+                   ! auto_default_dns_unfiltered; }; }; then
                 media_disable
             else
                 [ ! -e "$MEDIA_OFF" ] || fail vward_is_off
@@ -603,6 +840,13 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             ;;
         media-enable)
             [ ! -e "$MEDIA_OFF" ] || fail vward_is_off
+            if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
+                [ "${VWARD_DNS_AUTO_TUNNEL:-}" = "$DEVICE" ] || fail media_tunnel_changed
+                [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off" ] || fail dns_auto_is_off
+                auto_default_dns_unfiltered || fail dns_auto_local_filter_unverified
+                grep -q '^vu_dns_auto_quiesce()' "${VWARD_UPDATER_ROOT:-$ROOT/opt/share/vward/updater}/current/vward-update-common-base.sh" || fail dns_auto_updater_unverified
+                snapshot "$WORK/startup" startup || fail startup_dns_unverified
+            fi
             ! present "$RECOVERY" || fail media_dns_already_owned
             capture_baseline
             [ ! -s "$WORK/before" ] || fail media_dns_requires_zero_rules
@@ -615,6 +859,11 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             private_dir "$STATE" && prepare_recovery || fail cannot_prepare_restore
             capture_baseline
             [ ! -s "$WORK/before" ] || fail media_dns_requires_zero_rules
+            if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
+                auto_current=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
+                owned_file "$auto_current" && cmp -s "${VWARD_DNS_AUTO_PROOF:-}" "$auto_current" || fail dns_auto_snapshot_changed
+                auto_routes_current || fail dns_auto_route_unverified
+            fi
             record "$WORK/recovery" "$RECOVERY" || fail cannot_record_restore
             UNDO=1
             while IFS= read -r rule; do ndm "$rule" || fail attach_failed; done <"$WORK/pilot"

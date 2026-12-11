@@ -868,6 +868,7 @@ if [ "$ACTION" = config-data ]; then
     # «Реклама и счётчики» of Autopodbor (fix.39): off | sandbox.
     AD_ADS=off; [ ! -e "$CONFIG_ETC/route-engine/ads.sandbox" ] || AD_ADS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/ads.on" ] || AD_ADS=on
     AD_DNS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/dnsblock.off" ] || AD_DNS=off
+    AD_DNS_AUTO=true; [ ! -e "$CONFIG_ETC/route-engine/dns-auto.off" ] || AD_DNS_AUTO=false
     kv_file "$CONFIG_ETC/route-engine/domain-classifier.conf" CLASSIFIER_ENABLED=CL_FLAG
     CL_ON=true; [ "$CL_FLAG" = 0 ] && CL_ON=false
     IPX="$(awk 'NF{print $1}' "${VWARD_POLICY_EXCLUDED:-$CONFIG_ETC/policy-sync/excluded.categories}" 2>/dev/null | head -n 500 | list_json)"
@@ -907,7 +908,7 @@ if [ "$ACTION" = config-data ]; then
       --arg group "${VWARD_POLICY_GROUP:-}" --argjson groups "${TGROUPS:-[]}" --argjson router "$ROUTER" \
       --argjson route_domains "${ROUTE_DOMAINS:-[]}" --argjson force "${FORCE:-[]}" --argjson adaptive "${ADAPT:-[]}" \
       --argjson categories "${CATS:-[]}" --argjson tunnel_guard "$TG" --argjson wan_guard "$WG_ON" --argjson components "$COMPONENTS" \
-      --argjson adaptive_on "$AD_ON" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
+      --argjson adaptive_on "$AD_ON" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson adaptive_dns_auto "$AD_DNS_AUTO" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
       --argjson w_en "$W_EN" --argjson w_ctl "$W_CTL" \
       --argjson wan_params "$WAN_PARAMS" --argjson agents_mode "$AGENTS_MODE" --argjson proposed "$PROPOSED" \
       --arg w_window "$(wnum "$W_WIN" 86400)" --arg w_switch "$(wnum "$W_SW" 20)" \
@@ -916,7 +917,7 @@ if [ "$ACTION" = config-data ]; then
       --arg u_feed "$(printf '%s\n' "$U_URL" | sed -n -E 's#^https://raw[.]githubusercontent[.]com/[^/]+/[^/]+/(main|beta|dev)/updates/[a-z0-9-]+/update-manifest[.]json$#\1#p')" \
       --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
       '{ok:true,writable:$writable,
-        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
+        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
         agents:{mode:$agents_mode,proposed:$proposed},
         tunnel_guard:{enabled:$tunnel_guard},wan_guard:{enabled:$wan_guard,params:$wan_params},components:$components,
         wifi:{ENABLED:($w_en==1),CONTROL_ENABLED:($w_ctl==1),WINDOW_SEC:($w_window|(tonumber? // null)),BAND_SWITCH_WARN:($w_switch|(tonumber? // null)),WEAK_5G_SAMPLE_WARN:($w_weak|(tonumber? // null)),WEAK_5G_RSSI:($w_rssi|(tonumber? // null))},
@@ -946,7 +947,7 @@ if [ "$ACTION" = config ]; then
         tunnel-guard) set -- "$OP" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=TUNNEL_GUARD_DISABLE ;;
         wan-guard) set -- "$OP" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=WAN_GUARD_DISABLE ;;
         component) set -- "$OP" "$TARGET" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=COMPONENT_DISABLE ;;
-        adaptive-mode|adaptive-ads|adaptive-dnsblock|classifier|smartdns-guard|tunnel-fallback|tunnel-return) set -- "$OP" "$VALUE" ;;
+        adaptive-mode|adaptive-ads|adaptive-dnsblock|adaptive-dns-auto|classifier|smartdns-guard|tunnel-fallback|tunnel-return) set -- "$OP" "$VALUE" ;;
         # «Smart DNS» on/off (owner 08.11); off takes VWARD's own rows away: confirmed.
         smartdns-feature) set -- "$OP" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=SMARTDNS_OFF ;;
         extra) set -- "$OP" "$TARGET" "$VALUE" ;;
@@ -1015,11 +1016,11 @@ fi
 # log-archive: every journal, the archived ones included, in one .tar.gz, streamed as it is
 # made (nothing is gathered in the router's memory first).
 if [ "$ACTION" = log-archive ]; then
-    [ "${REQUEST_METHOD:-GET}" = GET ] || { header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
-    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo 'Status: 405 Method Not Allowed'; echo 'Allow: GET'; header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { echo 'Status: 503 Service Unavailable'; header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -f "$LA_LIST"' EXIT
     journal_files > "$LA_LIST"
-    [ -s "$LA_LIST" ] || { header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
+    [ -s "$LA_LIST" ] || { echo 'Status: 404 Not Found'; header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
     echo 'Content-Type: application/gzip'
     echo "Content-Disposition: attachment; filename=\"vward-journals-$(date '+%Y%m%d-%H%M').tar.gz\""
     echo 'Cache-Control: no-store'
@@ -1078,6 +1079,23 @@ fi
 if [ "$ACTION" = ads-data ]; then
   header_json; [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
   AETC=/opt/etc/vward/ads-privacy-guard; AST=/opt/var/lib/vward/ads-privacy-guard
+  kv_file "${VWARD_ADS_CONTROL_STATE:-$AST/control.state}" paused=PAUSED
+  ADS_PAUSED=false; [ "$PAUSED" != 1 ] || ADS_PAUSED=true
+  ADS_ENABLED=true; [ ! -e "$COMPONENT_STATE/ads-privacy-guard.disabled" ] || ADS_ENABLED=false
+  if [ "$(qget view)" = summary ]; then
+    # The guard publishes this state. The Overview does not need its live probes.
+    CH_DIR=${VWARD_DNS_CHAIN_STATE:-/tmp/vward-dns-chain}
+    read_first "$CH_DIR/state" CH_STATE
+    if [ "$CH_STATE" = out ]; then
+      read_first "$CH_DIR/reason" CH_REASON
+      read_first "$CH_DIR/since" CH_SINCE
+    fi
+    "$JQ" -cn --argjson enabled "$ADS_ENABLED" --argjson paused "$ADS_PAUSED" \
+      --arg state "$CH_STATE" --arg reason "${CH_REASON:-}" --arg since "${CH_SINCE:-}" \
+      '{ok:true,component:"ads-privacy-guard",component_enabled:$enabled,paused:$paused,
+        dns_guard:(if $state == "out" then {chain_state:$state,chain_reason:$reason,chain_since:$since} else {} end)}'
+    exit 0
+  fi
   SETTINGS=/opt/bin/vward-ads-privacy-settings.sh; SRCCTL=/opt/bin/vward-ads-privacy-source-control.sh; JOB=/opt/bin/vward-ads-privacy-job.sh
   CLIENTS_BIN=${VWARD_ADS_CLIENTS_BIN:-/opt/bin/vward-ads-privacy-clients.sh}
   GUARD_BIN=${VWARD_ADS_DNS_GUARD_BIN:-/opt/bin/vward-ads-privacy-dns-guard.sh}
@@ -1101,7 +1119,6 @@ if [ "$ACTION" = ads-data ]; then
   GHOSTS="$(cat "$PD/GHOSTS")"; [ -n "$GHOSTS" ] || GHOSTS='[]'
   CLIENTS="$(cat "$PD/CLIENTS")"; [ -n "$CLIENTS" ] || CLIENTS='{}'
   ROUTEDNS="$(cat "$PD/ROUTEDNS")"; [ -n "$ROUTEDNS" ] || ROUTEDNS='{}'
-  PAUSED="$([ -r "$AST/control.state" ] && awk -F= '$1=="paused"{print $2;exit}' "$AST/control.state")"; [ "$PAUSED" = 1 ] || PAUSED=0
   # One pass over the verdicts: the ten newest judged (not trusted) domains, then
   # the four counts on the last line.  Memory stays small on a long file.
   VPASS="$(awk -F'|' '$3=="BLOCK"{b++} $2=="SUSPECT"{r++} $2=="ALLOW"{a++} $2=="TRUST"{t++}
@@ -1120,7 +1137,7 @@ EOF_COUNTS
   # The last scan and the newest domains it judged (the built-in trusted ones are left out).
   SCAN="$([ -r "$AST/last-run.status" ] && awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' "$AST/last-run.status" | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null)"; [ -n "$SCAN" ] || SCAN='{}'
   RECENT="$(printf '%s\n' "$VPASS" | sed '$d' | sort -r | "$JQ" -Rn '[inputs|split("\t")|{first_seen:.[0],domain:.[1],verdict:.[2],action:.[3],reason:.[4]}]' 2>/dev/null)"; [ -n "$RECENT" ] || RECENT='[]'
-  "$JQ" -n --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$([ "$PAUSED" = 1 ]&&echo true||echo false)" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$([ -e "$COMPONENT_STATE/ads-privacy-guard.disabled" ]&&echo false||echo true)" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
+  "$JQ" -n --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$ADS_PAUSED" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$ADS_ENABLED" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
   exit 0
 fi
 
@@ -1912,8 +1929,12 @@ EOF_ISTATS
       --argjson itdog_ip_categories "$ITDOG_IP_CATEGORIES" \
       --argjson loyal_ip_categories "$LOYAL_IP_CATEGORIES" \
       --argjson ip_index "$IP_INDEX_JSON" --argjson smartdns_held "$SD_HELD_JSON" --argjson services "$SERVICES_JSON" \
-      --argjson route_sources "$(awk -F'|' 'NF >= 4 && $1 ~ /^[a-z0-9-]+$/ {print $1 "\t" $2 "\t" $3 "\t" $4}' "${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}" 2>/dev/null |
-          "$JQ" -Rn '[inputs | split("\t") | {id: .[0], ts: (.[1] | tonumber? // 0), ok: (.[2] == "ok"), count: (.[3] | tonumber? // 0)}]' 2>/dev/null || echo '[]')" \
+      --argjson route_sources "$(awk -F'|' 'NF >= 4 && $1 ~ /^[a-z0-9-]+$/ {print}' "${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}" 2>/dev/null |
+          "$JQ" -Rn '[inputs | split("|") | (.[1] | tonumber? // 0) as $ts |
+            {id: .[0], ts: $ts, ok: (.[2] == "ok"), count: (.[3] | tonumber? // 0),
+             status: (if .[2] == "fail" then "fail" elif .[2] == "ok" then (if .[6] == "unchanged" then "unchanged" else "ok" end) else "unknown" end),
+             last_success: ((.[4] | tonumber?) // (if .[2] == "ok" and $ts > 0 then $ts else null end)),
+             copy: (if .[5] == "catalog" or .[5] == "retained" or .[5] == "missing" then .[5] else null end)}]' 2>/dev/null || echo '[]')" \
       '{
         ok:true,
         ts:$ts,
@@ -3826,6 +3847,10 @@ if [ "$ACTION" = "log" ]; then
                             print stamp "|POLICY_SCAN_ABORT|" $4
                         else if (event == "CHAIN_ABORT audit_summary_not_confirmed")
                             print stamp "|POLICY_SCAN_ABORT|reason=summary_unconfirmed"
+                        else if (event == "SUBNET_SYNC_START")
+                            print stamp "|POLICY_SYNC_START"
+                        else if (event ~ /^SUBNET_SYNC_FINISHED rc=[0-9]+$/)
+                            print stamp "|POLICY_SYNC_RESULT|" $4
                     }' "$1" 2>/dev/null
                 ;;
             *)
@@ -4225,6 +4250,8 @@ header_json
   --argjson isp "$ISP" \
   --argjson inet "$INET" \
   --argjson wg_interfaces "$WG_INTERFACES" \
+  --arg wan_interface "${VWARD_WAN_INTERFACE:-}" \
+  --arg wan_device "${VWARD_WAN_DEVICE:-}" \
   --arg managed_tunnel "${VWARD_TUNNEL_DEVICE:-}" \
   --arg gv "$GVERSION" \
   --arg gm "$GMODE" \
@@ -4344,6 +4371,8 @@ header_json
     mode:$gm,
     action:$ga,
 
+    interface:$wan_interface,
+    device:$wan_device,
     link:($isp.link // ""),
     connected:($isp.connected // ""),
     state:($isp.state // ""),
@@ -4351,15 +4380,16 @@ header_json
     address:($isp.address // ""),
     gateway:($inet.gateway.address // ""),
 
-    speed:($isp.port.speed // ""),
-    duplex:($isp.port.duplex // ""),
+    port_link:(($isp.port | objects | .link) // null | if . == "up" or . == "down" then . else null end),
+    speed:(($isp.port | objects | .speed) // ""),
+    duplex:(($isp.port | objects | .duplex) // ""),
     carrier:$carrier,
 
     gateway_accessible:
-      ($inet["gateway-accessible"] // false),
+      ($inet["gateway-accessible"] | if type == "boolean" then . else null end),
 
     dns_accessible:
-      ($inet["dns-accessible"] // false),
+      ($inet["dns-accessible"] | if type == "boolean" then . else null end),
 
     # Keenetic busy past the time limit answers nothing: unknown (null), not «no internet» (a Viva
     # 2026-10-13: «Нет интернета» while the provider never dropped).
