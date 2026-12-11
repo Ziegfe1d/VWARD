@@ -3821,6 +3821,9 @@ if [ "$ACTION" = "log" ]; then
     # full=1: the whole live journal, for «Скачать» (owner 13.11.2026: it saved only the entries shown).
     # The archives of earlier days come with «Архивировать».
     FULL="$(qget full)"; [ "$FULL" = 1 ] || FULL=
+    TIMELINE="$(qget timeline)"
+    HISTORY="$(qget history)"
+    [ "$NAME" != keenetic ] || TIMELINE=1
 
     # The two technical files also contain unrelated state and command output.
     # Only these timestamped diagnostics and their known fields reach the Panel.
@@ -3919,6 +3922,200 @@ if [ "$ACTION" = "log" ]; then
             echo "Журнал ещё не создан: программа пока ничего не записала."
         fi
     }
+
+    # The unified journal uses bounded snapshots. Legacy callers keep their original response.
+    if [ "$TIMELINE" = 1 ]; then
+        [ "${REQUEST_METHOD:-GET}" = GET ] || { header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+        HOURS=${HOURS:-24}
+        LOG_NOW=$(date +%s)
+        LOG_TZ=$(date +%z)
+        LOG_CUTOFF=$((LOG_NOW - HOURS * 3600))
+        LOG_ARCHIVE_FROM=$(date -d "@$LOG_CUTOFF" '+%Y%m%d-%H%M%S' 2>/dev/null) || LOG_ARCHIVE_FROM=
+        LOG_WORK="$(umask 077; mktemp -d /tmp/vward-console-timeline.XXXXXX)" || { header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
+        trap 'rm -rf "$LOG_WORK"' EXIT
+
+        log_filter_entries() {
+            awk -v cutoff="$LOG_CUTOFF" -v now="$LOG_NOW" -v tz="$LOG_TZ" -v cap="$1" -v native="$2" -v h="$HOURS" '
+                function epoch(t, z,    y,m,d,o) {
+                    y=substr(t,1,4)+0; m=substr(t,6,2)+0; d=substr(t,9,2)+0
+                    if (m<=2) {y--; m+=9} else m-=3
+                    d=365*y+int(y/4)-int(y/100)+int(y/400)+int((153*m+2)/5)+d-719469
+                    if (z=="") z=tz
+                    gsub(/:/,"",z); o=(z=="Z" ? 0 : (substr(z,1,1)=="-" ? -1 : 1)*(substr(z,2,2)*3600+substr(z,4,2)*60))
+                    return d*86400+substr(t,12,2)*3600+substr(t,15,2)*60+substr(t,18,2)-o
+                }
+                function safe(s, prefix,    low) {
+                    low=tolower(s)
+                    if (low ~ /begin [a-z ]*private key/) pem=1
+                    if (pem || low ~ /(^|[^a-z])(authorization|cookie|set-cookie|password|passwd|passphrase|[a-z_-]*token|[a-z_-]*secret|[a-z_-]*api[-_ ]?key|private[-_ ]?key|preshared[-_ ]?key|psk|client[-_ ]?id)"?[[:space:]]*[:=]/ ||
+                        low ~ /(bearer[[:space:]]|basic[[:space:]][a-z0-9+\/=]{8}|(vless|vmess|trojan|ss|hysteria2|tuic|https?):\/\/)/) {
+                        if (low ~ /end [a-z ]*private key/) pem=0
+                        return prefix " [скрыто]"
+                    }
+                    return s
+                }
+                function save() {
+                    if (entry=="") return
+                    if (cap) rows[n++ % cap]=entry
+                    else print entry
+                    entry=""
+                }
+                {
+                    sub(/\r$/, "")
+                    if ($0 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) {
+                        save(); dated++
+                        z=substr($0,20); sub(/^\.[0-9]+/,"",z); sub(/^ +/,"",z)
+                        if (match(z,/^([+-][0-9][0-9]:?[0-9][0-9]|Z)/)) z=substr(z,1,RLENGTH)
+                        else z=""
+                        at=epoch($0,z); if (!oldest || at<oldest) oldest=at
+                        keep=(at>=cutoff && at<=now)
+                        stamp=substr($0,1,19); if (z!="") stamp=stamp z
+                        prefix=stamp
+                        if (native && match($0,/\|KEENETIC\|[a-z]+\|[^|]*\|/)) prefix=substr($0,1,RSTART+RLENGTH-1)
+                        redacted=safe($0,prefix)
+                        if (keep) entry=redacted
+                    } else {
+                        line=safe($0,"")
+                        if (entry!="") entry=entry "\n    " line
+                        else if (!dated && line!="") print "@@VWARD-UNTIMED " line
+                    }
+                }
+                END {
+                    save()
+                    for (i=(n>cap ? n-cap : 0); i<n; i++) print rows[i % cap]
+                    if (cap && n>cap) print "@@VWARD-NOTE Показаны последние записи. Остальные доступны в выгрузке с учётом срока хранения."
+                    if (native && (!oldest || oldest>cutoff)) print "@@VWARD-NOTE Начало интервала не покрыто буфером Keenetic. Более ранние записи могли быть вытеснены."
+                    if (!native && !cap && oldest>cutoff) print "@@VWARD-NOTE Доступные файлы начинаются позже выбранного интервала. Более ранние записи могли быть удалены при ротации."
+                    if (!native && !n && cap && dated && !keep) print "За последние " h " ч записей нет."
+                }'
+        }
+
+        keenetic_snapshot() (
+            umask 077
+            dir="$NDM_CACHE_DIR/keenetic-log"; cache="$dir/current"
+            mkdir -p "$dir" || exit 1
+            if [ -f "$cache" ]; then
+                at=$(date -r "$cache" +%s 2>/dev/null) || at=0
+                [ "$LOG_NOW" -lt "$at" ] || [ "$((LOG_NOW-at))" -ge 30 ] || { cat "$cache"; exit; }
+            fi
+            [ -z "$(find "$dir/lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] || rmdir "$dir/lock" 2>/dev/null
+            mkdir "$dir/lock" 2>/dev/null || exit 1
+            trap 'rm -f "$dir/lock/raw" "$dir/lock/next"; rmdir "$dir/lock"' EXIT
+            if (ulimit -f 1024 && "$CURL" --disable --noproxy '*' --fail --silent --connect-timeout 1 --max-time 2 \
+                --max-filesize 524288 --header 'Content-Type: application/json' --data '{"once":true,"max-lines":500}' \
+                "$VWARD_RCI_BASE/show/log") > "$dir/lock/raw" 2>/dev/null &&
+                "$JQ" -er --arg today "$(date '+%Y-%m-%d %H:%M:%S')" --arg zone "$LOG_TZ" '
+                    def native_stamp:
+                        if test("^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?$") then
+                            if test("(Z|[+-][0-9]{2}:?[0-9]{2})$") then . else . + $zone end
+                        else
+                            capture("^(?<month>[A-Z][a-z]{2}) +(?<day>[0-9]{1,2}) (?<clock>[0-9]{2}:[0-9]{2}:[0-9]{2})$") |
+                            . as $m | (["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"] | index($m.month)) as $i |
+                            select($i != null) |
+                            (("0"+(($i+1)|tostring))[-2:] + "-" + ("0"+$m.day)[-2:] + " " + $m.clock) as $tail |
+                            (($today[0:4]|tonumber) - (if $tail > $today[5:] then 1 else 0 end) | tostring) + "-" + $tail + $zone
+                        end;
+                    def component_name: tostring | gsub("[^a-zA-Z0-9_.:-]"; "_") | .[:80];
+                    select((.log | type) == "object" or (.log | type) == "array") |
+                    .continued as $continued |
+                    (.log | to_entries | sort_by((.value.id // .key | tonumber?) // 0)) as $rows |
+                    [$rows[:500][] | .value | select(type=="object") |
+                        (.timestamp // .time // "" | strings | native_stamp) as $time |
+                        (.message | if type=="object" then .message else . end | strings) as $msg |
+                        ((.message | if type=="object" then .level else null end) // .level // ((.topics // "") | tostring | split(",") | last) // "" |
+                            tostring | ascii_downcase |
+                            if test("^(e|err|error|crit|critical|alert|emerg|emergency)$") then "error"
+                            elif test("^(w|warn|warning)$") then "warn"
+                            elif test("^(i|info|information|notice|debug|d)$") then "info" else "unknown" end) as $level |
+                        (.ident // .component // ((.topics // "") | tostring | split(",") | first) // "" | component_name) as $component |
+                        $time + "|KEENETIC|" + $level + "|" + $component + "|" +
+                          ($msg | gsub("\r";"") | gsub("\n";"\n    "))] as $events |
+                    if ($rows|length)>0 and ($events|length)==0 then error("invalid log rows") else
+                        (if $continued==true or ($rows|length)>=500 then "@@VWARD-NOTE Буфер Keenetic ограничен 500 записями за запрос." else empty end),
+                        (if ($events|length)<([$rows|length,500]|min) then "@@VWARD-NOTE Часть записей Keenetic имеет неподдерживаемый формат." else empty end),
+                        (if ($events|length)==0 then "Журнал пуст: записей пока нет." else $events[] end)
+                    end
+                ' "$dir/lock/raw" > "$dir/lock/next" 2>/dev/null; then :
+            else
+                echo 'Журнал недоступен: нет полного ответа системного журнала Keenetic.' > "$dir/lock/next"
+            fi
+            mv -f "$dir/lock/next" "$cache" && cat "$cache"
+        )
+
+        log_timeline_source() {
+            local source="$1" file size archive name n cap
+            if [ "$source" = keenetic ]; then
+                keenetic_snapshot > "$LOG_WORK/native" || echo 'Журнал недоступен: снимок Keenetic ещё не получен.' > "$LOG_WORK/native"
+                sed -n '/^@@VWARD-NOTE /p; /^Журнал /p' "$LOG_WORK/native"
+                if grep -q '^Журнал недоступен' "$LOG_WORK/native"; then return; fi
+                sed '/^@@VWARD-NOTE /d; /^Журнал /d' "$LOG_WORK/native" | log_filter_entries "$([ "$HISTORY" = 1 ] && echo 0 || echo "$COUNT")" 1
+                return
+            fi
+            file="${VWARD_ROOT_PREFIX:-}$(log_file "$source")"
+            n=0; cap="$COUNT"
+            if [ "$HISTORY" = 1 ]; then
+                cap=0
+                for archive in "$LOG_ROOT/vward/archive/${file##*/}".*.gz; do
+                    [ -f "$archive" ] && [ ! -L "$archive" ] || continue
+                    name=${archive##*/}; name=${name#"${file##*/}".}
+                    [ -z "$LOG_ARCHIVE_FROM" ] || ! expr "${name%.gz}" '<' "$LOG_ARCHIVE_FROM" >/dev/null || continue
+                    printf '%s\n' "$archive"
+                done | LC_ALL=C sort -r | head -n 5 > "$LOG_WORK/archives"
+                while IFS= read -r archive; do
+                    n=$((n+1))
+                    if [ "$n" -gt 4 ]; then echo '@@VWARD-NOTE Часть архивов VWARD не прочитана из-за лимита.'; n=4; break; fi
+                    (gzip -dc "$archive" 2>/dev/null; echo $? > "$LOG_WORK/gzip-status") | head -c 131073 > "$LOG_WORK/raw"
+                    size=$(wc -c < "$LOG_WORK/raw")
+                    if [ "$size" -gt 131072 ]; then echo '@@VWARD-NOTE Архив VWARD усечён по объёму.'; fi
+                    if [ "$size" -le 131072 ] && [ "$(cat "$LOG_WORK/gzip-status")" != 0 ]; then
+                        echo '@@VWARD-NOTE Архив VWARD прочитан не полностью.'
+                    fi
+                    log_rows "$LOG_WORK/raw" "$source" 0 > "$LOG_WORK/archive.$n"
+                done < "$LOG_WORK/archives"
+            fi
+            if [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ]; then
+                size=$(wc -c < "$file")
+                if [ "$size" -gt 131072 ]; then echo '@@VWARD-NOTE Начало файла VWARD пропущено из-за лимита объёма.'; fi
+                tail -c 131072 "$file" > "$LOG_WORK/live"
+            else
+                : > "$LOG_WORK/live"
+                if [ "$n" -eq 0 ]; then echo 'Журнал недоступен: файл VWARD не читается или ещё не создан.'
+                else echo '@@VWARD-NOTE Текущий файл VWARD недоступен. Показаны доступные архивы.'; fi
+            fi
+            if [ "$n" -gt 0 ] || [ -s "$LOG_WORK/live" ]; then
+                {
+                    while [ "$n" -gt 0 ]; do cat "$LOG_WORK/archive.$n"; n=$((n-1)); done
+                    log_rows "$LOG_WORK/live" "$source" 0
+                } | log_filter_entries "$cap" 0
+            fi
+        }
+
+        header_text
+        [ "$HISTORY" != 1 ] || renice -n 19 -p $$ >/dev/null 2>&1 || :
+        printf '@@VWARD-TZ %s\n' "$LOG_TZ"
+        case "$NAME" in
+            all|vward)
+                LNAMES="$LOG_ALL_NAMES"
+                if [ "$HISTORY" = 1 ]; then LNAMES="$LNAMES cron wifi policysync"; fi
+                if [ "$NAME" = all ]; then LNAMES="$LNAMES keenetic"; fi
+                for LN in $LNAMES; do
+                    echo "@@VWARD-LOG $LN"
+                    log_timeline_source "$LN"
+                done
+                ;;
+            keenetic)
+                echo '@@VWARD-LOG keenetic'
+                log_timeline_source keenetic
+                ;;
+            *)
+                if log_file "$NAME" >/dev/null; then
+                    echo "@@VWARD-LOG $NAME"
+                    log_timeline_source "$NAME"
+                else echo 'Журнал недоступен: неизвестный журнал.'; fi
+                ;;
+        esac
+        exit 0
+    fi
 
     header_text
     if [ "$NAME" = all ]; then

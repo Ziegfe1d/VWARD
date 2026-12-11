@@ -34,6 +34,8 @@ script = r"""
 const S = { logs: {}, loadedAt: {} }, LOGINFO = [], LOG_HOURS = 24, LOG_MAX = 1000, LOGMORE = {};
 let logNewest = true, current = 'other', logTab = 'all', calls = 0, mode = {}, logShown = {}, logN = 50, editing = false;
 const LOG_TABS = [{ id: 'wan', label: 'Интернет' }, { id: 'tunnel', label: 'VPN' }, { id: 'cron', label: 'Расписание' }];
+const logUnified = id => id === 'all' || id === 'vward' || id === 'keenetic';
+const logLabel = id => (LOG_TABS.find(t => t.id === id) || {}).label || id;
 const render = () => {}, $ = () => null, esc = x => String(x), ico = () => '', fmtTime = x => x, errText = x => x.error;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // «Все» is one request (owner 12.11.2026): every source after its «@@VWARD-LOG name» line; a
@@ -41,7 +43,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function apiText(action, p) {
   calls++; await sleep(20);
   if (p.name === 'all') {
-    const names = LOG_TABS.filter(t => t.id !== 'cron').map(t => t.id);
+    const names = LOG_TABS.filter(t => t.id !== 'cron').map(t => t.id).concat('keenetic');
     if (names.every(n => mode[n] === 'fail')) throw new Error('роутер не ответил за 20 секунд');
     return names.filter(n => mode[n] !== 'fail').map(n => '@@VWARD-LOG ' + n + '\n' + (mode[n] || '')).join('\n');
   }
@@ -52,11 +54,12 @@ async function apiText(action, p) {
 """ + merge + loader + r"""
 (async () => {
   const out = {};
-  mode = { wan: '2026-11-02 21:40:00+0300 class=HEALTHY', tunnel: '2026-11-02 21:41:47|OK' };
+  mode = { wan: '2026-11-02 21:40:00+0300 class=HEALTHY', tunnel: '2026-11-02 21:41:47|OK',
+    keenetic: '2026-11-02 21:41:55+0300|KEENETIC|warn|ndm|test' };
   await loadLog('all', true);
   out.first = S.logs.all; const at1 = S.loadedAt['log:all']; out.warn1 = LOGWARN.all;
   // Both requests fail: the timeline and its time stay, a warning says so, sources say «не обновился».
-  mode = { wan: 'fail', tunnel: 'fail' };
+  mode = { wan: 'fail', tunnel: 'fail', keenetic: 'fail' };
   await sleep(5);
   await loadLog('all', true);
   out.afterFailure = S.logs.all; out.timeKept = S.loadedAt['log:all'] === at1; out.warn2 = LOGWARN.all;
@@ -64,7 +67,7 @@ async function apiText(action, p) {
   calls = 0; await loadLog('all', true, true); out.backoffCalls = calls;
   out.states2 = LOGINFO.map(i => i.state);
   // One source fails: the other's new entries and the failed one's previous entries, with a warning.
-  mode = { wan: '2026-11-02 21:50:00+0300 class=DOWN', tunnel: 'fail' };
+  mode = { wan: '2026-11-02 21:50:00+0300 class=DOWN', tunnel: 'fail', keenetic: 'Журнал недоступен: ошибка RCI.' };
   await loadLog('all', true);
   out.partial = S.logs.all; out.warn3 = LOGWARN.all; out.states3 = LOGINFO.map(i => i.state);
   // Every source answers «empty»: an empty window is said as such.
@@ -82,7 +85,7 @@ async function apiText(action, p) {
   await q1; out.ownerCalls = calls; out.latest = S.logs.all.includes('newest'); out.q = q1 === q2;
   // A fresh Panel whose first load fails: «не прочитаны», never «пусты».
   for (const k of Object.keys(LOGGOOD)) delete LOGGOOD[k];
-  mode = { wan: 'fail', tunnel: 'fail' };
+  mode = { wan: 'fail', tunnel: 'fail', keenetic: 'fail' };
   await loadLog('all', true);
   out.fresh = S.logs.all;
   // One journal tab: a failure keeps its last good text with a warning.
@@ -100,19 +103,19 @@ if "21:41:47" not in o["first"] or o["warn1"]:
     fail("first load: " + json.dumps(o))
 if o["afterFailure"] != o["first"] or not o["timeKept"]:
     fail("RED: a failed refresh replaced the last good timeline or renewed its time: " + json.dumps(o))
-if "не обновились" not in o["warn2"] or o["states2"] != ["stale", "stale"]:
+if "не обновились" not in o["warn2"] or o["states2"] != ["stale", "stale", "stale"]:
     fail("the failure must be said, the sources «не обновился»: " + json.dumps(o))
-if "21:50:00" not in o["partial"] or "21:41:47" not in o["partial"] or "1 из 2" not in o["warn3"] or o["states3"] != ["ok", "stale"]:
+if "21:50:00" not in o["partial"] or "21:41:47" not in o["partial"] or "ошибка RCI" not in o["warn3"] or o["states3"] != ["ok", "stale", "stale"]:
     fail("a partial failure: new entries plus the failed source's previous ones, with a warning: " + json.dumps(o))
 if o["backoffCalls"] != 0:
     fail("the automatic refresh right after a failed one must wait: " + json.dumps(o))
-if o["empty"] != "Журналы пусты" or o["warn4"]:
+if o["empty"] != "За период записей нет." or o["warn4"]:
     fail("an empty window answered by the sources: " + json.dumps(o))
 if not o["samePromise"] or o["autoCalls"] != 1:
     fail("RED: «Все» is one request, and refreshes must not pile up: " + json.dumps(o))
 if o["ownerCalls"] != 2 or not o["latest"] or not o["q"]:
     fail("the owner's request during a run must run once more and end with the newest answer: " + json.dumps(o))
-if not o["fresh"].startswith("Журналы не прочитаны") :
+if not o["fresh"].startswith("За период нет подтверждённых записей"):
     fail("RED: a failed first load must not read «Журналы пусты»: " + json.dumps(o))
 if "22:10:00" not in o["tab"] or "не обновился" not in o["tabWarn"]:
     fail("one journal: the last good text stays with a warning: " + json.dumps(o))
@@ -149,7 +152,7 @@ if not (got[0].startswith("err:") and "502" in got[0] and got[1] == "err:код 
         and got[4] == "json:роутер не передал ответ за 20 секунд" and got[5] == "timer:1"):
     fail("apiText must fail on HTTP errors, JSON errors and a stalled body: " + json.dumps(got))
 # owner 12.11.2026: nothing loads by itself; «Показать журнал» asks for N entries, «Показать ещё» for N more.
-for need in ("apiText('log', { name: 'all', count: want, hours: LOG_HOURS })", "else if (a === 'log-show') { logShown[logTab] = logN;",
+for need in ("apiText('log', { name: tab, timeline: 1, count: want, hours: hours })", "else if (a === 'log-show') { logShown[logTab] = logN;",
              "Math.min(LOG_MAX, (logShown[logTab] || logN) + logN)", 'id="logSrc"', 'id="logWarn"', "Показать журнал", "Обновить журнал"):
     if need not in JS:
         fail("the Panel lacks " + need)

@@ -856,14 +856,15 @@ const LOG_TABS = [
   { id: 'supervisor', label: 'Агент компонентов' }, { id: 'housekeeping', label: 'Обслуживание' }, { id: 'integrity', label: 'Целостность файлов' }, { id: 'off', label: 'Отключение VWARD' }
 ];
 // «Все»: every journal in one timeline (first, and open by default).
-const LOG_VIEW = [{ id: 'all', label: 'Все' }].concat(LOG_TABS);
+const LOG_VIEW = [{ id: 'all', label: 'Все' }, { id: 'vward', label: 'VWARD' }, { id: 'keenetic', label: 'Keenetic' }].concat(LOG_TABS);
 const logLabel = id => (LOG_VIEW.find(t => t.id === id) || {}).label || id;
+const logUnified = id => id === 'all' || id === 'vward' || id === 'keenetic';
 // logTime LINE: the time an entry starts with («2026-10-04 11:40:12», «…+0300», «…T…Z»), or null.
-function logTime(line) {
-  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?/.exec(line);
+function logTime(line, routerZone) {
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?/.exec(line);
   if (!m) return null;
-  const tz = !m[3] ? '' : m[3] === 'Z' ? 'Z' : m[3].replace(/^([+-]\d{2}):?(\d{2})$/, '$1:$2');
-  const t = Date.parse(m[1] + 'T' + m[2] + tz);
+  const tz = (m[4] || routerZone || '').replace(/^([+-]\d{2}):?(\d{2})$/, '$1:$2');
+  const t = Date.parse(m[1] + 'T' + m[2] + (m[3] || '') + tz);
   return isNaN(t) ? null : t;
 }
 // mergeLogs PARTS: [{label, text}] as one timeline, oldest first; a line without a time
@@ -879,7 +880,8 @@ function logTime(line) {
 // Each journal on its own keeps its raw lines.
 function logRestamp(line, t) {
   const d = new Date(t), p2 = n => String(n).padStart(2, '0'), off = -d.getTimezoneOffset();
-  const stamp = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) +
+  const ms = d.getMilliseconds() ? '.' + String(d.getMilliseconds()).padStart(3, '0') : '';
+  const stamp = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + ms +
     (off < 0 ? '-' : '+') + p2(Math.floor(Math.abs(off) / 60)) + p2(Math.abs(off) % 60);
   return line.replace(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})?/, stamp);
 }
@@ -888,9 +890,9 @@ function mergeLogs(parts, newestFirst, info, limit) {
   parts.forEach(p => {
     let last = null, latest = null, n = 0;
     const text = String(p.text || ''), first = text.trim().split('\n')[0] || '';
-    text.split('\n').forEach(line => {
-      if (!line.trim()) return;
-      const t = logTime(line);
+    text.replace(/\n$/, '').split('\n').forEach(line => {
+      if (!line.trim() && !last) return;
+      const t = logTime(line, p.zone);
       if (t == null && last) { last.lines.push('    ' + line); return; }
       if (t == null) return;
       last = { t: t, n: entries.length, lines: ['[' + p.label + '] ' + logRestamp(line, t)] };
@@ -898,7 +900,7 @@ function mergeLogs(parts, newestFirst, info, limit) {
     });
     if (info) info.push({ label: p.label, last: latest, state: n ? 'ok' : /^Журнал недоступен/.test(first) ? 'error' : /^Журнал ещё не создан/.test(first) ? 'missing' : /^За последние \d+ ч записей нет/.test(first) ? 'quiet' : 'empty' });
   });
-  entries.sort((a, b) => newestFirst ? b.t - a.t || b.n - a.n : a.t - b.t || a.n - b.n);
+  entries.sort((a, b) => (newestFirst ? b.t - a.t : a.t - b.t) || a.n - b.n);
   // limit: the newest LIMIT entries of the timeline, in the chosen order.
   const kept = !limit || entries.length <= limit ? entries : newestFirst ? entries.slice(0, limit) : entries.slice(-limit);
   return kept.map(e => e.lines.join('\n')).join('\n');
@@ -956,6 +958,13 @@ function logEntry(raw) {
   let src = '', line = raw.split('\n')[0], more = raw.split('\n').slice(1).map(x => x.trim()).filter(Boolean);
   const sm = /^\[([^\]]+)\] (.*)$/.exec(line); if (sm) { src = sm[1]; line = sm[2]; }
   const t = logTime(line), body = line.replace(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*\|?\s*/, '');
+  const native = /^KEENETIC\|(info|warn|error|unknown)\|([^|]*)\|(.*)$/.exec(body);
+  if (native) {
+    const component = native[2] || 'система';
+    const caption = { info: 'Информация', warn: 'Предупреждение', error: 'Ошибка', unknown: 'Уровень неизвестен' }[native[1]];
+    return { t: t, src: (src || 'Keenetic') + ' · ' + component + ' · ' + caption, code: 'KEENETIC', text: native[3], more: more,
+      level: native[1] === 'error' ? 'crit' : native[1] === 'warn' ? 'warn' : 'info' };
+  }
   // A code first, after «|» or a space (CONSOLE_CONFIG op ...): words instead.
   const cm = /^([A-Z][A-Z0-9_]{2,})(?:\s*\|\s*|\s+|$)/.exec(body), code = cm ? cm[1] : '';
   const parts = (cm ? body.slice(cm[0].length) : body).split('|').map(x => x.trim()).filter(Boolean);
@@ -1073,7 +1082,7 @@ function logFeed(text) {
     const e = logEntry(entry);
     const d = e.t ? new Date(e.t).toLocaleDateString('ru-RU') : '';
     const key = e.src + '\n' + e.level + '\n' + e.text + '\n' + e.more.join(' ');
-    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; return; }
+    if (rep && rep.key === key && d === day && !/^(Keenetic|VWARD · )/.test(e.src)) { rep.n++; rep.b = e.t; return; }
     flush();
     if (d && d !== day) { day = d; out.push('<div class="log-day">' + esc(d) + '</div>'); }
     if (logImportant && /^HINT_/.test(e.code) && (e.level === 'info' || e.level === 'ok')) { if (hintAt < 0) { hintAt = out.length; out.push(''); } hints.push(card(e)); return; }
@@ -3016,19 +3025,20 @@ const RENDER = {
     // request, «Показать ещё» for more; the filters sit under the button by the search, the
     // actions are buttons with words under the journal.
     const shown = !!logShown[logTab], text = shown ? S.logs[logTab] : null, busy = !!LOGRUN[logTab];
-    const set = logTab !== 'all' || !logImportant || logN !== 50 || !logNewest || !logWrap;
+    const set = logTab !== 'all' || !logImportant || logN !== 50 || LOG_HOURS !== 24 || !logNewest || !logWrap;
     const fbtn = '<button class="icon-btn filter-btn' + (set ? ' on' : '') + '" type="button" data-act="log-filters" aria-expanded="' + logFilters + '" aria-label="Фильтр" title="Фильтр">' + ico('sliders') + '</button>';
     const chips = (label, attr, opts, cur) => '<p class="chips-label">' + label + '</p><div class="chips" role="group" aria-label="' + label + '">' +
       opts.map(o => '<button type="button" ' + attr + ' data-v="' + o[0] + '" aria-pressed="' + (String(o[0]) === String(cur)) + '">' + esc(o[1]) + '</button>').join('') + '</div>';
-    const sum = [logLabel(logTab) === 'Все' ? 'Все источники' : logLabel(logTab), logImportant ? 'важное' : 'все записи', 'по ' + logN].concat(logTab === 'all' && !logNewest ? ['сначала старые'] : []).join(' · ');
-    const name = logTab === 'all' ? 'все журналы' : 'журнал «' + logLabel(logTab) + '»';
+    const sum = [logTab === 'all' ? 'VWARD и Keenetic' : logLabel(logTab), logImportant ? 'важное' : 'все записи', 'за ' + LOG_HOURS + ' ч', 'по ' + logN].concat(logUnified(logTab) && !logNewest ? ['сначала старые'] : []).join(' · ');
+    const name = logTab === 'all' || logTab === 'vward' ? 'журналы VWARD' : 'журнал «' + logLabel(logTab) + '»';
     return '<section class="block" aria-label="Журналы"><div class="panel">' + searchBar('log-search', logQuery, 'Найти в журнале', fbtn) +
       (logFilters ? '<p class="chips-label">Источник</p><div class="chips" role="group" aria-label="Источник журнала">' + LOG_VIEW.map(t => '<button type="button" data-log="' + t.id + '" aria-pressed="' + (t.id === logTab) + '">' + esc(t.label) + '</button>').join('') + '</div>' +
         chips('Важность', 'data-act="log-view"', [['important', 'Важное'], ['all', 'Все']], logImportant ? 'important' : 'all') +
+        chips('Период', 'data-act="log-hours"', [1, 6, 24, 72, 168].map(h => [h, h + ' ч']), LOG_HOURS) +
         chips('Записей за раз', 'data-act="log-n"', LOG_STEPS.map(n => [n, String(n)]), logN) +
-        (logTab === 'all' ? chips('Порядок', 'data-act="log-order"', [['newest', 'Сначала новые'], ['oldest', 'Сначала старые']], logNewest ? 'newest' : 'oldest') : '') +
+        (logUnified(logTab) ? chips('Порядок', 'data-act="log-order"', [['newest', 'Сначала новые'], ['oldest', 'Сначала старые']], logNewest ? 'newest' : 'oldest') : '') +
         chips('Длинные строки', 'data-act="log-wrap"', [['1', 'Переносить'], ['0', 'В одну строку']], logWrap ? '1' : '0') +
-        (logTab === 'all' && shown ? '<div id="logSrc">' + logSources() + '</div>' : '')
+        (logUnified(logTab) && shown ? '<div id="logSrc">' + logSources() + '</div>' : '')
         : '<p class="panel-desc log-sum">' + esc(sum) + '</p>') +
       (shown ? '<div class="logfeed' + (logWrap ? '' : ' nowrap') + '" id="logBox">' + logFeed(logPick(text, logQuery)) + '</div>' +
           (LOGMORE[logTab] && !logQuery ? '<div class="panel-actions log-more-row">' + btn('log-more', '', 'Показать ещё ' + logN, 'small') + '</div>' : '')
@@ -3036,9 +3046,9 @@ const RENDER = {
       '<p class="field-warn" id="logWarn"' + (shown && LOGWARN[logTab] ? '' : ' hidden') + '>' + esc(LOGWARN[logTab] || '') + '</p>' +
       (shown ? '<p class="log-at" id="logAt">' + esc(logStamp(logTab)) + '</p>' : '') +
       '<div class="panel-actions"><button class="btn primary log-show' + (busy ? ' spinning' : '') + '" type="button" data-act="log-show"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + ico(shown ? 'refresh' : 'logs') + (shown ? 'Обновить журнал' : 'Показать журнал') + '</button></div>' +
-      '<div class="panel-actions even log-acts">' + btn('log-save', 'download', 'Скачать') + btn('log-copy', 'copy', 'Копировать') + btn('log-save-all', 'archive', 'Архивировать') +
-        btn('ask', 'trash', 'Очистить', 'danger', ' data-confirm="log-clear" data-what="' + esc(logTab) + '"') + '</div>' +
-      confirmBox('log-clear', 'Очистить ' + name + '? Записи удалятся с роутера, архивы останутся.', 'Очистить', true) +
+      '<div class="panel-actions even log-acts">' + (logTab === 'all' ? '' : btn('log-save', 'download', 'Скачать')) + btn('log-copy', 'copy', 'Копировать') + btn('log-save-all', 'archive', 'Скачать оба') +
+        (logTab === 'keenetic' ? '' : btn('ask', 'trash', 'Очистить', 'danger', ' data-confirm="log-clear" data-what="' + esc(logTab === 'vward' ? 'all' : logTab) + '"')) + '</div>' +
+      (logTab === 'keenetic' ? '' : confirmBox('log-clear', 'Очистить ' + name + '? Записи удалятся с роутера, архивы останутся.', 'Очистить', true)) +
       '</div></section>' + journalPanel();
   },
 
@@ -5281,7 +5291,7 @@ async function refreshPage(busy, auto) {
 }
 // The open journal follows the router: on opening, every REFRESH_SEC while shown,
 // on coming back to the tab, and right before it is saved.
-const LOG_HOURS = 24;
+let LOG_HOURS = 24;
 // fix.35.3 (02.11: «Журналы пусты» at 21:45 over entries shown until 21:41, every source «не
 // читается», the time renewed): a failed refresh keeps the last good text of each source and its
 // time, with a warning; an empty window is said only when the sources answered so. One load per
@@ -5303,60 +5313,89 @@ function loadLog(tab, force, auto) {
   return run.p;
 }
 const logFailed = x => /^Журнал недоступен/.test(String(x || '').trim());
-// logFull TAB: the whole live journal of a source; «Все» - every source in one timeline, as on the screen.
+const logSourceLabel = id => id === 'keenetic' ? 'Keenetic' : 'VWARD · ' + logLabel(id);
+function logTimelineExport(tab, hours, got, newestFirst) {
+  const wanted = tab === 'keenetic' ? ['keenetic'] : LOG_TABS.map(t => t.id).concat(['wifi', 'policysync'], tab === 'all' ? ['keenetic'] : []);
+  const ids = Array.from(new Set(wanted));
+  const parts = ids.map(id => ({ label: logSourceLabel(id), text: got[id], zone: got.zone }));
+  const notes = ids.flatMap(id => {
+    const text = got[id], first = String(text || '').split('\n')[0];
+    const status = text == null ? 'Журнал недоступен: источник отсутствует в ответе.' : /^Журнал /.test(first) ? first : '';
+    return [status].concat(got.notes[id] || []).filter(Boolean).map(s => '[' + logSourceLabel(id) + '] ' + s);
+  });
+  const undated = ids.flatMap(id => (got.untimed[id] || []).map(s => '[' + logSourceLabel(id) + '] ' + s));
+  const merged = mergeLogs(parts, newestFirst, null, 0).split('\n').map(line =>
+    line.startsWith('[VWARD · ') ? line + '|level=' + logEntry(line).level : line).join('\n');
+  return ['Журналы: ' + (tab === 'all' ? 'Keenetic и VWARD' : logLabel(tab)),
+    'Период: последние ' + hours + ' ч. Смещение времени роутера: ' + (got.zone || 'неизвестно') + '.',
+    ...notes, '', merged || 'В доступных данных нет записей с отметкой времени.',
+    ...(undated.length ? ['', 'Строки без отметки времени:', ...undated] : []), ''].join('\n');
+}
+// Other tabs retain their original per-component download.
 async function logFull(tab) {
-  if (tab !== 'all') {
+  if (!logUnified(tab)) {
     const text = await apiText('log', { name: tab, full: 1 });
     if (logFailed(text)) throw new Error(text.trim());
     return text;
   }
-  const got = logSplit(await apiText('log', { name: 'all', full: 1 }));
-  const parts = LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => {
-    const text = got[tb.id];
-    if (text == null) throw new Error('ответ неполный, нет журнала «' + tb.label + '»');
-    if (logFailed(text)) throw new Error('«' + tb.label + '»: ' + text.trim());
-    return { label: tb.label, text };
-  });
-  return mergeLogs(parts, logNewest, null, 0);
+  const hours = LOG_HOURS;
+  const got = logSplit(await apiText('log', { name: tab, timeline: 1, history: 1, hours: hours }));
+  return logTimelineExport(tab, hours, got, logNewest);
 }
 async function loadLogOnce(tab) {
   const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-  const want = logShown[tab] || logN;
-  if (tab === 'all') {
-    // «Расписание» is crond's own record of every start, not events: only in its tab.
-    // The last 24 hours only, cut by the API (owner 02.11); older entries stay in the files and archives.
-    // One request for every source (owner 12.11.2026), each source after its «@@VWARD-LOG name» line.
-    const srcs = LOG_TABS.filter(tb => tb.id !== 'cron'), old = (tb, why) => { const g = LOGGOOD[tb.id]; return { label: tb.label, text: g ? g.text : 'Журнал недоступен: ' + why, err: why, at: g && g.at }; };
+  const want = logShown[tab] || logN, hours = LOG_HOURS;
+  if (logUnified(tab)) {
+    const ids = tab === 'keenetic' ? ['keenetic'] : LOG_TABS.filter(t => t.id !== 'cron').map(t => t.id).concat(tab === 'all' ? ['keenetic'] : []);
+    const key = id => id + ':' + hours;
+    const old = (id, why) => {
+      const g = LOGGOOD[key(id)];
+      return { label: logSourceLabel(id), text: g ? g.text : 'Журнал недоступен: ' + why, zone: g && g.zone, err: why, at: g && g.at };
+    };
     let parts;
     try {
-      const got = logSplit(await apiText('log', { name: 'all', count: want, hours: LOG_HOURS }));
-      parts = srcs.map(tb => {
-        const x = got[tb.id];
-        if (x == null) return old(tb, 'нет в ответе роутера');
-        if (!logFailed(x)) LOGGOOD[tb.id] = { text: x, at: Date.now() };
-        return { label: tb.label, text: x };
+      const got = logSplit(await apiText('log', { name: tab, timeline: 1, count: want, hours: hours }));
+      parts = ids.map(id => {
+        const x = got[id];
+        if (x == null) return old(id, 'нет в ответе роутера');
+        if (logFailed(x)) return old(id, x.trim().split('\n')[0].replace(/^Журнал недоступен: */, ''));
+        LOGGOOD[key(id)] = { text: x, zone: got.zone, at: Date.now() };
+        return { label: logSourceLabel(id), text: x, zone: got.zone, notes: got.notes[id] || [] };
       });
-    } catch (e) { parts = srcs.map(tb => old(tb, e.message)); }
-    LOGPARTS.length = 0; parts.forEach(p => LOGPARTS.push(p));
+    } catch (e) { parts = ids.map(id => old(id, e.message)); }
+    if (hours !== LOG_HOURS) return S.logs[tab];
+    LOGPARTS[tab] = parts;
     const info = [], merged = mergeLogs(parts, logNewest, info, want);
-    LOGMORE.all = want < LOG_MAX && merged.split('\n').filter(l => l && !l.startsWith('    ')).length >= want;
-    parts.forEach((p, i) => { if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err }); });
-    LOGINFO.length = 0; info.forEach(i => LOGINFO.push(i));
+    LOGMORE[tab] = want < LOG_MAX && merged.split('\n').filter(l => l && !l.startsWith('    ')).length >= want;
+    parts.forEach((p, i) => {
+      if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err });
+      info[i].notes = p.notes || [];
+    });
+    if (logTab === tab) { LOGINFO.length = 0; info.forEach(i => LOGINFO.push(i)); }
     const bad = parts.filter(p => p.err), why = bad.length ? bad[0].err : '';
-    LOGBACK.all = bad.length ? Date.now() + 60000 : 0;
-    if (bad.length === parts.length && LOGGOOD.all) {
-      // Nothing came: the last good timeline stays with its own time.
-      S.logs.all = LOGGOOD.all.text;
-      LOGWARN.all = 'Журналы не обновились (' + why + '): показаны записи на ' + hhmm(LOGGOOD.all.at);
+    LOGBACK[tab] = bad.length ? Date.now() + 60000 : 0;
+    const snapshot = 'timeline:' + key(tab), g = LOGGOOD[snapshot];
+    if (bad.length === parts.length && g) {
+      S.logs[tab] = g.text;
+      LOGWARN[tab] = 'Журналы не обновились (' + why + '): показаны записи на ' + hhmm(g.at);
     } else {
-      S.logs.all = merged || (bad.length ? 'Журналы не прочитаны: ' + why : 'Журналы пусты');
-      S.loadedAt['log:all'] = Date.now();
-      if (merged) LOGGOOD.all = { text: merged, at: Date.now() };
-      LOGWARN.all = bad.length ? 'Не обновились ' + bad.length + ' из ' + parts.length + ' журналов (' + why + ')' + (bad.some(p => p.at) ? ': у них показаны прежние записи' : '') : '';
+      const limited = parts.filter(p => p.notes && p.notes.length);
+      S.logs[tab] = merged || (bad.length || limited.length ? 'За период нет подтверждённых записей в доступной части журнала.' : 'За период записей нет.');
+      S.loadedAt['log:' + tab] = Date.now();
+      if (merged) LOGGOOD[snapshot] = { text: merged, at: Date.now() };
+      const relevant = bad.find(p => p.label === 'Keenetic') || bad[0];
+      const native = limited.find(p => p.label === 'Keenetic');
+      LOGWARN[tab] = [
+        relevant ? 'Не обновились ' + bad.length + ' из ' + parts.length + ' источников. ' + relevant.label + ': ' + relevant.err +
+          (relevant.at ? ' Показаны прежние записи.' : '') : '',
+        native ? native.label + ': ' + native.notes.join(' ') : '',
+        limited.some(p => p !== native) ? 'Часть записей VWARD ограничена. Подробности в списке источников.' : ''
+      ].filter(Boolean).join(' ');
     }
   } else {
     try {
-      const x = await apiText('log', { name: tab, count: want, hours: LOG_HOURS });
+      const x = await apiText('log', { name: tab, count: want, hours: hours });
+      if (hours !== LOG_HOURS) return S.logs[tab];
       S.logs[tab] = x; S.loadedAt['log:' + tab] = Date.now(); LOGWARN[tab] = ''; LOGBACK[tab] = 0;
       LOGMORE[tab] = want < LOG_MAX && x.split('\n').filter(Boolean).length >= want;
       if (!logFailed(x)) LOGGOOD[tab] = { text: x, at: Date.now() };
@@ -5370,14 +5409,18 @@ async function loadLogOnce(tab) {
 }
 // logSplit TEXT: {name: text} of the «Все» answer, one «@@VWARD-LOG name» line before each source.
 function logSplit(text) {
-  const out = {}; let cur = null;
+  const out = { notes: Object.create(null), untimed: Object.create(null) }; let cur = null;
   String(text || '').split('\n').forEach(l => {
     const m = /^@@VWARD-LOG ([a-z]+)$/.exec(l);
-    if (m) { cur = m[1]; out[cur] = ''; } else if (cur != null) out[cur] += (out[cur] ? '\n' : '') + l;
+    if (m) { cur = m[1]; out[cur] = ''; }
+    else if (/^@@VWARD-TZ [+-]\d{4}$/.test(l)) out.zone = l.slice(11);
+    else if (cur != null && l.startsWith('@@VWARD-NOTE ')) (out.notes[cur] ||= []).push(l.slice(13));
+    else if (cur != null && l.startsWith('@@VWARD-UNTIMED ')) (out.untimed[cur] ||= []).push(l.slice(16));
+    else if (cur != null) out[cur] += (out[cur] ? '\n' : '') + l;
   });
   return out;
 }
-const LOGPARTS = [];
+const LOGPARTS = {};
 // logPick TEXT, Q: the entries whose words hold Q (an entry keeps its continuation lines).
 function logPick(text, q) {
   q = String(q || '').trim().toLowerCase();
@@ -5394,11 +5437,12 @@ function logPick(text, q) {
 // not answer this time says so, with the time of the entries still shown for it.
 function logSources() {
   if (!LOGINFO.length) return '';
-  const st1 = { empty: 'записей нет', missing: 'ещё не создан', error: 'не читается', quiet: 'за 24 ч записей нет' };
+  const st1 = { empty: 'записей нет', missing: 'ещё не создан', error: 'не читается', quiet: 'за выбранный период записей нет' };
   const val = i => i.state === 'stale' ? 'не обновился, записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : i.state === 'error' && i.err ? 'не прочитан: ' + i.err :
     i.last != null ? fmtTime(new Date(i.last).toISOString()) : st1[i.state];
   return '<details class="log-sources"><summary>' + ico('clock', 'log-sign') + '<span>Последняя запись по источникам</span>' + ico('chevron', 'chev') + '</summary><dl class="kv">' +
-    LOGINFO.map(i => '<div class="kv-row"><dt>' + esc(i.label) + '</dt><dd' + (i.state === 'error' || i.state === 'stale' ? ' class="warn"' : '') + '>' + esc(val(i)) + '</dd></div>').join('') + '</dl></details>';
+    LOGINFO.map(i => '<div class="kv-row"><dt>' + esc(i.label) + '</dt><dd' + (i.state === 'error' || i.state === 'stale' ? ' class="warn"' : '') + '>' +
+      esc([val(i)].concat(i.notes || []).filter(Boolean).join(' · ')) + '</dd></div>').join('') + '</dl></details>';
 }
 function logStamp(tab) {
   const t = S.loadedAt['log:' + tab];
@@ -5932,7 +5976,7 @@ document.addEventListener('click', e => {
   if (t.dataset.vserver) { vlessSelect(t.dataset.name, t.dataset.vserver); return; }
   if (t.dataset.go) { if (t.closest('.preview')) return; go(t.dataset.go, t.dataset.key); return; }
   // Another source: shown at once only when the owner already asked for a journal on this visit.
-  if (t.dataset.log) { const was = Object.keys(logShown).length; logTab = t.dataset.log; if (was) { logShown[logTab] = logN; loadLog(logTab, true); } render(); return; }
+  if (t.dataset.log) { const was = Object.keys(logShown).length; logTab = t.dataset.log; LOGINFO.length = 0; if (was) { logShown[logTab] = logN; loadLog(logTab, true); } render(); return; }
   if (t.dataset.adsRemove) { adsControl({ op: 'remove-override', domain: t.dataset.adsRemove, scope: t.dataset.scope || 'exact' }, 'Правило удалено', 'ads-rule'); return; }
   if (t.dataset.qfilter && !t.dataset.go) { ADSV.filter = t.dataset.qfilter; S.qlog = null; render(); load('qlog', true).then(render); return; }
   if (t.dataset.adsRule) { const d = t.dataset.domain; t.disabled = true; adsControl({ op: t.dataset.adsRule, domain: d, scope: 'exact' }, (t.dataset.adsRule === 'allow' ? d + ' разрешён' : d + ' заблокирован'), 'ads-rule').then(adsViews); return; }
@@ -6105,7 +6149,14 @@ document.addEventListener('click', e => {
   else if (a === 'log-filters') { logFilters = !logFilters; render(); }
   else if (a === 'log-n') { logN = +t.dataset.v; store.set('vward-log-n', String(logN)); if (logShown[logTab]) { logShown[logTab] = logN; loadLog(logTab, true); } render(); }
   // The order re-sorts the entries already here: no request.
-  else if (a === 'log-order') { logNewest = t.dataset.v !== 'oldest'; store.set('vward-log-order', logNewest ? 'newest' : 'oldest'); if (LOGPARTS.length) S.logs.all = mergeLogs(LOGPARTS, logNewest, null, logShown.all || logN) || S.logs.all; render(); }
+  else if (a === 'log-order') { logNewest = t.dataset.v !== 'oldest'; store.set('vward-log-order', logNewest ? 'newest' : 'oldest'); if (LOGPARTS[logTab]) S.logs[logTab] = mergeLogs(LOGPARTS[logTab], logNewest, null, logShown[logTab] || logN) || S.logs[logTab]; render(); }
+  else if (a === 'log-hours') {
+    LOG_HOURS = +t.dataset.v;
+    Object.keys(logShown).forEach(id => { if (id !== logTab) delete logShown[id]; });
+    LOGINFO.length = 0;
+    delete LOGPARTS[logTab]; delete S.logs[logTab]; delete LOGWARN[logTab]; delete LOGMORE[logTab];
+    if (logShown[logTab]) { logShown[logTab] = logN; loadLog(logTab, true); } render();
+  }
   else if (a === 'log-wrap') { logWrap = t.dataset.v !== '0'; render(); }
   else if (a === 'log-view') { logImportant = t.dataset.v !== 'all'; store.set('vward-log-view', logImportant ? 'important' : 'all'); render(); }
   // «Копировать» (owner 13.11.2026: «Поделиться» only copied - the Panel at http:// has no share menu):
@@ -6119,8 +6170,11 @@ document.addEventListener('click', e => {
   else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt';
     toast('Скачиваем журнал…', 'info');
     logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message, 'err')); }
-  // The whole history, the archived journals included: the router packs it as it sends it.
-  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Запрашиваем архив журналов…', 'info'); }
+  else if (a === 'log-save-all') {
+    toast('Скачиваем журналы Keenetic и VWARD…', 'info');
+    logFull('all').then(text => download('keenetic-vward-' + today() + '.txt', text),
+      e => toast('Журналы не скачаны: ' + e.message, 'err'));
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeLayer();
