@@ -1,0 +1,44 @@
+{
+  "signed": {
+    "schema": 1,
+    "update_id": "vward-0.2.0-rc.2.fix.39.24",
+    "sequence": 2026121201,
+    "version": "0.2.0-rc.2.fix.39.24",
+    "channel": "dev",
+    "priority": "ROUTINE",
+    "published_at": "2026-12-11T23:57:04Z",
+    "min_updater_version": "1.2.0",
+    "package": {
+      "url": "https://raw.githubusercontent.com/Ziegfe1d/VWARD/acceptance/pr-183/updates/acceptance/484912d07738a2ff36b4ab821430e1b5bdb31e9c/vward-0.2.0-rc.2.fix.39.24.tar.gz",
+      "sha256": "480b990ce3d7a2485038725caf890e1541f0903ab4d3b74fbe2b4e2a571191b3",
+      "size": 14219266,
+      "unpacked_size": 39281057
+    },
+    "compatibility": {
+      "min_vward": "0.2.0-rc.2.fix.39.23",
+      "max_vward": "0.2.0-rc.2.fix.39.24"
+    },
+    "affected_components": [
+      "ads-privacy-guard",
+      "console",
+      "platform-core",
+      "policy-sync",
+      "route-engine",
+      "route-reconciler",
+      "route-tools",
+      "runtime",
+      "tunnel-guard",
+      "wan-guard",
+      "wifi-client-guard"
+    ],
+    "affected_services": [],
+    "health_profile": "full",
+    "requires_reboot": false,
+    "rollback_policy": "automatic",
+    "signature": {
+      "algorithm": "Ed25519",
+      "key_id": "vward-prod-2026-01"
+    }
+  },
+  "signature": "etq8i9aHUhF7rmeMoqjqj9b7vB7LE5sum1Gs3OKIqONS8J8DC6Z/Vh6f0leGznQlBCTc4iOrcz/CLeInoIzJBw=="
+}
