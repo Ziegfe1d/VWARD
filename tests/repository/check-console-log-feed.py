@@ -157,7 +157,10 @@ h4 = h.split("const T = [")[0] + """
 const events = [
   '2026-11-09 20:32:29|VLESS_ENGINE|restart_attempted OpkgTun4|by=components-agent',
   '2026-11-09 20:33:10|VLESS_ENGINE|started OpkgTun4 by request|by=owner',
-  '2026-11-24 11:44:52|VLESS_ENGINE|restart_attempted OpkgTun0 on its adapter|reason=both_probes_failed|by=components-agent'
+  '2026-11-24 11:44:52|VLESS_ENGINE|restart_attempted OpkgTun0 on its adapter|reason=both_probes_failed|by=components-agent',
+  '2026-11-24 11:47:53|VLESS_ENGINE|restart_recovered OpkgTun0|probe=primary|by=components-agent',
+  '2026-11-24 11:48:53|VLESS_ENGINE|probe_fallback_ok OpkgTun0|primary_rc=7|secondary_rc=0|secondary_http=204|by=components-agent',
+  '2026-11-24 11:49:53|VLESS_ENGINE|probe_failed OpkgTun0|primary_rc=7|secondary_rc=28|secondary_http=000|by=components-agent'
 ].map(logEntry);
 console.log(JSON.stringify(events.map(e => [e.text, e.more.join(' '), e.level])));
 """
@@ -169,6 +172,11 @@ if events[0] != ["Xray: попытка перезапуска", "Туннель 
    events[1] != ["Xray: процесс запущен, соединение не проверено", "Туннель OpkgTun4 by: owner", "info"] or \
    events[2] != ["Xray: попытка перезапуска", "Туннель OpkgTun0 причина: оба контрольных адреса через туннель без ответа by: components-agent", "warn"]:
     fail(f"Xray recovery event truth / Panel rendering: {events}")
+if events[3][0] != "Xray: HTTP через туннель восстановился" or events[3][2] != "ok" or \
+   events[4][0] != "Резервная HTTP-проба через туннель прошла" or events[4][2] != "info" or \
+   events[5][0] != "Обе проверки через туннель завершились сбоем" or events[5][2] != "warn" or \
+   "код curl основной пробы: 7" not in events[5][1] or "код curl резервной пробы: 28" not in events[5][1]:
+    fail(f"VLESS probes must distinguish HTTP recovery, a successful backup and two failures: {events[3:]}")
 
 # The API cuts «Журналы» to the last 24 hours (hours=24); without hours a section page still sees
 # its last events however old; a journal without times is shown as it is; an empty window is said.
