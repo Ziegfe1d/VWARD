@@ -95,6 +95,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "service-route-apply":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		if err := serviceRouteApply(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "list":
 		listCmd(os.Args[2:])
 	default:

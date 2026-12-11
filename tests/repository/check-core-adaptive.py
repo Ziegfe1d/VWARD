@@ -225,7 +225,7 @@ with tempfile.TemporaryDirectory() as t:
         run(tmp, "core_stop")
     finally:
         subprocess.run(["pkill", "-f", f"{tmp}/share/vward-core"], capture_output=True)
-for word in ("    core-check)\n        core_check_running", "|core-install|core-check|core-service-plan}"):
+for word in ("    core-check)\n        core_check_running", "|core-install|core-check|core-service-plan|core-service-apply}"):
     if word not in S91:
         fail(f"S91 core-check: {word!r} missing")
 
@@ -348,26 +348,39 @@ with tempfile.TemporaryDirectory() as t:
     (tmp / "share").mkdir()
     core = tmp / "share/vward-core"
     core.write_text("""#!/bin/sh
-[ "$1" = service-route-plan-fresh ] || exit 2
+case "$1" in
+    service-route-plan-fresh) result=plan ;;
+    service-route-apply) result=apply; [ "$(cat "$4/pid")" = "$PPID" ] || exit 2 ;;
+    *) exit 2 ;;
+esac
 [ -d "$VWARD_ROOT_PREFIX/tmp/vward-route-change.lock" ] || exit 3
 set -- "$VWARD_ROOT_PREFIX/tmp/vward-runtime-active/"route-engine.*
 [ -d "$1" ] || exit 4
-printf '%s\n' plan
+printf '%s\n' "$result"
 """)
     core.chmod(0o755)
     prefix = f'export VWARD_ROOT_PREFIX="{tmp}"\nCOMPONENT_ENABLED=1\n'
-    result = run(tmp, prefix + 'core_service_plan; echo "rc=$?"', stale=False)
+    result = run(tmp, prefix + 'core_service_operation plan; echo "rc=$?"', stale=False)
     if result.splitlines() != ["plan", "rc=0"]:
         fail(f"fresh planner lacks admission or the route lock: {result!r}")
     if (tmp / "tmp/vward-route-change.lock").exists() or any((tmp / "tmp/vward-runtime-active").glob("route-engine.*")):
         fail("fresh planner did not release its admission and route lock")
     result = run(tmp, prefix + 'vward_lock_take "$VWARD_ROOT_PREFIX/tmp/vward-route-change.lock" || exit 1\n'
-                 'core_service_plan; echo "rc=$?"\n'
+                 'core_service_operation plan; echo "rc=$?"\n'
                  'vward_lock_release "$VWARD_ROOT_PREFIX/tmp/vward-route-change.lock"', stale=False)
     if result.splitlines() != ["rc=75"]:
         fail(f"fresh planner bypassed a live route lock: {result!r}")
+    result = run(tmp, prefix + 'core_service_operation apply; echo "rc=$?"', stale=False)
+    if result.splitlines() != ["apply", "rc=0"]:
+        fail(f"service writer lacks the shared lock or admission: {result!r}")
+    pending = tmp / "opt/var/backups/vward/console-config-recovery/smartdns.fixture"
+    pending.mkdir(parents=True)
+    result = run(tmp, prefix + 'core_service_operation apply; echo "rc=$?"', stale=False)
+    if result.splitlines() != ["rc=75"]:
+        fail(f"service writer bypassed unresolved DNS recovery: {result!r}")
+    pending.rmdir()
     (tmp / "tmp/vward-update-requested").touch()
-    result = run(tmp, prefix + 'core_service_plan; echo "rc=$?"', stale=False)
+    result = run(tmp, prefix + 'core_service_operation plan; echo "rc=$?"', stale=False)
     if result.splitlines() != ["rc=75"]:
         fail(f"fresh planner bypassed updater admission: {result!r}")
 

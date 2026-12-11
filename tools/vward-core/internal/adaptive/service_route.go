@@ -39,6 +39,19 @@ func BuildServiceModeWithdrawal(model *ndm.Model, service string, record OwnedSe
 // journal. The caller serializes running-config changes. exclusiveVerified
 // must apply to the requested tunnel on this firmware.
 func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel string, decision ServicePolicyDecision, exclusiveVerified bool) (*OwnedServiceRoute, error) {
+	return commitServiceRoute(r, j, op, service, tunnel, decision, exclusiveVerified, nil, false, nil)
+}
+
+// CommitServiceRouteIf retains the VWARD group on withdrawal, and requires
+// the ownership image on which a runtime withdrawal decision was based.
+func CommitServiceRouteIf(r exec.Router, j *journal.Journal, op, service, tunnel string, decision ServicePolicyDecision, exclusiveVerified bool, expected *ServiceRouteImage, currentMode func() error) (*OwnedServiceRoute, error) {
+	if (decision.Policy == ServiceDirect || decision.Policy == ServicePerDomain) && expected == nil {
+		return nil, fmt.Errorf("service route: withdrawal requires an ownership image")
+	}
+	return commitServiceRoute(r, j, op, service, tunnel, decision, exclusiveVerified, expected, true, currentMode)
+}
+
+func commitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel string, decision ServicePolicyDecision, exclusiveVerified bool, expected *ServiceRouteImage, retain bool, currentMode func() error) (*OwnedServiceRoute, error) {
 	if decision.RequireVPN && !exclusiveVerified {
 		return nil, fmt.Errorf("service route: exclusive routing is unverified")
 	}
@@ -51,11 +64,34 @@ func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 	if err != nil {
 		return nil, err
 	}
+	if expected != nil && (record == nil || record.Image != *expected || record.Policy != ServiceAutomaticVPN) {
+		return nil, fmt.Errorf("service route: automatic ownership changed since the WAN check")
+	}
 	var image *ServiceRouteImage
 	if record != nil {
 		image = &record.Image
 	}
+	group := ServiceRouteGroup(service)
 	build := func(m *ndm.Model) (*plan.Plan, error) {
+		for _, area := range scope {
+			if !m.Read[area] {
+				return nil, fmt.Errorf("service route: incomplete configuration area %s", area)
+			}
+		}
+		if currentMode != nil {
+			if err := currentMode(); err != nil {
+				return nil, err
+			}
+		}
+		if retain && expected != nil {
+			if m.Groups[group] == nil || *expected != ServiceRouteImageFor(m, group) {
+				return nil, fmt.Errorf("service route: automatic ownership changed before withdrawal")
+			}
+			// Remove only the automatically managed members and route.
+			// Empty groups are left for the separate list lifecycle.
+			return plan.Build(m, plan.Desired{Groups: []plan.Group{{Name: group, SetExclude: true}},
+				OwnedGroups: map[string]bool{group: true}}, nil)
+		}
 		if decision.Policy == ServicePerDomain && record != nil {
 			return BuildServiceModeWithdrawal(m, service, *record)
 		}
@@ -71,10 +107,13 @@ func CommitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 			return record, err
 		}
 	}
-	group := ServiceRouteGroup(service)
 	var next *OwnedServiceRoute
 	if post.Groups[group] != nil {
-		next = &OwnedServiceRoute{Policy: decision.Policy, Image: ServiceRouteImageFor(post, group)}
+		policy := decision.Policy
+		if policy == ServicePerDomain {
+			policy = ServiceDirect
+		}
+		next = &OwnedServiceRoute{Policy: policy, Image: ServiceRouteImageFor(post, group)}
 	}
 	if j.State(op) != "absent" {
 		return record, journal.ErrReused
@@ -117,10 +156,40 @@ func ServiceRouteImageFor(model *ndm.Model, group string) ServiceRouteImage {
 // empty options is the candidate exclusive syntax for the fixture. A live
 // caller must establish support on the target firmware and serialize writes.
 func BuildServiceRoute(model *ndm.Model, service, tunnel string, decision ServicePolicyDecision, owned *ServiceRouteImage) (*plan.Plan, error) {
-	if service == "" || !model.Read["groups"] || !model.Read["routes"] {
+	return buildServiceRoute(model, ServiceRouteGroup(service), tunnel, decision, owned)
+}
+
+// VerifySelectedServiceRoute reuses an existing service group while keeping
+// its membership proof and any owner exclusions intact.
+func VerifySelectedServiceRoute(model *ndm.Model, group, tunnel string, decision ServicePolicyDecision) error {
+	if !decision.RequireVPN || len(decision.Domains) == 0 {
+		return fmt.Errorf("service route: selected service has no verified scope")
+	}
+	if !model.Read["groups"] || !model.Read["routes"] {
+		return fmt.Errorf("service route: selected group state is incomplete")
+	}
+	current := model.Groups[group]
+	routes := model.RoutesOf(group)
+	if current == nil || len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != "" {
+		return fmt.Errorf("service route: selected group lacks a verified exclusive route")
+	}
+	for _, name := range decision.Domains {
+		if suffixOf(name, current.Include) == "" && suffixOf(name, current.Exclude) == "" {
+			return fmt.Errorf("service route: selected group does not cover %s", name)
+		}
+	}
+	for _, name := range decision.Exclude {
+		if suffixOf(name, current.Include) != "" && suffixOf(name, current.Exclude) == "" {
+			return fmt.Errorf("service route: selected group lacks exclusion %s", name)
+		}
+	}
+	return nil
+}
+
+func buildServiceRoute(model *ndm.Model, group, tunnel string, decision ServicePolicyDecision, owned *ServiceRouteImage) (*plan.Plan, error) {
+	if group == "" || !model.Read["groups"] || !model.Read["routes"] {
 		return nil, fmt.Errorf("service route: service, groups and routes are required")
 	}
-	group := ServiceRouteGroup(service)
 	current := model.Groups[group]
 	routes := model.RoutesOf(group)
 	if current != nil || len(routes) != 0 {
@@ -137,9 +206,9 @@ func BuildServiceRoute(model *ndm.Model, service, tunnel string, decision Servic
 	desired := plan.Group{Name: group}
 	switch {
 	case vpnPolicy(decision.Policy) && decision.RequireVPN:
+		i := slices.IndexFunc(model.Interfaces, func(name string) bool { return strings.EqualFold(name, tunnel) })
 		if !model.Read["interfaces"] || !model.Read["doh"] || !model.Read["nameservers"] ||
-			!slices.Contains(model.Interfaces, tunnel) ||
-			!IsDNSAutoTunnel(strings.ToLower(tunnel)) {
+			i < 0 || !IsDNSAutoTunnel(strings.ToLower(tunnel)) {
 			return nil, fmt.Errorf("service route: tunnel is unverified")
 		}
 		if len(decision.Domains) == 0 || len(decision.Domains)+len(decision.Exclude) > 300 {
@@ -175,7 +244,7 @@ func BuildServiceRoute(model *ndm.Model, service, tunnel string, decision Servic
 				return nil, fmt.Errorf("service route: name server overlap with %s", row.Domain)
 			}
 		}
-		desired.Target, desired.Include, desired.Exclude = tunnel, decision.Domains, decision.Exclude
+		desired.Target, desired.Include, desired.Exclude = model.Interfaces[i], decision.Domains, decision.Exclude
 		desired.SetExclude = true
 	case decision.Policy == ServiceDirect && !decision.RequireVPN:
 		desired.Delete = true

@@ -93,13 +93,13 @@ func (l *eventLog) put(event, host, why string) {
 }
 
 type adaptiveFlags struct {
-	rciAddr, lan, wan, tunDev, group, jdir, logPath, dns      string
-	ownedPath, shellPersist, observeIf, adsIf, adsOnIf, hints string
-	dnsBlockOff, dnsAutoPath, dnsAutoOff                      string
-	serviceCatalog, serviceBindings, perDomainIf              string
-	apply, reconcile                                          bool
-	workers, limit                                            int
-	batch, saveEvery, refresh, timeout, reconcileTick         time.Duration
+	rciAddr, lan, wan, tunDev, group, jdir, logPath, dns       string
+	ownedPath, shellPersist, observeIf, adsIf, adsOnIf, hints  string
+	dnsBlockOff, dnsAutoPath, dnsAutoOff                       string
+	serviceCatalog, serviceBindings, perDomainIf, serviceEntry string
+	apply, reconcile                                           bool
+	workers, limit                                             int
+	batch, saveEvery, refresh, timeout, reconcileTick          time.Duration
 }
 
 func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
@@ -124,6 +124,7 @@ func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
 	fs.StringVar(&f.serviceCatalog, "service-catalog", "/opt/share/vward/console/services-catalog.json", "service membership catalog")
 	fs.StringVar(&f.serviceBindings, "service-bindings", "", "verified functional bindings for read-only service decisions")
 	fs.StringVar(&f.perDomainIf, "per-domain-if", "", "file selecting legacy per-domain routing")
+	fs.StringVar(&f.serviceEntry, "service-entry", "", "installed admission entry for grouped route writes")
 	fs.BoolVar(&f.reconcile, "reconcile", true, "take names out again once they open directly (3 checks in a row)")
 	fs.StringVar(&f.ownedPath, "owned", "/opt/var/lib/vward/core-adaptive/owned.json", "the names Autopodbor added itself")
 	fs.StringVar(&f.shellPersist, "shell-persist", "/opt/var/lib/vward/route-engine/adaptive-persist.txt", "the shell engine's list, taken over once")
@@ -353,17 +354,51 @@ func runAdaptive(args []string) {
 	if err != nil {
 		log.put("SERVICE_BINDINGS_UNREAD", "-", err.Error())
 	}
-	if serviceInputs != nil && (f.perDomainIf == "" || !anyExists([]string{f.perDomainIf})) {
-		if model, err := r.Read([]string{"groups", "routes"}); err != nil {
+	perDomain := func() bool {
+		return f.perDomainIf != "" && anyExists([]string{f.perDomainIf})
+	}
+	applyService := func(request serviceOperation) bool {
+		if !applyOn.Load() || f.serviceEntry == "" {
+			log.put("WOULD_ROUTE_SERVICE", request.Service, request.Kind)
+			return false
+		}
+		omu.Lock()
+		err := dispatchServiceOperation(f.serviceEntry, request)
+		omu.Unlock()
+		if err != nil {
+			log.put("SERVICE_ROUTE_FAILED", request.Service, err.Error())
+			return false
+		}
+		log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		return true
+	}
+	serviceSnapshot := router.New(rci.New(f.rciAddr, true), true)
+	syncServices := func() {
+		if serviceInputs == nil {
+			return
+		}
+		model, err := serviceSnapshot.Read([]string{"groups", "routes"})
+		if err != nil {
 			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
+			return
+		}
+		changed := false
+		if perDomain() {
+			for id, record := range newServiceRecoveryRounds(serviceInputs).owned(j, model) {
+				changed = applyService(serviceOperation{Kind: "withdraw", Service: id, Tunnel: f.tunDev, Image: &record.Image}) || changed
+			}
 		} else if decisions, err := serviceInputs.trusted(own.Default(), model, f.tunDev); err != nil {
 			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
 		} else {
-			for id, decision := range decisions {
-				log.put("WOULD_ROUTE_SERVICE", id, fmt.Sprintf("policy=%s domains=%d", decision.Policy, len(decision.Domains)))
+			for id := range decisions {
+				changed = applyService(serviceOperation{Kind: "selected", Service: id, Tunnel: f.tunDev}) || changed
 			}
 		}
+		if changed {
+			refresh()
+		}
 	}
+	syncServices()
 	openCapture := func() (dnsCapture, error) {
 		capture, err := adaptive.OpenCapture(f.lan)
 		if err != nil {
@@ -435,11 +470,20 @@ func runAdaptive(args []string) {
 				case n := <-names:
 					res := e.Check(ctx, n)
 					count("seen", 1)
-					if serviceInputs != nil && res.Outcome == adaptive.Add {
-						if id, proposal, err := serviceInputs.observe(res, f.perDomainIf != "" && anyExists([]string{f.perDomainIf}), !applyOn.Load()); err != nil {
-							log.put("SERVICE_POLICY_UNREAD", id, err.Error())
-						} else if proposal.RequireVPN {
-							log.put("WOULD_ROUTE_SERVICE", id, fmt.Sprintf("evidence=%s domains=%d", proposal.EvidenceHost, len(proposal.Domains)))
+					if serviceInputs != nil && !perDomain() && (res.Outcome == adaptive.Add || res.DNSAuto) {
+						id := serviceInputs.catalog.ServiceForHost(res.Host)
+						if _, bound := serviceInputs.byID[id]; bound {
+							_, proposal, err := serviceInputs.observe(res, false, !applyOn.Load())
+							if err != nil {
+								log.put("SERVICE_POLICY_UNREAD", id, err.Error())
+							} else if proposal.RequireVPN {
+								if applyService(serviceOperation{Kind: "discover", Service: id, Tunnel: f.tunDev, Observed: res}) {
+									refresh()
+								} else {
+									e.Forget(res.Host)
+								}
+							}
+							continue
 						}
 					}
 					switch res.Outcome {
@@ -615,7 +659,10 @@ func runAdaptive(args []string) {
 					if err != nil {
 						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
 					} else if decision.Policy == adaptive.ServiceDirect {
-						log.put("WOULD_RETURN_SERVICE_WAN", id, "all mandatory WAN checks passed")
+						record := routes[id]
+						if applyService(serviceOperation{Kind: "return", Service: id, Tunnel: f.tunDev, Image: &record.Image}) {
+							refresh()
+						}
 					}
 				}
 			}
@@ -746,6 +793,7 @@ func runAdaptive(args []string) {
 			log.flush()
 			return
 		case <-reread.C:
+			syncServices()
 			refresh()
 			reloadHints()
 			e.Prune()

@@ -90,7 +90,7 @@ func RecoverServiceRouteOwnership(j *journal.Journal, model *ndm.Model, service 
 		return nil, fmt.Errorf("service route: unresolved ownership transaction %s", saved.Operation)
 	}
 	group := ServiceRouteGroup(service)
-	if owned != nil && (!vpnPolicy(owned.Policy) || model.Groups[group] == nil || owned.Image != ServiceRouteImageFor(model, group)) {
+	if owned != nil && ((!vpnPolicy(owned.Policy) && owned.Policy != ServiceDirect) || model.Groups[group] == nil || owned.Image != ServiceRouteImageFor(model, group)) {
 		return nil, fmt.Errorf("service route: %s changed after its ownership was recorded", group)
 	}
 	return owned, nil
