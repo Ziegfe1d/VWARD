@@ -199,7 +199,7 @@ with tempfile.TemporaryDirectory() as tmp:
         fail("a journal without times is shown as it is")
     if "NEW_UTC" in api("ads", 1) or "NEW_LOCAL" not in api("ads", 3):
         fail("hours=N is N hours")
-if "hours: LOG_HOURS" not in JS or "const LOG_HOURS = 24" not in JS or "quiet: 'за 24 ч записей нет'" not in JS:
+if "count: want, hours: hours" not in JS or "let LOG_HOURS = 24" not in JS or "quiet: 'за выбранный период записей нет'" not in JS:
     fail("«Журналы» ask the API for the last 24 hours and name a quiet source")
 # An ambiguous TLS certificate is not evidence of direct access. The autopick
 # feed must show this as uncertainty, not as an ad or a confirmed good VPN.
