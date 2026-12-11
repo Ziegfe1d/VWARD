@@ -497,6 +497,12 @@ func runAdaptive(args []string) {
 		rc.TunnelDev = f.tunDev
 		rc.DNSBlock = cfg.DNSBlock
 		prober := adaptive.NewProber(f.timeout, f.dns)
+		var serviceRounds *serviceRecoveryRounds
+		var serviceRouter *router.RCI
+		if serviceInputs != nil {
+			serviceRounds = newServiceRecoveryRounds(serviceInputs)
+			serviceRouter = router.New(rci.New(f.rciAddr, true), true)
+		}
 		var vpnDownSaid time.Time
 		wg.Add(1)
 		go func() {
@@ -583,6 +589,34 @@ func runAdaptive(args []string) {
 				omu.Unlock()
 				if dnsChanged || len(remove) > 0 {
 					refresh()
+				}
+				if serviceRounds != nil {
+					now := time.Now()
+					active := serviceRecoveryTime(now) && !anyExists(observeIf) &&
+						(f.perDomainIf == "" || !anyExists([]string{f.perDomainIf}))
+					var routes map[string]adaptive.OwnedServiceRoute
+					var selections map[string]serviceSelection
+					if active {
+						model, readErr := serviceRouter.Read([]string{"groups", "routes"})
+						if readErr == nil {
+							selections, readErr = readServiceSelections(own.Default())
+						}
+						active = readErr == nil
+						if active {
+							routes = serviceRounds.owned(j, model)
+						}
+					}
+					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					id, decision, err := serviceRounds.recheck(roundCtx, now, active, routes, selections,
+						func(ctx context.Context, host, path string) adaptive.ProbeResult {
+							return prober.ProbeWANFunction(ctx, host, f.wan, path)
+						})
+					cancel()
+					if err != nil {
+						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
+					} else if decision.Policy == adaptive.ServiceDirect {
+						log.put("WOULD_RETURN_SERVICE_WAN", id, "all mandatory WAN checks passed")
+					}
 				}
 			}
 		}()

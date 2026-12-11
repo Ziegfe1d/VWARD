@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
@@ -153,5 +155,112 @@ func TestFreshServicePlanUsesRouterSnapshotOnly(t *testing.T) {
 	if err := servicePolicyPlanFrom(catalog, strings.NewReader(request+"}"), &output, read, j); err != nil || reads != 1 ||
 		!strings.Contains(output.String(), "include instagram.com") {
 		t.Fatalf("fresh plan: reads=%d output=%s err=%v", reads, output.String(), err)
+	}
+}
+
+func TestNightlyServiceRecoveryRequiresSameOwnedRouteAndCompleteRounds(t *testing.T) {
+	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{
+		{ID: "video.example.com", Domains: []string{"video.example.com", "media.example.com"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "video.example.com"
+	inputs := &serviceInputs{catalog: index, byID: map[string]adaptive.ServicePolicyInput{
+		id: {Service: id, Dependencies: []adaptive.ServiceDependency{
+			{Host: id, Required: true, ProbePath: "/feed"},
+			{Host: "media.example.com", Required: true, ProbePath: "/segment"},
+		}},
+	}}
+	nightly := newServiceRecoveryRounds(inputs)
+	at := time.Date(2026, 12, 11, 0, 5, 0, 0, time.UTC)
+	record := adaptive.OwnedServiceRoute{Policy: adaptive.ServiceAutomaticVPN, Image: adaptive.ServiceRouteImage{Route: "first"}}
+	layout := map[string]adaptive.OwnedServiceRoute{id: record}
+	failed := false
+	calls := 0
+	probe := func(_ context.Context, host, path string) adaptive.ProbeResult {
+		calls++
+		if failed && path == "/segment" {
+			return adaptive.ProbeResult{Verdict: adaptive.Blocked, Why: "http 451"}
+		}
+		return adaptive.ProbeResult{Verdict: adaptive.Open, Why: "http 200"}
+	}
+	next := func(active bool, selections map[string]serviceSelection) adaptive.ServicePolicy {
+		t.Helper()
+		service, result, err := nightly.recheck(context.Background(), at, active, layout, selections, probe)
+		at = at.Add(5 * time.Minute)
+		if err != nil || (service != "" && service != id) {
+			t.Fatalf("recheck: %q %+v %v", service, result, err)
+		}
+		return result.Policy
+	}
+	for i := 0; i < 2; i++ {
+		if next(true, nil) != adaptive.ServiceAutomaticVPN {
+			t.Fatal("released the route before three rounds")
+		}
+	}
+	failed = true
+	if next(true, nil) != adaptive.ServiceAutomaticVPN {
+		t.Fatal("released the route during incomplete recovery")
+	}
+	failed = false
+	for i := 0; i < 2; i++ {
+		if next(true, nil) != adaptive.ServiceAutomaticVPN {
+			t.Fatal("counted a prior success after incomplete recovery")
+		}
+	}
+	record.Image.Route = "changed"
+	layout[id] = record
+	if next(true, nil) != adaptive.ServiceAutomaticVPN {
+		t.Fatal("counted success for a different route")
+	}
+	before := calls
+	if next(true, map[string]serviceSelection{id: {}}) != adaptive.ServiceUnknown || calls != before {
+		t.Fatal("probed a service explicitly selected in the panel")
+	}
+	for i := 0; i < 3; i++ {
+		want := adaptive.ServiceAutomaticVPN
+		if i == 2 {
+			want = adaptive.ServiceDirect
+		}
+		if result := next(true, nil); result != want {
+			t.Fatalf("round %d: %s, want %s", i, result, want)
+		}
+	}
+	before = calls
+	if next(false, nil) != adaptive.ServiceUnknown || calls != before {
+		t.Fatal("ran group recovery in per-domain mode")
+	}
+	at = at.Add(12 * time.Hour)
+	if next(true, nil) != adaptive.ServiceUnknown || calls != before {
+		t.Fatal("ran group recovery outside the nightly window")
+	}
+}
+
+func TestNightlyServiceRecoveryFinishesSeriesBeforeNextService(t *testing.T) {
+	ids := []string{"a.example.com", "b.example.com"}
+	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{
+		{ID: ids[0], Domains: []string{ids[0]}}, {ID: ids[1], Domains: []string{ids[1]}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := &serviceInputs{catalog: index, byID: map[string]adaptive.ServicePolicyInput{}}
+	routes := map[string]adaptive.OwnedServiceRoute{}
+	for _, id := range ids {
+		inputs.byID[id] = adaptive.ServicePolicyInput{Service: id,
+			Dependencies: []adaptive.ServiceDependency{{Host: id, Required: true, ProbePath: "/sample"}}}
+		routes[id] = adaptive.OwnedServiceRoute{Policy: adaptive.ServiceAutomaticVPN}
+	}
+	nightly := newServiceRecoveryRounds(inputs)
+	at := time.Date(2026, 12, 11, 0, 5, 0, 0, time.UTC)
+	probe := func(context.Context, string, string) adaptive.ProbeResult {
+		return adaptive.ProbeResult{Verdict: adaptive.Open, Why: "http 200"}
+	}
+	for i, want := range []string{ids[0], ids[0], ids[0], ids[1]} {
+		id, _, err := nightly.recheck(context.Background(), at.Add(time.Duration(i)*5*time.Minute), true, routes, nil, probe)
+		if err != nil || id != want {
+			t.Fatalf("round %d ran %q, want %q (err=%v)", i, id, want, err)
+		}
 	}
 }
