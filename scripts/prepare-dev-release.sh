@@ -11,15 +11,14 @@ REHEARSAL_PUBKEY=${VWARD_REHEARSAL_PUBLIC_KEY:-}
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
-[ "$#" -ge 3 ] && [ "$#" -le 4 ] || fail "usage: $0 OUTPUT_DIRECTORY SEQUENCE MIN_VWARD [--stage]"
+[ "$#" -ge 3 ] && [ "$#" -le 4 ] || fail "usage: $0 OUTPUT_DIRECTORY SEQUENCE MIN_VWARD [--stage|--acceptance]"
 OUT=$1
 SEQUENCE=$2
 MIN_VWARD=$3
-STAGE=0
-[ "${4:-}" = "" ] || [ "${4:-}" = "--stage" ] || fail "unknown option: ${4:-}"
-[ "${4:-}" != "--stage" ] || STAGE=1
+MODE=${4:-}
+case "$MODE" in ''|--stage|--acceptance) ;; *) fail "unknown option: $MODE" ;; esac
 if [ -n "$REHEARSAL_PUBKEY" ]; then
-    [ "$STAGE" -eq 0 ] || fail "a rehearsal key cannot be staged into the feed"
+    [ -z "$MODE" ] || fail "a rehearsal key cannot be staged into the feed or used for acceptance"
     PUBKEY=$REHEARSAL_PUBKEY
 fi
 
@@ -48,6 +47,11 @@ UNPACKED_SIZE="$(jq -r '.unpacked_size' "$OUT/candidate/candidate-metadata.json"
 COMPONENTS="$(awk -F '\t' '!/^#/ && NF {print $1}' "$ROOT/config/components/package-map.tsv" | LC_ALL=C sort -u | jq -R . | jq -s .)"
 PUBLISHED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 URL="https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/packages/vward-$VERSION.tar.gz"
+if [ "$MODE" = --acceptance ]; then
+    ACCEPTANCE_COMMIT=$(git -C "$ROOT" rev-parse --verify HEAD)
+    [[ "$ACCEPTANCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "invalid acceptance source commit"
+    URL="https://raw.githubusercontent.com/Ziegfe1d/VWARD/acceptance/pr-183/updates/acceptance/$ACCEPTANCE_COMMIT/vward-$VERSION.tar.gz"
+fi
 
 jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequence "$SEQUENCE" \
     --arg published_at "$PUBLISHED_AT" --arg url "$URL" --arg sha256 "$PACKAGE_SHA" \
@@ -66,6 +70,11 @@ sign_manifest() {
     rm -f "$1.canonical" "$1.sig" "$2.verify" "$2.verify.sig"
 }
 sign_manifest "$OUT/signed.json" "$OUT/update-manifest.json"
+
+if [ "$MODE" = --acceptance ]; then
+    printf 'PACKAGE=%s\nMANIFEST=%s\n' "$PACKAGE" "$OUT/update-manifest.json"
+    exit 0
+fi
 
 # ---------- Per-file feed (schema 2, Update Engine 2) ----------
 # Every program file and every engine file once, named by its sha256; the signed
@@ -109,7 +118,7 @@ jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequen
         requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"vward-prod-2026-01"}}' > "$V2/signed.json"
 sign_manifest "$V2/signed.json" "$V2/manifest.json"
 
-if [ "$STAGE" -eq 1 ]; then
+if [ "$MODE" = --stage ]; then
     target="$ROOT/updates/dev/packages/vward-$VERSION.tar.gz"
     manifest="$ROOT/updates/dev/update-manifest.json"
     mkdir -p "$(dirname "$target")"

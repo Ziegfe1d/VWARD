@@ -1,0 +1,108 @@
+name: Sign PR 183 acceptance candidate
+
+on:
+  push:
+    branches: [codex/service-routing-182]
+    paths: [VERSION]
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: vward-pr183-acceptance
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    if: github.repository == 'Ziegfe1d/VWARD'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the packaging-only commit
+        env:
+          SOURCE: 102043f890a9e9a8b8afe1f8729100e2fc938fb8
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(cat VERSION)" = 0.2.0-rc.2.fix.39.24
+          git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort > "$RUNNER_TEMP/changed"
+          printf '%s\n' .github/workflows/build-pr183-acceptance.yml SHA256SUMS VERSION scripts/prepare-dev-release.sh |
+            LC_ALL=C sort | cmp - "$RUNNER_TEMP/changed"
+          sha256sum -c --quiet SHA256SUMS
+
+      - name: Wait for the required PR checks on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          required='["repository-consistency","resource-audit","routing-core-go","updater-tests","vward-dns"]'
+          for attempt in $(seq 1 175); do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/183" --jq .head.sha)" = "$GITHUB_SHA"
+            run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/updater-ci.yml/runs" \
+              -f event=pull_request -f "head_sha=$GITHUB_SHA" -F per_page=20 |
+              jq -c --arg sha "$GITHUB_SHA" '[.workflow_runs[] | select(.head_sha==$sha and
+                any(.pull_requests[]; .number==183))][0] // null')
+            if [ "$(jq -r '.status' <<< "$run")" = completed ]; then
+              test "$(jq -r '.conclusion' <<< "$run")" = success
+              id=$(jq -er .id <<< "$run")
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" |
+                jq -e --argjson required "$required" '
+                  [.jobs[] | select(.name as $name | $required | index($name))] |
+                  (map(.name) | sort) == $required and all(.[]; .status=="completed" and .conclusion=="success")
+                ' >/dev/null
+              echo "Required PR checks passed on $GITHUB_SHA (run $id)."
+              exit 0
+            fi
+            sleep 30
+          done
+          echo '::error::Required checks did not finish in time'
+          exit 1
+
+      - name: Prepare and verify the signed full package
+        env:
+          VWARD_SIGNING_KEY_PEM: ${{ secrets.VWARD_PROD_ED25519_PRIVATE_KEY_PEM }}
+          VWARD_SIGNING_KEY_LEGACY: ${{ secrets.VWARD_PROD_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/vward-pr183-key.XXXXXX")
+          trap 'rm -f "$key"' EXIT
+          if [ -n "${VWARD_SIGNING_KEY_PEM:-}" ]; then
+            printf '%s\n' "$VWARD_SIGNING_KEY_PEM" > "$key"
+          elif [ -n "${VWARD_SIGNING_KEY_LEGACY:-}" ]; then
+            printf '%s\n' "$VWARD_SIGNING_KEY_LEGACY" > "$key"
+          else
+            echo '::error::Production Ed25519 signing key is not available on the PR branch'
+            exit 78
+          fi
+          unset VWARD_SIGNING_KEY_PEM VWARD_SIGNING_KEY_LEGACY
+          VWARD_SIGNING_KEY_FILE="$key" bash scripts/prepare-dev-release.sh \
+            "$RUNNER_TEMP/vward-pr183" 2026121201 0.2.0-rc.2.fix.39.23 --acceptance
+
+      - name: Publish to the PR 183 acceptance branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/183" --jq .head.sha)" = "$GITHUB_SHA"
+          version=$(cat VERSION)
+          dir="updates/acceptance/$GITHUB_SHA"
+          out="$RUNNER_TEMP/vward-pr183"
+          mkdir -p "$dir"
+          cp "$out/update-manifest.json" "$out/candidate/vward-$version.tar.gz" "$dir/"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$dir/update-manifest.json" "$dir/vward-$version.tar.gz"
+          git commit -m "Publish PR 183 acceptance package from $GITHUB_SHA"
+          gh auth setup-git
+          git push origin HEAD:refs/heads/acceptance/pr-183
+          raw="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$(git rev-parse HEAD)/$dir"
+          printf 'Source commit: %s\n\nVersion: %s\n\nManifest: %s/update-manifest.json\n\nPackage: %s/vward-%s.tar.gz\n' \
+            "$GITHUB_SHA" "$version" "$raw" "$raw" "$version" >> "$GITHUB_STEP_SUMMARY"
