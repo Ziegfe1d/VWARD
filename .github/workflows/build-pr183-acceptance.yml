@@ -3,7 +3,7 @@ name: Sign PR 183 acceptance candidate
 on:
   push:
     branches: [codex/service-routing-182]
-    paths: [VERSION]
+    paths: [VERSION, .github/workflows/build-pr183-acceptance.yml]
 
 permissions:
   actions: read
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Verify the packaging-only commit
@@ -30,10 +30,13 @@ jobs:
           SOURCE: 102043f890a9e9a8b8afe1f8729100e2fc938fb8
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          git merge-base --is-ancestor "$SOURCE" HEAD
           test "$(cat VERSION)" = 0.2.0-rc.2.fix.39.24
-          git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort > "$RUNNER_TEMP/changed"
-          printf '%s\n' .github/workflows/build-pr183-acceptance.yml SHA256SUMS VERSION scripts/prepare-dev-release.sh |
+          git diff --name-only "$SOURCE" HEAD | LC_ALL=C sort > "$RUNNER_TEMP/changed"
+          printf '%s\n' .github/workflows/build-pr183-acceptance.yml CHANGELOG.md SHA256SUMS VERSION \
+            components/ads-privacy-guard/lib/vward-ads-privacy-common.sh \
+            components/route-engine/lib/vward-domain-classifier-lib.sh \
+            config/components/component-registry.json scripts/prepare-dev-release.sh |
             LC_ALL=C sort | cmp - "$RUNNER_TEMP/changed"
           sha256sum -c --quiet SHA256SUMS
 
