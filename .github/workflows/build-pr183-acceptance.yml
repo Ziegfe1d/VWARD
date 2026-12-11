@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
 
       - name: Verify the packaging-only commit
@@ -33,10 +33,10 @@ jobs:
           git merge-base --is-ancestor "$SOURCE" HEAD
           test "$(cat VERSION)" = 0.2.0-rc.2.fix.39.24
           git diff --name-only "$SOURCE" HEAD | LC_ALL=C sort > "$RUNNER_TEMP/changed"
-          printf '%s\n' .github/workflows/build-pr183-acceptance.yml CHANGELOG.md SHA256SUMS VERSION \
+          printf '%s\n' .github/workflows/build-pr183-acceptance.yml CHANGELOG.md README.md SHA256SUMS VERSION \
             components/ads-privacy-guard/lib/vward-ads-privacy-common.sh \
             components/route-engine/lib/vward-domain-classifier-lib.sh \
-            config/components/component-registry.json scripts/prepare-dev-release.sh |
+            config/components/component-registry.json docs/ROADMAP.md scripts/prepare-dev-release.sh |
             LC_ALL=C sort | cmp - "$RUNNER_TEMP/changed"
           sha256sum -c --quiet SHA256SUMS
 
