@@ -8,6 +8,9 @@
 #       name<TAB>device<TAB>last_loss<TAB>last_ms<TAB>ok_streak<TAB>samples<TAB>loss_pct<TAB>avg_ms<TAB>jitter_ms<TAB>up_pct<TAB>fail_streak<TAB>speed_mbps<TAB>speed_at
 #   vward-tunnel-quality.sh speed     download 10 MB through every tunnel, one after another
 #                                     (traffic and CPU: at night or by the Panel's button).
+#   vward-tunnel-quality.sh delivery NAME
+#                                     verify a small HTTPS download through one tunnel on demand.
+#                                     The latest result is recorded in RAM in delivery.last.
 #   vward-tunnel-quality.sh services  services on «Автоматически» (Panel «Сервисы»): each one
 #                                     opened through every answering tunnel; one that does not
 #                                     open through its tunnel moves to the fastest that opens
@@ -42,6 +45,10 @@ SPEED_URL=${VWARD_SPEED_URL:-https://speed.cloudflare.com/__down?bytes=10000000}
 SPEED_LOCK=${VWARD_TUNNEL_SPEED_LOCK:-/tmp/vward-tunnel-speed.lock}
 AUTO_CONF="${VWARD_ETC:-/opt/etc/vward}/tunnel-auto.conf"
 CURL=${VWARD_CURL_BIN:-curl}
+# Immutable public asset. Keep the URL, size and digest together when changing it.
+DELIVERY_URL=https://raw.githubusercontent.com/Ziegfe1d/VWARD/c621bc28844bd083f05cc312bc91f35a4d51427d/web/assets/vward-console.css
+DELIVERY_BYTES=51660
+DELIVERY_SHA256=d46c23ff1ce2b1e545821dc5ccfb5a34c6ad02764f11ca04378ea15e6c14c091
 SERVICES_ETC="${VWARD_ETC:-/opt/etc/vward}/services"
 SERVICES_CATALOGS="${VWARD_SERVICES_FETCHED:-/opt/var/lib/vward/services/catalog.json} ${VWARD_SERVICES_BUNDLED:-/opt/share/vward/console/services-catalog.json}"
 SERVICES_DIR=${VWARD_TUNNEL_SERVICES_DIR:-/tmp/vward-tunnel-services}
@@ -114,6 +121,85 @@ speed() {
     done < "$SPEED_LOCK/targets"
     [ -s "$SPEED_LOCK/new" ] || return 0
     cp "$SPEED_LOCK/new" "$SPEED_FILE.tmp.$$" && mv -f "$SPEED_FILE.tmp.$$" "$SPEED_FILE"
+}
+
+delivery_path_ok() {
+    vward_valid_ipv4 "$delivery_local" && vward_valid_ipv4 "$delivery_remote" &&
+        [ "$(cat "$SYSFS/$delivery_dev/ifindex" 2>/dev/null)" = "$delivery_ifindex" ] || return 1
+    delivery_addresses=$(ip -o -4 addr show dev "$delivery_dev" 2>/dev/null) || return 1
+    printf '%s\n' "$delivery_addresses" | awk -v local="$delivery_local" '{
+        split($4, a, "/")
+        if ($3 == "inet" && a[1] == local) owned = 1
+    } END { exit !owned }' || return 1
+    delivery_route=$(ip -4 route get "$delivery_remote" from "$delivery_local" oif "$delivery_dev" 2>/dev/null) || return 1
+    printf '%s\n' "$delivery_route" | awk -v dev="$delivery_dev" 'NR == 1 {
+        for (i = 1; i < NF; i++) if ($i == "dev" && $(i+1) == dev) found = 1
+    } END { exit !found }'
+}
+
+delivery() {
+    delivery_name=$1
+    vward_valid_ndm_name "$delivery_name" || return 64
+    umask 077
+    mkdir -p "$DIR" || return 1
+    delivery_tmp=$(mktemp -d "$DIR/delivery.XXXXXX") || return 1
+    trap 'rm -rf "$delivery_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    delivery_dev= delivery_ifindex= delivery_bytes=0 delivery_seconds=0 delivery_http=000 delivery_rc=-
+    delivery_status=unknown_path
+
+    if vward_profile_load && vward_valid_ifname "${VWARD_WAN_DEVICE:-}"; then
+        delivery_dev=$(vward_map_vpns "$(vward_device_map 2>/dev/null)" "$VWARD_WAN_DEVICE" |
+            awk -v name="$delivery_name" '$1 == name { dev = $2; matches++ } END { if (matches == 1) print dev }')
+    fi
+    if vward_valid_ifname "$delivery_dev" && [ "$delivery_dev" != "$VWARD_WAN_DEVICE" ] &&
+        read -r delivery_ifindex 2>/dev/null < "$SYSFS/$delivery_dev/ifindex" &&
+        [ -n "$delivery_ifindex" ]; then
+        # if! requires curl to bind to this device. Redirects, proxies, and retries are disabled.
+        delivery_rc=0
+        (ulimit -f 128 &&
+            "$CURL" --disable --http1.1 -4 --silent --noproxy '*' --proto '=https' \
+                --interface "if!$delivery_dev" --connect-timeout 4 --max-time 12 \
+                --max-filesize "$DELIVERY_BYTES" --header 'Cache-Control: no-cache, no-store' \
+                --output "$delivery_tmp/body" --write-out '%{http_code} %{time_total} %{local_ip} %{remote_ip}\n' \
+                "$DELIVERY_URL?vward-diag=$(date +%s)-$$" </dev/null) > "$delivery_tmp/transfer" 2>/dev/null ||
+            delivery_rc=$?
+        if [ -f "$delivery_tmp/body" ]; then
+            delivery_bytes=$(wc -c < "$delivery_tmp/body" | awk '{print $1}')
+        fi
+        read -r delivery_http delivery_seconds delivery_local delivery_remote < "$delivery_tmp/transfer" || :
+        case "$delivery_rc" in
+            6) delivery_status=dns_error ;;
+            35|51|58|59|60|77|82|83|90|91) delivery_status=tls_error ;;
+            *)
+                if delivery_path_ok; then
+                    if [ "$delivery_http" != 200 ]; then
+                        case "$delivery_http" in
+                            000|'') delivery_status=transport_error ;;
+                            *) delivery_status=resource_error ;;
+                        esac
+                    elif [ "$delivery_bytes" -gt 0 ] && [ "$delivery_bytes" -lt "$DELIVERY_BYTES" ]; then
+                        delivery_status=partial
+                    elif [ "$delivery_rc" = 63 ]; then
+                        delivery_status=integrity_error
+                    elif [ "$delivery_rc" != 0 ]; then
+                        delivery_status=transport_error
+                    elif [ "$delivery_bytes" != "$DELIVERY_BYTES" ] ||
+                        ! printf '%s  %s\n' "$DELIVERY_SHA256" "$delivery_tmp/body" | sha256sum -c >/dev/null 2>&1; then
+                        delivery_status=integrity_error
+                    else
+                        delivery_status=ok
+                    fi
+                fi
+                ;;
+        esac
+    fi
+    printf 'status=%s tunnel=%s device=%s expected_bytes=%s received_bytes=%s seconds=%s http_code=%s curl_rc=%s\n' \
+        "$delivery_status" "$delivery_name" "${delivery_dev:--}" "$DELIVERY_BYTES" "$delivery_bytes" \
+        "${delivery_seconds:-0}" "${delivery_http:-000}" "$delivery_rc" > "$delivery_tmp/result" &&
+        cat "$delivery_tmp/result" &&
+        mv -f "$delivery_tmp/result" "$DIR/delivery.last" &&
+        [ "$delivery_status" = ok ]
 }
 
 # svc_open DOMAIN IP DEV: "verdict ms" of https://DOMAIN/ at IP through DEV, the Panel's
@@ -241,6 +327,7 @@ speed_due() {
 case "${1:-}" in
     summary) summary; exit 0 ;;
     speed) speed; exit $? ;;
+    delivery) [ "$#" -eq 2 ] || exit 64; delivery "$2"; exit $? ;;
     services) vward_profile_load || exit 1; services; exit $? ;;
 esac
 
