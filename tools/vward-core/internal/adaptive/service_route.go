@@ -174,7 +174,7 @@ func VerifySelectedServiceRoute(model *ndm.Model, group, tunnel string, decision
 		return fmt.Errorf("service route: selected group lacks a verified exclusive route")
 	}
 	for _, name := range decision.Domains {
-		if suffixOf(name, current.Include) == "" && suffixOf(name, current.Exclude) == "" {
+		if suffixOf(name, current.Include) == "" || suffixOf(name, current.Exclude) != "" {
 			return fmt.Errorf("service route: selected group does not cover %s", name)
 		}
 	}

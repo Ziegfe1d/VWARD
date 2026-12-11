@@ -137,6 +137,60 @@ func TestRuntimeServiceTransitions(t *testing.T) {
 	}
 }
 
+func TestSelectedServicePreservesManualExclusionsAndRequiresCoverage(t *testing.T) {
+	const service = "video.example.com"
+	const required = "api.media.video.example.com"
+	const tunnel = "OpkgTun0"
+	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{{ID: service, Domains: []string{service}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := &serviceInputs{catalog: index, byID: map[string]adaptive.ServicePolicyInput{
+		service: {Service: service, Dependencies: []adaptive.ServiceDependency{{Host: required, Required: true}}},
+	}}
+	for _, tc := range []struct {
+		name      string
+		exclusion string
+		covered   bool
+	}{
+		{name: "unrelated exclusion", exclusion: "ads.video.example.com", covered: true},
+		{name: "exact exclusion", exclusion: required},
+		{name: "parent exclusion", exclusion: "media.video.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := ndm.ParseRunning(fmt.Sprintf("object-group fqdn Video\n include %s\n exclude %s\n!\ndns-proxy\n route object-group Video %s\n!\n", service, tc.exclusion, tunnel))
+			router := &serviceTestRouter{model: model}
+			paths := own.Paths{Etc: t.TempDir()}
+			if err := os.MkdirAll(filepath.Join(paths.Etc, "services/owned"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(paths.Etc, "services/enabled.tsv"), []byte(service+"\tVideo\t"+tunnel+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			signature, ok := model.Signature("Video")
+			if !ok {
+				t.Fatal("fixture group missing")
+			}
+			if err := os.WriteFile(filepath.Join(paths.Etc, "services/owned/Video"), []byte(signature), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			route := model.Fingerprint("route:Video")
+			request := serviceOperation{Kind: "selected", Service: service, Tunnel: tunnel}
+			err := applyServiceOperation(router, &journal.Journal{Dir: t.TempDir()}, "selected", inputs, paths, paths.Etc, request, true)
+			if tc.covered && err != nil {
+				t.Fatalf("unrelated exclusion blocked a covered service: %v", err)
+			}
+			if !tc.covered && (err == nil || !strings.Contains(err.Error(), "does not cover "+required)) {
+				t.Errorf("excluded required dependency reported as covered: %v", err)
+			}
+			current, _ := router.model.Signature("Video")
+			if router.sends != 0 || current != signature || router.model.Fingerprint("route:Video") != route {
+				t.Fatal("selected group verification changed the manual exclusion or route")
+			}
+		})
+	}
+}
+
 func TestExclusiveEvidenceIsBoundToFirmwareAndTunnel(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "service-exclusive.sha256")
 	version := func() ([]byte, error) { return []byte("firmware"), nil }
