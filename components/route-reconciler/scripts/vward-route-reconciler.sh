@@ -675,6 +675,12 @@ while [ "$DONE" -lt "$MAX_PER_RUN" ] &&
     DONE=$((DONE + 1))
 
     [ -z "$H" ] && continue
+    case "$H" in
+        pool.ntp.org|*.pool.ntp.org)
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_PROTOCOL_UNCHECKED|$H|NTP protocol not checked" >> "$LOG"
+            continue
+            ;;
+    esac
     rc_turn_name
 
     AGH=$(nslookup "$H" $VWARD_DNS_SERVER 2>&1)

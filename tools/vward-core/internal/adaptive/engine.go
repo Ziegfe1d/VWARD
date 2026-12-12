@@ -65,15 +65,16 @@ func DefaultConfig() Config {
 type Outcome string
 
 const (
-	Skip           Outcome = "SKIP"           // not a name for Autopodbor
-	Known          Outcome = "IN_GROUP"       // already in the group
-	Cached         Outcome = "CACHED"         // checked recently
-	DirectOK       Outcome = "DIRECT_OK"      // opens directly
-	ISPUnreliable  Outcome = "ISP_UNRELIABLE" // the direct path itself does not work now
-	TunnelFail     Outcome = "ISP_FAIL_VPN_FAIL"
-	TunnelUnstable Outcome = "ISP_FAIL_VPN_UNSTABLE"
-	ProbeUnknown   Outcome = "PROBE_UNKNOWN" // could not tell: nothing happens
-	Add            Outcome = "AUTO_VPN"      // opens only through the VPN: into the group
+	Skip              Outcome = "SKIP"           // not a name for Autopodbor
+	Known             Outcome = "IN_GROUP"       // already in the group
+	Cached            Outcome = "CACHED"         // checked recently
+	DirectOK          Outcome = "DIRECT_OK"      // opens directly
+	ISPUnreliable     Outcome = "ISP_UNRELIABLE" // the direct path itself does not work now
+	TunnelFail        Outcome = "ISP_FAIL_VPN_FAIL"
+	TunnelUnstable    Outcome = "ISP_FAIL_VPN_UNSTABLE"
+	ProtocolUnchecked Outcome = "PROTOCOL_UNCHECKED"
+	ProbeUnknown      Outcome = "PROBE_UNKNOWN" // could not tell: nothing happens
+	Add               Outcome = "AUTO_VPN"      // opens only through the VPN: into the group
 )
 
 type Result struct {
@@ -208,6 +209,9 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	h := normalizeName(raw)
 	if h == "" {
 		return Result{Host: raw, Outcome: Skip, Why: "not a public name"}
+	}
+	if ntpPool(h) {
+		return Result{Host: h, Outcome: ProtocolUnchecked, Why: ntpUnchecked}
 	}
 	if !e.cfg.AllowRU && ruZone(h) {
 		return Result{Host: h, Outcome: Skip, Why: "ru zone stays on the provider"}

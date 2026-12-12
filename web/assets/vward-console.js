@@ -3419,6 +3419,8 @@ const AD_EV = {
   ISP_UNRELIABLE: ['warn', 'провайдер сейчас не отвечает - не проверялся'], MAINT_DIRECT_CONFIRM: ['ok', 'снова открывается напрямую'],
   MAINT_REMOVE: ['ok', 'вернулся напрямую'], REMOVED: ['ok', 'вернулся напрямую'], MAINT_DIRECT_FAIL: ['', 'проверка: напрямую не открывается, остаётся в VPN'],
   MAINT_DIRECT_UNKNOWN: ['warn', 'результат проверки неоднозначен, маршрут сохранён'],
+  PROTOCOL_UNCHECKED: ['info', 'протокол NTP не проверялся, маршрут сохранён'],
+  MAINT_PROTOCOL_UNCHECKED: ['info', 'протокол NTP не проверялся, маршрут сохранён'],
   // fix.39: checked through the VPN too; an advert or a counter named by the sandbox.
   MAINT_NO_PATH: ['', 'проверка: не открывается ни напрямую, ни через VPN'], DROPPED: ['warn', 'убран: не открывается ни напрямую, ни через VPN'],
   SANDBOX_AD_SKIP: ['info', 'Песочница: не отправил бы в VPN - реклама или счётчик'],
