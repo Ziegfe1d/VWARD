@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +38,7 @@ const logBatch = 64
 
 // urgentEvent: written at once (the process may end right after, the owner wants to see it now).
 func urgentEvent(event string) bool {
-	return event == "START" || event == "STOP" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
+	return event == "START" || event == "STOP" || event == "SERVICE_LIST_VERIFIED" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
 }
 
 func (l *eventLog) flush() {
@@ -291,6 +292,7 @@ func runAdaptive(args []string) {
 		}
 	}
 	reloadHints()
+	var checkEmptyMemberGroup func(*ndm.Model)
 	var refreshMu sync.Mutex
 	refresh := func() bool {
 		refreshMu.Lock()
@@ -324,6 +326,9 @@ func runAdaptive(args []string) {
 		if _, ok := m.Groups[f.group]; !ok || len(m.RoutesOf(f.group)) == 0 {
 			log.put("NO_ROUTE", f.group, "the group is missing or not routed to the VPN: nothing is added")
 		}
+		if checkEmptyMemberGroup != nil {
+			checkEmptyMemberGroup(m)
+		}
 		return true
 	}
 	for !refresh() {
@@ -354,8 +359,77 @@ func runAdaptive(args []string) {
 	if err != nil {
 		log.put("SERVICE_BINDINGS_UNREAD", "-", err.Error())
 	}
+	var memberCatalog *adaptive.ServiceCatalog
+	if serviceInputs != nil {
+		memberCatalog = serviceInputs.catalog
+	} else if err == nil {
+		memberCatalog, err = readServiceCatalog(f.serviceCatalog)
+		if err != nil {
+			log.put("SERVICE_CATALOG_UNREAD", "-", err.Error())
+		}
+	}
+	var memberMu sync.Mutex
+	memberSeen := make(map[string]time.Time)
+	var memberNext time.Time
+	tryMember := func(id string, observed adaptive.Result) {
+		memberMu.Lock()
+		now := time.Now()
+		if now.Before(memberSeen[observed.Host]) {
+			memberMu.Unlock()
+			return
+		}
+		if now.Before(memberNext) {
+			memberMu.Unlock()
+			e.Forget(observed.Host)
+			return
+		}
+		if len(memberSeen) >= 1024 {
+			clear(memberSeen)
+		}
+		memberSeen[observed.Host] = now.Add(5 * time.Minute)
+		memberNext = now.Add(f.batch)
+		memberMu.Unlock()
+		if !applyOn.Load() || f.serviceEntry == "" {
+			log.put("WOULD_USE_SERVICE_LIST", id, observed.Host)
+			return
+		}
+		omu.Lock()
+		msg, err := dispatchServiceOperationOutput(f.serviceEntry, serviceOperation{
+			Kind: "member", Service: id, Tunnel: f.tunDev, Observed: observed,
+		})
+		omu.Unlock()
+		if err != nil {
+			log.put("SERVICE_LIST_FAILED", id, observed.Host+" "+err.Error())
+			return
+		}
+		log.put("SERVICE_LIST_VERIFIED", id, msg)
+		if strings.HasSuffix(msg, "result=added") {
+			refresh()
+		}
+	}
 	perDomain := func() bool {
 		return f.perDomainIf != "" && anyExists([]string{f.perDomainIf})
+	}
+	var memberCleanupAt time.Time // protected by refreshMu
+	checkEmptyMemberGroup = func(m *ndm.Model) {
+		if perDomain() || !applyOn.Load() || f.serviceEntry == "" || time.Now().Before(memberCleanupAt) {
+			return
+		}
+		for _, group := range m.GroupOrder {
+			if len(m.RoutesOf(group)) != 0 || !adaptive.CanPruneServiceGroup(j, group, m.Groups[group]) {
+				continue
+			}
+			memberCleanupAt = time.Now().Add(f.refresh)
+			omu.Lock()
+			err := dispatchServiceOperation(f.serviceEntry, serviceOperation{Kind: "member-cleanup", Group: group})
+			omu.Unlock()
+			if err != nil {
+				log.put("SERVICE_LIST_CLEANUP_FAILED", group, err.Error())
+			} else {
+				log.put("SERVICE_LIST_REMOVED", group, "empty and unreferenced")
+			}
+			return
+		}
 	}
 	applyService := func(request serviceOperation) bool {
 		if !applyOn.Load() || f.serviceEntry == "" {
@@ -470,22 +544,26 @@ func runAdaptive(args []string) {
 				case n := <-names:
 					res := e.Check(ctx, n)
 					count("seen", 1)
-					if serviceInputs != nil && !perDomain() && (res.Outcome == adaptive.Add || res.DNSAuto) {
-						id := serviceInputs.catalog.ServiceForHost(res.Host)
-						if _, bound := serviceInputs.byID[id]; bound {
-							_, proposal, err := serviceInputs.observe(res, false, !applyOn.Load())
-							if err != nil {
-								log.put("SERVICE_POLICY_UNREAD", id, err.Error())
-							} else if proposal.RequireVPN {
-								if applyService(serviceOperation{Kind: "discover", Service: id, Tunnel: f.tunDev, Observed: res}) {
-									refresh()
-								} else {
-									e.Forget(res.Host)
-								}
+					if !perDomain() && (res.Outcome == adaptive.Add || res.DNSAuto ||
+						(res.Outcome == adaptive.Skip && strings.HasPrefix(res.Why, "in the owner's list "))) {
+						if memberCatalog == nil {
+							continue
+						}
+						id, reason := memberCatalog.MemberService(res.Host)
+						if reason != "" {
+							// Skip outcomes for already-routed owner names are
+							// common. The ordinary probe log handles these.
+							if res.Outcome != adaptive.Skip {
+								log.put("SERVICE_LIST_SKIPPED", res.Host, reason)
 							}
 							continue
 						}
+						if id != "" {
+							tryMember(id, res)
+							continue
+						}
 					}
+
 					switch res.Outcome {
 					case adaptive.Skip, adaptive.Known:
 						if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, res.Host) {
@@ -547,6 +625,8 @@ func runAdaptive(args []string) {
 			serviceRounds = newServiceRecoveryRounds(serviceInputs)
 			serviceRouter = router.New(rci.New(f.rciAddr, true), true)
 		}
+		memberRouter := router.New(rci.New(f.rciAddr, true), false)
+		var memberChecks adaptive.MemberChecks
 		var vpnDownSaid time.Time
 		wg.Add(1)
 		go func() {
@@ -634,6 +714,43 @@ func runAdaptive(args []string) {
 				if dnsChanged || len(remove) > 0 {
 					refresh()
 				}
+				var operations []string
+				if memberCatalog != nil && !perDomain() && applyOn.Load() && f.serviceEntry != "" && f.wan != "" {
+					operations = j.SavedMembershipOperations()
+				}
+				if len(operations) != 0 {
+					model, err := memberRouter.Read(nil)
+					if err != nil {
+						memberChecks = adaptive.MemberChecks{}
+						log.put("SERVICE_LIST_RECHECK_FAILED", "-", err.Error())
+					} else {
+						entry := memberCatalog.RetirementCandidate(model, j, operations, f.tunDev)
+						etc := filepath.Dir(f.perDomainIf)
+						if entry.Host == "" || checkMemberRetirement(own.Default(), etc, entry.Group) != nil {
+							memberChecks = adaptive.MemberChecks{}
+						} else {
+							result := prober.ProbeWANFunction(ctx, entry.Host, f.wan, "/")
+							ready := memberChecks.Observe(entry, time.Now(), result)
+							log.put("SERVICE_LIST_RECHECK", entry.Host,
+								fmt.Sprintf("group=%s direct=%s checks=%d", entry.Group, result.Verdict, memberChecks.Count))
+							if ready {
+								omu.Lock()
+								err := dispatchServiceOperation(f.serviceEntry, serviceOperation{Kind: "member-retire", Checks: &memberChecks})
+								omu.Unlock()
+								memberChecks = adaptive.MemberChecks{}
+								if err != nil {
+									log.put("SERVICE_LIST_RETIRE_FAILED", entry.Host, err.Error())
+								} else {
+									log.put("SERVICE_LIST_RETIRED", entry.Host, entry.Group)
+									refresh()
+								}
+							}
+						}
+					}
+				} else {
+					memberChecks = adaptive.MemberChecks{}
+				}
+
 				if serviceRounds != nil {
 					now := time.Now()
 					active := serviceRecoveryTime(now) && !anyExists(observeIf) &&
