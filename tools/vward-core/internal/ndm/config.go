@@ -163,9 +163,9 @@ func ParseRunning(text string) *Model {
 	}
 	if m.Read["groups"] {
 		m.groupReferences = make(map[string]int, len(m.Groups))
-		groupNames := make(map[string]string, len(m.Groups))
+		groupNames := make(map[string]bool, len(m.Groups))
 		for name := range m.Groups {
-			groupNames[strings.ToLower(name)] = name
+			groupNames[strings.ToLower(name)] = true
 		}
 		// Treat any use of a group name anywhere in the complete configuration
 		// as a reference. Unrecognized syntax can only retain a group.
@@ -173,7 +173,8 @@ func ParseRunning(text string) *Model {
 			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
 				r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
 		}) {
-			if name, isGroup := groupNames[strings.ToLower(token)]; isGroup {
+			name := strings.ToLower(token)
+			if groupNames[name] || strings.HasPrefix(name, "vwardservice-") {
 				m.groupReferences[name]++
 			}
 		}
@@ -288,5 +289,13 @@ func canonicalDescription(l string) string {
 // occurrence of the name (its declaration). A narrow read cannot prove it.
 func (m *Model) GroupHasNoReferences(group string) bool {
 	return m.Read["groups"] && m.Read["routes"] && m.Groups[group] != nil &&
-		m.groupReferences[group] == 1 && len(m.RoutesOf(group)) == 0
+		m.groupReferences[strings.ToLower(group)] == 1 && len(m.RoutesOf(group)) == 0
+}
+
+// ServiceGroupNameUnused also rejects dangling native references to an absent
+// group. A narrow or incomplete read cannot authorize creation.
+func (m *Model) ServiceGroupNameUnused(group string) bool {
+	return m.Read["groups"] && m.Read["routes"] && m.groupReferences != nil &&
+		m.Groups[group] == nil && m.groupReferences[strings.ToLower(group)] == 0 &&
+		len(m.RoutesOf(group)) == 0
 }

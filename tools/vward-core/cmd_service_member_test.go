@@ -79,6 +79,8 @@ func TestAutomaticServiceMember(t *testing.T) {
 		{name: "append to legacy YouTube", service: "youtube.com", host: "youtu.be", group: g},
 		{name: "append to a second service", service: "netflix.com", host: "nflxvideo.net", group: "streaming"},
 		{name: "create one group", service: "canva.com", host: "canva.com", created: true},
+		{name: "dangling group reference", service: "canva.com", host: "canva.com", wantError: "referenced",
+			extra: "ip policy custom\n object-group " + adaptive.ServiceRouteGroup("canva.com") + "\n!\n"},
 		{name: "ambiguous groups", service: "youtube.com", host: "youtu.be", wantError: "conflicting groups",
 			extra: "object-group fqdn other\n include youtu.be\n!\n"},
 		{name: "catalogued analytics", service: "youtube.com", host: "video-analytics.google.com", wantError: "analytics"},
@@ -261,5 +263,34 @@ func TestServiceMemberContinuesOnlyExistingClaim(t *testing.T) {
 				t.Fatalf("created a whole-group claim for a foreign list: %v", err)
 			}
 		}
+	}
+}
+
+func TestServiceMembershipPreservesExistingExclusiveRouteProof(t *testing.T) {
+	const service = "youtube.com"
+	index, err := readServiceCatalog("../../components/console/data/services-catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &journal.Journal{Dir: t.TempDir()}
+	r := &memberTestRouter{serviceTestRouter: serviceTestRouter{
+		model: ndm.ParseRunning("interface OpkgTun0\n!\n"),
+	}}
+	decision := adaptive.ServicePolicyDecision{Policy: adaptive.ServiceAutomaticVPN, RequireVPN: true,
+		Domains: []string{service}}
+	if _, err := adaptive.CommitServiceRoute(r, j, "verified-route", service, "OpkgTun0", decision, true); err != nil {
+		t.Fatal(err)
+	}
+	req := serviceOperation{Kind: "member", Service: service, Tunnel: "opkgtun0",
+		Observed: adaptive.Result{Host: "youtu.be", Outcome: adaptive.Add}}
+	target, err := applyServiceMember(r, j, "member-after-route", index, own.Paths{Etc: t.TempDir()}, t.TempDir(), req)
+	if err != nil || target.Group != adaptive.ServiceRouteGroup(service) {
+		t.Fatalf("target=%+v err=%v", target, err)
+	}
+	if record, err := adaptive.RecoverServiceRouteOwnership(j, r.model, service); err != nil || record == nil {
+		t.Fatalf("lost prior route proof: %+v %v", record, err)
+	}
+	if routes := r.model.RoutesOf(target.Group); len(routes) != 1 || routes[0].Target != "OpkgTun0" || routes[0].Options != "" {
+		t.Fatalf("the membership operation changed the route: %+v", routes)
 	}
 }

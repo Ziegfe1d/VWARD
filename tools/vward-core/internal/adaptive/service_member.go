@@ -103,8 +103,8 @@ func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel
 		target.Group = name
 	}
 	if target.Group == "" {
-		if m.Groups[requested] != nil || len(m.RoutesOf(requested)) != 0 {
-			return MemberTarget{}, fmt.Errorf("group name %s is already in use", requested)
+		if !m.ServiceGroupNameUnused(requested) {
+			return MemberTarget{}, fmt.Errorf("group name %s is in use, referenced or unreadable", requested)
 		}
 		target = MemberTarget{Group: requested, Create: true}
 	} else {
@@ -186,6 +186,32 @@ func (c *ServiceCatalog) CommitServiceMember(r exec.Router, j *journal.Journal, 
 	p, err := plan.AddServiceMember(model, target.Group, host, marker)
 	if err != nil {
 		return target, err
+	}
+	// Continue the independent route proof only when it already identifies
+	// this exact service group and pre-image. Membership grants no route rights.
+	if target.Group == ServiceRouteGroup(service) {
+		owned, err := RecoverServiceRouteOwnership(j, model, service)
+		if err != nil {
+			return target, err
+		}
+		if owned != nil {
+			if j.State(op) != "absent" {
+				return target, journal.ErrReused
+			}
+			if err := j.Gate(); err != nil {
+				return target, err
+			}
+			post := model.Clone()
+			for _, step := range p.Steps {
+				if err := post.Apply(step.Cmd); err != nil {
+					return target, err
+				}
+			}
+			next := &OwnedServiceRoute{Policy: owned.Policy, Image: ServiceRouteImageFor(post, target.Group)}
+			if err := saveServiceOwnership(j, service, serviceRouteOwnership{Operation: op, Before: owned, After: next}); err != nil {
+				return target, err
+			}
+		}
 	}
 	area := "route:" + target.Group
 	result, err := exec.RunWith(r, j, op, model, p, exec.Options{
