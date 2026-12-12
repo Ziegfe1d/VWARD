@@ -264,7 +264,7 @@ probe_run()
     fi
 
     OUT=$(
-        curl --http1.1 -4 \
+        curl --http1.1 -4 --no-insecure \
           --noproxy '*' \
           --interface "$IFACE" \
           --resolve "$H:443:$IP" \
@@ -325,7 +325,7 @@ probe()
 # isp_check_ran RC: curl's exit code is a result about the network (as the route engine's probe_ran).
 isp_check_ran()
 {
-    case "$1" in ''|*[!0-9]*|2|27|43|126|127) return 1 ;; esac
+    case "$1" in ''|*[!0-9]*|2|27|43|51|60|126|127) return 1 ;; esac
     [ "$1" -lt 128 ]
 }
 
@@ -728,6 +728,10 @@ while [ "$DONE" -lt "$MAX_PER_RUN" ] &&
         save_state "$H" "ADAPTIVE_ISP_UNRELIABLE"
         echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_ISP_PROBE_UNRELIABLE|$H|left=$((MAX_PER_RUN - DONE))" >> "$LOG"
         break
+    fi
+    if [ "$ISPC" != 0 ]; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_PROBE_UNKNOWN|$H|iface=wan|reason=isp_control" >> "$LOG"
+        continue
     fi
 
     # ISP не восстановился — проверяем текущий VPN.

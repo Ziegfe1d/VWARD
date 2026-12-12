@@ -951,7 +951,7 @@ func maintLog(prev map[string]int, ev []adaptive.ReconcileEvent, threshold int, 
 			}
 			continue
 		}
-		if (x.Event == "DIRECT_FAIL" || x.Event == "DIRECT_UNKNOWN") && prev[x.Host] == 0 {
+		if (x.Event == "DIRECT_FAIL" || x.Event == "DIRECT_UNKNOWN") && prev[x.Host] == 0 && !strings.Contains(x.Why, "wrong-cert") {
 			if x.Event == "DIRECT_FAIL" {
 				still++
 			} else {

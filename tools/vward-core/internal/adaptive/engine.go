@@ -258,6 +258,9 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	}
 
 	d1 := e.p.Probe(ctx, h, e.cfg.WanDev)
+	if d1.Verdict != Open {
+		d1.Verdict = d1.verifiedVerdict()
+	}
 	switch d1.Verdict {
 	case Open:
 		// A direct 403 or a certificate not for this name: the VPN asked once - another answer
@@ -287,7 +290,7 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	vpn := make(chan pair, 1)
 	go func() {
 		a := e.p.Probe(ctx, h, e.cfg.TunnelDev)
-		if a.Verdict != Open {
+		if a.verifiedVerdict() != Open {
 			vpn <- pair{a, ProbeResult{}}
 			return
 		}
@@ -296,6 +299,7 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	}()
 	sleep(ctx, e.cfg.Retry)
 	d2 := e.p.Probe(ctx, h, e.cfg.WanDev)
+	d2.Verdict = d2.verifiedVerdict()
 	ctl := Verdict(Open)
 	if d2.Verdict == Blocked {
 		ctl = e.control(ctx)
@@ -310,13 +314,13 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 		return e.remember(Result{Host: h, Outcome: ISPUnreliable, Why: "the control sites do not open directly either"}, e.cfg.UnknownFor)
 	case ctl == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "control sites could not be checked"}, e.cfg.UnknownFor)
-	case v.a.Verdict == Unknown:
+	case v.a.verifiedVerdict() == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "vpn: " + v.a.Why}, e.cfg.UnknownFor)
-	case v.a.Verdict == Blocked:
+	case v.a.verifiedVerdict() == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelFail, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why}, e.cfg.FailFor)
-	case v.b.Verdict == Unknown:
+	case v.b.verifiedVerdict() == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "vpn retry: " + v.b.Why}, e.cfg.UnknownFor)
-	case v.b.Verdict == Blocked:
+	case v.b.verifiedVerdict() == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelUnstable, Why: "vpn retry: " + v.b.Why}, e.cfg.FailFor)
 	}
 	return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why, Direct: d1.Why, Ad: AdName(h),
@@ -331,6 +335,9 @@ func (e *Engine) checkHinted(ctx context.Context, h string) Result {
 	vpn := make(chan ProbeResult, 1)
 	go func() { vpn <- e.p.Probe(ctx, h, e.cfg.TunnelDev) }()
 	d := e.p.Probe(ctx, h, e.cfg.WanDev)
+	if d.Verdict != Open {
+		d.Verdict = d.verifiedVerdict()
+	}
 	switch d.Verdict {
 	case Open:
 		if Suspect(d) {
@@ -353,10 +360,10 @@ func (e *Engine) checkHinted(ctx context.Context, h string) Result {
 		return e.remember(Result{Host: h, Outcome: ISPUnreliable, Why: "the control sites do not open directly either"}, e.cfg.UnknownFor)
 	case ctl == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "control sites could not be checked"}, e.cfg.UnknownFor)
-	case v.Verdict == Open:
+	case v.verifiedVerdict() == Open:
 		return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d.Why + "; vpn: " + v.Why + "; source lists", Direct: d.Why, Ad: AdName(h),
 			ServiceEvidence: ServiceEvidence{Direct: d, VPN: v, DirectControl: true}}, e.cfg.FailFor)
-	case v.Verdict == Blocked:
+	case v.verifiedVerdict() == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelFail, Why: "direct: " + d.Why + "; vpn: " + v.Why}, e.cfg.FailFor)
 	}
 	return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "vpn: " + v.Why}, e.cfg.UnknownFor)
@@ -403,7 +410,7 @@ func (e *Engine) control(ctx context.Context) Verdict {
 	e.mu.Unlock()
 	res := Blocked
 	for _, c := range e.cfg.Control {
-		switch e.p.Probe(ctx, c, e.cfg.WanDev).Verdict {
+		switch e.p.Probe(ctx, c, e.cfg.WanDev).verifiedVerdict() {
 		case Open:
 			res = Open
 		case Unknown:
