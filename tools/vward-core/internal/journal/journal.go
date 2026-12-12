@@ -234,3 +234,33 @@ func (j *Journal) Saved(op string) bool {
 	var o Outcome
 	return err == nil && json.Unmarshal(b, &o) == nil && o.State == "done" && o.Saved
 }
+
+// SavedGroupMarker returns the private journal's proof of creation for a
+// group carrying the corresponding marker in its live description.
+func (j *Journal) SavedGroupMarker(group, marker string) bool {
+	op, ok := strings.CutPrefix(marker, "VWARD-")
+	if !ok || !strings.HasPrefix(op, "member-") || !j.Saved(op) {
+		return false
+	}
+	p, err := j.Pending(op)
+	cmd := "object-group fqdn " + group
+	return err == nil && p.Pre["group:"+group] == "absent" && len(p.Commands) == 3 &&
+		p.Commands[0] == cmd && p.Commands[1] == cmd+" description "+fmt.Sprintf("%q", marker)
+}
+
+// SavedMembershipOperations lists saved membership insertions, newest first.
+// Other routing operations and unfinished receipts do not grant removal rights.
+func (j *Journal) SavedMembershipOperations() []string {
+	dirs, _ := os.ReadDir(j.Dir)
+	var out []string
+	for i := len(dirs) - 1; i >= 0; i-- {
+		entry := dirs[i]
+		op := entry.Name()
+		_, timestamp, _ := strings.Cut(op, "-")
+		timestamp, _, _ = strings.Cut(timestamp, "-")
+		if entry.IsDir() && strings.HasPrefix(op, "member-") && len(timestamp) == 16 && j.Saved(op) {
+			out = append(out, op)
+		}
+	}
+	return out
+}

@@ -71,6 +71,11 @@ type Options struct {
 	NoSave          bool
 	BeforeWrite     func(*ndm.Model) error // read-only recheck of policy inputs beyond the areas changed
 	BeforeWriteRead []string               // additional router areas needed by BeforeWrite
+	// Compensate limits a shared-object transaction to its own changes. It
+	// returns the expected fingerprint after applying the inverse commands.
+	Compensate func(*ndm.Model) ([]string, *ndm.Model)
+	Verify     func(*ndm.Model) error // confirm policy and references after a shared-object write
+	AfterSave  func(*ndm.Model) error // advance pre-existing local proof before recording success
 }
 
 // Run executes p, planned from the model planned, and saves the configuration once proven.
@@ -129,14 +134,17 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 			notes = append(notes, x.Command+": "+x.Message)
 		}
 	}
-	after, err := r.Read(readAreas(areas))
+	afterRead := readAreas(areas)
+	if opt.Verify != nil {
+		afterRead = read
+	}
+	after, err := r.Read(afterRead)
 	res.Reads++
 	if err != nil {
 		// No proof either way: unknown, blocks until recovery reads again.
 		o := journal.Outcome{State: "unknown", Reason: "no read after the batch: " + err.Error(), Results: notes}
-		j.Finish(op, o)
 		res.Outcome = o
-		return res, nil
+		return res, j.Finish(op, o)
 	}
 	got := prints(after, areas)
 	switch {
@@ -148,38 +156,57 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 			}
 			res.Batches++
 		}
-		j.Finish(op, o)
+		if opt.Compensate != nil && !o.Saved && !opt.NoSave {
+			return compensate(r, j, op, res, planned, after, areas, p, opt, "configuration save not confirmed", notes)
+		}
+		if o.Saved && opt.AfterSave != nil {
+			if err := opt.AfterSave(after); err != nil {
+				return compensate(r, j, op, res, planned, after, areas, p, opt, err.Error(), notes)
+			}
+		}
 		res.Outcome = o
-		return res, nil
+		return res, j.Finish(op, o)
 	case equal(got, pre):
 		why := "not applied"
 		if sendErr != nil {
 			why += ": " + sendErr.Error()
 		}
 		o := journal.Outcome{State: "failed", Reason: why, Results: notes}
-		j.Finish(op, o)
 		res.Outcome = o
-		return res, nil
+		return res, j.Finish(op, o)
 	}
-	// Partial: put every affected area back to its pre-image, owned areas only (the
-	// plan touched nothing else), then prove it.
-	back := restore(after, planned, areas, touchedDoH(p))
+	return compensate(r, j, op, res, planned, after, areas, p, opt, "partial batch", notes)
+}
+
+func compensate(r Router, j *journal.Journal, op string, res *Result, planned, after *ndm.Model,
+	areas []string, p *plan.Plan, opt Options, reason string, notes []string) (*Result, error) {
+	want := planned
+	var back []string
+	if opt.Compensate == nil {
+		back = restore(after, planned, areas, touchedDoH(p))
+	} else {
+		back, want = opt.Compensate(after)
+	}
 	if len(back) > 0 {
 		r.Send(back)
 		res.Batches++
 	}
 	again, err := r.Read(readAreas(areas))
 	res.Reads++
-	if err == nil && equal(prints(again, areas), pre) {
-		o := journal.Outcome{State: "failed", Reason: "partial, compensated: " + strings.Join(notes, "; "), Results: notes}
-		j.Finish(op, o)
-		res.Outcome = o
-		return res, nil
+	o := journal.Outcome{State: "unknown", Reason: reason + ", compensation not proven", Results: notes}
+	if err == nil && want != nil && equal(prints(again, areas), prints(want, areas)) {
+		o.State, o.Reason = "failed", reason+", compensated"
+		// A lost save reply can mean the changed configuration reached disk.
+		if opt.Compensate != nil {
+			saved, err := r.Send([]string{"system configuration save"})
+			res.Batches++
+			if err != nil || len(saved) != 1 || saved[0].Status == "error" {
+				o.State, o.Reason = "unknown", reason+", compensation save not proven"
+			}
+		}
 	}
-	o := journal.Outcome{State: "unknown", Reason: "partial, compensation not proven", Results: notes}
-	j.Finish(op, o)
 	res.Outcome = o
-	return res, nil
+	return res, j.Finish(op, o)
 }
 
 // ReadAreas: the router areas behind plan areas (recovery reads the same ones).
