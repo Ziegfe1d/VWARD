@@ -8,6 +8,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -66,7 +67,11 @@ func equal(a, b map[string]string) bool {
 
 // Options of one run. NoSave: no «system configuration save» after a proven batch (a caller
 // that writes often, Autopodbor, saves on its own schedule).
-type Options struct{ NoSave bool }
+type Options struct {
+	NoSave          bool
+	BeforeWrite     func(*ndm.Model) error // read-only recheck of policy inputs beyond the areas changed
+	BeforeWriteRead []string               // additional router areas needed by BeforeWrite
+}
 
 // Run executes p, planned from the model planned, and saves the configuration once proven.
 func Run(r Router, j *journal.Journal, op string, planned *ndm.Model, p *plan.Plan) (*Result, error) {
@@ -94,13 +99,24 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 	}
 	post := prints(expected, areas)
 	// CAS right before the batch: only the affected areas, read narrowly.
-	now, err := r.Read(readAreas(areas))
+	read := readAreas(areas)
+	for _, area := range opt.BeforeWriteRead {
+		if !slices.Contains(read, area) {
+			read = append(read, area)
+		}
+	}
+	now, err := r.Read(read)
 	res.Reads++
 	if err != nil {
 		return nil, fmt.Errorf("exec: read before the batch: %w", err)
 	}
 	if !equal(prints(now, areas), pre) {
 		return res, ErrChanged
+	}
+	if opt.BeforeWrite != nil {
+		if err := opt.BeforeWrite(now); err != nil {
+			return res, err
+		}
 	}
 	if err := j.Begin(journal.Pending{Op: op, Commands: p.Commands(), Undo: p.Undo(len(p.Steps)), Pre: pre, Post: post}); err != nil {
 		return nil, err

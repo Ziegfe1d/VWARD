@@ -84,8 +84,9 @@ type Result struct {
 	Ad      string // AUTO_VPN: the name is an advert or a counter (AdName's entry)
 	// DNSBlock (sandbox): the router's DNS has no address, the tunnel's has and the site opens through the
 	// VPN - what would be done, «DOMAIN|why»; the outcome stays PROBE_UNKNOWN.
-	DNSBlock string
-	DNSAuto  bool // verified negative resolver answer in addition to the VPN checks
+	DNSBlock        string
+	DNSAuto         bool // verified negative resolver answer in addition to the VPN checks
+	ServiceEvidence ServiceEvidence
 }
 
 type memo struct {
@@ -314,7 +315,8 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	case v.b.Verdict == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelUnstable, Why: "vpn retry: " + v.b.Why}, e.cfg.FailFor)
 	}
-	return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why, Direct: d1.Why, Ad: AdName(h)}, e.cfg.FailFor)
+	return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why, Direct: d1.Why, Ad: AdName(h),
+		ServiceEvidence: ServiceEvidence{Direct: d1, DirectRetry: d2, VPN: v.a, VPNRetry: v.b, DirectControl: ctl == Open}}, e.cfg.FailFor)
 }
 
 // checkHinted: a name of the domain sources. Directly and through the VPN at the same time; a
@@ -348,7 +350,8 @@ func (e *Engine) checkHinted(ctx context.Context, h string) Result {
 	case ctl == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "control sites could not be checked"}, e.cfg.UnknownFor)
 	case v.Verdict == Open:
-		return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d.Why + "; vpn: " + v.Why + "; source lists", Direct: d.Why, Ad: AdName(h)}, e.cfg.FailFor)
+		return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d.Why + "; vpn: " + v.Why + "; source lists", Direct: d.Why, Ad: AdName(h),
+			ServiceEvidence: ServiceEvidence{Direct: d, VPN: v, DirectControl: true}}, e.cfg.FailFor)
 	case v.Verdict == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelFail, Why: "direct: " + d.Why + "; vpn: " + v.Why}, e.cfg.FailFor)
 	}
@@ -377,6 +380,8 @@ func (e *Engine) dnsBlocked(ctx context.Context, r Result, d ProbeResult) Result
 	}
 	r.DNSBlock = strings.TrimPrefix(r.Host, "www.") + "|the router's DNS has no address; through the tunnel " + ips[0].String() + "; vpn: " + v.Why
 	r.DNSAuto = confirmedMissing(ctx, e.p, r.Host)
+	// DNSAuto checks the router resolver. It does not identify a WAN DNS response.
+	r.ServiceEvidence = ServiceEvidence{Direct: d, VPN: v}
 	return r
 }
 

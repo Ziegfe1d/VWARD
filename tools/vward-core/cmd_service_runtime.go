@@ -1,0 +1,231 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
+)
+
+// serviceInputs holds the verified bindings available for this router. A
+// catalog row alone does not establish a required function or a VPN policy.
+type serviceInputs struct {
+	catalog *adaptive.ServiceCatalog
+	byID    map[string]adaptive.ServicePolicyInput
+}
+
+func loadServiceInputs(catalogPath, bindingsPath string) (*serviceInputs, error) {
+	file, err := os.Open(bindingsPath)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var bindings struct {
+		Services []struct {
+			ID           string                       `json:"id"`
+			Dependencies []adaptive.ServiceDependency `json:"dependencies"`
+		} `json:"services"`
+	}
+	if err := decodeServicePlan(file, &bindings); err != nil {
+		return nil, err
+	}
+	index, err := readServiceCatalog(catalogPath)
+	if err != nil {
+		return nil, err
+	}
+	count := 0
+	out := &serviceInputs{catalog: index, byID: make(map[string]adaptive.ServicePolicyInput)}
+	for _, service := range bindings.Services {
+		count += len(service.Dependencies)
+		if service.ID == "" || out.byID[service.ID].Service != "" || count > 4096 {
+			return nil, fmt.Errorf("invalid, duplicate or excessive service binding %q", service.ID)
+		}
+		input := adaptive.ServicePolicyInput{Service: service.ID, Dependencies: service.Dependencies}
+		if _, err := index.Decide(input); err != nil {
+			return nil, err
+		}
+		out.byID[service.ID] = input
+	}
+	return out, nil
+}
+
+func (s *serviceInputs) observe(res adaptive.Result, perDomain, automaticDisabled bool) (string, adaptive.ServicePolicyDecision, error) {
+	if s == nil || perDomain || automaticDisabled || res.Outcome != adaptive.Add {
+		return "", adaptive.ServicePolicyDecision{}, nil
+	}
+	id := s.catalog.ServiceForHost(res.Host)
+	input, ok := s.byID[id]
+	if !ok {
+		return "", adaptive.ServicePolicyDecision{}, nil
+	}
+	decision, err := s.catalog.DecideObserved(input, res)
+	return id, decision, err
+}
+
+type serviceSelection struct {
+	group string
+	pin   string
+}
+
+func readServiceSelections(paths own.Paths) (map[string]serviceSelection, error) {
+	file, err := os.Open(filepath.Join(paths.Etc, "services/enabled.tsv"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	const limit = 64 << 10
+	content, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || len(content) > limit {
+		return nil, fmt.Errorf("enabled services snapshot unreadable or oversized")
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(content)))
+	selections := make(map[string]serviceSelection)
+	for scanner.Scan() {
+		id, rest, ok := strings.Cut(scanner.Text(), "\t")
+		group, pin, field := strings.Cut(rest, "\t")
+		if !ok || !field || id == "" || group == "" || pin == "" || strings.Contains(pin, "\t") || selections[id].group != "" {
+			return nil, fmt.Errorf("incomplete or duplicate enabled service")
+		}
+		selections[id] = serviceSelection{group: group, pin: pin}
+	}
+	return selections, scanner.Err()
+}
+
+// trusted checks the existing panel selections against the running native
+// routes and their ownership proofs.
+func (s *serviceInputs) trusted(paths own.Paths, model *ndm.Model, tunnel string) (map[string]adaptive.ServicePolicyDecision, error) {
+	selections, err := readServiceSelections(paths)
+	if err != nil {
+		return nil, err
+	}
+	results := make(map[string]adaptive.ServicePolicyDecision)
+	for id, selection := range selections {
+		group, pin := selection.group, selection.pin
+		input, found := s.byID[id]
+		if !found {
+			continue
+		}
+		target := pin
+		if pin == "auto" {
+			target = tunnel
+		}
+		routes := model.RoutesOf(group)
+		if len(routes) != 1 || !strings.EqualFold(routes[0].Target, target) ||
+			!adaptive.IsDNSAutoTunnel(strings.ToLower(target)) ||
+			own.Service(paths, model, id, group, pin, target).Level != own.Full {
+			continue
+		}
+		input.Policy = adaptive.ServiceTrustedVPN
+		if pin != "auto" {
+			input.Policy = adaptive.ServiceManualVPN
+		}
+		decision, err := s.catalog.Decide(input)
+		if err != nil {
+			return nil, err
+		}
+		results[id] = decision
+	}
+	return results, nil
+}
+
+type serviceRecoveryRound struct {
+	image    adaptive.ServiceRouteImage
+	decision adaptive.ServicePolicyDecision
+}
+
+type serviceRecoveryRounds struct {
+	inputs *serviceInputs
+	ids    []string
+	next   int
+	night  string
+	series map[string]serviceRecoveryRound
+}
+
+func newServiceRecoveryRounds(inputs *serviceInputs) *serviceRecoveryRounds {
+	return &serviceRecoveryRounds{
+		inputs: inputs,
+		ids:    slices.Sorted(maps.Keys(inputs.byID)),
+		series: make(map[string]serviceRecoveryRound),
+	}
+}
+
+func serviceRecoveryTime(now time.Time) bool {
+	return now.Hour() < 6
+}
+
+func (n *serviceRecoveryRounds) owned(j *journal.Journal, model *ndm.Model) map[string]adaptive.OwnedServiceRoute {
+	routes := make(map[string]adaptive.OwnedServiceRoute)
+	for _, id := range n.ids {
+		if model.Groups[adaptive.ServiceRouteGroup(id)] == nil {
+			continue
+		}
+		record, err := adaptive.RecoverServiceRouteOwnership(j, model, id)
+		if err == nil && record != nil && record.Policy == adaptive.ServiceAutomaticVPN {
+			routes[id] = *record
+		}
+	}
+	return routes
+}
+
+func (n *serviceRecoveryRounds) recheck(ctx context.Context, now time.Time, active bool, routes map[string]adaptive.OwnedServiceRoute, selections map[string]serviceSelection, probe func(context.Context, string, string) adaptive.ProbeResult) (string, adaptive.ServicePolicyDecision, error) {
+	night := now.Format("2006-01-02")
+	if !active || !serviceRecoveryTime(now) || night != n.night {
+		clear(n.series)
+		n.night = night
+	}
+	if !active || !serviceRecoveryTime(now) {
+		return "", adaptive.ServicePolicyDecision{}, nil
+	}
+	for id, round := range n.series {
+		route, exists := routes[id]
+		_, selected := selections[id]
+		if !exists || route.Image != round.image || selected {
+			delete(n.series, id)
+		}
+	}
+	for range n.ids {
+		current := n.next
+		id := n.ids[current]
+		n.next = (current + 1) % len(n.ids)
+		route, found := routes[id]
+		_, selected := selections[id]
+		if !found || selected || route.Policy != adaptive.ServiceAutomaticVPN {
+			continue
+		}
+		previous := n.series[id].decision
+		input := n.inputs.byID[id]
+		input.Policy, input.CheckedAt = route.Policy, now
+		input.DirectStreak, input.LastSuccess, input.RecoveryScope = previous.DirectStreak, previous.LastSuccess, previous.RecoveryScope
+		result, err := n.inputs.catalog.RecheckService(ctx, input, probe)
+		if err == nil && ctx.Err() == nil {
+			n.series[id] = serviceRecoveryRound{image: route.Image, decision: result}
+			// Finish a started series before moving on so a long service list
+			// cannot prevent every streak from completing within the window.
+			if result.DirectStreak > 0 {
+				n.next = current
+			}
+		} else {
+			delete(n.series, id)
+			return "", adaptive.ServicePolicyDecision{}, err
+		}
+		return id, result, nil
+	}
+	return "", adaptive.ServicePolicyDecision{}, nil
+}

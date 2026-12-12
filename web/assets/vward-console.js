@@ -2371,7 +2371,7 @@ function controlPage() {
   return loadError(['config']) + cfgNote() +
     panel('Компоненты и агенты', kv([['Включить или выключить часть VWARD', 'в «Компонентах»', '', 'utils']])) +
     group('Маршруты', [
-      ctrlRow('Автоподбор доменов', sw('data-cfg-rt="adaptive-mode"', cfgRoute().adaptive_enabled !== false, 'Автоподбор доменов', !ok), 'отправлять через VPN домены, недоступные напрямую'),
+      ctrlRow('Маршрутизация по доменам', sw('data-cfg-rt="adaptive-mode"', cfgRoute().adaptive_per_domain === true, 'Маршрутизация по доменам', !ok), 'Выкл — единый маршрут для сервиса. Вкл — отдельный маршрут для каждого домена.'),
       L ? ctrlRow('Агент Smart DNS', sw('data-smartdns-guard', L.smartdns_guard !== false, 'Агент Smart DNS', !ok), 'не пускать домены Smart DNS в VPN') : ''],
       '') +
     group('Реклама и DNS', [
@@ -3202,7 +3202,7 @@ const RENDER = {
     // Провайдер» and «Проверить». The Panel's own look, words instead of badges.
     const ad = (S.route && S.route.adaptive) || {}, raw = ad.names || [];
     const names = raw.length ? raw : (cfgRoute().adaptive || []).map(d => ({ d: typeof d === 'string' ? d : d.domain || '' }));
-    const on = cfgRoute().adaptive_enabled !== false, day = Date.now() - 86400000;
+    const perDomain = cfgRoute().adaptive_per_domain === true, day = Date.now() - 86400000;
     const when = n => { const t = Date.parse(n.added || ''); return isNaN(t) ? '' : new Date(t).toDateString() === new Date().toDateString() ? 'с сегодня ' + adHm(t) : 'с ' + new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }); };
     // fix.39: the core's marks - a content network's common name, a name that fails through the
     // VPN too (it leaves after 3 such checks), an advert or a counter (the sandbox).
@@ -3227,7 +3227,7 @@ const RENDER = {
     // Opened by its address too (not only through go()): the feed is read once on the first draw.
     if (!ADV.feed && !ADV.busy && !ADV.tried) { ADV.tried = true; setTimeout(adFeedLoad, 0); }
     return cfgNote() +
-      panel('Автоподбор доменов', '<dl class="kv">' + ctrlRow('Автоподбор доменов', sw('data-cfg-rt="adaptive-mode"', on, 'Автоподбор доменов', !cfgOk()), 'не открылся напрямую - идёт через VPN') +
+      panel('Автоподбор доменов', '<dl class="kv">' + ctrlRow('Маршрутизация по доменам', sw('data-cfg-rt="adaptive-mode"', perDomain, 'Маршрутизация по доменам', !cfgOk()), 'Выкл — единый маршрут для сервиса. Вкл — отдельный маршрут для каждого домена.') +
         // fix.39 (owner 13.11.2026, «сначала песочница»); fix.39.5 (owner 16.11.2026): «Выкл · Песочница · Вкл»
         // always, «Вкл» inactive until the core can act (docs/TASK_SANDBOX_ON_2026-11-16.md).
         ctrlRow('Реклама и счётчики мимо VPN', choiceSlider('ad-ads', [['off', 'Выкл'], ['sandbox', 'Песочница'], ['on', 'Вкл']], adsMode, 'Реклама и счётчики мимо VPN'),

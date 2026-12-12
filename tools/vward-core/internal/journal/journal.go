@@ -77,6 +77,9 @@ func writeAtomic(path string, data []byte) error {
 
 // State of one operation.
 func (j *Journal) State(op string) string {
+	if !opRe.MatchString(op) {
+		return "unknown"
+	}
 	d := j.dir(op)
 	for _, s := range []string{"resolved", "unknown", "done", "failed", "pending", "plan"} {
 		if _, err := os.Lstat(filepath.Join(d, s)); err == nil {
@@ -219,4 +222,15 @@ func (j *Journal) Prune(prefix string, keep int) error {
 		closed = closed[1:]
 	}
 	return nil
+}
+
+// Saved verifies the durable completion record for an operation that called
+// system configuration save. A recovery decision alone does not prove a save.
+func (j *Journal) Saved(op string) bool {
+	if j.State(op) != "done" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(j.dir(op), "done"))
+	var o Outcome
+	return err == nil && json.Unmarshal(b, &o) == nil && o.State == "done" && o.Saved
 }

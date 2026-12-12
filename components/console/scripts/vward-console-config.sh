@@ -34,6 +34,7 @@ JOURNAL_CONF=${VWARD_JOURNAL_CONF:-$ETC/journal.conf}
 LISTS_STATE="$ETC/route-engine/domain-lists"
 WAN_GUARD_FLAG="$ETC/wan-guard.disabled"
 ADAPTIVE_FLAG="$ETC/route-engine/adaptive.disabled"
+ADAPTIVE_PER_DOMAIN="$ETC/route-engine/adaptive-per-domain.on"
 ADAPTIVE_ADS_FLAG="$ETC/route-engine/ads.sandbox"
 # «Вкл» (fix.39.5, owner 17.11.2026): adverts and counters are not sent to the VPN (the core reads it).
 ADAPTIVE_ADS_ON="$ETC/route-engine/ads.on"
@@ -780,6 +781,20 @@ op_guard_flag() {
         *) die invalid_value 64 ;;
     esac
     done_ok "$1 enabled=$3" changed
+}
+
+# adaptive-mode 0|1: the mode marker is independent of the legacy write lock.
+op_adaptive_mode() {
+    case "$1" in
+        0) [ -e "$ADAPTIVE_PER_DOMAIN" ] || done_ok "adaptive-mode service" unchanged
+           rm -f "$ADAPTIVE_PER_DOMAIN" || die write_failed ;;
+        1) [ ! -e "$ADAPTIVE_PER_DOMAIN" ] || done_ok "adaptive-mode per-domain" unchanged
+           new_tmp "$ADAPTIVE_PER_DOMAIN" || die write_failed
+           printf '%s\n' per-domain > "$TMPFILE" &&
+               install_tmp "$ADAPTIVE_PER_DOMAIN" 0644 || die write_failed ;;
+        *) die invalid_value 64 ;;
+    esac
+    done_ok "adaptive-mode $1" changed
 }
 
 # adaptive-ads off|sandbox|on: «Реклама и счётчики» of Autopodbor (owner 13.11.2026; the rule «сначала
@@ -4143,7 +4158,7 @@ op_reset() {
     ( op_backup_create prereset ) >/dev/null || die backup_failed
     rs_route=
     [ ! -e "$COMPONENT_STATE/route-engine.disabled" ] || rs_route=1
-    rm -f "$TUNNEL_GUARD_FLAG" "$TUNNEL_FALLBACK_FLAG" "$TUNNEL_RETURN_FLAG" "$WAN_GUARD_FLAG" "$ADAPTIVE_FLAG" "$ADAPTIVE_ADS_FLAG" "$ADAPTIVE_ADS_ON" \
+    rm -f "$TUNNEL_GUARD_FLAG" "$TUNNEL_FALLBACK_FLAG" "$TUNNEL_RETURN_FLAG" "$WAN_GUARD_FLAG" "$ADAPTIVE_FLAG" "$ADAPTIVE_PER_DOMAIN" "$ADAPTIVE_ADS_FLAG" "$ADAPTIVE_ADS_ON" \
         "$ETC/agents.conf" "$TUNNEL_AUTO_CONF" "$JOURNAL_CONF" "$COMPONENT_STATE"/*.disabled 2>/dev/null
     [ ! -f "$LISTS_CONF" ] || set_kv "$LISTS_CONF" smartdns_guard 1 0644 || true
     [ ! -f "$EXT_CONF" ] || { set_kv "$EXT_CONF" AGH_AUTO 0 0600; set_kv "$EXT_CONF" ENTWARE_AUTO 0 0600; } || true
@@ -6097,7 +6112,7 @@ case "$OP" in
     tunnel-auto) op_tunnel_auto "$ARG1" "$ARG2" ;;
     wan-guard) op_guard_flag wan-guard "$WAN_GUARD_FLAG" "$ARG1" ;;
     component) op_component "$ARG1" "$ARG2" ;;
-    adaptive-mode) op_guard_flag adaptive "$ADAPTIVE_FLAG" "$ARG1" ;;
+    adaptive-mode) op_adaptive_mode "$ARG1" ;;
     adaptive-ads) op_adaptive_ads "$ARG1" ;;
     adaptive-dnsblock) op_adaptive_dnsblock "$ARG1" ;;
     adaptive-dns-auto) op_guard_flag adaptive-dns-auto "$ADAPTIVE_DNS_AUTO_OFF" "$ARG1" ;;

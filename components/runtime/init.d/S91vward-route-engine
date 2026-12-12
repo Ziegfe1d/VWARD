@@ -492,9 +492,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 666a9f9dbb18337b475a759c6d3d99adfa3961809fb6330e9f8ed8057361582f ;;
-        mips) echo fc79dc4f46645e94855e60815543dd813ec21eff0a6744aa31bb8c1e1e201a77 ;;
-        arm64) echo afcf83c6238a1679c8c6de1bfdf2dd4cc31e349b4b3c2b798cef99749431f405 ;;
+        mipsle) echo f77b227e612c2762d390aa4e942fca3ff31a46d00a7eb67ec3ea53320c0ef981 ;;
+        mips) echo c15748c078a3fdc98f7cad8cd9bbbaa40985f097bef2d151c7d82d8bdc8c67eb ;;
+        arm64) echo ee6696e41b0393c0010245a228feaa7f6636c589e9b6d7411e4a9df4fedc1027 ;;
         *) return 1 ;;
     esac
 }
@@ -627,7 +627,8 @@ core_start()
         [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=
         set -- --observe-if "$CORE_ETC/adaptive.disabled" --ads-sandbox-if "$CORE_ETC/ads.sandbox" --ads-on-if "$CORE_ETC/ads.on" \
             --dnsblock-off-if "$CORE_ETC/dnsblock.off" \
-            --dns-auto-state "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" --dns-auto-off-if "$CORE_ETC/dns-auto.off"
+            --dns-auto-state "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" --dns-auto-off-if "$CORE_ETC/dns-auto.off" \
+            --service-bindings "$CORE_ETC/service-bindings.json" --per-domain-if "$CORE_ETC/adaptive-per-domain.on" --service-entry "$CORE_SELF"
     else
         # An older build knows only the options of its own release.
         [ ! -e "$CORE_ETC/adaptive.disabled" ] && [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=
@@ -663,6 +664,34 @@ engine_start()
     start_service
 }
 
+# Serialize access to native state under the same admission and route lock as
+# configuration operations. The caller chooses one pinned core operation.
+core_service_operation()
+(
+    command -v vward_admission_enter >/dev/null 2>&1 || exit 75
+    [ "$COMPONENT_ENABLED" = 1 ] && core_current || exit 75
+    VWARD_ADMISSION_SLOT= VWARD_ADMISSION_OWNED=0
+    vward_admission_enter route-engine self || exit 75
+    CSP_LOCK=${VWARD_ROUTE_CHANGE_LOCK:-${VWARD_ROOT_PREFIX:-}/tmp/vward-route-change.lock}
+    CSP_HELD=0
+    trap '[ "$CSP_HELD" = 0 ] || vward_lock_release "$CSP_LOCK"; vward_admission_leave' EXIT
+    vward_lock_take "$CSP_LOCK" || exit 75
+    CSP_HELD=1
+    [ ! -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] &&
+        [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] &&
+        [ ! -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] &&
+        [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] || exit 75
+    case "$1" in
+        plan) "$CORE_BIN" service-route-plan-fresh /opt/share/vward/console/services-catalog.json ;;
+        apply)
+            vward_routing_legacy_recovery_gate || exit 75
+            "$CORE_BIN" service-route-apply /opt/share/vward/console/services-catalog.json "$CORE_ETC" "$CSP_LOCK"
+            ;;
+        *) exit 64 ;;
+    esac
+)
+
+
 case "$1" in
 
     core-install)
@@ -671,6 +700,14 @@ case "$1" in
         echo "$CI_OUT"
         [ "$CI_OUT" != "result=changed" ] || exec "$0" restart
         case "$CI_OUT" in result=*) exit 0 ;; *) exit 1 ;; esac
+        ;;
+
+    core-service-plan)
+        core_service_operation plan
+        ;;
+
+    core-service-apply)
+        core_service_operation apply
         ;;
 
     core-check)
@@ -724,7 +761,7 @@ case "$1" in
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|core-install|core-check}"
+        echo "Usage: $0 {start|stop|restart|status|core-install|core-check|core-service-plan|core-service-apply}"
         exit 1
         ;;
 esac

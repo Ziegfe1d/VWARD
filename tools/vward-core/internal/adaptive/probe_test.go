@@ -137,3 +137,38 @@ func TestProbeNoApplicationProtocol(t *testing.T) {
 		t.Fatalf("a server that refuses only the protocol opens: %+v", r)
 	}
 }
+
+func TestWANFunctionUsesItsOwnDNSAndRequestPath(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() == "/test-video?part=1" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProber(time.Second, "")
+	p.Port = port
+	p.Lookup = func(context.Context, string) ([]net.IP, error) {
+		t.Error("functional probe used the router's resolver")
+		return nil, nil
+	}
+	var calls int
+	p.ViaLookup = func(_ context.Context, host, dev string) []net.IP {
+		calls++
+		if host != "example.com" || dev != "lo" {
+			t.Errorf("unexpected lookup %s via %s", host, dev)
+		}
+		return []net.IP{net.IPv4(127, 0, 0, 1)}
+	}
+	if result := p.ProbeWANFunction(context.Background(), "example.com", "lo", "/test-video?part=1"); !serviceResponds(result) {
+		t.Fatalf("functional path failed: %+v", result)
+	}
+	if result := p.ProbeWANFunction(context.Background(), "example.com", "lo", "//example.net"); result.Verdict != Unknown || calls != 1 {
+		t.Fatalf("invalid path probed: %+v, calls=%d", result, calls)
+	}
+}
