@@ -269,16 +269,20 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []n
 	// GET, not HEAD (fix.39.2): a refusal of the country is said in the body of a 403 (only that
 	// body is read; any other answer is closed after its headers).
 	if _, err := conn.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")); err != nil {
-		return classify(err, "write")
+		result := classify(err, "write")
+		result.Why += wrongCert
+		return result
 	}
 	br := bufio.NewReader(conn)
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return classify(err, "answer")
+		result := classify(err, "answer")
+		result.Why += wrongCert
+		return result
 	}
 	f := strings.Fields(line)
 	if len(f) < 2 || !strings.HasPrefix(f[0], "HTTP/") {
-		return ProbeResult{Blocked, "not http"}
+		return ProbeResult{Blocked, "not http" + wrongCert}
 	}
 	if f[1] == "451" {
 		return ProbeResult{Blocked, "http 451" + wrongCert}
@@ -372,6 +376,15 @@ func HTTPCode(why string) string {
 
 // WrongCert: the answer came with a certificate for another name.
 func WrongCert(r ProbeResult) bool { return hasMark(r.Why, "wrong-cert") }
+
+// verifiedVerdict converts a known TLS name mismatch to unknown evidence. The
+// raw result stays available for explaining a refusal corroborated by the VPN.
+func (r ProbeResult) verifiedVerdict() Verdict {
+	if WrongCert(r) {
+		return Unknown
+	}
+	return r.Verdict
+}
 
 // Stalled: the answer froze after its first kilobytes (the «16 KB» block).
 func Stalled(r ProbeResult) bool { return hasMark(r.Why, "stall") }

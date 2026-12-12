@@ -40,6 +40,69 @@ func (p *certScript) count(key string) int {
 	return n
 }
 
+type probeSequence struct {
+	*certScript
+	next map[string][]ProbeResult
+}
+
+func (p probeSequence) Probe(ctx context.Context, host, dev string) ProbeResult {
+	p.mu.Lock()
+	key := dev + " " + host
+	if values := p.next[key]; len(values) != 0 {
+		p.next[key] = values[1:]
+		p.calls = append(p.calls, key)
+		p.mu.Unlock()
+		return values[0]
+	}
+	p.mu.Unlock()
+	return p.certScript.Probe(ctx, host, dev)
+}
+
+func TestProbeDecisionsRequireTheExpectedCertificate(t *testing.T) {
+	const host = "cert.example.com"
+	const control = "control.example.com"
+	ok := ProbeResult{Open, "http 200"}
+	wrong := ProbeResult{Open, "http 200 wrong-cert"}
+	wrongBlock := ProbeResult{Blocked, "http 451 wrong-cert"}
+	timeout := ProbeResult{Blocked, "connect: timeout"}
+	for _, tc := range []struct {
+		name        string
+		direct, vpn []ProbeResult
+		control     ProbeResult
+		hint        bool
+		want        Outcome
+	}{
+		{"wrong VPN certificate after WAN timeout", []ProbeResult{timeout, timeout}, []ProbeResult{wrong, wrong}, ok, false, ProbeUnknown},
+		{"wrong certificate on the VPN retry", []ProbeResult{timeout, timeout}, []ProbeResult{ok, wrong}, ok, false, ProbeUnknown},
+		{"wrong certificate on the WAN retry", []ProbeResult{timeout, wrong}, []ProbeResult{ok, ok}, ok, false, ProbeUnknown},
+		{"wrong TLS identity on a denial page", []ProbeResult{wrongBlock}, []ProbeResult{ok, ok}, ok, false, ProbeUnknown},
+		{"wrong certificate on a hinted VPN probe", []ProbeResult{timeout}, []ProbeResult{wrong}, ok, true, ProbeUnknown},
+		{"wrong certificate on the WAN control", []ProbeResult{timeout, timeout}, []ProbeResult{ok, ok}, wrong, false, ProbeUnknown},
+		{"verified direct retry", []ProbeResult{timeout, ok}, []ProbeResult{ok, ok}, ok, false, DirectOK},
+		{"verified VPN replies after WAN timeout", []ProbeResult{timeout, timeout}, []ProbeResult{ok, ok}, ok, false, Add},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := probeSequence{&certScript{results: map[string]ProbeResult{"wan " + control: tc.control}},
+				map[string][]ProbeResult{"wan " + host: tc.direct, "vpn " + host: tc.vpn}}
+			cfg := DefaultConfig()
+			cfg.WanDev, cfg.TunnelDev, cfg.Retry = "wan", "vpn", 0
+			cfg.Control = []string{control}
+			e := New(cfg, p)
+			if tc.hint {
+				e.SetHints(map[string]bool{host: true})
+			}
+			got := e.Check(context.Background(), host)
+			if got.Outcome != tc.want {
+				t.Fatalf("outcome = %s (%s), want %s", got.Outcome, got.Why, tc.want)
+			}
+			if tc.want == ProbeUnknown && tc.name != "wrong certificate on the WAN control" &&
+				!strings.Contains(got.Why, "wrong-cert") {
+				t.Fatalf("certificate mismatch missing from diagnostic: %+v", got)
+			}
+		})
+	}
+}
+
 func TestReconcileWrongCertNeedsVerifiedDirectAnswer(t *testing.T) {
 	const host = "cert.example.com"
 	cases := []struct {
@@ -55,6 +118,8 @@ func TestReconcileWrongCertNeedsVerifiedDirectAnswer(t *testing.T) {
 		{"vpn is unavailable", "opkgtun4", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{Blocked, "tls: timeout"}, "DIRECT_UNKNOWN", 0, 1},
 		{"no tunnel configured", "", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{}, "DIRECT_UNKNOWN", 0, 0},
 		{"vpn has a valid answer", "opkgtun4", ProbeResult{Open, "http 200 wrong-cert"}, ProbeResult{Open, "http 200"}, "DIRECT_FAIL", 0, 1},
+		{"foreign TLS identity on a directly denied request", "opkgtun4", ProbeResult{Blocked, "http 451 wrong-cert"}, ProbeResult{Open, "http 200"}, "DIRECT_UNKNOWN", 0, 0},
+		{"foreign TLS identity on a denied VPN reply", "opkgtun4", ProbeResult{Blocked, "tls: timeout"}, ProbeResult{Blocked, "http 451 wrong-cert"}, "DIRECT_UNKNOWN", 0, 1},
 		{"403 refusal remains blocked", "opkgtun4", ProbeResult{Open, "http 403"}, ProbeResult{Open, "http 200"}, "DIRECT_FAIL", 0, 1},
 		{"verified direct answer can remove", "opkgtun4", ProbeResult{Open, "http 200"}, ProbeResult{}, "REMOVE", 3, 0},
 	}
@@ -134,6 +199,33 @@ func TestEngineWrongCertDoesNotReportDirectOK(t *testing.T) {
 			}
 			if got := p.count("opkgtun4 " + host); got != tc.vpnCalls {
 				t.Fatalf("vpn calls = %d, want %d; calls = %v", got, tc.vpnCalls, p.calls)
+			}
+		})
+	}
+}
+
+func TestReconcileRequiresVerifiedVPNControlBeforeDropping(t *testing.T) {
+	const host, control = "target.example.com", "control.example.com"
+	for _, tc := range []struct {
+		name, controlResult string
+		drop                bool
+	}{
+		{"wrong certificate", "http 200 wrong-cert", false},
+		{"verified certificate", "http 200", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &certScript{results: map[string]ProbeResult{
+				"wan " + host:    {Blocked, "connect: timeout"},
+				"vpn " + host:    {Blocked, "tls: timeout"},
+				"vpn " + control: {Open, tc.controlResult},
+			}}
+			now := time.Now()
+			o := &Owned{Names: map[string]*Name{host: {VPNFail: 2, LastVPNFail: now.Add(-time.Hour)}}}
+			rc := DefaultReconcile()
+			rc.TunnelDev, rc.VPNControl = "vpn", []string{control}
+			remove, events := Reconcile(context.Background(), o, p, "wan", rc, now)
+			if (len(remove) == 1) != tc.drop {
+				t.Fatalf("remove = %v, events = %+v, want removal: %t", remove, events, tc.drop)
 			}
 		})
 	}
