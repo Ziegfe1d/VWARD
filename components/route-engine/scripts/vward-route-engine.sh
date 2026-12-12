@@ -636,7 +636,7 @@ probe()
     fi
 
     OUT=$(
-        curl --http1.1 -4 \
+        curl --http1.1 -4 --no-insecure \
             --noproxy '*' \
             --interface "$IFACE" \
             --resolve "$H:443:$IP" \
@@ -661,7 +661,7 @@ probe()
     case "$P_CODE" in [0-9][0-9][0-9]) ;; *) P_CODE=000 ;; esac
 
     if ! probe_ran "$P_RC"; then
-        P_WHY=curl_rc
+        case "$P_RC" in 51|60) P_WHY=tls_verification ;; *) P_WHY=curl_rc ;; esac
         return 2
     fi
 
@@ -676,13 +676,13 @@ probe()
 }
 
 # probe_ran RC: curl's exit code is a result about the network (0, or curl's own error code for
-# the connection: 6, 7, 28 time limit, 35 TLS, 52 empty reply, 56, 60 certificate...). Not one:
-# 2 (init), 27 (memory), 43 (internal), 126/127 (no curl) and 128 and up (killed by a signal:
+# the connection: 6, 7, 28 time limit, 35 TLS, 52 empty reply, 56...). Not one:
+# 2 (init), 27 (memory), 43 (internal), 51/60 (certificate verification), 126/127 (no curl) and 128 and up (killed by a signal:
 # 132-139 its own crash, 137/143 a stop from outside, 141 a closed pipe).
 probe_ran()
 {
     case "$1" in
-        ''|*[!0-9]*|2|27|43|126|127) return 1 ;;
+        ''|*[!0-9]*|2|27|43|51|60|126|127) return 1 ;;
     esac
     [ "$1" -lt 128 ]
 }
@@ -1907,7 +1907,7 @@ list_watch_check()
     fi
 
     LW_OUT=$(
-        curl --http1.1 -4 \
+        curl --http1.1 -4 --no-insecure \
             --noproxy '*' \
             --interface "$WAN" \
             --resolve "$1:443:$LW_IP" \
@@ -1924,7 +1924,11 @@ list_watch_check()
     ! tls_crash "$LW_RC" || { list_watch_unknown "$1" curl_rc "$LW_RC"; return 0; }
     # A stop from outside (137/143), a closed pipe (141) or no curl says nothing about the
     # service: UNKNOWN, never a failure toward LIST_AUTO_VPN.
-    probe_ran "$LW_RC" || { list_watch_unknown "$1" curl_rc "$LW_RC"; return 0; }
+    if ! probe_ran "$LW_RC"; then
+        case "$LW_RC" in 51|60) LW_WHY=tls_verification ;; *) LW_WHY=curl_rc ;; esac
+        list_watch_unknown "$1" "$LW_WHY" "$LW_RC"
+        return 0
+    fi
     LW_CODE=${LW_OUT%% *}
     LW_LOC=${LW_OUT#* }
     [ -n "$LW_CODE" ] || LW_CODE=000
