@@ -2218,6 +2218,17 @@ handle_host()
 
     # Service names (_dmarc...), odd tcpdump tokens and the like never reach Keenetic.
     valid_fqdn "$HOST" || return
+    case "$HOST" in
+        pool.ntp.org|*.pool.ntp.org)
+            if ! unknown_recent "$HOST"; then
+                state_path "$HOST"
+                printf '%s ntp\n' "${QNOW:-$(date +%s)}" > "$VOLATILE_DIR/$SF_NAME.unknown" 2>/dev/null
+                echo "$(date '+%Y-%m-%d %H:%M:%S')|PROTOCOL_UNCHECKED|$HOST|NTP protocol not checked" >> "$EVENT_LOG"
+            fi
+            return
+            ;;
+    esac
+
 
 
 

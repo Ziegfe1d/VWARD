@@ -129,6 +129,9 @@ func NewProber(timeout time.Duration, dns string) *NetProber {
 // the first kilobytes are said in the Why for the comparison with the VPN. The certificate is
 // not checked: only whether the site answers matters, and a router may have no CA list.
 func (p *NetProber) Probe(ctx context.Context, host, dev string) ProbeResult {
+	if ntpPool(normalizeName(host)) {
+		return ProbeResult{Unknown, ntpUnchecked}
+	}
 	if dev == "" {
 		return ProbeResult{Unknown, "no device"}
 	}
@@ -191,6 +194,9 @@ func (p *NetProber) LookupVia(ctx context.Context, host, dev string) []net.IP {
 
 // ProbeAt: Probe with the addresses given (the ones found through the tunnel), not the router's DNS.
 func (p *NetProber) ProbeAt(ctx context.Context, host, dev string, ips []net.IP) ProbeResult {
+	if ntpPool(normalizeName(host)) {
+		return ProbeResult{Unknown, ntpUnchecked}
+	}
 	if dev == "" {
 		return ProbeResult{Unknown, "no device"}
 	}
@@ -206,6 +212,9 @@ func (p *NetProber) ProbeAt(ctx context.Context, host, dev string, ips []net.IP)
 // ProbeWANFunction uses a fresh WAN-bound DNS answer and HTTPS connection.
 // It never borrows the router resolver's cached tunnel answer.
 func (p *NetProber) ProbeWANFunction(ctx context.Context, host, dev, path string) ProbeResult {
+	if ntpPool(normalizeName(host)) {
+		return ProbeResult{Unknown, ntpUnchecked}
+	}
 	if normalizeName(host) != host || host == "" || !pathOK(path) || dev == "" {
 		return ProbeResult{Unknown, "WAN function is not configured"}
 	}
