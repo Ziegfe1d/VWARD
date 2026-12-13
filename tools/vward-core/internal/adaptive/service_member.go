@@ -77,7 +77,8 @@ func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel
 			continue
 		}
 		group := m.Groups[name]
-		matches, mixed := false, false
+		matches := false
+		var foreignDomain, foreignService string
 		for _, included := range group.Include {
 			if suffixOf(included, group.Exclude) != "" {
 				continue
@@ -88,14 +89,16 @@ func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel
 				matches = true
 			case "":
 			default:
-				mixed = true
+				if foreignDomain == "" {
+					foreignDomain, foreignService = included, owner
+				}
 			}
 		}
 		if !matches && !(name == requested && created(m, name)) {
 			continue
 		}
-		if mixed {
-			return MemberTarget{}, fmt.Errorf("group %s contains more than one service", name)
+		if foreignDomain != "" {
+			return MemberTarget{}, fmt.Errorf("group %s contains more than one service: %s belongs to %s", name, foreignDomain, foreignService)
 		}
 		if target.Group != "" {
 			return MemberTarget{}, fmt.Errorf("conflicting groups %s and %s", target.Group, name)
