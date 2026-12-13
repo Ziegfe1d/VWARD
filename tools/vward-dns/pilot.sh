@@ -340,6 +340,12 @@ media_pid() {
     vward_pid_start_var "$MEDIA_PID" && [ "$VA_PS" = "$media_start_time" ]
 }
 
+media_current_pid() {
+    # media_pid also identifies the old process after an atomic update, so
+    # media_stop can retire it. Only the executable on disk may be reused.
+    media_pid && [ "/proc/$MEDIA_PID/exe" -ef "$MEDIA_EXE" ]
+}
+
 media_stop() {
     if media_pid; then
         kill -TERM "$MEDIA_PID" 2>/dev/null || return 1
@@ -362,7 +368,7 @@ media_probe() {
 }
 
 media_listener() {
-    if media_pid && media_health >/dev/null 2>&1; then return 0; fi
+    if media_current_pid && media_health >/dev/null 2>&1; then return 0; fi
     [ -x "$BIN" ] || return 1
     [ -n "$MEDIA_SCOPE" ] || [ "$("$BIN" domains)" = "$DOMAINS" ] || return 1
     private_dir "$MEDIA_RUN" && media_stop || return 1
@@ -382,7 +388,7 @@ media_listener() {
     fi
     for media_wait in 1 2 3; do
         sleep 1
-        media_pid || return 1
+        media_current_pid || return 1
         if media_health >/dev/null 2>&1; then return 0; fi
     done
     return 1
@@ -418,7 +424,7 @@ media_disable() {
     restore keep-record || fail dns_restore_unverified
     media_stop || fail resolver_stop_unverified
     rm -f "$RECOVERY" || fail cannot_clear_recovery_record
-    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked"
+    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked" "$MEDIA_RUN/answer-checked"
     echo "result=original_dns_configuration_restored"
 }
 
@@ -434,7 +440,16 @@ media_interface() {
 
 media_ready() {
     printf '%s\n' "$MEDIA_INTERFACE" >"$MEDIA_RUN/interface" || fail media_interface_unverified
+    date +%s >"$MEDIA_RUN/answer-checked" || fail media_answer_time_unverified
     MEDIA_STATUS=ready
+}
+
+media_answer_fresh() {
+    [ -r "$MEDIA_RUN/answer-checked" ] && read -r media_checked < "$MEDIA_RUN/answer-checked" || return 1
+    case "$media_checked" in ''|*[!0-9]*) return 1 ;; esac
+    media_now=$(date +%s) || return 1
+    [ "$media_checked" -gt 0 ] && [ "$media_checked" -le "$media_now" ] &&
+        [ "$((media_now-media_checked))" -lt 300 ]
 }
 
 media_reconcile() {
@@ -453,11 +468,20 @@ media_reconcile() {
         echo "result=media_dns_waiting_vpn"
         return 0
     fi
-    # A healthy listener and matching live rules need no Keenetic CLI reads.
-    if media_pid && media_health >/dev/null 2>&1 &&
+    # Matching live rules need no full Keenetic read. The local health TXT
+    # can succeed during an upstream outage, so renew the DNS answer proof.
+    if media_current_pid && media_health >/dev/null 2>&1 &&
        read_live_rules && cmp -s "$WORK/live" "$WORK/pilot"; then
-        if [ "$(cat "$MEDIA_RUN/interface" 2>/dev/null)" != "$MEDIA_INTERFACE" ]; then
-            media_prove_forwarded
+        media_checked_interface=$(cat "$MEDIA_RUN/interface" 2>/dev/null)
+        if [ "$media_checked_interface" != "$MEDIA_INTERFACE" ] || ! media_answer_fresh; then
+            media_probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_dns_probe_failed
+            if [ "$media_checked_interface" != "$MEDIA_INTERFACE" ]; then
+                media_prove_forwarded
+            else
+                # Keenetic can answer from cache when the established
+                # binding is healthy. This check leaves the rules intact.
+                media_probe -port 53 || fail keenetic_probe_failed
+            fi
             media_ready
         fi
         MEDIA_STATUS=ready

@@ -27,6 +27,7 @@ const (
 	defaultPort   = 65153
 	probeDeadline = 7 * time.Second
 	healthName    = "health.vward-dns.invalid."
+	maxDNSQueries = 16
 )
 
 //go:embed domains.txt
@@ -124,12 +125,26 @@ func (s *pilotStats) count(response *dns.Msg, probeName string) {
 type tunnelUpstream struct {
 	address string
 	dial    dialContext
+	pending chan struct{}
+}
+
+func newTunnelUpstream(address string, dial dialContext) *tunnelUpstream {
+	return &tunnelUpstream{address: address, dial: dial, pending: make(chan struct{}, maxDNSQueries)}
 }
 
 func (u *tunnelUpstream) Address() string { return u.address }
 func (u *tunnelUpstream) Close() error    { return nil }
 
 func (u *tunnelUpstream) Exchange(request *dns.Msg) (*dns.Msg, error) {
+	// Parallel exchange can return before the other upstream finishes. Bound
+	// those pending exchanges independently of the listener's request limit.
+	select {
+	case u.pending <- struct{}{}:
+		defer func() { <-u.pending }()
+	default:
+		return nil, errors.New("tunnel DNS upstream busy")
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 
@@ -206,8 +221,10 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones [
 		UDPListenAddr:  []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
 		TCPListenAddr:  []*net.TCPAddr{{IP: address.AsSlice(), Port: port}},
 		UpstreamConfig: &proxy.UpstreamConfig{Upstreams: servers},
-		MaxGoroutines:  16,
-		Logger:         slog.New(slog.DiscardHandler),
+		// Two sequential timeouts can outlast the downstream DNS forwarder.
+		UpstreamMode:  proxy.UpstreamModeParallel,
+		MaxGoroutines: maxDNSQueries,
+		Logger:        slog.New(slog.DiscardHandler),
 		RequestHandler: func(p *proxy.Proxy, request *proxy.DNSContext) error {
 			questions := request.Req.Question
 			peer := request.Addr.Addr().Unmap()
@@ -249,7 +266,7 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 	}
 	servers := make([]upstream.Upstream, 0, len(resolvers))
 	for _, resolver := range resolvers {
-		servers = append(servers, &tunnelUpstream{address: resolver, dial: dial})
+		servers = append(servers, newTunnelUpstream(resolver, dial))
 	}
 
 	server, err := newProxy(address, port, servers, zones, probeName)
