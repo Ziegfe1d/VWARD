@@ -113,6 +113,7 @@ type ServicePolicyDecision struct {
 	EvidenceHost  string        `json:"evidence_host,omitempty"`
 	RequireVPN    bool          `json:"require_vpn"`
 	BlockWAN      bool          `json:"block_wan"`
+	Incomplete    bool          `json:"incomplete,omitempty"`
 	DirectStreak  int           `json:"direct_streak"`
 	LastSuccess   time.Time     `json:"last_success"`
 	RecoveryScope string        `json:"recovery_scope,omitempty"`
@@ -170,8 +171,25 @@ func (c *ServiceCatalog) DecideObserved(in ServicePolicyInput, observed Result) 
 		return ServicePolicyDecision{}, fmt.Errorf("a captured name cannot complete a service recovery round")
 	}
 	in.Probes = nil
-	if c.ServiceForHost(observed.Host) == in.Service && observed.Outcome == Add {
-		in.Probes = map[string]ServiceEvidence{normalizeName(observed.Host): observed.ServiceEvidence}
+	if owner, _ := c.MemberService(observed.Host); owner == in.Service && observed.Outcome == Add {
+		host := normalizeName(observed.Host)
+		var scope string
+		for _, dep := range in.Dependencies {
+			name := normalizeName(dep.Host)
+			if suffixOf(host, []string{name}) == "" {
+				continue
+			}
+			if dep.Excluded {
+				scope = ""
+				break
+			}
+			if dep.Required && len(name) > len(scope) {
+				scope = name
+			}
+		}
+		if scope != "" {
+			in.Probes = map[string]ServiceEvidence{scope: observed.ServiceEvidence}
+		}
 	}
 	return c.Decide(in)
 }
@@ -310,6 +328,7 @@ func (c *ServiceCatalog) Decide(in ServicePolicyInput) (ServicePolicyDecision, e
 	}
 	if vpnPolicy(out.Policy) {
 		out.Domains = domains
+		out.Incomplete = !requiredInScope(required, domains)
 		for host := range excluded {
 			if suffixOf(host, domains) != "" {
 				out.Exclude = append(out.Exclude, host)

@@ -140,6 +140,9 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 	}
 	after, err := r.Read(afterRead)
 	res.Reads++
+	if err == nil {
+		err = checkReadAreas(after, afterRead)
+	}
 	if err != nil {
 		// No proof either way: unknown, blocks until recovery reads again.
 		o := journal.Outcome{State: "unknown", Reason: "no read after the batch: " + err.Error(), Results: notes}
@@ -149,6 +152,11 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 	got := prints(after, areas)
 	switch {
 	case equal(got, post):
+		if opt.Verify != nil {
+			if err := opt.Verify(after); err != nil {
+				return compensate(r, j, op, res, planned, after, areas, p, opt, err.Error(), notes)
+			}
+		}
 		o := journal.Outcome{State: "done", Reason: "verified", Applied: len(p.Steps), Results: notes}
 		if !opt.NoSave {
 			if sr, err := r.Send([]string{"system configuration save"}); err == nil && len(sr) == 1 && sr[0].Status != "error" {
@@ -191,10 +199,11 @@ func compensate(r Router, j *journal.Journal, op string, res *Result, planned, a
 		r.Send(back)
 		res.Batches++
 	}
-	again, err := r.Read(readAreas(areas))
+	restoredRead := readAreas(areas)
+	again, err := r.Read(restoredRead)
 	res.Reads++
 	o := journal.Outcome{State: "unknown", Reason: reason + ", compensation not proven", Results: notes}
-	if err == nil && want != nil && equal(prints(again, areas), prints(want, areas)) {
+	if err == nil && checkReadAreas(again, restoredRead) == nil && want != nil && equal(prints(again, areas), prints(want, areas)) {
 		o.State, o.Reason = "failed", reason+", compensated"
 		// A lost save reply can mean the changed configuration reached disk.
 		if opt.Compensate != nil {
@@ -207,6 +216,15 @@ func compensate(r Router, j *journal.Journal, op string, res *Result, planned, a
 	}
 	res.Outcome = o
 	return res, j.Finish(op, o)
+}
+
+func checkReadAreas(model *ndm.Model, areas []string) error {
+	for _, area := range areas {
+		if !model.Read[area] {
+			return fmt.Errorf("incomplete router configuration: %s", area)
+		}
+	}
+	return nil
 }
 
 // ReadAreas: the router areas behind plan areas (recovery reads the same ones).

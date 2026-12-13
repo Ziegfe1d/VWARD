@@ -76,6 +76,14 @@ func (s *serviceInputs) observe(res adaptive.Result, perDomain, automaticDisable
 	return id, decision, err
 }
 
+func (s *serviceInputs) routeObservation(res adaptive.Result, perDomain bool, tunnel string) (serviceOperation, error) {
+	id, decision, err := s.observe(res, perDomain, false)
+	if err != nil || !decision.RequireVPN || decision.Incomplete {
+		return serviceOperation{}, err
+	}
+	return serviceOperation{Kind: "discover", Service: id, Tunnel: tunnel, Observed: res}, nil
+}
+
 type serviceSelection struct {
 	group string
 	pin   string
@@ -129,7 +137,7 @@ func (s *serviceInputs) trusted(paths own.Paths, model *ndm.Model, tunnel string
 		routes := model.RoutesOf(group)
 		if len(routes) != 1 || !strings.EqualFold(routes[0].Target, target) ||
 			!adaptive.IsDNSAutoTunnel(strings.ToLower(target)) ||
-			own.Service(paths, model, id, group, pin, target).Level != own.Full {
+			!selectedServiceCanExtend(paths, model, id, selection, target) {
 			continue
 		}
 		input.Policy = adaptive.ServiceTrustedVPN
@@ -143,6 +151,23 @@ func (s *serviceInputs) trusted(paths own.Paths, model *ndm.Model, tunnel string
 		results[id] = decision
 	}
 	return results, nil
+}
+
+func selectedServiceCanExtend(paths own.Paths, model *ndm.Model, id string, selection serviceSelection, target string) bool {
+	if own.Service(paths, model, id, selection.group, selection.pin, target).Level == own.Full {
+		return true
+	}
+	// A persisted explicit reference can extend a compatible group. A lost
+	// or stale existing claim must still prevent a write.
+	if selection.pin != "auto" || own.CheckAutomaticMembership(paths, selection.group) != nil {
+		return false
+	}
+	routes := model.RoutesOf(selection.group)
+	if len(routes) != 1 || routes[0].Options != "" {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(paths.Etc, "services/owned", selection.group))
+	return os.IsNotExist(err)
 }
 
 type serviceRecoveryRound struct {

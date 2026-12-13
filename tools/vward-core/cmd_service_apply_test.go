@@ -158,7 +158,7 @@ func TestSelectedServicePreservesManualExclusionsAndRequiresCoverage(t *testing.
 		{name: "parent exclusion", exclusion: "media.video.example.com"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			model := ndm.ParseRunning(fmt.Sprintf("object-group fqdn Video\n include %s\n exclude %s\n!\ndns-proxy\n route object-group Video %s\n!\n", service, tc.exclusion, tunnel))
+			model := ndm.ParseRunning(fmt.Sprintf("interface %s\n!\nobject-group fqdn Video\n include %s\n exclude %s\n!\ndns-proxy\n route object-group Video %s\n!\n", tunnel, service, tc.exclusion, tunnel))
 			router := &serviceTestRouter{model: model}
 			paths := own.Paths{Etc: t.TempDir()}
 			if err := os.MkdirAll(filepath.Join(paths.Etc, "services/owned"), 0o700); err != nil {
@@ -180,7 +180,7 @@ func TestSelectedServicePreservesManualExclusionsAndRequiresCoverage(t *testing.
 			if tc.covered && err != nil {
 				t.Fatalf("unrelated exclusion blocked a covered service: %v", err)
 			}
-			if !tc.covered && (err == nil || !strings.Contains(err.Error(), "does not cover "+required)) {
+			if !tc.covered && (err == nil || !strings.Contains(err.Error(), "explicitly excludes "+tc.exclusion)) {
 				t.Errorf("excluded required dependency reported as covered: %v", err)
 			}
 			current, _ := router.model.Signature("Video")
@@ -201,5 +201,109 @@ func TestExclusiveEvidenceIsBoundToFirmwareAndTunnel(t *testing.T) {
 	if !serviceExclusiveVerified(version, file, "OpkgTun0") || serviceExclusiveVerified(version, file, "OpkgTun1") ||
 		serviceExclusiveVerified(func() ([]byte, error) { return []byte("changed firmware"), nil }, file, "OpkgTun0") {
 		t.Fatal("Exclusive evidence did not match the firmware and tunnel")
+	}
+}
+
+func TestExistingServiceScopeReadback(t *testing.T) {
+	const service = "video.example.com"
+	const group = "OwnerVideo"
+	const tunnel = "OpkgTun0"
+	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{
+		{ID: service, Domains: []string{service, "media.example.com"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := &serviceInputs{catalog: index, byID: map[string]adaptive.ServicePolicyInput{
+		service: {Service: service, Dependencies: []adaptive.ServiceDependency{
+			{Host: service, Required: true}, {Host: "media.example.com", Required: true},
+		}},
+	}}
+	for _, mode := range []string{"changed route", "incomplete readback"} {
+		t.Run(mode, func(t *testing.T) {
+			r := &memberTestRouter{serviceTestRouter: serviceTestRouter{model: ndm.ParseRunning(
+				"interface OpkgTun0\n!\nobject-group fqdn OwnerVideo\n include video.example.com\n!\ndns-proxy\n route object-group OwnerVideo OpkgTun0\n!\n",
+			)}}
+			before := r.model.Fingerprint("group:" + group)
+			r.onRead = func(read int, model *ndm.Model) {
+				if read != 3 {
+					return
+				}
+				if mode == "incomplete readback" {
+					delete(model.Read, "routes")
+					return
+				}
+				if err := model.Apply("dns-proxy no route object-group " + group + " " + tunnel); err != nil {
+					t.Fatal(err)
+				}
+			}
+			paths := own.Paths{Etc: t.TempDir()}
+			j := &journal.Journal{Dir: t.TempDir()}
+			request := serviceOperation{Kind: "discover", Service: service, Tunnel: tunnel, Observed: adaptive.Result{
+				Host: "media.example.com", Outcome: adaptive.Add, ServiceEvidence: adaptive.ServiceEvidence{
+					Direct: adaptive.ProbeResult{Verdict: adaptive.Blocked, Why: "http 451"},
+					VPN:    adaptive.ProbeResult{Verdict: adaptive.Open, Why: "http 200"},
+				},
+			}}
+			err := applyServiceOperation(r, j, "readback", inputs, paths, paths.Etc, request, true)
+			if mode == "incomplete readback" {
+				if err == nil || !strings.Contains(err.Error(), "no read after the batch") || r.sends != 1 || j.Gate() == nil {
+					t.Fatalf("incomplete readback permitted a save or retry: %v, sends=%d", err, r.sends)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "compensated") ||
+				len(r.model.RoutesOf(group)) != 0 || r.model.Fingerprint("group:"+group) != before {
+				t.Fatalf("compensation failed to preserve the owner's route change: %v", err)
+			}
+		})
+	}
+}
+
+func TestPreviouslyStagedServiceRoute(t *testing.T) {
+	const service = "video.example.com"
+	const media = "media.example.com"
+	const tunnel = "OpkgTun0"
+	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{{ID: service, Domains: []string{service, media}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := &serviceInputs{catalog: index, byID: map[string]adaptive.ServicePolicyInput{
+		service: {Service: service, Dependencies: []adaptive.ServiceDependency{
+			{Host: service, Required: true}, {Host: media, Required: true},
+		}},
+	}}
+	for _, ownerEdit := range []bool{false, true} {
+		r := &serviceTestRouter{model: ndm.ParseRunning("interface OpkgTun0\n!\n")}
+		paths := own.Paths{Etc: t.TempDir()}
+		j := &journal.Journal{Dir: t.TempDir()}
+		request := serviceOperation{Kind: "member", Service: service, Tunnel: tunnel, Observed: adaptive.Result{
+			Host: media, Outcome: adaptive.Add, ServiceEvidence: adaptive.ServiceEvidence{
+				Direct: adaptive.ProbeResult{Verdict: adaptive.Blocked, Why: "http 451"},
+				VPN:    adaptive.ProbeResult{Verdict: adaptive.Open, Why: "http 200"},
+			},
+		}}
+		staged, err := applyServiceMember(r, j, "member-01", index, paths, paths.Etc, request)
+		if err != nil || !staged.Create {
+			t.Fatalf("stage %v: %+v %v", ownerEdit, staged, err)
+		}
+		// Read a complete configuration as the real writer does after a
+		// restart. The in-memory Apply model doesn't track text references.
+		r.model = ndm.ParseRunning(fmt.Sprintf("interface %s\n!\nobject-group fqdn %s\n description %s\n include %s\n!\n",
+			tunnel, staged.Group, r.model.Groups[staged.Group].Description, media))
+		if ownerEdit {
+			if err := r.model.Apply("object-group fqdn " + staged.Group + " include private.example.net"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		request.Kind = "discover"
+		err = applyServiceOperation(r, j, "activate", inputs, paths, paths.Etc, request, true)
+		if ownerEdit {
+			if err == nil || len(r.model.RoutesOf(staged.Group)) != 0 || r.sends != 2 {
+				t.Fatalf("claimed an edited staged group: %v", err)
+			}
+			continue
+		}
+		if err != nil || len(r.model.RoutesOf(staged.Group)) != 1 || len(r.model.Groups[staged.Group].Include) != 2 {
+			t.Fatalf("did not activate the staged group in place: %v", err)
+		}
 	}
 }

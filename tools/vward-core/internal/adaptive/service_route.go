@@ -72,6 +72,11 @@ func commitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 		image = &record.Image
 	}
 	group := ServiceRouteGroup(service)
+	staged := record == nil && decision.RequireVPN && untouchedStagedServiceGroup(j, model, group)
+	if staged {
+		pre := ServiceRouteImageFor(model, group)
+		image = &pre
+	}
 	build := func(m *ndm.Model) (*plan.Plan, error) {
 		for _, area := range scope {
 			if !m.Read[area] {
@@ -82,6 +87,9 @@ func commitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 			if err := currentMode(); err != nil {
 				return nil, err
 			}
+		}
+		if staged && !untouchedStagedServiceGroup(j, m, group) {
+			return nil, fmt.Errorf("service route: staged group %s changed", group)
 		}
 		if retain && expected != nil {
 			if m.Groups[group] == nil || *expected != ServiceRouteImageFor(m, group) {
@@ -206,6 +214,9 @@ func buildServiceRoute(model *ndm.Model, group, tunnel string, decision ServiceP
 	desired := plan.Group{Name: group}
 	switch {
 	case vpnPolicy(decision.Policy) && decision.RequireVPN:
+		if decision.Incomplete {
+			return nil, fmt.Errorf("service route: required scope is incomplete")
+		}
 		i := slices.IndexFunc(model.Interfaces, func(name string) bool { return strings.EqualFold(name, tunnel) })
 		if !model.Read["interfaces"] || !model.Read["doh"] || !model.Read["nameservers"] ||
 			i < 0 || !IsDNSAutoTunnel(strings.ToLower(tunnel)) {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -169,7 +170,7 @@ func applyServiceOperation(r coreexec.Router, j *journal.Journal, op string, inp
 		if !selected {
 			return fmt.Errorf("service route: panel selection changed")
 		}
-		return verifySelectedService(r, inputs, paths, request, selection)
+		return applySelectedService(r, j, op, inputs, paths, request, selection, checkMode)
 	}
 	if selected {
 		return fmt.Errorf("service route: panel owns this decision")
@@ -189,21 +190,25 @@ func applyServiceOperation(r coreexec.Router, j *journal.Journal, op string, inp
 	default:
 		return fmt.Errorf("service route: unknown operation")
 	}
-	_, err = adaptive.CommitServiceRouteIf(r, j, op, request.Service, request.Tunnel, decision, exclusive, request.Image, func() error {
+	stillAutomatic := func() error {
 		current, err := readServiceSelections(paths)
 		if _, selected := current[request.Service]; err != nil || selected {
 			return fmt.Errorf("service route: panel selection changed")
 		}
 		return checkMode()
-	})
+	}
+	if request.Kind == "discover" {
+		err := commitExistingServiceScope(r, j, op, inputs, paths, request, decision, "", stillAutomatic)
+		if !errors.Is(err, adaptive.ErrServiceGroupAbsent) {
+			return err
+		}
+	}
+	_, err = adaptive.CommitServiceRouteIf(r, j, op, request.Service, request.Tunnel, decision, exclusive, request.Image, stillAutomatic)
 	return err
 }
 
-func verifySelectedService(r coreexec.Router, inputs *serviceInputs, paths own.Paths, request serviceOperation, selection serviceSelection) error {
-	model, err := r.Read([]string{"groups", "routes", "interfaces", "doh", "nameservers"})
-	if err != nil {
-		return err
-	}
+func applySelectedService(r coreexec.Router, j *journal.Journal, op string, inputs *serviceInputs, paths own.Paths,
+	request serviceOperation, selection serviceSelection, checkMode func() error) error {
 	target := selection.pin
 	if target == "auto" {
 		target = request.Tunnel
@@ -221,10 +226,42 @@ func verifySelectedService(r coreexec.Router, inputs *serviceInputs, paths own.P
 	if err != nil {
 		return err
 	}
-	if own.Service(paths, model, request.Service, selection.group, selection.pin, target).Level != own.Full {
-		return fmt.Errorf("service route: selected group ownership changed")
-	}
-	return adaptive.VerifySelectedServiceRoute(model, selection.group, target, decision)
+	return commitExistingServiceScope(r, j, op, inputs, paths, request, decision, selection.group, func() error {
+		current, err := readServiceSelections(paths)
+		if err != nil || current[request.Service] != selection {
+			return fmt.Errorf("service route: panel selection changed")
+		}
+		return checkMode()
+	})
+}
+
+func commitExistingServiceScope(r coreexec.Router, j *journal.Journal, op string, inputs *serviceInputs, paths own.Paths,
+	request serviceOperation, decision adaptive.ServicePolicyDecision, selected string, checkPolicy func() error) error {
+	return inputs.catalog.CommitServiceScope(r, j, fmt.Sprintf("member-%016x-%s", time.Now().UnixNano(), op),
+		request.Service, request.Tunnel, decision, func(m *ndm.Model, t adaptive.MemberTarget) error {
+			if err := checkPolicy(); err != nil {
+				return err
+			}
+			if selected != "" && t.Group != selected {
+				return fmt.Errorf("service route: selected group %s conflicts with %s", selected, t.Group)
+			}
+			selections, err := readServiceSelections(paths)
+			if err != nil {
+				return err
+			}
+			if entry, found := selections[request.Service]; selected != "" &&
+				(!found || !selectedServiceCanExtend(paths, m, request.Service, entry, request.Tunnel)) {
+				return fmt.Errorf("service route: selected group %s ownership changed", selected)
+			}
+			for id, entry := range selections {
+				if id != request.Service && entry.group == t.Group {
+					return fmt.Errorf("group %s is selected for %s", t.Group, id)
+				}
+			}
+			return own.CheckAutomaticMembership(paths, t.Group)
+		}, func(before, after *ndm.Model, group string) error {
+			return own.ContinueClaim(paths, before, after, group)
+		})
 }
 
 func checkServiceMode(etc string, withdraw bool) error {

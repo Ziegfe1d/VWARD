@@ -552,7 +552,21 @@ func runAdaptive(args []string) {
 				case n := <-names:
 					res := e.Check(ctx, n)
 					count("seen", 1)
-					id, reason, handled := routeCapturedEvidence(res, perDomain(), memberCatalog, checkConfiguredDNS)
+					byDomain := perDomain()
+					id, reason, handled := routeCapturedEvidence(res, byDomain, memberCatalog, checkConfiguredDNS)
+					request, err := serviceInputs.routeObservation(res, byDomain, f.tunDev)
+					if err != nil {
+						log.put("SERVICE_ROUTE_FAILED", res.Host, err.Error())
+						continue
+					}
+					if request.Kind != "" {
+						if applyService(request) {
+							refresh()
+						} else {
+							e.Forget(res.Host)
+						}
+						continue
+					}
 					if id != "" {
 						tryMember(id, res)
 					}

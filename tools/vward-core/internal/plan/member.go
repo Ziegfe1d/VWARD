@@ -7,22 +7,27 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 )
 
-// AddServiceMember grants a single include and its inverse. Creating a group
+// AddServiceMembers grants exact includes and their inverse. Creating a group
 // is permitted only for an absent name. No route or ownership claim is issued.
-func AddServiceMember(cur *ndm.Model, group, host string, marker string) (*Plan, error) {
-	if !validName(group) || host == "" || strings.ContainsAny(host, " \t\r\n") ||
+func AddServiceMembers(cur *ndm.Model, group string, hosts []string, marker string) (*Plan, error) {
+	if !validName(group) || len(hosts) == 0 ||
 		(marker != "") != (cur.Groups[group] == nil) || (marker != "" && !validName(marker)) {
 		return nil, fmt.Errorf("plan: invalid service member or group state")
 	}
 	area := "group:" + group
 	groupCmd := "object-group fqdn " + group
-	member := groupCmd + " include " + host
 	p := &Plan{}
 	if marker != "" {
 		p.Steps = append(p.Steps,
 			Step{Area: area, Cmd: groupCmd, Undo: "no " + groupCmd},
 			Step{Area: area, Cmd: groupCmd + " description " + quote(marker), Undo: "no " + groupCmd + " description"})
 	}
-	p.Steps = append(p.Steps, Step{Area: area, Cmd: member, Undo: "no " + member})
+	for _, host := range hosts {
+		if host == "" || strings.ContainsAny(host, " \t\r\n") {
+			return nil, fmt.Errorf("plan: invalid service member")
+		}
+		member := groupCmd + " include " + host
+		p.Steps = append(p.Steps, Step{Area: area, Cmd: member, Undo: "no " + member})
+	}
 	return p, nil
 }

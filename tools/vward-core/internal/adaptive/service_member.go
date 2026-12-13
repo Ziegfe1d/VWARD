@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,6 +13,8 @@ import (
 )
 
 var memberAreas = []string{"groups", "routes", "interfaces", "doh", "nameservers"}
+
+var ErrServiceGroupAbsent = errors.New("no existing group for service scope")
 
 type MemberTarget struct {
 	Group           string
@@ -48,6 +51,11 @@ func (c *ServiceCatalog) MemberService(raw string) (string, string) {
 // ServiceMemberTarget derives the scope of one include from the catalog and
 // current config. Scope is independent of historical ownership of the list.
 func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel string,
+	created func(*ndm.Model, string) bool) (MemberTarget, error) {
+	return c.serviceMemberTarget(m, service, host, tunnel, false, created)
+}
+
+func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel string, exactRoute bool,
 	created func(*ndm.Model, string) bool) (MemberTarget, error) {
 	for _, a := range memberAreas {
 		if !m.Read[a] {
@@ -97,7 +105,7 @@ func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel
 		if !matches && !(name == requested && created(m, name)) {
 			continue
 		}
-		if foreignDomain != "" {
+		if foreignDomain != "" && !exactRoute {
 			return MemberTarget{}, fmt.Errorf("group %s contains more than one service: %s belongs to %s", name, foreignDomain, foreignService)
 		}
 		if target.Group != "" {
@@ -116,13 +124,20 @@ func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel
 			return MemberTarget{}, fmt.Errorf("group %s has unsupported statements", target.Group)
 		}
 		for _, excluded := range group.Exclude {
-			if domainsOverlap(host, excluded) {
+			if suffixOf(host, []string{excluded}) != "" || (!exactRoute && domainsOverlap(host, excluded)) {
 				return MemberTarget{}, fmt.Errorf("group %s explicitly excludes %s", target.Group, excluded)
 			}
 		}
 		routes := m.RoutesOf(target.Group)
 		staged := len(routes) == 0 && target.Group == requested && created(m, target.Group)
-		if !staged && (len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) ||
+		if exactRoute {
+			if staged {
+				return MemberTarget{}, ErrServiceGroupAbsent
+			}
+			if len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != "" {
+				return MemberTarget{}, fmt.Errorf("group %s lacks the confirmed exclusive route via %s", target.Group, tunnel)
+			}
+		} else if !staged && (len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) ||
 			(routes[0].Options != "auto" && routes[0].Options != "")) {
 			return MemberTarget{}, fmt.Errorf("group %s has an incompatible route", target.Group)
 		}
@@ -160,33 +175,86 @@ func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel
 
 func (c *ServiceCatalog) CommitServiceMember(r exec.Router, j *journal.Journal, op, service, host, tunnel string,
 	mayAdd bool, allowed func(MemberTarget) error, afterSave func(*ndm.Model, *ndm.Model, string) error) (MemberTarget, error) {
+	return c.commitServiceMembers(r, j, op, service, tunnel, []string{host}, nil, mayAdd,
+		func(_ *ndm.Model, target MemberTarget) error { return allowed(target) }, afterSave)
+}
+
+// CommitServiceScope adds the missing confirmed dependencies to an existing
+// compatible list in one transaction. It grants no right to change the route.
+func (c *ServiceCatalog) CommitServiceScope(r exec.Router, j *journal.Journal, op, service, tunnel string,
+	decision ServicePolicyDecision, allowed func(*ndm.Model, MemberTarget) error, afterSave func(*ndm.Model, *ndm.Model, string) error) error {
+	if !decision.RequireVPN || len(decision.Domains) == 0 || decision.Incomplete {
+		return fmt.Errorf("service route: %s has incomplete required coverage", service)
+	}
+	_, err := c.commitServiceMembers(r, j, op, service, tunnel, decision.Domains, &decision, true, allowed, afterSave)
+	return err
+}
+
+func (c *ServiceCatalog) commitServiceMembers(r exec.Router, j *journal.Journal, op, service, tunnel string, hosts []string,
+	decision *ServicePolicyDecision, mayAdd bool, allowed func(*ndm.Model, MemberTarget) error,
+	afterSave func(*ndm.Model, *ndm.Model, string) error) (MemberTarget, error) {
 	created := func(m *ndm.Model, group string) bool {
+		if decision != nil {
+			record, err := RecoverServiceRouteOwnership(j, m, service)
+			return err == nil && group == ServiceRouteGroup(service) &&
+				((record != nil && record.Policy == ServiceDirect) || untouchedStagedServiceGroup(j, m, group))
+		}
 		g := m.Groups[group]
 		return g != nil && j.SavedGroupMarker(group, memberMarker(g))
 	}
-	build := func(m *ndm.Model, created func(*ndm.Model, string) bool) (MemberTarget, error) {
-		target, err := c.ServiceMemberTarget(m, service, host, tunnel, created)
-		if err != nil {
-			return target, err
+	build := func(m *ndm.Model, created func(*ndm.Model, string) bool) (MemberTarget, []string, error) {
+		var target MemberTarget
+		var missing []string
+		for _, host := range hosts {
+			next, err := c.serviceMemberTarget(m, service, host, tunnel, decision != nil, created)
+			if err != nil {
+				return target, nil, err
+			}
+			if target.Group == "" {
+				target = next
+			} else if target.Group != next.Group {
+				return target, nil, fmt.Errorf("service route: %s requires both %s and %s", service, target.Group, next.Group)
+			}
+			if !next.Covered && suffixOf(host, missing) == "" {
+				missing = append(missing, host)
+			}
 		}
-		return target, allowed(target)
+		target.Covered = len(missing) == 0
+		if decision != nil {
+			if target.Create {
+				return target, nil, ErrServiceGroupAbsent
+			}
+			group := m.Groups[target.Group]
+			if len(group.Include)+len(group.Exclude)+len(missing) > 300 {
+				return target, nil, fmt.Errorf("group %s is at capacity", target.Group)
+			}
+			for _, name := range decision.Exclude {
+				if suffixOf(name, append(slices.Clone(group.Include), missing...)) != "" && suffixOf(name, group.Exclude) == "" {
+					return target, nil, fmt.Errorf("group %s lacks exclusion %s", target.Group, name)
+				}
+			}
+		}
+		return target, missing, nil
 	}
 	model, err := r.Read(memberAreas)
 	if err != nil {
 		return MemberTarget{}, err
 	}
-	target, err := build(model, created)
-	if err != nil || target.Covered {
+	target, missing, err := build(model, created)
+	if err != nil {
+		return target, err
+	}
+	if err := allowed(model, target); err != nil || target.Covered {
 		return target, err
 	}
 	if !mayAdd {
-		return target, fmt.Errorf("no positive routing evidence for adding %s", host)
+		return target, fmt.Errorf("no positive routing evidence for adding %s", missing[0])
 	}
 	var marker string
 	if target.Create {
 		marker = "VWARD-" + op
 	}
-	p, err := plan.AddServiceMember(model, target.Group, host, marker)
+	p, err := plan.AddServiceMembers(model, target.Group, missing, marker)
 	if err != nil {
 		return target, err
 	}
@@ -220,17 +288,17 @@ func (c *ServiceCatalog) CommitServiceMember(r exec.Router, j *journal.Journal, 
 	result, err := exec.RunWith(r, j, op, model, p, exec.Options{
 		BeforeWriteRead: memberAreas,
 		BeforeWrite: func(current *ndm.Model) error {
-			next, err := build(current, created)
+			next, planned, err := build(current, created)
 			if err != nil {
 				return err
 			}
-			if next != target || model.Fingerprint(area) != current.Fingerprint(area) {
+			if next != target || !slices.Equal(missing, planned) || model.Fingerprint(area) != current.Fingerprint(area) {
 				return exec.ErrChanged
 			}
-			return nil
+			return allowed(current, target)
 		},
 		Verify: func(current *ndm.Model) error {
-			next, err := build(current, func(m *ndm.Model, group string) bool {
+			next, _, err := build(current, func(m *ndm.Model, group string) bool {
 				return (target.Create && group == target.Group && memberMarker(m.Groups[group]) == marker) ||
 					created(m, group)
 			})
@@ -242,7 +310,12 @@ func (c *ServiceCatalog) CommitServiceMember(r exec.Router, j *journal.Journal, 
 			}
 			return nil
 		},
-		AfterSave: func(after *ndm.Model) error { return afterSave(model, after, target.Group) },
+		AfterSave: func(after *ndm.Model) error {
+			if err := allowed(model, target); err != nil {
+				return err
+			}
+			return afterSave(model, after, target.Group)
+		},
 		Compensate: func(current *ndm.Model) ([]string, *ndm.Model) {
 			group := current.Groups[target.Group]
 			want := current.Clone()
@@ -253,9 +326,13 @@ func (c *ServiceCatalog) CommitServiceMember(r exec.Router, j *journal.Journal, 
 				}
 				return nil, nil
 			}
-			if slices.Contains(group.Include, host) {
-				undo = append(undo, p.Steps[len(p.Steps)-1].Undo)
-				if err := want.Apply(undo[0]); err != nil {
+			for i, host := range missing {
+				if !slices.Contains(group.Include, host) {
+					continue
+				}
+				cmd := p.Steps[len(p.Steps)-len(missing)+i].Undo
+				undo = append(undo, cmd)
+				if err := want.Apply(cmd); err != nil {
 					return nil, nil
 				}
 			}
@@ -285,6 +362,16 @@ func memberMarker(g *ndm.Group) string {
 		return ""
 	}
 	return strings.Trim(g.Description, `"`)
+}
+
+func untouchedStagedServiceGroup(j *journal.Journal, m *ndm.Model, group string) bool {
+	marker := memberMarker(m.Groups[group])
+	if !m.GroupHasNoReferences(group) || !j.SavedGroupMarker(group, marker) {
+		return false
+	}
+	pending, err := j.Pending(strings.TrimPrefix(marker, "VWARD-"))
+	area := "group:" + group
+	return err == nil && pending.Post[area] == m.Fingerprint(area)
 }
 
 func emptyMarkedGroup(g *ndm.Group, marker string) bool {
