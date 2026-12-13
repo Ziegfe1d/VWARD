@@ -123,7 +123,7 @@ func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
 	fs.StringVar(&f.dnsAutoOff, "dns-auto-off-if", "", "file disabling automatic DNS through VPN")
 	fs.StringVar(&f.hints, "hints", "/opt/etc/vward/route-engine/hints-catalog.tsv", "the domain sources of blocked sites (itdog, Re:filter, antifilter; v2fly left out); empty: none")
 	fs.StringVar(&f.serviceCatalog, "service-catalog", "/opt/share/vward/console/services-catalog.json", "service membership catalog")
-	fs.StringVar(&f.serviceBindings, "service-bindings", "", "verified functional bindings for read-only service decisions")
+	fs.StringVar(&f.serviceBindings, "service-bindings", "", "local functional service bindings; use the bundled scope if the file is absent")
 	fs.StringVar(&f.perDomainIf, "per-domain-if", "", "file selecting legacy per-domain routing")
 	fs.StringVar(&f.serviceEntry, "service-entry", "", "installed admission entry for grouped route writes")
 	fs.BoolVar(&f.reconcile, "reconcile", true, "take names out again once they open directly (3 checks in a row)")
@@ -767,7 +767,7 @@ func runAdaptive(args []string) {
 						}
 						active = readErr == nil
 						if active {
-							routes = serviceRounds.owned(j, model)
+							routes = serviceRounds.recoverable(j, model)
 						}
 					}
 					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

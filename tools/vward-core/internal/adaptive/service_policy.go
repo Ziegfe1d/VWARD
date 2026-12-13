@@ -11,8 +11,9 @@ import (
 )
 
 type CatalogService struct {
-	ID      string   `json:"id"`
-	Domains []string `json:"domains"`
+	ID                  string              `json:"id"`
+	Domains             []string            `json:"domains"`
+	RoutingDependencies []ServiceDependency `json:"routing_dependencies,omitempty"`
 }
 
 // ServiceCatalog reuses the panel catalog as an index of possible membership.

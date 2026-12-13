@@ -100,6 +100,52 @@ func TestServiceBindingsObserveOnlyInServiceMode(t *testing.T) {
 	}
 }
 
+func TestBundledServiceBindingsWithoutLocalProfile(t *testing.T) {
+	const catalog = "../../components/console/data/services-catalog.json"
+	profile := filepath.Join(t.TempDir(), "bindings.json")
+	inputs, err := loadServiceInputs(catalog, profile)
+	if err != nil || inputs == nil {
+		t.Fatalf("bundled service bindings: %v", err)
+	}
+	found := adaptive.Result{Host: "www.youtube.com", Outcome: adaptive.Add, ServiceEvidence: adaptive.ServiceEvidence{
+		Direct: adaptive.ProbeResult{Verdict: adaptive.Blocked, Why: "http 451"},
+		VPN:    adaptive.ProbeResult{Verdict: adaptive.Open, Why: "http 200"},
+	}}
+	id, decision, err := inputs.observe(found, false, false)
+	if err != nil || id != "youtube.com" || decision.Incomplete ||
+		!slices.Equal(decision.Domains, []string{"googlevideo.com", "youtube.com", "youtubei.googleapis.com", "ytimg.com"}) {
+		t.Fatalf("bundled group decision: %s %+v %v", id, decision, err)
+	}
+	const tunnel = "OpkgTun0"
+	request, err := inputs.routeObservation(found, false, tunnel)
+	if err != nil || request.Kind != "discover" {
+		t.Fatalf("bundled scope did not reach the runtime writer: %+v %v", request, err)
+	}
+	router := &serviceTestRouter{model: ndm.ParseRunning("interface OpkgTun0\n!\n")}
+	paths := own.Paths{Etc: t.TempDir()}
+	j := &journal.Journal{Dir: t.TempDir()}
+	if err := applyServiceOperation(router, j, "unverified", inputs, paths, paths.Etc, request, false); err == nil || router.sends != 0 {
+		t.Fatalf("bundle bypassed firmware admission: %v, sends=%d", err, router.sends)
+	}
+	if err := applyServiceOperation(router, j, "bundled-discover", inputs, paths, paths.Etc, request, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := adaptive.VerifySelectedServiceRoute(router.model, adaptive.ServiceRouteGroup(id), tunnel, decision); err != nil {
+		t.Fatal(err)
+	}
+	// A router that intentionally supplies an empty profile keeps that choice.
+	if err := os.WriteFile(profile, []byte(`{"services":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err = loadServiceInputs(catalog, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _, err := inputs.observe(found, false, false); err != nil || id != "" {
+		t.Fatalf("bundled profiles replaced an explicit local choice: %q %v", id, err)
+	}
+}
+
 func TestTrustedServiceRequiresSelectedRouteAndOwnership(t *testing.T) {
 	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{
 		{ID: "video.example.com", Domains: []string{"video.example.com", "media.example.com"}},

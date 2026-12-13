@@ -184,6 +184,13 @@ func applyServiceOperation(r coreexec.Router, j *journal.Journal, op string, inp
 		}
 		decision = proposed
 	case "return":
+		model, err := r.Read([]string{"groups", "routes"})
+		if err != nil {
+			return err
+		}
+		if err := inputs.verifyRecoveryScope(model, request.Service); err != nil {
+			return err
+		}
 		decision.Policy = adaptive.ServiceDirect
 	case "withdraw":
 		decision.Policy = adaptive.ServicePerDomain

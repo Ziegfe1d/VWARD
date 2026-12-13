@@ -307,3 +307,62 @@ func TestPreviouslyStagedServiceRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestNightlyKeepsLearnedDependencyWithoutBinding(t *testing.T) {
+	const service = "video.example.com"
+	const media = "media.example.com"
+	const login = "login.example.net"
+	const tunnel = "OpkgTun0"
+	index, err := adaptive.NewServiceCatalog([]adaptive.CatalogService{
+		{ID: service, Domains: []string{service, media, login}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := adaptive.ServicePolicyInput{
+		Service: service, Dependencies: []adaptive.ServiceDependency{
+			{Host: service, Required: true, ProbePath: "/feed"},
+			{Host: media, Required: true, ProbePath: "/media"},
+		},
+	}
+	inputs := &serviceInputs{catalog: index, byID: map[string]adaptive.ServicePolicyInput{service: input}}
+	r := &serviceTestRouter{model: ndm.ParseRunning("interface OpkgTun0\n!\n")}
+	paths := own.Paths{Etc: t.TempDir()}
+	j := &journal.Journal{Dir: t.TempDir()}
+	request := serviceOperation{Kind: "discover", Service: service, Tunnel: tunnel, Observed: adaptive.Result{
+		Host: media, Outcome: adaptive.Add, ServiceEvidence: adaptive.ServiceEvidence{
+			Direct: adaptive.ProbeResult{Verdict: adaptive.Blocked, Why: "http 451"},
+			VPN:    adaptive.ProbeResult{Verdict: adaptive.Open, Why: "http 200"},
+		},
+	}}
+	if err := applyServiceOperation(r, j, "discovered", inputs, paths, paths.Etc, request, true); err != nil {
+		t.Fatal(err)
+	}
+	request.Kind, request.Observed.Host = "member", login
+	if _, err := applyServiceMember(r, j, "member-01", index, paths, paths.Etc, request); err != nil {
+		t.Fatal(err)
+	}
+	record, err := adaptive.RecoverServiceRouteOwnership(j, r.model, service)
+	if err != nil || record == nil {
+		t.Fatalf("read updated ownership: %+v %v", record, err)
+	}
+	nightly := newServiceRecoveryRounds(inputs)
+	if len(nightly.recoverable(j, r.model)) != 0 {
+		t.Fatal("nightly selected a group with an unbound learned dependency")
+	}
+	request.Kind, request.Image = "return", &record.Image
+	sends := r.sends
+	if err := applyServiceOperation(r, j, "return-small-scope", inputs, paths, paths.Etc, request, true); err == nil ||
+		!strings.Contains(err.Error(), login) || r.sends != sends {
+		t.Fatalf("older bindings allowed removal of a learned dependency: %v, sends %d -> %d", err, sends, r.sends)
+	}
+
+	input.Dependencies = append(input.Dependencies, adaptive.ServiceDependency{Host: login, Required: true, ProbePath: "/login"})
+	inputs.byID[service] = input
+	if _, ok := nightly.recoverable(j, r.model)[service]; !ok {
+		t.Fatal("nightly skipped a group with full bindings")
+	}
+	if err := applyServiceOperation(r, j, "return-full-scope", inputs, paths, paths.Etc, request, true); err != nil {
+		t.Fatalf("known full scope did not permit a confirmed return: %v", err)
+	}
+}

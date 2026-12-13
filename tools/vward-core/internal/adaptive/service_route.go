@@ -194,6 +194,27 @@ func VerifySelectedServiceRoute(model *ndm.Model, group, tunnel string, decision
 	return nil
 }
 
+// VerifyServiceRecoveryScope confirms that the known functions still describe
+// the whole group. Membership learned after the bindings were prepared must
+// remain routed until the service can be evaluated with that dependency.
+func VerifyServiceRecoveryScope(model *ndm.Model, service string, decision ServicePolicyDecision) error {
+	group := ServiceRouteGroup(service)
+	routes := model.RoutesOf(group)
+	if decision.Incomplete || len(routes) != 1 {
+		return fmt.Errorf("service route: %s has incomplete recovery scope", service)
+	}
+	if err := VerifySelectedServiceRoute(model, group, routes[0].Target, decision); err != nil {
+		return err
+	}
+	current := model.Groups[group]
+	for _, host := range current.Include {
+		if suffixOf(host, current.Exclude) == "" && suffixOf(host, decision.Domains) == "" {
+			return fmt.Errorf("service route: recovery scope does not include %s in %s", host, group)
+		}
+	}
+	return nil
+}
+
 func buildServiceRoute(model *ndm.Model, group, tunnel string, decision ServicePolicyDecision, owned *ServiceRouteImage) (*plan.Plan, error) {
 	if group == "" || !model.Read["groups"] || !model.Read["routes"] {
 		return nil, fmt.Errorf("service route: service, groups and routes are required")

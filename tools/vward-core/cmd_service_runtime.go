@@ -18,32 +18,53 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 )
 
-// serviceInputs holds the verified bindings available for this router. A
-// catalog row alone does not establish a required function or a VPN policy.
+// serviceInputs holds the functional bindings from the bundled catalog or a
+// local profile. Catalog membership alone establishes neither a function nor
+// the route it should use.
 type serviceInputs struct {
 	catalog *adaptive.ServiceCatalog
 	byID    map[string]adaptive.ServicePolicyInput
 }
 
 func loadServiceInputs(catalogPath, bindingsPath string) (*serviceInputs, error) {
-	file, err := os.Open(bindingsPath)
-	if os.IsNotExist(err) {
+	if bindingsPath == "" {
 		return nil, nil
 	}
+	file, err := os.Open(bindingsPath)
+	hasLocalProfile := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if hasLocalProfile {
+		defer file.Close()
+	}
+	type binding struct {
+		ID           string                       `json:"id"`
+		Dependencies []adaptive.ServiceDependency `json:"dependencies"`
+	}
+	var bindings struct {
+		Services []binding `json:"services"`
+	}
+	if hasLocalProfile {
+		if err := decodeServicePlan(file, &bindings); err != nil {
+			return nil, err
+		}
+	}
+	services, err := readServiceCatalogEntries(catalogPath)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	var bindings struct {
-		Services []struct {
-			ID           string                       `json:"id"`
-			Dependencies []adaptive.ServiceDependency `json:"dependencies"`
-		} `json:"services"`
+	if !hasLocalProfile {
+		for _, service := range services {
+			if len(service.RoutingDependencies) != 0 {
+				bindings.Services = append(bindings.Services, binding{service.ID, service.RoutingDependencies})
+			}
+		}
 	}
-	if err := decodeServicePlan(file, &bindings); err != nil {
-		return nil, err
+	if len(bindings.Services) == 0 {
+		return nil, nil
 	}
-	index, err := readServiceCatalog(catalogPath)
+	index, err := adaptive.NewServiceCatalog(services)
 	if err != nil {
 		return nil, err
 	}
@@ -55,9 +76,15 @@ func loadServiceInputs(catalogPath, bindingsPath string) (*serviceInputs, error)
 			return nil, fmt.Errorf("invalid, duplicate or excessive service binding %q", service.ID)
 		}
 		input := adaptive.ServicePolicyInput{Service: service.ID, Dependencies: service.Dependencies}
-		if _, err := index.Decide(input); err != nil {
+		input.Policy = adaptive.ServiceTrustedVPN
+		decision, err := index.Decide(input)
+		if err != nil {
 			return nil, err
 		}
+		if !hasLocalProfile && decision.Incomplete {
+			return nil, fmt.Errorf("incomplete bundled service binding %q", service.ID)
+		}
+		input.Policy = adaptive.ServiceUnknown
 		out.byID[service.ID] = input
 	}
 	return out, nil
@@ -204,6 +231,26 @@ func (n *serviceRecoveryRounds) owned(j *journal.Journal, model *ndm.Model) map[
 		record, err := adaptive.RecoverServiceRouteOwnership(j, model, id)
 		if err == nil && record != nil && record.Policy == adaptive.ServiceAutomaticVPN {
 			routes[id] = *record
+		}
+	}
+	return routes
+}
+
+func (s *serviceInputs) verifyRecoveryScope(model *ndm.Model, id string) error {
+	input := s.byID[id]
+	input.Policy = adaptive.ServiceAutomaticVPN
+	decision, err := s.catalog.Decide(input)
+	if err != nil {
+		return err
+	}
+	return adaptive.VerifyServiceRecoveryScope(model, id, decision)
+}
+
+func (n *serviceRecoveryRounds) recoverable(j *journal.Journal, model *ndm.Model) map[string]adaptive.OwnedServiceRoute {
+	routes := n.owned(j, model)
+	for id := range routes {
+		if err := n.inputs.verifyRecoveryScope(model, id); err != nil {
+			delete(routes, id)
 		}
 	}
 	return routes
