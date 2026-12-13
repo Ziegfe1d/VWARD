@@ -187,9 +187,14 @@ func TestVivaInstagramMixedGroupExplainsRefusal(t *testing.T) {
 !
 object-group fqdn domain-list17
  include instagram.com
+ include facebook.com
+ include facebook.net
  include cdninstagram.com
- include connect.facebook.net
+ include fbcdn.net
+ include fbsbx.com
+ include internalfb.com
  include fb.com
+ include circlecrewpinkcrowd.com
  exclude private.instagram.com
 !
 dns-proxy
