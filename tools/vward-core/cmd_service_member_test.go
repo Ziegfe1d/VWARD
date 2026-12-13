@@ -41,10 +41,14 @@ type memberTestRouter struct {
 	onRead, onSend func(int, *ndm.Model)
 	reads          int
 	failSave       bool
+	readErr        error
 }
 
 func (r *memberTestRouter) Read(areas []string) (*ndm.Model, error) {
 	r.reads++
+	if r.readErr != nil {
+		return nil, r.readErr
+	}
 	if r.onRead != nil {
 		r.onRead(r.reads, r.model)
 	}
@@ -75,7 +79,11 @@ func TestAutomaticServiceMember(t *testing.T) {
 		changeBefore, changeAfter, saveFails  bool
 		extra                                 string
 	}{
-		{name: "Viva YouTube already covered", service: "youtube.com", host: "i.ytimg.com", group: g, covered: true},
+		{name: "Viva YouTube page", service: "youtube.com", host: "www.youtube.com", group: g, covered: true},
+		{name: "Viva YouTube API", service: "youtube.com", host: "youtubei.googleapis.com", group: g, covered: true},
+		{name: "Viva YouTube thumbnail", service: "youtube.com", host: "i.ytimg.com", group: g, covered: true},
+		{name: "Viva YouTube media", service: "youtube.com", host: "r1---sn-example.googlevideo.com", group: g, covered: true},
+		{name: "Viva media read timeout", service: "youtube.com", host: "r1---sn-example.googlevideo.com", wantError: "i/o timeout"},
 		{name: "append to legacy YouTube", service: "youtube.com", host: "youtu.be", group: g},
 		{name: "append to a second service", service: "netflix.com", host: "nflxvideo.net", group: "streaming"},
 		{name: "create one group", service: "canva.com", host: "canva.com", created: true},
@@ -95,6 +103,9 @@ func TestAutomaticServiceMember(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &memberTestRouter{serviceTestRouter: serviceTestRouter{model: ndm.ParseRunning(memberConfig + tc.extra)}, failSave: tc.saveFails}
+			if tc.name == "Viva media read timeout" {
+				r.readErr = os.ErrDeadlineExceeded
+			}
 			if tc.name == "incomplete read" {
 				r.model.Read["nameservers"] = false
 			}
@@ -164,6 +175,43 @@ func TestAutomaticServiceMember(t *testing.T) {
 				t.Fatal("lost concurrent exclusion")
 			}
 		})
+	}
+}
+
+func TestVivaInstagramMixedGroupExplainsRefusal(t *testing.T) {
+	index, err := readServiceCatalog("../../components/console/data/services-catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := ndm.ParseRunning(`interface OpkgTun0
+!
+object-group fqdn domain-list17
+ include instagram.com
+ include cdninstagram.com
+ include connect.facebook.net
+ include fb.com
+ exclude private.instagram.com
+!
+dns-proxy
+ route object-group domain-list17 OpkgTun0 auto
+!
+`)
+	r := &serviceTestRouter{model: model}
+	j := &journal.Journal{Dir: t.TempDir()}
+	paths, flags := own.Paths{Etc: t.TempDir()}, t.TempDir()
+	for _, observed := range []adaptive.Result{
+		{Host: "www.instagram.com", Outcome: adaptive.Skip},
+		{Host: "ig.me", Outcome: adaptive.Add},
+	} {
+		req := serviceOperation{Kind: "member", Service: "instagram.com", Tunnel: "opkgtun0", Observed: observed}
+		_, err := applyServiceMember(r, j, "mixed", index, paths, flags, req)
+		if err == nil || !strings.Contains(err.Error(), "fb.com belongs to facebook.com") {
+			t.Fatalf("want actionable mixed group refusal, got %v", err)
+		}
+	}
+	if r.sends != 0 || len(model.Groups) != 1 || model.Fingerprint("route:domain-list17") != "OpkgTun0 auto" ||
+		!strings.Contains(model.Fingerprint("group:domain-list17"), "exclude private.instagram.com") {
+		t.Fatal("mixed group refusal must preserve the whole configured group and route")
 	}
 }
 

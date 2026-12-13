@@ -104,7 +104,7 @@ qget()
 fetch_json()
 {
     DATA="$("$CURL" --fail --silent --show-error \
-        --connect-timeout 2 --max-time "${2:-3}" "$1" 2>/dev/null)"
+        --connect-timeout 2 --max-time "${2:-3}" "$1" 2>/dev/null)" || DATA=
 
     FETCH_OUT="$(printf '%s\n' "$DATA" |
         "$JQ" -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else {} end' 2>/dev/null)"
