@@ -374,19 +374,22 @@ func runAdaptive(args []string) {
 	tryMember := func(id string, observed adaptive.Result) {
 		memberMu.Lock()
 		now := time.Now()
-		if now.Before(memberSeen[observed.Host]) {
+		key := memberObservationKey(id, observed)
+		if now.Before(memberSeen[key]) {
 			memberMu.Unlock()
 			return
 		}
 		if now.Before(memberNext) {
 			memberMu.Unlock()
-			e.Forget(observed.Host)
+			if observed.Outcome != adaptive.Skip {
+				e.Forget(observed.Host)
+			}
 			return
 		}
 		if len(memberSeen) >= 1024 {
 			clear(memberSeen)
 		}
-		memberSeen[observed.Host] = now.Add(5 * time.Minute)
+		memberSeen[key] = now.Add(5 * time.Minute)
 		memberNext = now.Add(f.batch)
 		memberMu.Unlock()
 		if !applyOn.Load() || f.serviceEntry == "" {
@@ -532,6 +535,11 @@ func runAdaptive(args []string) {
 	stats := map[string]int{}
 	count := func(k string, n int) { mu.Lock(); stats[k] += n; mu.Unlock() }
 	last := map[string]adaptive.Outcome{}
+	checkConfiguredDNS := func(host string) {
+		if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, host) {
+			refresh()
+		}
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < f.workers; i++ {
 		wg.Add(1)
@@ -544,33 +552,14 @@ func runAdaptive(args []string) {
 				case n := <-names:
 					res := e.Check(ctx, n)
 					count("seen", 1)
-					if !perDomain() && (res.Outcome == adaptive.Add || res.DNSAuto ||
-						(res.Outcome == adaptive.Skip && strings.HasPrefix(res.Why, "in the owner's list "))) {
-						if memberCatalog == nil {
-							continue
-						}
-						id, reason := memberCatalog.MemberService(res.Host)
-						if reason != "" {
-							// Skip outcomes for already-routed owner names are
-							// common. The ordinary probe log handles these.
-							if res.Outcome != adaptive.Skip {
-								log.put("SERVICE_LIST_SKIPPED", res.Host, reason)
-							}
-							continue
-						}
-						if id != "" {
-							tryMember(id, res)
-							continue
-						}
+					id, reason, handled := routeCapturedEvidence(res, perDomain(), memberCatalog, checkConfiguredDNS)
+					if id != "" {
+						tryMember(id, res)
 					}
-
-					switch res.Outcome {
-					case adaptive.Skip, adaptive.Known:
-						if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, res.Host) {
-							refresh()
-						}
-						continue
-					case adaptive.Cached:
+					if reason != "" && res.Outcome != adaptive.Skip {
+						log.put("SERVICE_LIST_SKIPPED", res.Host, reason)
+					}
+					if handled {
 						continue
 					}
 					// The owner's «Вкл»: an advert or a counter is not added to the group.
@@ -987,6 +976,35 @@ func removalLines(ev []adaptive.ReconcileEvent) map[string]removal {
 		}
 	}
 	return out
+}
+
+const ownerListReason = "in the owner's list "
+
+// An already configured route can need DNS repair even when service-list
+// verification is unavailable, rate limited, or reports coverage without a write.
+func routeCapturedEvidence(res adaptive.Result, perDomain bool, catalog *adaptive.ServiceCatalog,
+	checkConfiguredDNS func(string)) (id, reason string, handled bool) {
+	configured := res.Outcome == adaptive.Skip || res.Outcome == adaptive.Known
+	if configured {
+		checkConfiguredDNS(res.Host)
+	}
+	ownerList := res.Outcome == adaptive.Skip && strings.HasPrefix(res.Why, ownerListReason)
+	if !perDomain && (res.Outcome == adaptive.Add || res.DNSAuto || ownerList) {
+		if catalog == nil {
+			return "", "", true
+		}
+		id, reason = catalog.MemberService(res.Host)
+	}
+	return id, reason, configured || res.Outcome == adaptive.Cached || id != "" || reason != ""
+}
+
+// Coverage observations are read-only and can share a verification window.
+// Evidence for adding a new name still receives its own check per hostname.
+func memberObservationKey(id string, observed adaptive.Result) string {
+	if observed.Outcome == adaptive.Skip {
+		return id + "/" + strings.TrimPrefix(observed.Why, ownerListReason)
+	}
+	return observed.Host
 }
 
 func splitList(s string) []string {
