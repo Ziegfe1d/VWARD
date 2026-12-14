@@ -60,6 +60,8 @@ if cmd in ('show running-config', 'show startup-config', 'more flash:startup-con
         print(saved.read_text() if saved.exists() else '')
         sys.exit(0)
     print('interface OpkgTun0\n!')
+    if os.environ.get('PILOT_RUNNING_TIMEOUT') == '1':
+        sys.exit(28)
     print('object-group fqdn AutoFixture\n include auto.example.edu\n!\ndns-proxy')
     print(' rebind-protect auto\n filter profile Fixture\n filter profile Fixture description Test')
     print(' filter profile Fixture dns53 upstream 192.0.2.53\n filter profile Fixture intercept enable')
@@ -533,6 +535,12 @@ int main(int argc, char **argv) {
         # A filter assigned later may only be observable in running-config.
         route_checked = fake / "tmp/vward-dns-auto/route-checked"
         route_checked.write_text(f"{int(time.time()) - 301}\n")
+        before_timeout = (state.read_bytes(), live.read_bytes(), (fake / "mutations").read_bytes())
+        auto_enabled = auto_owned.with_name("media-enabled")
+        r = call("auto-sync", PILOT_RUNNING_TIMEOUT="1")
+        assert r.returncode and "error=media_dns_snapshot_unverified" in r.stderr, r
+        assert auto_owned.exists() and auto_enabled.exists(), "timed-out read withdrew the DNS profile"
+        assert before_timeout == (state.read_bytes(), live.read_bytes(), (fake / "mutations").read_bytes())
         (net / "flags").write_text("0x10\n")
         r = call("auto-sync", PILOT_LEGACY_FILTER="1")
         assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r

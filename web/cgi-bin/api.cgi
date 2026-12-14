@@ -3966,12 +3966,12 @@ fi
 # Keenetic busy (right after a tunnel is created or removed) answers nothing within the time:
 # the last answer of the last 10 minutes stands in, with its age; none - «unknown», never
 # «no tunnels» (a Viva 2026-10-12: «Туннели WireGuard не найдены» with three tunnels).
-IFACES_CACHE="${VWARD_CONSOLE_IFACES_CACHE:-/tmp/vward-console-ifaces.json}" IFACES_AGE=0 IFACES_UNKNOWN=false
+IFACES_CACHE="${VWARD_CONSOLE_IFACES_CACHE:-/tmp/vward-console-ifaces.json}" IFACES_AGE=0 IFACES_UNKNOWN=false IFACES_CACHED=false
 if [ "$IFACES" != '{}' ]; then
     printf '%s\n' "$IFACES" > "$IFACES_CACHE.$$" 2>/dev/null && mv -f "$IFACES_CACHE.$$" "$IFACES_CACHE" 2>/dev/null || rm -f "$IFACES_CACHE.$$"
 elif [ -s "$IFACES_CACHE" ]; then
     IFACES_AGE=$(( $(date +%s) - $(date -r "$IFACES_CACHE" +%s 2>/dev/null || echo 0) ))
-    if [ "$IFACES_AGE" -ge 0 ] && [ "$IFACES_AGE" -lt 600 ]; then IFACES="$(cat "$IFACES_CACHE")"; else IFACES_AGE=0 IFACES_UNKNOWN=true; fi
+    if [ "$IFACES_AGE" -ge 0 ] && [ "$IFACES_AGE" -lt 600 ]; then IFACES="$(cat "$IFACES_CACHE")"; IFACES_CACHED=true; else IFACES_AGE=0 IFACES_UNKNOWN=true; fi
 else
     IFACES_UNKNOWN=true
 fi
@@ -4302,7 +4302,7 @@ header_json
   --arg tcpdump_count "$TCPDUMP_COUNT" \
   --arg down_streak "$DOWN_STREAK" \
   --arg failopen_active "$FAILOPEN_ACTIVE" --argjson failopen_at "$FAILOPEN_AT" --arg failopen_reason "$FAILOPEN_REASON" \
-  --argjson ifaces_age "$IFACES_AGE" --argjson ifaces_unknown "$IFACES_UNKNOWN" \
+  --argjson ifaces_age "$IFACES_AGE" --argjson ifaces_unknown "$IFACES_UNKNOWN" --argjson ifaces_cached "$IFACES_CACHED" \
   --argjson components "$COMPONENTS" \
   --arg opt_total_kb "$OPT_TOTAL_KB" \
   --arg opt_used_kb "$OPT_USED_KB" \
@@ -4410,6 +4410,7 @@ header_json
   wg:{
     interfaces:$wg_interfaces,
     interfaces_unknown:$ifaces_unknown,
+    interfaces_cached:$ifaces_cached,
     interfaces_age:(if $ifaces_age > 0 then $ifaces_age else null end),
     managed_device:$managed_tunnel,
     total:($wg_interfaces|length),

@@ -1519,7 +1519,7 @@ function routeSummary() {
   };
 }
 // VWARD's routes go direct right now: the default tunnel is off or not connected (Keenetic's «auto» routes skip it).
-const vpnDirect = () => { const t = ((st().wg || {}).interfaces || []).find(x => x.name === prof().tunnel_interface); return !!st().wg && (!t || !isTrue(t.connected)); };
+const vpnDirect = () => { const wg = st().wg; if (!wg || wg.interfaces_unknown || wg.interfaces_cached || !Array.isArray(wg.interfaces)) return null; const t = wg.interfaces.find(x => x.name === prof().tunnel_interface); return !t || !isTrue(t.connected); };
 // Which Wi-Fi client needs attention and why, in one line; several - how many.
 function wifiWarnText(wf) {
   const w = (wf.clients || []).filter(c => c.health === 'WARNING');
@@ -1675,16 +1675,19 @@ function cardData(id) {
     case 'lists': {
       const rs = routeSummary(), vpn = rs.vpnLists || 0, around = rs.bypassLists || 0, auto = rs.autoMoved || 0;
       const known = rs.all != null;
-      return { icon: 'list', title: 'Доменные списки', to: 'lists', value: known ? vpn + ' через VPN' : '—', sub: known ? (vpn && vpnDirect() ? 'сейчас напрямую' : around + ' в обход') : 'открыть списки Keenetic', pill: listsAge || (!known ? ['', '—'] : vpn && vpnDirect() ? ['warn', 'Напрямую'] : auto ? ['warn', 'Переведено авто: ' + auto] : ['info', rs.all + ' ' + plural(rs.all, 'список', 'списка', 'списков')]) };
+      const direct = vpnDirect();
+      if (direct === null) return { icon: 'list', title: 'Доменные списки', to: 'lists', value: known ? vpn + ' через VPN' : '—', sub: 'Нет данных', pill: ['', 'Нет данных'] };
+      return { icon: 'list', title: 'Доменные списки', to: 'lists', value: known ? vpn + ' через VPN' : '—', sub: known ? (vpn && direct ? 'сейчас напрямую' : around + ' в обход') : 'открыть списки Keenetic', pill: listsAge || (!known ? ['', '—'] : vpn && direct ? ['warn', 'Напрямую'] : auto ? ['warn', 'Переведено авто: ' + auto] : ['info', rs.all + ' ' + plural(rs.all, 'список', 'списка', 'списков')]) };
     }
     // What goes through VPN, from the one summary: the tunnels' subnets (the IP categories' routes among them),
     // and the domains of the lists under them; no subnets - the domains first. One short line under the value.
     case 'routes': { const rs = routeSummary(), doms = fmtInt(rs.domains) + '\u00a0' + plural(rs.domains, 'домен', 'домена', 'доменов'),
         inl = 'в ' + fmtInt(rs.lists) + '\u00a0' + plural(rs.lists, 'списке', 'списках', 'списках');
+      const direct = vpnDirect();
       return { icon: 'route', title: 'Маршруты', to: 'routes',
         value: rs.lists == null ? '—' : rs.nets ? fmtInt(rs.nets) + ' ' + plural(rs.nets, 'подсеть', 'подсети', 'подсетей') : doms,
-        sub: vpnDirect() ? 'сейчас напрямую' : rs.lists == null ? 'списки и подсети' : rs.nets ? doms + ' ' + inl : inl,
-        pill: listsAge || (!S.route && rs.all == null ? ['', '—'] : vpnDirect() ? ['warn', 'Напрямую'] : ['ok', 'Работает']) }; }
+        sub: direct === null ? 'Нет данных' : direct ? 'сейчас напрямую' : rs.lists == null ? 'списки и подсети' : rs.nets ? doms + ' ' + inl : inl,
+        pill: direct === null ? ['', 'Нет данных'] : listsAge || (!S.route && rs.all == null ? ['', '—'] : direct ? ['warn', 'Напрямую'] : ['ok', 'Работает']) }; }
     case 'wifi': return { icon: 'wifi', title: 'Wi-Fi клиенты', to: 'wifi', value: S.wifi && !wf.enabled ? '—' : fmtInt(wf.count) + ' ' + plural(num(wf.count) || 0, 'клиент', 'клиента', 'клиентов'), sub: wf.enabled ? (warnWifi ? wifiWarnText(wf) : 'без замечаний') : 'сбор данных выключен', pill: !S.wifi ? ['', '—'] : warnWifi ? ['warn', 'Внимание'] : wf.enabled ? ['ok', 'Работает'] : ['', 'Выключен'] };
     // What AdGuard Home blocked today (the domains VWARD itself blocked are a handful and read as
     // «almost nothing blocked»: they are on the Ads page).

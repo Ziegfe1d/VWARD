@@ -457,10 +457,13 @@ media_reconcile() {
     [ "$MEDIA_TUNNEL" = "$TUNNEL" ] || fail media_tunnel_changed
     # A legacy filter assigned since activation may be absent from narrow RCI.
     # Reuse a recent full proof during healthy one-minute checks.
-    if ! auto_route_proof_fresh && { ! snapshot "$WORK/current" || ! auto_routes_current; }; then
-        MEDIA_STATUS=dns_auto_route_unverified
-        media_disable
-        return
+    if ! auto_route_proof_fresh; then
+        snapshot "$WORK/current" || fail media_dns_snapshot_unverified
+        if ! auto_routes_current; then
+            MEDIA_STATUS=dns_auto_route_unverified
+            media_disable
+            return
+        fi
     fi
     if ! media_interface 2>/dev/null; then
         rm -f "$MEDIA_RUN/interface"
