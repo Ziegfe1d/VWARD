@@ -86,6 +86,14 @@ func servicePolicyPlanFrom(catalogPath string, input io.Reader, output io.Writer
 }
 
 func readServiceCatalog(catalogPath string) (*adaptive.ServiceCatalog, error) {
+	services, err := readServiceCatalogEntries(catalogPath)
+	if err != nil {
+		return nil, err
+	}
+	return adaptive.NewServiceCatalog(services)
+}
+
+func readServiceCatalogEntries(catalogPath string) ([]adaptive.CatalogService, error) {
 	catalogFile, err := os.Open(catalogPath)
 	if err != nil {
 		return nil, err
@@ -97,7 +105,7 @@ func readServiceCatalog(catalogPath string) (*adaptive.ServiceCatalog, error) {
 	if err := decodeServicePlan(catalogFile, &catalog); err != nil {
 		return nil, fmt.Errorf("service catalog: %w", err)
 	}
-	return adaptive.NewServiceCatalog(catalog.Services)
+	return catalog.Services, nil
 }
 
 func decodeServicePlan(r io.Reader, value any) error {

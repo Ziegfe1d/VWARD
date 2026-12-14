@@ -3054,10 +3054,18 @@ op_services_refresh() {
     JOURNAL=$(mktemp /tmp/vward-console-service.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     snapshot
     moved=0
+    sv_tab=$(printf '\t')
     : > "$JOURNAL.owned"
     if [ -s "$SERVICES_STATE" ]; then
-        while IFS="$(printf '\t')" read -r id grp pin; do
+        while IFS="$sv_tab" read -r id grp pin; do
             service_owned "$grp" || continue
+            # The grouped writer owns functional coverage on an exclusive
+            # tunnel route. A downloaded membership catalog can omit its
+            # learned dependencies or include unrelated infrastructure.
+            sv_routes=$(group_routes "$grp") || die config_unavailable
+            case "$sv_routes" in
+                OpkgTun[0-9]"$sv_tab-") continue ;;
+            esac
             service_domains "$id" "$JOURNAL.doh" || die catalog_invalid
             [ "$(grep -c . "$JOURNAL.doh")" -le "$SERVICE_LIMIT" ] || die service_too_big 64
             service_txn_group "$grp"
