@@ -1,4 +1,4 @@
-/* Lampa Independent Sources 0.10.1
+/* Lampa Independent Sources 0.10.2
  * Independent public interfaces, no Showy credentials or telemetry.
  * WTCH source registry; AniLiberty API; VK public guest search and player; authorized catalogues.
  * VK public web API protocol reference: https://github.com/Sophiedevops/lampa-vkvideo-plugin (independent implementation).
@@ -11,7 +11,6 @@
 (function (w) {
   'use strict';
   if (w.lampaIndependentSourcesReady || !w.Lampa) return;
-  w.lampaIndependentSourcesReady = true;
   var L = w.Lampa, $ = w.jQuery || w.$, installed = false, generation = 0;
   var key = 'lampa_open_sources_catalog';
   var providerIds = ["filmix", "filmixtv", "fxapi", "filmixrezka", "rezka", "pizdatoehd", "getstv", "kinopub", "zetflixdb", "collaps", "hdvb", "kodik", "bamboo", "eneyida", "kinoukr", "uafilm", "uakino", "kinotochka", "remux", "anilibria", "animedia", "animego", "animevost", "animebesst", "alloha", "mirage", "phantom", "animelib", "moonanime", "vibix", "fancdn", "cdnvideohub", "vokino", "hydraflix", "videasy", "vidsrc", "movpi", "vidlink", "smashystream", "autoembed", "pidtor", "videoseed", "iptvonline", "veoveo", "kinoflix", "leproduction", "vkmovie", "kinogo", "kinobase", "asiage", "geosaitebi", "mikai", "dreamerscast"];
@@ -717,24 +716,44 @@
     if(n)options.splice(1,0,{title:'Поиск во всех настроенных источниках',subtitle:(5+n)+' адаптеров; используются только введённые тобой ключи',kind:'all_configured'});
     select('Независимые источники',options,function(item){if(item.kind==='registry')return registry(m,activity);source(m,item.kind,activity);});
   }
-  function add(activity,m) {
+  function add(activity,m,body) {
     if (!activity || !m || !title(m) || !$) return;
-    var root = activity.render();
-    if (!root || root.find('.independent-sources-button').length) return;
+    var root = body ? $(body) : $(activity.render());
+    if (!root || !root.length || root.find('.independent-sources-button').length) return;
+    var group = root.find('.buttons--container').first();
     var anchor = root.find('.view--torrent').first();
     if (!anchor.length) anchor = root.find('.full-start__button').last();
-    if (!anchor.length) return;
+    if (!group.length && !anchor.length) return;
     var btn = $('<div class="full-start__button selector independent-sources-button">'+icon+'<span>Независимые источники</span></div>');
-    btn.on('hover:enter',function(){menu(m,activity);}); anchor.after(btn);
+    btn.on('hover:enter',function(){menu(m,activity);});
+    if (group.length) group.append(btn); else anchor.after(btn);
+  }
+  function reportError(error) {
+    if (w.console && w.console.error) w.console.error('Independent Sources 0.10.2',error);
+    try { noty('Независимые источники 0.10.2: ошибка интерфейса'); } catch(ignore) {}
   }
   function init() {
-    if (installed) return; installed = true;
-    if (L.SettingsApi && L.SettingsApi.addComponent && L.SettingsApi.addParam) {
-      L.SettingsApi.addComponent({component:'lampa_independent_sources',name:'Независимые источники',icon:icon});
-      L.SettingsApi.addParam({component:'lampa_independent_sources',param:{name:key,type:'input',default:''},field:{name:'Мой видеокаталог',description:'HTTPS-адрес JSON-каталога разрешённых видео (необязательно)'}});
-    }
-    w.Lampa.Listener.follow('full',function(e){if(e.type==='complite' && e.object && e.data) {generation++;add(e.object.activity,e.data.movie);}});
-    try { var a=L.Activity.active(); if(a.component==='full')add(a.activity,a.card); } catch(e) {}
+    if (installed || !L.Listener || !L.Listener.follow) return;
+    $ = w.jQuery || w.$ || $;
+    w.Lampa.Listener.follow('full',function(e){
+      if(e.type==='complite' && e.object && e.data && e.data.movie) {
+        generation++;
+        try { add(e.object.activity,e.data.movie,e.body); } catch(error) { reportError(error); }
+      }
+    });
+    installed = true;
+    w.lampaIndependentSourcesReady = true;
+    try {
+      if (L.SettingsApi && L.SettingsApi.addComponent && L.SettingsApi.addParam) {
+        L.SettingsApi.addComponent({component:'lampa_independent_sources',name:'Независимые источники',icon:icon});
+        L.SettingsApi.addParam({component:'lampa_independent_sources',param:{name:key,type:'input',default:''},field:{name:'Мой видеокаталог',description:'HTTPS-адрес JSON-каталога разрешённых видео (необязательно)'}});
+      }
+    } catch(error) { reportError(error); }
+    try {
+      var a=L.Activity.active();
+      if(a && a.component==='full') add(a.activity,a.card || a.movie);
+    } catch(ignore) {}
+    try { noty('Независимые источники 0.10.2 загружены'); } catch(ignore) {}
   }
   if(w.appready) init(); else w.Lampa.Listener.follow('app',function(e){if(e.type==='ready')init();});
 })(window);
