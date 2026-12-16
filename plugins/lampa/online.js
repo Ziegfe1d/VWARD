@@ -1,4 +1,4 @@
-/* Lampa Independent Sources 0.10.0
+/* Lampa Independent Sources 0.10.1
  * Independent public interfaces, no Showy credentials or telemetry.
  * WTCH source registry; AniLiberty API; VK public guest search and player; authorized catalogues.
  * VK public web API protocol reference: https://github.com/Sophiedevops/lampa-vkvideo-plugin (independent implementation).
@@ -733,8 +733,8 @@
       L.SettingsApi.addComponent({component:'lampa_independent_sources',name:'Независимые источники',icon:icon});
       L.SettingsApi.addParam({component:'lampa_independent_sources',param:{name:key,type:'input',default:''},field:{name:'Мой видеокаталог',description:'HTTPS-адрес JSON-каталога разрешённых видео (необязательно)'}});
     }
-    L.Listener.follow('full',function(e){if(e.type==='complite' && e.object && e.data) {generation++;add(e.object.activity,e.data.movie);}});
+    w.Lampa.Listener.follow('full',function(e){if(e.type==='complite' && e.object && e.data) {generation++;add(e.object.activity,e.data.movie);}});
     try { var a=L.Activity.active(); if(a.component==='full')add(a.activity,a.card); } catch(e) {}
   }
-  if(w.appready) init(); else L.Listener.follow('app',function(e){if(e.type==='ready')init();});
+  if(w.appready) init(); else w.Lampa.Listener.follow('app',function(e){if(e.type==='ready')init();});
 })(window);
