@@ -85,16 +85,12 @@ func ntpPool(host string) bool {
 
 const ntpUnchecked = "NTP protocol not checked"
 
-// ruZone: names the owner keeps on the provider (ROADMAP: «.ru не в Автоподбор»; the shell
-// engine's ru_zone): .ru, .рф, .su and the Russian services that answer the same either way.
+var ruOtherSuffixes = []string{"yandex.net", "yandex.com", "yastatic.net",
+	"vk.com", "vk.me", "userapi.com", "mycdn.me", "avito.st"}
+
+// ruZone is the legacy Autopick exclusion; it also covers .su.
 func ruZone(name string) bool {
-	for _, z := range []string{"ru", "xn--p1ai", "su", "yandex.net", "yandex.com", "yastatic.net",
-		"vk.com", "vk.me", "userapi.com", "mycdn.me", "avito.st"} {
-		if name == z || strings.HasSuffix(name, "."+z) {
-			return true
-		}
-	}
-	return false
+	return suffixOf(name, []string{"ru", "xn--p1ai", "su"}) != "" || suffixOf(name, ruOtherSuffixes) != ""
 }
 
 // suffixOf: the entry of list that is name or a parent domain of it, or "".
