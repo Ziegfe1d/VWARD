@@ -1,4 +1,4 @@
-/* Lampa Independent Sources 0.10.2
+/* Lampa Independent Sources 0.11.0
  * Independent public interfaces, no Showy credentials or telemetry.
  * WTCH source registry; AniLiberty API; VK public guest search and player; authorized catalogues.
  * VK public web API protocol reference: https://github.com/Sophiedevops/lampa-vkvideo-plugin (independent implementation).
@@ -152,11 +152,11 @@
   var guestToken='', guestUntil=0;
   var vkGuestBase='https://api.vkvideo.ru/method/';
   var vkGuestArgs='v=5.236&client_id=52461373&lang=ru';
-  function vkGuestSession(done) {
+  function vkGuestSession(done, still) {
     if(guestToken && Date.now()<guestUntil)return done(null,guestToken);
     var stamp=generation;
     request(vkGuestBase+'auth.getAnonymToken?'+vkGuestArgs,function(err,data){
-      if(stamp!==generation)return done('Запрос отменён');
+      if(still ? !still() : stamp!==generation)return done('Запрос отменён');
       if(err)return done(err);
       var r=data && data.response;
       if(!r || !/^[A-Za-z0-9_.-]{10,4096}$/.test(str(r.token)))return done('VK не предоставил гостевой доступ');
@@ -247,23 +247,22 @@
     });
   }
   function chooseAni(rows,m,activity) {
-    var t=title(m);
-      if(!rows.length)return noty('Точное совпадение AniLiberty не найдено');
-      select('AniLiberty — релиз',rows.map(function(r,i){return {title:esc(aniNames(r)[0] || t),subtitle:String(r.year || ''),index:i};}),function(item){
-        var r=rows[item.index]; if(!r)return back(); var rid=++generation; back();
-        request(aniBase+'/anime/releases/'+encodeURIComponent(String(r.id)),function(e,d){
-          if(!current(rid,activity))return;
-          if(e)return noty(e); var episodes=aniEpisodes(d);
-          if(!episodes.length)return noty('Нет доступных видеоссылок');
-          select('AniLiberty — серии',episodes.map(function(ep,i){return {title:esc(ep.title),index:i};}),function(i){
-            var ep=episodes[i.index]; if(!ep)return back();
-            select('Качество',ep.variants.map(function(v,j){return {title:String(v.quality)+'p',index:j};}),function(j){
-              var v=ep.variants[j.index]; if(!v)return back(); back();
-              try {L.Player.play({url:v.url,title:ep.title,movie:m,isonline:true});}catch(ex){noty('Не удалось открыть плеер');}
-            });
-          });
+    if(!rows.length)return noty('Точное совпадение AniLiberty не найдено');
+    select('AniLiberty — релиз',rows.map(function(r,i){return {title:esc(aniNames(r)[0] || title(m)),subtitle:String(r.year || ''),index:i};}),function(item){if(rows[item.index])openAni(rows[item.index],m,activity);});
+  }
+  function openAni(r,m,activity){
+    var rid=++generation;back();
+    request(aniBase+'/anime/releases/'+encodeURIComponent(String(r.id)),function(e,d){
+      if(!current(rid,activity))return;
+      if(e)return noty(e);var episodes=aniEpisodes(d);
+      if(!episodes.length)return noty('Нет доступных видеоссылок');
+      select('AniLiberty — серии',episodes.map(function(ep,i){return {title:esc(ep.title),index:i};}),function(i){
+        var ep=episodes[i.index];if(!ep)return back();
+        select('Качество',ep.variants.map(function(v,j){return {title:String(v.quality)+'p',index:j};}),function(j){
+          var v=ep.variants[j.index];if(!v)return back();playRow({url:v.url,title:ep.title},m);
         });
       });
+    });
   }
 
   // RUTUBE: search interface observed on the public web site (not a stable documented API).
@@ -381,14 +380,15 @@
   }
   function chooseArchive(rows,m,activity) {
     if(!rows.length)return noty('Нет открыто лицензированных видео');
-      select('Internet Archive',rows.map(function(r,i){return {title:esc(str(r.title)||r.identifier),subtitle:esc(String(r.year||'')+' · открытая лицензия'),index:i};}),function(item){
-        var r=rows[item.index];if(!r)return back(); var rid=++generation;back();
-        request('https://archive.org/metadata/'+encodeURIComponent(r.identifier),function(e,d){
-          if(!current(rid,activity))return;
-          if(e)return noty(e);
-          showRows(iaFiles(d,r.identifier),m);
-        });
-      });
+    select('Internet Archive',rows.map(function(r,i){return {title:esc(str(r.title)||r.identifier),subtitle:esc(String(r.year||'')+' · открытая лицензия'),index:i};}),function(item){if(rows[item.index])openArchive(rows[item.index],m,activity);});
+  }
+  function openArchive(r,m,activity){
+    var rid=++generation;back();
+    request('https://archive.org/metadata/'+encodeURIComponent(r.identifier),function(e,d){
+      if(!current(rid,activity))return;
+      if(e)return noty(e);
+      showRows(iaFiles(d,r.identifier),m);
+    });
   }
 
   // Optional integrations. All keys are entered by the user, held only in memory,
@@ -415,7 +415,7 @@
       if(y&&r.year&&String(r.year)!==y)return false;
       if(![r.title,r.title_orig,r.other_title].some(function(n){return names.indexOf(normalize(n))>=0;}))return false;
       seen[r.link]=true;return true;
-    }).slice(0,40).map(function(r){return {title:clean(r.title)||'Kodik',subtitle:clean([r.translation&&r.translation.title,r.quality,r.year].filter(Boolean).join(' · ')),url:kodikEmbed(r.link),frameProvider:'Kodik'};});
+    }).slice(0,40).map(function(r){return {title:clean(r.title)||'Kodik',subtitle:clean([r.translation&&r.translation.title,r.quality,r.year].filter(Boolean).join(' · ')),url:kodikEmbed(r.link),frameProvider:'Kodik',audio:clean(r.translation&&r.translation.title),quality:qualityLabel(r.quality)};});
   }
   function kodikSearch(m,activity) {
     withKey('kodik','Собственный API-ключ Kodik (до перезапуска)',/^[A-Za-z0-9_-]{8,256}$/,function(token){
@@ -517,17 +517,19 @@
   function kpChooseRelease(rows,m,activity,token,id){
     if(!current(id,activity))return;
     if(!rows.length)return noty('KinoPub: точное совпадение не найдено');
-    select('KinoPub — релиз',rows.map(function(r,i){return {title:esc(r.title),subtitle:String(r.year),index:i};}),function(p){
-      if(!current(id,activity)||!rows[p.index])return;back();var rid=++generation;
-      kpRequest('/items/'+rows[p.index].id,token,function(e,d){
-        if(!current(rid,activity))return;if(e)return noty('KinoPub: '+e);
-        var item=d.item;if(!kpMatches(item,m))return noty('KinoPub: карточка не совпадает');
-        if(Array.isArray(item.seasons)&&item.seasons.length){
-          var seasons=item.seasons.filter(function(v){return v&&Array.isArray(v.episodes);});
-          if(!seasons.length)return noty('KinoPub: сезоны не найдены');
-          select('KinoPub — сезоны',seasons.map(function(v,i){return {title:'Сезон '+(Number(v.number)||i+1),index:i};}),function(i){if(current(rid,activity)&&seasons[i.index])kpChooseVideo(seasons[i.index].episodes,m,rid,activity);});
-        }else kpChooseVideo(Array.isArray(item.videos)?item.videos:[],m,rid,activity);
-      });
+    select('KinoPub — релиз',rows.map(function(r,i){return {title:esc(r.title),subtitle:String(r.year),index:i};}),function(p){if(current(id,activity)&&rows[p.index])openKp(rows[p.index],m,activity,token);});
+  }
+  function openKp(row,m,activity,token){
+    if(!token)return noty('Подключи KinoPub в настройках источников');
+    back();var rid=++generation;
+    kpRequest('/items/'+row.id,token,function(e,d){
+      if(!current(rid,activity))return;if(e)return noty('KinoPub: '+e);
+      var item=d.item;if(!kpMatches(item,m))return noty('KinoPub: карточка не совпадает');
+      if(Array.isArray(item.seasons)&&item.seasons.length){
+        var seasons=item.seasons.filter(function(v){return v&&Array.isArray(v.episodes);});
+        if(!seasons.length)return noty('KinoPub: сезоны не найдены');
+        select('KinoPub — сезоны',seasons.map(function(v,i){return {title:'Сезон '+(Number(v.number)||i+1),index:i};}),function(i){if(current(rid,activity)&&seasons[i.index])kpChooseVideo(seasons[i.index].episodes,m,rid,activity);});
+      }else kpChooseVideo(Array.isArray(item.videos)?item.videos:[],m,rid,activity);
     });
   }
   function kpSearch(m,activity){
@@ -571,42 +573,55 @@
   function catalogRows(data,m,provider) {
     if (!data || data.version !== 1 || !Array.isArray(data.items)) return [];
     return data.items.filter(function(r){return match(m,r) && (!provider || r.source===provider || (provider==='vkmovie' && r.source==='vk')) && (media(r.url) || ((r.source === 'vk' || r.source === 'vkmovie') && (vkPage(r.url) || vkEmbed(r.url))));}).slice(0,200).map(function(r){
-      return {title:clean(r.label || r.title || title(m)),subtitle:clean([r.season ? 'Сезон '+r.season : '',r.episode ? 'Серия '+r.episode : '',r.audio,r.quality].filter(Boolean).join(' · ')),url:r.url,source:r.source === 'vk' || r.source==='vkmovie' ? 'VK Видео' : (providerIds.indexOf(r.source)>=0 ? providerName(r.source) : 'Мой каталог'),page:(r.source === 'vk' || r.source==='vkmovie') && vkPage(r.url),embed:(r.source === 'vk' || r.source==='vkmovie') && vkEmbed(r.url)};
+      return {title:clean(r.label || r.title || title(m)),subtitle:clean([r.season ? 'Сезон '+r.season : '',r.episode ? 'Серия '+r.episode : '',r.audio,r.quality].filter(Boolean).join(' · ')),url:r.url,audio:clean(r.audio),quality:qualityLabel(r.quality),season:Number(r.season)>0&&isFinite(Number(r.season))?String(Number(r.season)):'',episode:Number(r.episode)>0?String(Number(r.episode)):'',source:r.source === 'vk' || r.source==='vkmovie' ? 'VK Видео' : (providerIds.indexOf(r.source)>=0 ? providerName(r.source) : 'Мой каталог'),page:(r.source === 'vk' || r.source==='vkmovie') && vkPage(r.url),embed:(r.source === 'vk' || r.source==='vkmovie') && vkEmbed(r.url)};
     });
+  }
+  function playRow(r,m) {
+    if (!r) return back();
+    if (r.frameProvider) return playFrame(r.url,r.frameProvider);
+    if (r.embed) return playVK(r.embed);
+    if (r.page && vkPage(r.url)) return openPage(r.url);
+    if (!media(r.url)) return noty('Нет доступной ссылки на видео');
+    back();
+    try { L.Player.play({url:r.url,title:r.title,movie:m,isonline:true}); }
+    catch(e) { noty('Не удалось открыть плеер'); }
   }
   function showRows(rows,m) {
     if (!rows.length) { back(); return noty('Подходящие видео не найдены'); }
-    var choices = rows.map(function(r,i){return {title:esc(r.title),subtitle:esc(r.subtitle),index:i};});
-    select('Выбери видео',choices,function(item){
-      var r = rows[item.index]; if (!r) return back(); if (r.frameProvider) return playFrame(r.url,r.frameProvider); if (r.embed) return playVK(r.embed); if (r.page && vkPage(r.url)) return openPage(r.url); if (!media(r.url)) return back();
-      back();
-      try { L.Player.play({url:r.url,title:r.title,movie:m,isonline:true}); }
-      catch(e) { noty('Не удалось открыть плеер'); }
-    });
+    select('Выбери видео',rows.map(function(r,i){return {title:esc(r.title),subtitle:esc(r.subtitle),index:i};}),function(item){playRow(rows[item.index],m);});
   }
-  // Explicit search only. Include optional credentials only on user-selected configured search.
+  // Search starts on an explicit Online action. Optional credentials are only user-configured session keys.
   function configuredProviders(){
     return [['kodik','Kodik'],['kinopub','KinoPub'],['youtube','YouTube'],['dailymotion','Dailymotion']].filter(function(d){return !!providerSession[d[0]];});
   }
-  function searchAll(m,activity,includeConfigured) {
+  function searchAll(m,activity,includeConfigured,stream,alive) {
     var id=++generation, outcomes=[], settled=Object.create(null);
     var defs=[['vk','VK Видео'],['rutube','RUTUBE'],['ani','AniLiberty'],['peer','PeerTube'],['archive','Internet Archive']];
     var extra=includeConfigured?configuredProviders():[], tokens=Object.create(null);
     extra.forEach(function(d){tokens[d[0]]=providerSession[d[0]];});
     defs=defs.concat(extra);
+    var catalogUrl=stream && str(L.Storage && L.Storage.field(key)).trim();
+    if(https(catalogUrl))defs.push(['catalog','Мой каталог']);
     var pending=defs.length;
-    back();noty('Поиск: '+pending+' независимых источников…');
+    function valid(){return stream ? alive() : current(id,activity);}
+    if(!stream){back();noty('Поиск: '+pending+' независимых источников…');}
     function finish(kind,err,rows) {
-      if(!current(id,activity)||settled[kind])return;
+      if(!valid()||settled[kind])return;
       settled[kind]=true;
       outcomes.push({kind:kind,error:err||'',rows:rows||[]});
-      if(--pending)return;
+      --pending;
+      if(stream){
+        var def=defs.filter(function(d){return d[0]===kind;})[0];
+        stream({kind:kind,label:def ? def[1] : kind,error:err||'',rows:rows||[],done:defs.length-pending,total:defs.length});
+        return;
+      }
+      if(pending)return;
       var choices=defs.map(function(d){
         var r=outcomes.filter(function(o){return o.kind===d[0];})[0];
         return {title:d[1],subtitle:r.error?'Ошибка: '+clean(r.error):r.rows.length?'Найдено: '+r.rows.length:'Нет результатов',kind:d[0]};
       });
       select('Результаты общего поиска',choices,function(item){
-        if(!current(id,activity))return;
+        if(!valid())return;
         var r=outcomes.filter(function(o){return o.kind===item.kind;})[0];
         if(!r||r.error||!r.rows.length){noty(r&&r.error||'Подходящие видео не найдены');return;}
         if(r.kind==='ani')return chooseAni(r.rows,m,activity);
@@ -617,7 +632,7 @@
     }
     function run(kind,url,parse,body) {
       request(url,function(err,data){
-        if(!current(id,activity))return;
+        if(!valid())return;
         if(err)return finish(kind,err);
         if(!data || data.error){if(kind==='vk'){guestToken='';guestUntil=0;}return finish(kind,'API отклонил запрос');}
         var rows;
@@ -632,7 +647,7 @@
     }
     if(tokens.kinopub){
       kpRequest('/items/search?field=title&perpage=40&q='+encodeURIComponent(title(m)),tokens.kinopub,function(err,data){
-        if(!current(id,activity))return;
+        if(!valid())return;
         if(err)return finish('kinopub',err);
         var rows;try{rows=kpRows(data,m);}catch(e){return finish('kinopub','Некорректный ответ поставщика');}
         finish('kinopub',null,rows);
@@ -644,14 +659,16 @@
     run('ani',aniBase+'/app/search/releases?query='+encodeURIComponent(title(m)),function(data){return aniRows(data,m);});
     run('peer','https://sepiasearch.org/api/v1/search/videos?search='+encodeURIComponent(title(m))+'&count=50&nsfw=false',peerRows);
     run('archive',archiveUrl(m),iaRows);
+    if(https(catalogUrl))run('catalog',catalogUrl,function(d){return catalogRows(d,m,null);});
     vkGuestSession(function(err,token){
-      if(!current(id,activity))return;
+      if(!valid())return;
       if(err)return finish('vk',err);
       run('vk',vkGuestBase+'catalog.getVideoSearch?'+vkGuestArgs+'&need_blocks=1&q='+encodeURIComponent(queryTitle(m))+'&access_token='+encodeURIComponent(token),function(data){
         if(!data||data.error){guestToken='';guestUntil=0;throw new Error('VK');}
         return vkGuestRows(data);
       });
-    });
+    },valid);
+    return defs.length;
   }
   function source(m, which, activity) {
     var id = ++generation, url, t = title(m);
@@ -716,6 +733,242 @@
     if(n)options.splice(1,0,{title:'Поиск во всех настроенных источниках',subtitle:(5+n)+' адаптеров; используются только введённые тобой ключи',kind:'all_configured'});
     select('Независимые источники',options,function(item){if(item.kind==='registry')return registry(m,activity);source(m,item.kind,activity);});
   }
+  // Dedicated Lampa activity; results and filters remain visible on a single screen.
+  // Search results from public video platforms are matches by title, not proof of a full movie.
+  var onlineComponent='independent_sources_online',onlineRegistered=false;
+  function qualityLabel(x){
+    if(typeof x==='number')return x>0&&isFinite(x)?String(x)+'p':'';
+    var q=clean(x);var m=q.match(/(?:^|\D)(2160|1440|1080|720|576|480|360|240)p?(?:\D|$)/i);
+    return m?m[1]+'p':q;
+  }
+  function streamRows(event,m){
+    var kind=event.kind,label=event.label||kind;
+    return (event.rows||[]).map(function(r,i){
+      var name=kind==='ani'?(aniNames(r)[0]||title(m)):kind==='archive'?(str(r.title)||r.identifier):str(r.title);
+      var meta=kind==='ani'||kind==='kinopub'?String(r.year||''):kind==='archive'?[r.year,'Открытая лицензия'].filter(Boolean).join(' · '):str(r.subtitle);
+      return {id:kind+':'+String(r.id||r.identifier||r.url||i),source:kind,sourceTitle:label,title:clean(name)||label,
+        subtitle:clean(meta),audio:clean(r.audio),quality:qualityLabel(r.quality),season:str(r.season),raw:r};
+    });
+  }
+  function filterRows(rows,filters){
+    return rows.filter(function(r){
+      return ['source','audio','quality','season'].every(function(key){return !filters[key]||r[key]===filters[key];});
+    });
+  }
+  function rowScore(r,m){
+    var n=normalize(r.title),names=[m.title,m.name,m.original_title,m.original_name].map(normalize).filter(Boolean);
+    var score=0;
+    names.forEach(function(t){score=Math.max(score,n===t?100:n.indexOf(t)===0?55:n.indexOf(t)>=0?35:0);});
+    if(r.source==='ani'||r.source==='kinopub'||r.source==='kodik'||r.source==='catalog')score+=20;
+    return score;
+  }
+  function openOnline(m,activity){
+    if(!onlineRegistered)return menu(m,activity);
+    try { L.Activity.push({component:onlineComponent,title:'Онлайн',url:'',movie:m,page:1}); }
+    catch(error){reportError(error);}
+  }
+  function installOnlineStyle(){
+    if(!w.document||w.document.getElementById('independent-online-style'))return;
+    var style=w.document.createElement('style');style.id='independent-online-style';
+    style.textContent=[
+      '.independent-online-screen{padding:0 1.4em;position:relative;}',
+      '.independent-online-head{padding:.5em 0 .45em;}',
+      '.independent-online-title{font-size:1.55em;font-weight:600;line-height:1.25;overflow-wrap:break-word;}',
+      '.independent-online-status{font-size:.87em;opacity:.72;margin:.35em 0 .7em;min-height:1.15em;}',
+      '.independent-online-tools{display:flex;flex-wrap:wrap;gap:.45em;}',
+      '.independent-online-tool{border-radius:.5em;padding:.5em .7em;background:rgba(255,255,255,.09);border:.12em solid transparent;line-height:1.2;}',
+      '.independent-online-tool.focus,.independent-online-row.focus{border-color:currentColor;background:rgba(255,255,255,.16);}',
+      '.independent-online-tool.hide{display:none!important;}',
+      '.independent-online-results{padding:.2em .15em 1em;}',
+      '.independent-online-row{display:flex;gap:.7em;align-items:flex-start;border-radius:.65em;padding:.75em .85em;margin:.2em 0;background:rgba(255,255,255,.065);border:.12em solid transparent;}',
+      '.independent-online-rowcopy{min-width:0;flex:1;}',
+      '.independent-online-rowtitle{font-size:1.05em;line-height:1.3;overflow-wrap:break-word;}',
+      '.independent-online-rowmeta{font-size:.83em;opacity:.7;margin-top:.25em;line-height:1.3;overflow-wrap:break-word;}',
+      '.independent-online-source{flex-shrink:0;font-size:.81em;line-height:1.25;background:rgba(255,255,255,.1);border-radius:.4em;padding:.35em .5em;max-width:34%;overflow-wrap:break-word;}',
+      '.independent-online-empty{padding:1.8em .4em;opacity:.7;line-height:1.45;}',
+      '@media(max-width:600px){.independent-online-screen{padding:0 .7em}.independent-online-row{padding:.65em .55em;gap:.45em}.independent-online-tool{font-size:.85em}}'
+    ].join('\n');
+    (w.document.head||w.document.body).appendChild(style);
+  }
+  function OnlineScreen(object){
+    var self=this,m=object.movie||{},root,head,heading,status,tools,list,scroll;
+    var results=[],outcomes=[],filters={},nodes={},last='',lastElement=null,started=false,dead=false,needsRefresh=false,serial=0,done=0,total=0;
+    var labels={source:'Источник',audio:'Озвучка',quality:'Качество',season:'Сезон'};
+    function own(){
+      var a=L.Activity.active();
+      return !dead && a && a.activity===self.activity;
+    }
+    function contentActive(){
+      return own() && (!L.Controller.enabled || L.Controller.enabled().name==='content');
+    }
+    function makeTool(id,caption,fn){
+      var b=$('<div class="selector independent-online-tool"></div>').attr('data-focus-id',id).text(caption);
+      b.on('hover:enter',fn).on('hover:focus',function(){last=id;lastElement=this;});
+      tools.append(b);return b;
+    }
+    function focusContent(){
+      if(!own())return;
+      var wanted=root.find('.selector').filter(function(){return $(this).attr('data-focus-id')===last && !$(this).hasClass('hide');}).first();
+      L.Controller.collectionSet(root);
+      L.Controller.collectionFocus(wanted.length?wanted[0]:false,root);
+    }
+    function move(dir){
+      // Lampa uses Navigator for TV and touch/keyboard directional focus.
+      // Fallback for older shells with no exposed Navigator.
+      var nav=w.Navigator;
+      if(nav&&typeof nav.move==='function'){nav.move(dir);return;}
+      var items=root.find('.selector:visible').toArray(),at=items.indexOf(lastElement);
+      var delta=dir==='up'||dir==='left'?-1:1;
+      var next=items[Math.max(0,Math.min(items.length-1,at+delta))];
+      if(next)L.Controller.collectionFocus(next,root,true);
+    }
+    function options(key){
+      var out=[],seen=Object.create(null);
+      results.forEach(function(r){
+        var v=r[key];if(!v||seen[v])return;seen[v]=true;
+        out.push({value:v,title:key==='source'?r.sourceTitle:v});
+      });
+      if(key==='season')out.sort(function(a,b){return Number(a.value)-Number(b.value);});
+      return out;
+    }
+    function chooseFilter(key){
+      var vals=options(key);
+      if(!vals.length)return;
+      var choices=[{title:'Все',value:'',selected:!filters[key]}].concat(vals.map(function(v){return {title:esc(v.title),value:v.value,selected:filters[key]===v.value};}));
+      L.Select.show({title:labels[key],items:choices,onBack:back,onSelect:function(o){
+        if(!own())return;filters[key]=o.value;
+        if(scroll.reset)scroll.reset();draw();back();
+      }});
+    }
+    function openResult(r){
+      if(!own())return;
+      if(r.source==='ani')return openAni(r.raw,m,self.activity);
+      if(r.source==='archive')return openArchive(r.raw,m,self.activity);
+      if(r.source==='kinopub')return openKp(r.raw,m,self.activity,providerSession.kinopub);
+      playRow(r.raw,m);
+    }
+    function makeResult(r){
+      var b=$('<div class="selector independent-online-row"></div>').attr('data-focus-id','row:'+r.order);
+      var c=$('<div class="independent-online-rowcopy"></div>');
+      c.append($('<div class="independent-online-rowtitle"></div>').text(r.title));
+      var meta=r.subtitle||[r.audio,r.quality,r.season?'Сезон '+r.season:''].filter(Boolean).join(' · ');
+      if(meta)c.append($('<div class="independent-online-rowmeta"></div>').text(meta));
+      b.append(c,$('<div class="independent-online-source"></div>').text(r.sourceTitle));
+      b.on('hover:focus',function(){last='row:'+r.order;lastElement=this;if(scroll.update)scroll.update(b,true);});
+      b.on('hover:enter',function(){openResult(r);});
+      return b;
+    }
+    function draw(){
+      if(!own())return;
+      var filtered=filterRows(results,filters).slice().sort(function(a,b){return rowScore(b,m)-rowScore(a,m)||a.order-b.order;});
+      var failed=outcomes.filter(function(o){return !!o.error;}).length;
+      status.text((done<total||!total?'Поиск'+(total?' · '+done+' из '+total:'…'):'Найдено: '+results.length)+(Object.keys(filters).some(function(k){return !!filters[k];})?' · Показано: '+filtered.length:'')+(failed?' · Недоступно: '+failed:''));
+      Object.keys(labels).forEach(function(k){
+        var o=options(k),active=o.filter(function(v){return v.value===filters[k];})[0];
+        var hide=!o.length&&k!=='source';
+        nodes[k].toggleClass('hide',hide).toggleClass('selector',!hide).text(labels[k]+': '+(active?active.title:'Все'));
+      });
+      // Reuse result nodes when slower sources complete to keep focus and selected video stable.
+      var keep=Object.create(null),ordered=[];
+      filtered.forEach(function(r){
+        var id='row:'+r.order;keep[id]=true;
+        if(!nodes[id])nodes[id]=makeResult(r);
+        ordered.push(nodes[id]);
+      });
+      list.children('.independent-online-empty').remove();
+      list.children('.independent-online-row').each(function(){
+        if(!keep[$(this).attr('data-focus-id')])$(this).detach();
+      });
+      ordered.forEach(function(b,i){
+        var at=list.children().eq(i);
+        if(at[0]===b[0])return;
+        if(at.length)b.insertBefore(at);else list.append(b);
+      });
+      if(!filtered.length){
+        var msg=done<total||!total?'Ищем видео…':results.length?'По выбранным фильтрам ничего нет':'Видео не найдено. Попробуй обновить поиск или выбрать другой источник.';
+        list.append($('<div class="independent-online-empty"></div>').text(msg));
+      }
+      if(L.Layer&&L.Layer.update)L.Layer.update(root);
+      if(contentActive())focusContent();
+    }
+    function search(){
+      var stamp=++serial;
+      generation++;results=[];outcomes=[];filters={};done=0;total=0;needsRefresh=false;
+      Object.keys(nodes).forEach(function(k){if(k.indexOf('row:')===0){nodes[k].remove();delete nodes[k];}});
+      if(scroll.reset)scroll.reset();draw();
+      function alive(){return own()&&stamp===serial;}
+      var count=searchAll(m,self.activity,true,function(e){
+        if(!alive())return;
+        done=e.done;total=e.total;outcomes.push(e);
+        streamRows(e,m).forEach(function(r){r.order=results.length;if(!results.some(function(old){return old.id===r.id;}))results.push(r);});
+        draw();
+      },alive);
+      total=count;draw();
+    }
+    function configure(name,pattern,heading){
+      input(heading,function(v){
+        if(!own())return;
+        if(!pattern.test(v))return noty('Неверный формат ключа');
+        providerSession[name]=v;search();
+      });
+    }
+    function sourceSettings(){
+      var items=[
+        {title:'Kodik',subtitle:providerSession.kodik?'Подключён':'Подключить своим API-ключом',kind:'kodik'},
+        {title:'KinoPub',subtitle:providerSession.kinopub?'Подключён':'Подключить своим токеном',kind:'kinopub'},
+        {title:'YouTube',subtitle:providerSession.youtube?'Подключён':'Подключить своим API-ключом',kind:'youtube'},
+        {title:'Dailymotion',subtitle:providerSession.dailymotion?'Подключён':'Подключить своим Player ID',kind:'dailymotion'},
+        {title:'Vimeo',subtitle:'Открыть публичное видео',kind:'vimeo'},
+        {title:'VK Видео',subtitle:'Дополнительные способы поиска',kind:'vk'},
+        {title:'RUTUBE',subtitle:'Дополнительные способы поиска',kind:'rutube'},
+        {title:'Киностудии',subtitle:'Официальные каналы RUTUBE',kind:'studios'},
+        {title:'Состояние источников',kind:'status'},
+        {title:'Очистить ключи сеанса',kind:'clear'}
+      ];
+      select('Источники',items,function(v){
+        if(!own())return;
+        if(v.kind==='kodik')return configure('kodik',/^[A-Za-z0-9_-]{8,256}$/,'Собственный ключ Kodik');
+        if(v.kind==='kinopub')return configure('kinopub',/^[A-Za-z0-9_.~-]{10,4096}$/,'Собственный токен KinoPub');
+        if(v.kind==='youtube')return configure('youtube',/^[A-Za-z0-9_-]{20,128}$/,'Собственный ключ YouTube');
+        if(v.kind==='dailymotion')return configure('dailymotion',/^x[a-z0-9]{2,30}$/i,'Собственный Player ID Dailymotion');
+        if(v.kind==='clear'){clearKeys();search();return;}
+        if(v.kind==='status'){
+          var rows=outcomes.map(function(o){return {title:esc(o.label),subtitle:o.error?'Недоступно: '+esc(o.error):'Найдено: '+o.rows.length};});
+          if(!rows.length){back();return noty('Поиск ещё не завершён');}
+          return select('Состояние источников',rows,back);
+        }
+        source(m,v.kind,self.activity);
+      });
+    }
+    this.create=function(){
+      installOnlineStyle();
+      root=$('<div class="independent-online-screen"></div>');head=$('<div class="independent-online-head"></div>');
+      heading=$('<div class="independent-online-title"></div>').text(queryTitle(m)||'Онлайн');
+      status=$('<div class="independent-online-status"></div>').text('Поиск…');
+      tools=$('<div class="independent-online-tools"></div>');head.append(heading,status,tools);root.append(head);
+      Object.keys(labels).forEach(function(k){nodes[k]=makeTool('filter:'+k,labels[k]+': Все',function(){chooseFilter(k);}).attr('data-filter',k);if(k!=='source')nodes[k].addClass('hide').removeClass('selector');});
+      makeTool('refresh','Обновить',search).attr('data-action','refresh');
+      makeTool('settings','Источники',sourceSettings).attr('data-action','settings');
+      list=$('<div class="independent-online-results"></div>');scroll=new L.Scroll({mask:true,nopadding:true});
+      scroll.append(list);root.append(scroll.render());if(scroll.minus)scroll.minus(head);
+      return root;
+    };
+    this.render=function(js){return js?root[0]:root;};
+    this.start=function(){
+      L.Controller.add('content',{
+        toggle:focusContent,update:function(){if(contentActive())focusContent();},
+        up:function(){move('up');},down:function(){move('down');},left:function(){move('left');},right:function(){move('right');},
+        back:function(){serial++;L.Activity.backward();}
+      });
+      L.Controller.toggle('content');
+      if(!started||needsRefresh){started=true;search();}
+    };
+    this.pause=function(){if(total>done){serial++;needsRefresh=true;}};
+    this.stop=this.pause;
+    this.resize=function(){if(L.Layer&&L.Layer.update)L.Layer.update(root);};
+    this.destroy=function(){dead=true;serial++;if(scroll)scroll.destroy();if(root)root.remove();results=[];outcomes=[];nodes={};};
+  }
+
   function add(activity,m,body) {
     if (!activity || !m || !title(m) || !$) return;
     var root = body ? $(body) : $(activity.render());
@@ -724,13 +977,13 @@
     var anchor = root.find('.view--torrent').first();
     if (!anchor.length) anchor = root.find('.full-start__button').last();
     if (!group.length && !anchor.length) return;
-    var btn = $('<div class="full-start__button selector independent-sources-button">'+icon+'<span>Независимые источники</span></div>');
-    btn.on('hover:enter',function(){menu(m,activity);});
+    var btn = $('<div class="full-start__button selector independent-sources-button">'+icon+'<span>Онлайн</span></div>');
+    btn.on('hover:enter',function(){openOnline(m,activity);});
     if (group.length) group.append(btn); else anchor.after(btn);
   }
   function reportError(error) {
-    if (w.console && w.console.error) w.console.error('Independent Sources 0.10.2',error);
-    try { noty('Независимые источники 0.10.2: ошибка интерфейса'); } catch(ignore) {}
+    if (w.console && w.console.error) w.console.error('Independent Sources 0.11.0',error);
+    try { noty('Независимые источники 0.11.0: ошибка интерфейса'); } catch(ignore) {}
   }
   function init() {
     if (installed || !L.Listener || !L.Listener.follow) return;
@@ -741,6 +994,9 @@
         try { add(e.object.activity,e.data.movie,e.body); } catch(error) { reportError(error); }
       }
     });
+    if(L.Component && L.Component.add && L.Activity && L.Activity.push && L.Scroll && L.Controller && L.Controller.add){
+      try { L.Component.add(onlineComponent,OnlineScreen); onlineRegistered=true; } catch(error) { reportError(error); }
+    }
     installed = true;
     w.lampaIndependentSourcesReady = true;
     try {
@@ -753,7 +1009,8 @@
       var a=L.Activity.active();
       if(a && a.component==='full') add(a.activity,a.card || a.movie);
     } catch(ignore) {}
-    try { noty('Независимые источники 0.10.2 загружены'); } catch(ignore) {}
+
   }
   if(w.appready) init(); else w.Lampa.Listener.follow('app',function(e){if(e.type==='ready')init();});
 })(window);
+
