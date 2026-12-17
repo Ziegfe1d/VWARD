@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -27,6 +28,7 @@ const (
 	defaultPort   = 65153
 	probeDeadline = 7 * time.Second
 	healthName    = "health.vward-dns.invalid."
+	faultsName    = "faults.vward-dns.invalid."
 	maxDNSQueries = 16
 )
 
@@ -101,6 +103,81 @@ type pilotStats struct {
 	second atomic.Uint64
 }
 
+// DNS faults live in RAM and are visible only through the same local-only
+// listener as the health check. DNS retry floods cannot grow a log on disk.
+type dnsFaults struct {
+	mu      sync.Mutex
+	entries [16]string
+	next    int
+}
+
+type upstreamReplyError struct {
+	rcode     int
+	truncated bool
+}
+
+func (e upstreamReplyError) Error() string {
+	return fmt.Sprintf("upstream DNS status %d, truncated=%t", e.rcode, e.truncated)
+}
+
+func dnsFailure(err error) string {
+	var netErr net.Error
+	var replyErr upstreamReplyError
+	switch {
+	case err == nil:
+		return "answered"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case errors.As(err, &replyErr):
+		if replyErr.truncated {
+			return "truncated"
+		}
+		return fmt.Sprintf("rcode_%d", replyErr.rcode)
+	default:
+		return "exchange_failed"
+	}
+}
+
+func (f *dnsFaults) record(request *proxy.DNSContext, reason string, elapsed time.Duration) {
+	entry := fmt.Sprintf("%s reason=%s", time.Now().UTC().Format(time.RFC3339), reason)
+	if reason == "upstream" {
+		q := request.Req.Question[0]
+		name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
+		if len(name) > 85 || !validHost(name) {
+			name = "-"
+		}
+		entry += fmt.Sprintf(" name=%s type=%d client_id=%d rcode=%d elapsed_ms=%d",
+			name, q.Qtype, request.Req.Id, request.Res.Rcode, elapsed.Milliseconds())
+		if stats := request.QueryStatistics(); stats != nil {
+			for _, up := range stats.Main() {
+				entry += fmt.Sprintf(" %s=%s", up.Address, dnsFailure(up.Error))
+			}
+		}
+	}
+	f.mu.Lock()
+	f.entries[f.next] = entry
+	f.next = (f.next + 1) % len(f.entries)
+	f.mu.Unlock()
+}
+
+func (f *dnsFaults) answer(query *dns.Msg) *dns.Msg {
+	reply := new(dns.Msg).SetReply(query)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.entries {
+		entry := f.entries[(f.next+i)%len(f.entries)]
+		if entry != "" {
+			reply.Answer = append(reply.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: faultsName, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
+				Txt: []string{entry},
+			})
+		}
+	}
+	return reply
+}
+
 func (s *pilotStats) count(response *dns.Msg, probeName string) {
 	if response == nil || response.Rcode != dns.RcodeSuccess || len(response.Question) != 1 {
 		return
@@ -159,7 +236,7 @@ func (u *tunnelUpstream) Exchange(request *dns.Msg) (*dns.Msg, error) {
 			continue
 		}
 		if response.Truncated || (response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError) {
-			return nil, fmt.Errorf("upstream DNS status %d or truncated TCP response", response.Rcode)
+			return nil, upstreamReplyError{rcode: response.Rcode, truncated: response.Truncated}
 		}
 		response.Id = request.Id
 
@@ -217,6 +294,7 @@ func tunnelDialer(device string) (dialContext, error) {
 
 func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string) (*proxy.Proxy, error) {
 	stats := &pilotStats{}
+	faults := &dnsFaults{}
 	return proxy.New(&proxy.Config{
 		UDPListenAddr:  []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
 		TCPListenAddr:  []*net.TCPAddr{{IP: address.AsSlice(), Port: port}},
@@ -232,6 +310,9 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones [
 				request.Req.Opcode != dns.OpcodeQuery || len(questions) != 1 ||
 				questions[0].Qclass != dns.ClassINET {
 				request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeRefused)
+				if peer == address || peer == routerLoopback {
+					faults.record(request, "request_refused", 0)
+				}
 
 				return nil
 			}
@@ -244,14 +325,23 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones [
 
 				return nil
 			}
+			if strings.EqualFold(questions[0].Name, faultsName) && questions[0].Qtype == dns.TypeTXT {
+				request.Res = faults.answer(request.Req)
+				return nil
+			}
 			if !inScope(questions[0].Name, zones) {
 				request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeRefused)
+				faults.record(request, "outside_scope", 0)
 
 				return nil
 			}
+			start := time.Now()
 			err := p.Resolve(request)
 			if err == nil {
 				stats.count(request.Res, probeName)
+			}
+			if request.Res != nil && request.Res.Rcode != dns.RcodeSuccess {
+				faults.record(request, "upstream", time.Since(start))
 			}
 
 			return err
@@ -353,14 +443,34 @@ func health(address string) error {
 	return nil
 }
 
+func printFaults(address string) error {
+	query := new(dns.Msg).SetQuestion(faultsName, dns.TypeTXT)
+	client := &dns.Client{Net: "tcp", Timeout: time.Second}
+	response, _, err := client.Exchange(query, address)
+	if err != nil {
+		return err
+	}
+	if response.Rcode != dns.RcodeSuccess {
+		return fmt.Errorf("vward-dns fault status %d", response.Rcode)
+	}
+	for _, rr := range response.Answer {
+		record, ok := rr.(*dns.TXT)
+		if !ok || !strings.EqualFold(record.Hdr.Name, faultsName) || len(record.Txt) != 1 {
+			return errors.New("invalid vward-dns fault record")
+		}
+		fmt.Println(record.Txt[0])
+	}
+	return nil
+}
+
 func run(args []string) error {
 	if len(args) == 1 && args[0] == "domains" {
 		fmt.Println(strings.Join(domains, "\n"))
 
 		return nil
 	}
-	if len(args) == 0 || (args[0] != "serve" && args[0] != "probe" && args[0] != "health") {
-		return errors.New("usage: vward-dns domains | serve -tunnel DEVICE | probe | health [-address IPv4] [-port PORT]")
+	if len(args) == 0 || (args[0] != "serve" && args[0] != "probe" && args[0] != "health" && args[0] != "faults") {
+		return errors.New("usage: vward-dns domains | serve -tunnel DEVICE | probe | health | faults [-address IPv4] [-port PORT]")
 	}
 	cmd := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	port := cmd.Int("port", defaultPort, "DNS port")
@@ -394,6 +504,9 @@ func run(args []string) error {
 	}
 	if args[0] == "health" {
 		return health(endpoint)
+	}
+	if args[0] == "faults" {
+		return printFaults(endpoint)
 	}
 	if *device == "" || *port < 1024 || *port == 65053 {
 		return errors.New("a tunnel and an unreserved DNS port are required")
