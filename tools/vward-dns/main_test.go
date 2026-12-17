@@ -213,14 +213,20 @@ func TestPilotListener(t *testing.T) {
 		query(client, tcp.String(), "www.youtube.com.", dns.TypeA)
 	}
 	res = query(client, tcp.String(), faultsName, dns.TypeTXT)
-	if len(res.Answer) != 16 {
-		t.Fatalf("fault history must retain only the last 16 entries: got %d", len(res.Answer))
+	if len(res.Answer) != 18 {
+		t.Fatalf("expected 16 faults and two retained address replies: got %d", len(res.Answer))
 	}
-	for _, rr := range res.Answer {
+	for _, rr := range res.Answer[:16] {
 		line := rr.(*dns.TXT).Txt[0]
 		if !strings.Contains(line, "name=www.youtube.com type=1") || !strings.Contains(line, "rcode=2") ||
 			strings.Count(line, "test resolver=exchange_failed") != 2 {
 			t.Fatalf("missing query or upstream outcome: %q", line)
+		}
+	}
+	for _, rr := range res.Answer[16:] {
+		line := rr.(*dns.TXT).Txt[0]
+		if !strings.Contains(line, "reason=answered") || !strings.Contains(line, "addresses=") {
+			t.Fatalf("missing retained address reply: %q", line)
 		}
 	}
 }

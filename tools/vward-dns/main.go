@@ -106,9 +106,11 @@ type pilotStats struct {
 // DNS faults live in RAM and are visible only through the same local-only
 // listener as the health check. DNS retry floods cannot grow a log on disk.
 type dnsFaults struct {
-	mu      sync.Mutex
-	entries [16]string
-	next    int
+	mu        sync.Mutex
+	entries   [16]string
+	next      int
+	replies   [8]string
+	replyNext int
 }
 
 type upstreamReplyError struct {
@@ -162,13 +164,52 @@ func (f *dnsFaults) record(request *proxy.DNSContext, reason string, elapsed tim
 	f.mu.Unlock()
 }
 
+func (f *dnsFaults) recordReply(request *proxy.DNSContext, elapsed time.Duration) {
+	q := request.Req.Question[0]
+	if q.Qtype != dns.TypeA && q.Qtype != dns.TypeAAAA {
+		return
+	}
+	name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
+	if len(name) > 85 || !validHost(name) {
+		return
+	}
+	var addresses []string
+	for _, record := range request.Res.Answer {
+		switch a := record.(type) {
+		case *dns.A:
+			addresses = append(addresses, a.A.String())
+		case *dns.AAAA:
+			addresses = append(addresses, a.AAAA.String())
+		}
+		if len(addresses) == 2 {
+			break
+		}
+	}
+	value := strings.Join(addresses, ",")
+	if value == "" {
+		value = "-"
+	}
+	entry := fmt.Sprintf("%s reason=answered name=%s type=%d client_id=%d elapsed_ms=%d addresses=%s",
+		time.Now().UTC().Format(time.RFC3339), name, q.Qtype, request.Req.Id, elapsed.Milliseconds(), value)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replies[f.replyNext] = entry
+	f.replyNext = (f.replyNext + 1) % len(f.replies)
+}
+
 func (f *dnsFaults) answer(query *dns.Msg) *dns.Msg {
 	reply := new(dns.Msg).SetReply(query)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i := range f.entries {
-		entry := f.entries[(f.next+i)%len(f.entries)]
-		if entry != "" {
+	for _, ring := range []struct {
+		entries []string
+		next    int
+	}{{f.entries[:], f.next}, {f.replies[:], f.replyNext}} {
+		for i := range ring.entries {
+			entry := ring.entries[(ring.next+i)%len(ring.entries)]
+			if entry == "" {
+				continue
+			}
 			reply.Answer = append(reply.Answer, &dns.TXT{
 				Hdr: dns.RR_Header{Name: faultsName, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
 				Txt: []string{entry},
@@ -340,8 +381,12 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones [
 			if err == nil {
 				stats.count(request.Res, probeName)
 			}
-			if request.Res != nil && request.Res.Rcode != dns.RcodeSuccess {
-				faults.record(request, "upstream", time.Since(start))
+			if request.Res != nil {
+				if request.Res.Rcode != dns.RcodeSuccess {
+					faults.record(request, "upstream", time.Since(start))
+				} else {
+					faults.recordReply(request, time.Since(start))
+				}
 			}
 
 			return err
