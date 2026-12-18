@@ -60,6 +60,8 @@ if cmd in ('show running-config', 'show startup-config', 'more flash:startup-con
         print(saved.read_text() if saved.exists() else '')
         sys.exit(0)
     print('interface OpkgTun0\n!')
+    if os.environ.get('PILOT_RUNNING_TIMEOUT') == '1':
+        sys.exit(28)
     print('object-group fqdn AutoFixture\n include auto.example.edu\n!\ndns-proxy')
     print(' rebind-protect auto\n filter profile Fixture\n filter profile Fixture description Test')
     print(' filter profile Fixture dns53 upstream 192.0.2.53\n filter profile Fixture intercept enable')
@@ -126,12 +128,18 @@ esac
     # A real process for the listener so the controller verifies /proc and the
     # start time exactly as on the router.
     fixture_c = fake / "resolver.c"
-    fixture_c.write_text(r"""#include <stdio.h>
+    fixture_c.write_text(r"""#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "serve") == 0) {
+        if (getenv("PILOT_IGNORE_TERM")) {
+            signal(SIGTERM, SIG_IGN);
+            puts("ready");
+            fflush(stdout);
+        }
         for (;;) pause();
     }
     char path[4096];
@@ -382,6 +390,38 @@ int main(int argc, char **argv) {
         assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
         assert (fake / "reads").read_text() == reads, "healthy minute reread Keenetic"
 
+        # A listener can answer its health TXT while both public DNS servers
+        # fail. An intact live configuration can also hide a forwarding error.
+        answer_checked = fake / "tmp/vward-dns-media/answer-checked"
+        answer_checked.write_text(f"{int(time.time()) - 301}\n")
+        before = (fake / "mutations").read_text()
+        r = call("media-reconcile", PILOT_BAD_LOCAL_PROBE="1", PILOT_BAD_PROBE="1")
+        assert r.returncode and "error=local_dns_probe_failed" in r.stderr, r
+        assert call("media-status").stdout.strip() == "state=local_dns_probe_failed"
+        r = call("media-reconcile", PILOT_BAD_PROBE="1")
+        assert r.returncode and "error=keenetic_probe_failed" in r.stderr, r
+        assert call("media-status").stdout.strip() == "state=keenetic_probe_failed"
+        # A working cache is fine for a periodic check of already verified
+        # bindings. Activation and binding repair still require forwarding.
+        r = call("media-reconcile", PILOT_CACHE_ONLY="1")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        assert int(answer_checked.read_text()) > int(time.time()) - 60
+        assert (fake / "reads").read_text() == reads
+        assert (fake / "mutations").read_text() == before
+
+        # A signed update replaces the binary atomically. The old listener
+        # can still answer until its process exits, so TXT alone is stale.
+        old_pid = int(pidfile.read_text().split()[0])
+        replacement = packaged.with_suffix(".new")
+        shutil.copy2(packaged, replacement)
+        replacement.replace(packaged)
+        assert os.readlink(f"/proc/{old_pid}/exe").endswith(" (deleted)")
+        r = call("media-reconcile")
+        assert r.returncode == 0 and "result=media_dns_recovered" in r.stdout, r
+        new_pid = int(pidfile.read_text().split()[0])
+        assert new_pid != old_pid and Path(f"/proc/{new_pid}/exe").samefile(packaged)
+        assert (fake / "mutations").read_text() == before
+
         # Losing the tunnel alone changes no DNS rule. On link return, require
         # fresh forwarding proof even if the listener and rules never moved.
         (net / "flags").write_text("0x10\n")
@@ -495,6 +535,12 @@ int main(int argc, char **argv) {
         # A filter assigned later may only be observable in running-config.
         route_checked = fake / "tmp/vward-dns-auto/route-checked"
         route_checked.write_text(f"{int(time.time()) - 301}\n")
+        before_timeout = (state.read_bytes(), live.read_bytes(), (fake / "mutations").read_bytes())
+        auto_enabled = auto_owned.with_name("media-enabled")
+        r = call("auto-sync", PILOT_RUNNING_TIMEOUT="1")
+        assert r.returncode and "error=media_dns_snapshot_unverified" in r.stderr, r
+        assert auto_owned.exists() and auto_enabled.exists(), "timed-out read withdrew the DNS profile"
+        assert before_timeout == (state.read_bytes(), live.read_bytes(), (fake / "mutations").read_bytes())
         (net / "flags").write_text("0x10\n")
         r = call("auto-sync", PILOT_LEGACY_FILTER="1")
         assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
@@ -517,11 +563,41 @@ int main(int argc, char **argv) {
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(token + "\n")
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN="wrong:vward-update")
-        assert r.returncode and (fake / "mutations").read_text() == before, r
+        assert r.returncode and "error=updater_busy" in r.stderr and (fake / "mutations").read_text() == before, r
+        auto_lock = fake / "tmp/vward-dns-auto-sync.lock"
+        auto_lock.mkdir()
+        (auto_lock / "pid").write_text(f"{os.getpid()}\n")
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode and "error=dns_auto_sync_busy" in r.stderr and auto_owned.exists(), r
+        assert (fake / "mutations").read_text() == before
+        shutil.rmtree(auto_lock)
+        pending.touch()
+        r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+        assert r.returncode and "error=prior_trial_requires_restore" in r.stderr and auto_owned.exists(), r
+        assert (fake / "mutations").read_text() == before
+        pending.unlink()
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token, PILOT_STARTUP_REPLY="invalid")
         assert r.returncode and "error=dns_restore_unverified" in r.stderr and auto_owned.exists(), r
         assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
         assert (fake / "mutations").read_text()[len(before):].splitlines() == ["no " + auto_rule]
+
+        auto_pid = fake / "tmp/vward-dns-auto/pid"
+        os.kill(int(auto_pid.read_text().split()[0]), signal.SIGTERM)
+        stubborn = subprocess.Popen([str(packaged), "serve"], env=env | {"PILOT_IGNORE_TERM": "1"},
+                                    stdout=subprocess.PIPE, text=True)
+        try:
+            assert select.select([stubborn.stdout], [], [], 5)[0] and stubborn.stdout.readline().strip() == "ready"
+            started = Path(f"/proc/{stubborn.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            auto_pid.write_text(f"{stubborn.pid} {started}\n")
+            for _ in range(2):
+                r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
+                assert r.returncode and "error=resolver_stop_unverified" in r.stderr and auto_owned.exists(), r
+                assert stubborn.poll() is None
+                assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])
+        finally:
+            stubborn.kill()
+            stubborn.wait(timeout=5)
+            stubborn.stdout.close()
         r = call("auto-suspend", VWARD_DNS_AUTO_UPDATE_TOKEN=token)
         assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r
         assert sorted(startup.read_text().splitlines()) == sorted([unrelated, custom_rule])

@@ -107,4 +107,46 @@ for need in ("const AGENT_ACTIONS_SHOWN = false;", "(AGENT_ACTIONS_SHOWN ? panel
 for gone in ("'Что агент сделал бы'", "'Включено', 'ok', null", "«Что агент сделал бы»"):
     if gone in js:
         fail(f"«Агенты» still shows {gone!r}")
+
+catalog = js[js.index("const AGENT_PROTOCOLS = ["):js.index("// «Предполагаемые действия»")]
+view = js[js.index("  'd-agents'() {"):js.index("  // The VLESS module's programs")]
+test_view = """
+const assert = require('node:assert/strict');
+const S = { config: {} };
+let agents = [['network', 'Сеть'], ['components', 'Компоненты'], ['updates', 'Обновления'], ['maintenance', 'Обслуживание']];
+let agh = false;
+const am = { network: 'watch', components: 'act', updates: 'watch', maintenance: 'watch' };
+const agentList = () => agents, agentsMode = () => am, agentName = id => Object.fromEntries(agents)[id];
+const agentRowShown = part => !part || (part === 'agh' && agh);
+const empty = text => '<p>' + text + '</p>', esc = String;
+const agentsPanel = () => '', loadError = () => '', resultBox = () => '', soonPanel = () => '';
+const ctrlRow = () => '', sw = () => '', cfgOk = () => true, modeSlider = () => '';
+const kv = () => '<button data-q>Подсказка</button>';
+const panel = (title, body, options) => '<section title="' + title + '">' + (options?.desc || '') + body + '</section>';
+const AGENT_LOCKED = [], AGENT_ACTIONS_SHOWN = false;
+""" + catalog + "\nconst pages = {\n" + view + "};\n" + """
+function scenarios() {
+  const page = pages['d-agents']();
+  const block = page.match(/<section title="Сценарии агентов">([\\s\\S]*?)<\\/section>/);
+  assert.ok(block, 'the scenario catalog must have its own clearly named section');
+  assert.doesNotMatch(page, /События и реакции/);
+  return block[1];
+}
+let block = scenarios();
+assert.match(block, /Справочник.*Журнал/);
+assert.match(block, /Сеть · Песочница/);
+assert.match(block, /Компоненты · Вкл/);
+assert.match(block, /записывает предложение/);
+assert.equal((block.match(/Условие/g) || []).length, 7);
+assert.equal((block.match(/Реакция/g) || []).length, 7);
+assert.doesNotMatch(block, /data-q|<button/);
+assert.doesNotMatch(block, /AdGuard Home не запускается|Программа занимает много памяти|Программа падает/);
+agh = true;
+assert.match(scenarios(), /AdGuard Home не запускается/);
+agents = [];
+assert.match(scenarios(), /Нет данных об агентах/);
+"""
+render = subprocess.run(["node", "-e", test_view], text=True, capture_output=True, timeout=30)
+if render.returncode:
+    fail(render.stderr)
 print("AGENTS_WATCH=PASS")

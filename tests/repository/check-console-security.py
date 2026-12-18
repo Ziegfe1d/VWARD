@@ -111,8 +111,18 @@ with tempfile.TemporaryDirectory() as td:
     env_c = env_rci_down | {"CURL": str(fcurl), "VWARD_CONSOLE_IFACES_CACHE": str(td / "ifaces.json")}
     st_ = lambda: json.loads(subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], env=env_c, text=True, capture_output=True).stdout.split("\n\n", 1)[1])["wg"]
     w = st_()
-    assert [t["name"] for t in w["interfaces"]] == ["Wireguard0"] and w["interfaces_unknown"] is False, w
+    assert [t["name"] for t in w["interfaces"]] == ["Wireguard0"] and w["interfaces_unknown"] is False and w["interfaces_cached"] is False, w
+    fcurl.write_text("""#!/bin/sh
+for u do :; done
+case "$u" in
+    */show/interface) echo '{"OpkgTun0":{"type":"OpkgTun","state":"down","connected":"no"}}'; exit 28 ;;
+    *) echo '{}' ;;
+esac
+""")
+    w = st_()
+    assert [t["name"] for t in w["interfaces"]] == ["Wireguard0"] and w["interfaces_cached"] is True, f"timeout replaced cache: {w}"
     (td / "silent").touch()
+    fcurl.write_text("#!/bin/sh\nexit 28\n")
     w = st_()
     assert [t["name"] for t in w["interfaces"]] == ["Wireguard0"] and w["interfaces_unknown"] is False, f"the last list stands in: {w}"
     (td / "ifaces.json").unlink()
