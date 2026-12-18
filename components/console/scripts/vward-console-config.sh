@@ -383,6 +383,8 @@ routing_live_dispatch() {
     [ "$OP" = service ] || return 0
     case $ARG1 in on|tunnel|off) ;; *) return 0 ;; esac
     routing_live_load || return 0
+    # A legacy confirmation must never turn into an unscoped live on.
+    [ -z "${ARG4:-}" ] || die reference_preview_changed 75
     rld_rc=0;rld_out=$(vward_routing_live_command "$ARG1" "$ARG2" "$ARG3") || rld_rc=$?
     [ "$rld_rc" = 0 ] || { [ -z "$rld_out" ] || printf '%s\n' "$rld_out";die routing_not_applied "$rld_rc"; }
     rld_result=changed
@@ -2224,6 +2226,10 @@ service_txn_begin() {
 
 service_txn_group() {
     valid_group "$1" && service_owned "$1" || die service_reference_only 64
+    service_txn_snapshot "$1"
+}
+
+service_txn_snapshot() {
     grep -Fxq "$1" "$SV_DIR/groups" && return 0
     service_signature_raw "$1" > "$SV_DIR/group.$1" &&
         group_routes "$1" > "$SV_DIR/route.$1" &&
@@ -2319,6 +2325,9 @@ service_txn_rollback() {
     fi
     while IFS= read -r sv_g; do
         [ ! -f "$SV_DIR/foreign.$sv_g" ] || continue
+        # The confirmed switch touched include lines only. Never restore
+        # someone else's route, DNS bookkeeping or group claim.
+        [ ! -f "$SV_DIR/receipt-id" ] || continue
         "$NDMC" -c "show running-config" > "$RUNCFG" 2>/dev/null && config_snapshot_valid "$RUNCFG" || return 1
         group_routes "$sv_g" > "$SV_DIR/routes.now"
         while IFS="$(printf '\t')" read -r sv_t sv_o; do
@@ -2341,6 +2350,11 @@ service_txn_rollback() {
         service_matches "$sv_g" "$SV_DIR/group.$sv_g" || sv_bad=1
         group_routes "$sv_g" | cmp -s - "$SV_DIR/route.$sv_g" || sv_bad=1
     done < "$SV_DIR/groups"
+    if [ -f "$SV_DIR/receipt-id" ]; then
+        sv_rid=$(cat "$SV_DIR/receipt-id")
+        case "$sv_rid" in ''|*[!a-z0-9.@_-]*) return 1 ;; esac
+        service_txn_restore_written "$SERVICES_ETC/members.$sv_rid" receipt || sv_bad=1
+    fi
     service_txn_restore_written "$SERVICES_STATE" enabled || sv_bad=1
     service_txn_restore_written "$SERVICES_CATS" categories || sv_bad=1
     service_txn_restore_written "$SERVICES_FETCHED" catalog || sv_bad=1
@@ -2868,9 +2882,222 @@ service_reference_token() {
         c {print} /^!/ {c=0}' "$RUNCFG" | sha256sum | cut -d' ' -f1
 }
 
+# The switch may extend a managed list, never claim it. Only the shipped
+# functional profile can authorize new names, not a downloaded category.
+service_conflict() {
+    printf 'reason=%s\n' "$1"
+    RELAY_REASON=$1
+    die service_conflict 64
+}
+
+service_required() {
+    "$JQ" -er --arg i "$1" '
+        [.services[] | select(.id==$i)] as $s |
+        if ($s|length)==0 or ($s[0].routing_dependencies // [] | length)==0 then "unbound"
+        elif ($s|length)!=1 then error("duplicate service")
+        else $s[0] as $x |
+            [$x.routing_dependencies[] | select(.required==true)] as $deps |
+            if ($deps|length)==0 or any($deps[]; .excluded or
+              (.host as $h | ($x.domains|index($h))==null)) then error("bindings")
+            else $deps[].host end end' "$SERVICES_BUNDLED" > "$JOURNAL.moves" || die catalog_invalid
+    [ "$(cat "$JOURNAL.moves")" != unbound ] || return 1
+    while IFS= read -r sc_d; do
+        valid_domain "$sc_d" || die catalog_invalid
+    done < "$JOURNAL.moves"
+    sort -u "$JOURNAL.moves" > "$JOURNAL.doh" || die write_failed
+    [ -s "$JOURNAL.doh" ] || die catalog_invalid
+}
+
+# Search by required names, independently of titles and list order. Refuse
+# overlaps before falling through to the normal new-list path.
+service_manual_scope() {
+    awk '
+        function under(x,d){return x==d || (length(x)>length(d) && substr(x,length(x)-length(d))=="."d)}
+        FILENAME==ARGV[1] {want[$1]=1;next}
+        /^object-group fqdn / {g=$3; if(seen[g]++) bad=1; next}
+        /^!/ {g="";next}
+        g!="" && $1=="include" {
+            x=tolower($2); own=0
+            for(d in want) if(under(x,d)||under(d,x)){
+                hit[g]=1; own=1
+                if(!under(x,d)) broad[g]=x
+            }
+            if(!own) other[g]=x
+            next
+        }
+        g!="" && $1=="exclude" {
+            for(d in want) if(under(d,tolower($2))) excluded[g]=d
+            next
+        }
+        g!="" && NF && $1!="description" {bad=1}
+        END {
+            if(bad || g!=""){print "Неполный или неоднозначный снимок групп";exit 1}
+            for(g in hit){
+                if(found!=""){print "Совпадают две группы "found" и "g;exit 1}
+                found=g
+            }
+            if(found=="") exit
+            if(excluded[found]){print "В группе "found" исключён обязательный домен "excluded[found];exit 1}
+            if(other[found] || broad[found]){print "Смешанная группа "found" содержит посторонние или более широкие правила";exit 1}
+            print found
+        }' "$JOURNAL.doh" "$RUNCFG"
+}
+
+# A preview is scoped to the selection, route, DNS, list contents and the
+# required names. It is not a claim and has no effect on enabled.tsv.
+service_choice_digest() {
+    {
+        printf '%s\n' "$sv_id" "$G" "$sc_target"
+        cat "$JOURNAL.doh"
+        # Skip generated headers, include all FQDN scopes, DNS and tunnels.
+        service_reference_token
+        awk '/^ip name-server |^interface / {print}' "$RUNCFG"
+        [ ! -f "$SERVICES_STATE" ] || cat "$SERVICES_STATE"
+        [ ! -f "$LISTS_CONF" ] || cat "$LISTS_CONF"
+    } | sha256sum | cut -d' ' -f1
+}
+
+# Only compare addresses already learned by Keenetic. Never create an IP
+# rule, probe a domain or infer that the other names on a CDN are related.
+service_address_conflicts() {
+    awk -v t="$sc_target" '$1=="route" && $2=="object-group" && $4!=t {print $3}' "$RUNCFG" > "$JOURNAL.nets"
+    [ -s "$JOURNAL.nets" ] || return 0
+    "${VWARD_CURL_BIN:-curl}" -fsS --connect-timeout 2 --max-time 10 \
+        "${VWARD_RCI_BASE:-http://127.0.0.1:79/rci}/show/object-group/fqdn" > "$JOURNAL.agh.inc" 2>/dev/null ||
+        service_conflict "Не удалось сверить адреса групп с разными маршрутами"
+    "$JQ" -r '
+        def many: if .==null then [] elif type=="array" then . else [.] end;
+        if (.group|type)=="object" or (.group|type)=="array" then
+          (.group|many)[] as $g | ($g.entry|many)[] as $e |
+          (($e.ipv4|many)+($e.ipv6|many))[] |
+          select(.address!=null) | [$g["group-name"],$e.fqdn,.address] | @tsv
+        else error("incomplete group data") end' "$JOURNAL.agh.inc" > "$JOURNAL.agh.undo" ||
+        service_conflict "Неполный ответ Keenetic об адресах групп"
+    sc_overlap=$(awk -F'\t' '
+        FILENAME==ARGV[1] {other[$1]=1;next}
+        FILENAME==ARGV[2] {need[$1]=1;next}
+        NF==3 {
+            if ($1 in other) direct[$3]=$1
+            x=tolower($2); sub(/[.]$/,"",x)
+            while(x!=""){if(x in need) vpn[$3]=x; if(!sub(/^[^.]+[.]/,"",x))break}
+        }
+        END {for(a in vpn)if(a in direct){print vpn[a]" и группа "direct[a]" используют общий IP при разных маршрутах";exit}}
+    ' "$JOURNAL.nets" "$JOURNAL.doh" "$JOURNAL.agh.undo") || die verification_failed
+    [ -z "$sc_overlap" ] || service_conflict "$sc_overlap"
+}
+
+service_manual_check() {
+    valid_group "$G" && [ "$G" != "${VWARD_POLICY_GROUP:-}" ] || service_conflict "Системная группа $G"
+    [ ! -e "$SERVICES_ETC/owned/$G" ] && [ ! -L "$SERVICES_ETC/owned/$G" ] ||
+        service_conflict "Состав или владелец группы $G изменился"
+    [ -n "$sc_target" ] && [ "$sc_target" != ISP ] && [ "$sc_target" != "${VWARD_WAN_INTERFACE:-}" ] ||
+        service_conflict "Для сервиса не выбран VPN"
+    sc_routes=$(group_routes "$G")
+    [ "$sc_routes" = "$sc_target$(printf '\t')auto" ] || {
+        case "$sc_routes" in
+            "$sc_target$(printf '\t')-") service_conflict "Для $G не подтверждён режим Только VPN (Exclusive) на $sc_target" ;;
+            *) service_conflict "Маршрут $G через $(printf '%s' "${sc_routes:-—}" | tr '\t\n' ' '), нужен $sc_target auto" ;;
+        esac
+    }
+    list_managed "$G" || service_conflict "Сначала возьмите список $G под управление в разделе Доменные списки"
+    ! grep -qx 'service_adopt=0' "$LISTS_CONF" 2>/dev/null || service_conflict "Подключение к существующим спискам отключено"
+    list_dns_inactive "$G"
+    if [ -f "$SERVICES_STATE" ]; then
+        awk -F'\t' -v i="$sv_id" -v g="$G" 'NF!=3 || seen[$1]++ || ($2==g && $1!=i) {exit 1}' "$SERVICES_STATE" ||
+            service_conflict "Группа $G занята или выбор сервисов изменился"
+    fi
+    grep -Fxq "interface $sc_target" "$RUNCFG" || service_conflict "В снимке нет интерфейса $sc_target"
+    group_domains "$G" > "$JOURNAL.moves"
+    service_difference "$JOURNAL.doh" "$JOURNAL.moves" > "$JOURNAL.adds" || die write_failed
+    sc_n=$(grep -c . "$JOURNAL.adds")
+    sc_count=$(service_signature "$G" | grep -Ec '^(include|exclude) ')
+    [ $((sc_count + sc_n)) -le "$SERVICE_LIMIT" ] || service_conflict "В $G нет места для $sc_n доменов, лимит $SERVICE_LIMIT"
+    # Preserve both native and AdGuard Home DNS decisions.
+    sc_yaml=${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}
+    [ ! -e "$sc_yaml" ] || [ -r "$sc_yaml" ] || die config_unavailable
+    { doh_lines | awk '$(NF-1)=="domain"{print $NF}'
+      awk '/^ip name-server / {print $4}' "$RUNCFG"
+      vward_agh_smartdns_domains
+    } > "$JOURNAL.agh"
+    awk 'FILENAME==ARGV[1]{d[$1]=1;next}
+        NF {x=tolower($1);for(a in d)if(a==x||substr("."a,length(a)-length(x)+1)=="."x||substr("."x,length(x)-length(a)+1)=="."a)exit 1}' \
+        "$JOURNAL.doh" "$JOURNAL.agh" || service_conflict "Домены $G пересекаются с настройками DNS"
+}
+
+# Register the exact before image for existing service compensation. No
+# route or claim is granted. The receipt covers only this switch's delta.
+service_manual_apply() {
+    service_txn_begin
+    service_txn_snapshot "$G"
+    service_txn_backup "$sc_receipt" receipt || die backup_failed
+    printf '%s\n' "$sv_id" > "$SV_DIR/receipt-id" || die write_failed
+    cp "$SV_DIR/group.$G" "$SV_DIR/expected" || die write_failed
+    while IFS= read -r sc_d; do
+        valid_domain "$sc_d" || die catalog_invalid
+        snapshot
+        service_matches "$G" "$SV_DIR/expected" || die reference_preview_changed 75
+        if [ "$sv_op" = off ]; then
+            printf 'object-group fqdn %s include %s\n' "$G" "$sc_d" >> "$SV_DIR/undo" || die write_failed
+            group_set "$G" "$sc_d" remove || die router_rejected
+            awk -v d="$sc_d" '!($1=="include" && $2==d)' "$SV_DIR/expected" > "$SV_DIR/next" &&
+                mv "$SV_DIR/next" "$SV_DIR/expected" || die write_failed
+        else
+            printf 'no object-group fqdn %s include %s\n' "$G" "$sc_d" >> "$SV_DIR/undo" || die write_failed
+            group_set "$G" "$sc_d" add || die router_rejected
+            printf 'include %s\n' "$sc_d" >> "$SV_DIR/expected" || die write_failed
+        fi
+    done < "$JOURNAL.adds"
+    snapshot
+    service_matches "$G" "$SV_DIR/expected" || die verification_failed
+    if [ -s "$JOURNAL.adds" ]; then
+        save_router || die config_save_failed
+        snapshot
+        service_matches "$G" "$SV_DIR/expected" || die verification_failed
+    fi
+    mkdir -p "$SERVICES_ETC" || die write_failed
+    new_tmp "$sc_receipt" || die write_failed
+    if [ "$sv_op" = on ]; then
+        { printf '%s\n' "$G"; service_signature "$G" | sha256sum | cut -d' ' -f1; cat "$JOURNAL.adds"; } > "$TMPFILE" || die write_failed
+    fi
+    service_txn_intend receipt "$sc_receipt"
+    install_tmp "$sc_receipt" 0600 || die write_failed
+    if [ "$sv_op" = off ]; then
+        service_state_set "$sv_id"
+        [ -z "$(service_row "$sv_id")" ] || die verification_failed
+    else
+        service_state_set "$sv_id" "$G" auto
+        [ "$(service_row "$sv_id")" = "$sv_id$(printf '\t')$G$(printf '\t')auto" ] || die verification_failed
+    fi
+    service_txn_commit
+    done_ok "service $sv_op $sv_id $G manual delta=$sc_n" changed
+}
+
+service_manual_on() {
+    sc_target=$(service_target auto "$sv_id")
+    [ "$sc_target" != vpn ] || sc_target=$VWARD_TUNNEL_INTERFACE
+    service_manual_check
+    service_address_conflicts
+    [ "$(wc -c < "$JOURNAL.adds")" -le 700 ] || service_conflict "Слишком много доменов для подтверждения в панели"
+    sc_sum=$(service_choice_digest)
+    [ "${#sc_sum}" -eq 64 ] || die config_unavailable
+    if [ -z "$1" ]; then
+        printf 'info.complete=%s|%s|%s|%s|%s\n' "$sc_sum" "$G" "$sc_target" "$sc_n" "$(awk '{printf "%s%s", sep, $0;sep=","}' "$JOURNAL.adds")"
+        die service_confirmation_required 64
+    fi
+    [ "$1" = "$sc_sum" ] || die reference_preview_changed 75
+    snapshot
+    [ "$1" = "$(service_choice_digest)" ] || die reference_preview_changed 75
+    service_manual_check
+    service_manual_apply
+}
+
 op_service() {
     # service on ID auto|TUNNEL | tunnel ID auto|TUNNEL | off ID
     sv_op=$1 sv_id=$2 sv_to=${3:-}
+    sc_receipt="$SERVICES_ETC/members.$sv_id"
+    if [ "$sv_op" = on ] && [ -n "${4:-}" ]; then
+        [ "$sv_to" = auto ] && printf '%s\n' "$4" | grep -Eq '^[0-9a-f]{64}$' || die invalid_value 64
+    fi
     printf '%s\n' "$sv_id" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' || die invalid_service 64
     case "$sv_op" in
         on|tunnel)
@@ -2905,6 +3132,29 @@ op_service() {
     row=$(service_row "$sv_id")
     G=$(printf '%s' "$row" | cut -f2)
     if [ -n "$row" ]; then
+        [ "$sv_op" != on ] || [ -z "${4:-}" ] || die reference_preview_changed 75
+        if [ -s "$sc_receipt" ]; then
+            change_lock
+            snapshot
+            valid_group "$G" && [ -f "$sc_receipt" ] && [ ! -L "$sc_receipt" ] && [ -O "$sc_receipt" ] &&
+                [ "$(ls -ln "$sc_receipt" | awk '{print $1}')" = -rw------- ] &&
+                [ "$(head -n 1 "$sc_receipt")" = "$G" ] &&
+                [ "$(service_row "$sv_id")" = "$row" ] &&
+                [ "$(service_signature "$G" | sha256sum | cut -d' ' -f1)" = "$(sed -n '2p' "$sc_receipt")" ] ||
+                service_conflict "Состав или маршрут $G изменился после включения сервиса"
+            JOURNAL=$(mktemp /tmp/vward-console-service.XXXXXX) || die temporary_file_unavailable
+            service_required "$sv_id" || die catalog_invalid
+            sc_target=$(service_target auto "$sv_id")
+            [ "$sc_target" != vpn ] || sc_target=$VWARD_TUNNEL_INTERFACE
+            service_manual_check
+            if [ "$sv_op" = on ] && [ "$sv_to" = auto ] && [ "$sc_n" = 0 ]; then
+                done_ok "service on $sv_id $G verified" unchanged
+            fi
+            [ "$sv_op" = off ] || die service_reference_only 64
+            sed '1,2d' "$sc_receipt" > "$JOURNAL.adds" || die write_failed
+            sc_n=$(grep -c . "$JOURNAL.adds")
+            service_manual_apply
+        fi
         snapshot
         if ! service_owned "$G"; then
             if [ "$sv_op" = off ]; then
@@ -2976,6 +3226,18 @@ op_service() {
     n=$(grep -c . "$JOURNAL.doh")
     [ "$n" -le "$SERVICE_LIMIT" ] || die service_too_big 64
     snapshot
+    sc_bound=0
+    if [ "$sv_to" = auto ] && service_required "$sv_id"; then
+        sc_bound=1
+        n=$(grep -c . "$JOURNAL.doh")
+        [ "$n" -le "$SERVICE_LIMIT" ] || die service_too_big 64
+    fi
+    if [ -n "${4:-}" ]; then
+        [ "$sc_bound" = 1 ] && [ -z "$(service_row "$sv_id")" ] || die reference_preview_changed 75
+        G=$(service_manual_scope) || service_conflict "$G"
+        [ -n "$G" ] || die reference_preview_changed 75
+        service_manual_on "$4"
+    fi
     sv_proven=$(service_origin "$sv_id" "$(service_target "$sv_to" "$sv_id")")
     if [ -n "$sv_proven" ]; then
         G=$sv_proven
@@ -2987,6 +3249,10 @@ op_service() {
         service_txn_commit
         done_ok "service on $sv_id $G $sv_to reconnected" changed
     fi
+    if [ "$sc_bound" = 1 ]; then
+        G=$(service_manual_scope) || service_conflict "$G"
+        if [ -n "$G" ]; then service_manual_on ""; fi
+    fi
     sv_found=$(service_adopt "$title" "$JOURNAL.doh")
     if [ -n "$sv_found" ]; then
         # The list is there already: it is taken, not made again; the others are duplicates.
@@ -2997,6 +3263,11 @@ op_service() {
         # Panel and the journal; nothing is written.
         service_cover "$G" "$JOURNAL.doh" "$sv_id"
         die service_reference_only 64
+    fi
+    if [ "$sc_bound" = 0 ] && [ "$sv_to" = auto ]; then
+        # A low-overlap unbound service must not create a shadow group.
+        sc_hit=$(service_manual_scope) || service_conflict "$sc_hit"
+        [ -z "$sc_hit" ] || service_conflict "Для списка $sc_hit нет подтверждённых обязательных доменов сервиса"
     fi
     G=$(free_list_name) || die no_free_list
     service_txn_begin
@@ -3067,6 +3338,10 @@ op_services_refresh() {
                 OpkgTun[0-9]"$sv_tab-") continue ;;
             esac
             service_domains "$id" "$JOURNAL.doh" || die catalog_invalid
+            if service_required "$id"; then
+                # A daily list cannot shrink or broaden the functional profile.
+                continue
+            fi
             [ "$(grep -c . "$JOURNAL.doh")" -le "$SERVICE_LIMIT" ] || die service_too_big 64
             service_txn_group "$grp"
             group_domains "$grp" > "$JOURNAL.moves"
@@ -6042,7 +6317,7 @@ case "$OP" in
     tunnel-subnet|list-domain) [ "$#" -eq 3 ] || die usage 64 ;;
     tunnel-delete) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     vless-server) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
-    service) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$1" = reference ]; } || die usage 64 ;;
+    service) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && { [ "$1" = reference ] || [ "$1" = on ]; }; } || die usage 64 ;;
     ai) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     wifi-host) [ "$#" -eq 3 ] || die usage 64 ;;
     list) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;

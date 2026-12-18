@@ -3120,6 +3120,16 @@ if [ "$ACTION" = services ]; then
         CMD="$CONFIG_HELPER" LABEL="service-recover" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG="" ARGS="service-recover $SID $SRM"
         run_detached "$CONTROL_RUN_DIR" control_busy
     fi
+    if [ "$SOP" = on ] && { [ -n "$(form_value token)" ] || [ -n "$(form_value confirm)" ]; }; then
+        SRT="$(form_value token)"
+        case "$SID" in ''|*[!a-z0-9.@_-]*) echo '{"ok":false,"error":"invalid_service"}'; exit 0 ;; esac
+        case "$SRT" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"confirmation_required"}'; exit 0 ;; esac
+        [ "$STO" = auto ] && [ "$(form_value confirm)" = SERVICE_COMPLETE ] &&
+        printf '%s\n' "$SID" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' &&
+        [ "${#SRT}" -eq 64 ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+        CMD="$CONFIG_HELPER" LABEL="service-on" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG="" ARGS="service on $SID auto $SRT"
+        run_detached "$CONTROL_RUN_DIR" control_busy
+    fi
     if [ "$SOP" = reference ]; then
         [ "$(form_value confirm)" = SERVICE_REFERENCE_ONLY ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
         printf '%s\n' "$SID" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' &&
