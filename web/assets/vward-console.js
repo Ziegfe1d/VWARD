@@ -627,6 +627,7 @@ const ADSV = { filter: 'all', search: '', blockedSearch: '', allowedSearch: '', 
 // Files page: the open folder.
 const FILES = { root: '', path: '' };
 const LOADERS = {
+  componentVersions: () => apiGet("component-versions"),
   status: () => apiGet('status'), route: () => apiGet('route-data'), update: () => apiGet('update-data'), lists: () => apiGet('lists-data'),
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
@@ -671,7 +672,7 @@ const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
 // asking them every 15 seconds only loaded the router. An action reloads what it changed.
-const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
+const KEY_TTL = { componentVersions: 290, off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
   https: 290, security: 290, services: 290, update: 110, ext: 590, backups: 290, cron: 110, listsOverview: 110, awgOverview: 25 };
 // «Запустить проверку»: the progress, the result or the error stay on the page (the bell is only
 // an extra channel). load() keeps errors in S.errors, so a failed run is not reported as done.
@@ -795,7 +796,7 @@ const PAGES = [
   // ИИ-сервисы (owner 2026-10-17): each AI service through VPN, Smart DNS or the provider.
   { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['ai', 'status', 'config'] },
   // Programs VWARD works with (AdGuard Home, later its own tunnel engine): each has its page here.
-  { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
+  { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'componentVersions', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
   { id: 'system', title: 'Система', icon: 'platform', group: 'VWARD', data: ['status', 'diag', 'security', 'config', 'stab', 'cron', 'cleanup', 'backups', 'update', 'ext'] },
   { id: 'settings', title: 'Настройки', icon: 'sliders', group: 'VWARD', data: ['security', 'auth', 'status', 'config'] },
   // The raw journals: diagnostics to save or send; each section shows its own events itself.
@@ -1575,6 +1576,7 @@ const coreCaptures = () => !!(partsList().find(x => x.id === 'routing-core') || 
 function partPill(p) {
   const mode = dnsMode();
   if (p.id === 'agh') return aghState();
+  if (p.id === 'vward-dns') return p.installed === true ? CS.installed : p.installed === false ? CS.none : CS.unknown;
   if (p.id === 'vless' && S.awg) return compStatus(vlessFacts());
   if (p.id === 'awg' && S.awg) return compStatus(awgFacts());
   if (p.id === 'dnsmasq') { const f = Object.assign(pkgFacts('dnsmasq-full'), { selected: mode === 'dnsmasq' }); if (f.selected) f.works = f.running ? null : false; return compStatus(f); }
@@ -1605,7 +1607,11 @@ function partRow(p) {
     const line = pill[1] + ' · ' + (why || p.desc), sub = line.length <= HINT_MAX ? line : pill[1] + (why && (pill[1] + ' · ' + why).length <= HINT_MAX ? ' · ' + why : '');
     return ctrlRow(p.title, '<span class="part-ctl">' + sw(attr, on, p.title, !cfgOk()) + go + '</span>', sub);
   }
-  return kv([[p.title, pill[1], pill[0], page, '', why || p.desc]]).replace(/^<dl class="kv">|<\/dl>$/g, '');
+  const installedVersions = (S.componentVersions || {}).installed_versions || {};
+  const version = (p.id === 'routing-core' || p.id === 'vward-dns') && p.installed === true
+    ? 'Установленная версия: ' + (installedVersions[p.id] || 'не определена') : '';
+  const details = [version, why || p.desc].filter(Boolean).join(' · ');
+  return kv([[p.title, pill[1], pill[0], page, '', details]]).replace(/^<dl class="kv">|<\/dl>$/g, '');
 }
 // ---- VPN and updates: one summary each (owner 13.11.2026, one value - one place) ----
 // The card said «0 из 1 · не на связи» for a tunnel the VPN agent switched off or one without settings,
