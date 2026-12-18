@@ -155,6 +155,7 @@ python3 tests/repository/check-keenetic-cache.py || fail "one shared read of the
 python3 tests/repository/check-keenetic-parts.py || fail "Narrow reads of Keenetic configuration, proven (owner 08.11)"
 python3 tests/repository/check-flash-watch.py || fail "USB stick watch"
 python3 tests/repository/check-lite-defaults.py || fail "lightened VWARD: only Adaptive auto and the VPN by default"
+python3 tests/repository/check-agent-startup-cost.py || fail "idle agents: no router discovery or unrelated catalog writes"
 python3 tests/repository/check-core-adaptive.py || fail "Autopodbor in Go: S91 runs the core, one writer of AdaptiveAuto"
 python3 tests/repository/check-flash-writes.py || fail "USB drive: free space read right, fewer writes"
 python3 tests/repository/check-parts-registry.py || fail "one registry of VWARD's parts, one name each"
