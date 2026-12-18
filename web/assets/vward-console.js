@@ -990,6 +990,24 @@ function logEntry(raw) {
         level: attempted ? 'warn' : 'info' };
     }
   }
+  if ((!src || src === 'VPN') && code === 'DISABLED_BY_USER' && /^restored=[01]$/.test(parts.join(' '))) {
+    return { t: t, src: src, code: code, text: 'Восстановление VPN отключено пользователем',
+      more: (parts[0] === 'restored=1' ? ['Команда включения туннеля принята, связь не проверена'] : []).concat(more), level: 'info' };
+  }
+  if ((!src || src === 'Обслуживание') && /^(retention_errors=0|rotated=0\|errors=0|policy=reconcile)$/.test(body) && !more.length) {
+    return { t: t, src: src, code: code, text: parts.map(logField).join(' · '), more: more, level: 'info' };
+  }
+  if (code === 'DNS_LISTENER_STATUS') {
+    const m = /^role=(auto|media) result=(unavailable|read_ok)$/.exec(parts.join(' '));
+    if (m) return { t: t, src: src, code: code,
+      text: m[2] === 'unavailable' ? 'Не прочитана история DNS через VPN' : 'История DNS через VPN прочитана',
+      more: [(m[1] === 'auto' ? 'Автоподбор' : 'Медиасервисы') + (m[2] === 'unavailable' ? ': работа слушателя не подтверждена' : '')].concat(more),
+      level: m[2] === 'unavailable' ? 'warn' : 'info' };
+  }
+  if (code === 'SERVICE_LIST_VERIFIED' && parts.some(p => /(?:^|\s)result=covered$/.test(p))) {
+    return { t: t, src: src, code: code, text: 'Домен найден в группе. Путь трафика не проверялся',
+      more: parts.map(logField).concat(more), level: 'info' };
+  }
   if (code === 'DNS_RULES') {
     const fields = {};
     parts.forEach(p => {
@@ -1050,18 +1068,28 @@ function logEntry(raw) {
   const words = (code ? (LOG_CODES[code] || code.toLowerCase().replace(/_/g, ' ')) : '') + (parts.length ? (code ? ': ' : '') + parts.map(logField).join(' · ') : '');
   return { t: t, src: src, code: code, text: words.replace(/\bCONSOLE\b/g, 'Панель VWARD').replace(/Консоль/g, 'Панель VWARD'), more: more, level: logLevel(code + ' ' + body) };
 }
+// Exact no-change messages only. This classifies presentation, never files or exports.
+function logRoutine(raw, e) {
+  if (e.t == null || (e.level !== 'ok' && e.level !== 'info') || raw.includes('\n')) return false;
+  const body = raw.replace(/^\[[^\]]+\] /, '').replace(
+    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*\|?\s*/, '');
+  if (e.src === 'VPN') return body === 'DISABLED_BY_USER|restored=0';
+  if (e.src === 'Обновления') return body === '[INFO] Manifest unchanged; no pending update';
+  return e.src === 'Обслуживание' && ['retention_errors=0', 'rotated=0|errors=0', 'policy=reconcile'].includes(body);
+}
 function logFeed(text) {
   if (text == null) return '<p class="panel-desc log-wait">Загрузка записей…</p>';
   const raw = [], lines = String(text).split('\n');
   lines.forEach(l => { if (!l.trim()) return; if (logTime(l.replace(/^\[[^\]]+\] /, '')) == null && raw.length) raw[raw.length - 1] += '\n' + l; else raw.push(l); });
   if (!raw.length) return '<p class="panel-desc">' + esc(String(text).trim() || 'Записей нет') + '</p>';
-  let day = '', html = '', hints = [], hintAt = -1;
+  let day = '', hints = [], hintAt = -1, routineCount = 0;
+  const routine = new Map();
   // The same entry again and again in a row (a minute check repeating itself) is one card that
   // says how often and since when; a different entry in between keeps both (owner 02.11).
   const tm = x => x ? new Date(x).toLocaleTimeString('ru-RU') : '';
   const card = (e, rep) => '<div class="log-e ' + e.level + '"><time>' + tm(e.t) + '</time>' + ico(LOG_SIGN[e.level], 'log-sign') +
     '<div class="log-t">' + (e.src ? '<small class="log-src">' + esc(e.src) + '</small>' : '') + wbr(esc(e.text)) + (e.more.length ? '<small class="log-more">' + wbr(esc(e.more.join(' '))) + '</small>' : '') +
-    (rep ? '<small class="log-more">Повторилось ' + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + ' подряд, ' + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
+    (rep ? '<small class="log-more">' + (rep.routine ? 'За день: ' : 'Повторилось ') + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + (rep.routine ? ', ' : ' подряд, ') + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
   const out = [];
   let rep = null;
   const flush = () => {
@@ -1073,6 +1101,14 @@ function logFeed(text) {
     const e = logEntry(entry);
     const d = e.t ? new Date(e.t).toLocaleDateString('ru-RU') : '';
     const key = e.src + '\n' + e.level + '\n' + e.text + '\n' + e.more.join(' ');
+    if (logImportant && logRoutine(entry, e)) {
+      flush(); // Routine entries still interrupt a visible consecutive sequence.
+      const k = d + '\n' + key, rr = routine.get(k);
+      if (rr) { rr.n++; rr.a = Math.min(rr.a, e.t); rr.b = Math.max(rr.b, e.t); }
+      else routine.set(k, { day: d, e: e, n: 1, a: e.t, b: e.t, routine: true });
+      routineCount++;
+      return;
+    }
     if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; return; }
     flush();
     if (d && d !== day) { day = d; out.push('<div class="log-day">' + esc(d) + '</div>'); }
@@ -1081,6 +1117,16 @@ function logFeed(text) {
   });
   flush();
   if (hintAt >= 0) out[hintAt] = '<details class="log-group"><summary>' + ico('route', 'log-sign') + 'Автоподбор: ' + hints.length + ' ' + plural(hints.length, 'проверка', 'проверки', 'проверок') + '</summary>' + hints.join('') + '</details>';
+  if (routineCount) {
+    let lastDay = '';
+    const cards = [];
+    routine.forEach(rr => {
+      if (rr.day !== lastDay) { lastDay = rr.day; cards.push('<div class="log-day">' + esc(lastDay) + '</div>'); }
+      cards.push(card(rr.e, rr.n > 1 ? rr : null));
+    });
+    out.push('<details class="log-group log-routine"><summary>' + ico('clock', 'log-sign') +
+      'Фоновые проверки: ' + routineCount + ' ' + plural(routineCount, 'запись', 'записи', 'записей') + '</summary>' + cards.join('') + '</details>');
+  }
   return out.join('');
 }
 const DETAILS = {
