@@ -793,7 +793,7 @@ const PAGES = [
   { id: 'routes', title: 'Маршруты', icon: 'list', group: 'Сеть', data: ['route', 'security', 'status', 'config', 'lists', 'services'] },
   { id: 'ads', title: 'Реклама и трекеры', icon: 'block', group: 'Сеть', data: ['ads', 'security', 'adspub'] },
   // ИИ-сервисы (owner 2026-10-17): each AI service through VPN, Smart DNS or the provider.
-  { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['ai', 'status', 'config'] },
+  { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['ai', 'status', 'config', 'route'] },
   // Programs VWARD works with (AdGuard Home, later its own tunnel engine): each has its page here.
   { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
   { id: 'system', title: 'Система', icon: 'platform', group: 'VWARD', data: ['status', 'diag', 'security', 'config', 'stab', 'cron', 'cleanup', 'backups', 'update', 'ext'] },
@@ -1370,7 +1370,7 @@ function kv(rows) {
     const val = r[2] ? '<span class="pill ' + r[2] + '">' + esc(r[1]) + '</span>' : '<span class="num' + (none ? ' none' : '') + '">' + esc(r[1]) + '</span>';
     const link = r[3] && !ext;
     return '<div class="kv-row' + (link ? ' link" role="button" tabindex="0" data-go="' + esc(r[3]) + '"' + (r[4] || '') : '"') + ' data-key="' + esc(r[0]) + '"><dt>' + dtHtml(r[0], r[5]) + '</dt><dd>' +
-      (ext ? '<a class="kv-ext" href="' + esc(r[3]) + '" target="_blank" rel="noopener">' + val + ico('external', 'chev') + '</a>' : val + (link ? ico(r[6] ? 'external' : 'chevron', 'chev') : '')) + '</dd></div>';
+      (ext ? '<a class="kv-ext" href="' + esc(r[3]) + '" target="_blank" rel="noopener"' + (r[7] ? ' aria-label="' + esc(r[7]) + '"' : '') + '>' + val + ico('external', 'chev') + '</a>' : val + (link ? ico(r[6] ? 'external' : 'chevron', 'chev') : '')) + '</dd></div>';
   }).join('') + '</dl>';
 }
 function ctrlRow(key, control, hint, cls) { if (!cls && /<select|seg-slider/.test(control)) cls = 'stack'; return '<div class="kv-row' + (cls ? ' ' + cls : '') + '" data-key="' + esc(key) + '"><dt>' + dtHtml(key, hint) + '</dt><dd>' + control + '</dd></div>'; }
@@ -2110,6 +2110,16 @@ async function svRecover(id, mode) {
     !j.done ? 'Ещё выполняется, проверьте позже' : 'Не завершено: ' + errText(j.x) + (j.why ? ' (' + svrWhy(j.why) + ')' : '') };
   await Promise.all([load('ai', true), load('services', true)]); render();
 }
+function mediaDnsStatusRow(route, error, loading) {
+  const title = 'Ручные DNS-зоны';
+  if (loading) return [title, 'Проверяем…'];
+  if (error) return [title, 'Не удалось получить состояние', 'warn'];
+  if (!route) return [title, 'Проверяем…'];
+  const state = (route.media_dns || {}).state;
+  const labels = { off: 'Выключены', ready: 'Подключены', waiting_vpn: 'Ожидают VPN', recovering: 'Проверяются', recovery_required: 'Требуется восстановление', unverified: 'Состояние не подтверждено' };
+  const label = Object.prototype.hasOwnProperty.call(labels, state) ? labels[state] : '';
+  return [title, label || 'нет данных', label && state !== 'ready' && state !== 'off' ? 'warn' : ''];
+}
 function aiPage() {
   const a = S.ai, svc = (a && a.services) || [], sd = (a && a.smartdns) || {}, tuns = ((st().wg && st().wg.interfaces) || []).filter(t => !tunOff(t));
   const allVia = svc.length && svc.every(s => s.via === svc[0].via) ? svc[0].via : '';
@@ -2163,12 +2173,11 @@ function aiPage() {
   // The server does not answer (01.11.2026: the subscription ended): its domains do not resolve.
   const sdDead = a && sd.alive === 'no' ? panel('Smart DNS не отвечает', '<p class="result-note warn">Сервер Smart DNS не отвечает на DNS-запросы: сайты, привязанные к нему (' +
     fmtInt((sd.keenetic || 0) + (sd.agh_domains || 0)) + '), не открываются. Уберите сервер кнопкой ниже или переведите сервисы на VPN.</p>') : '';
-  const media = ((S.route || {}).media_dns || {}).state;
-  const mediaText = { ready: 'Подключены', waiting_vpn: 'Ожидают VPN', recovering: 'Проверяются', recovery_required: 'Требуется восстановление', unverified: 'Состояние не подтверждено' };
+  const mediaLoading = !!inflight[resourceRequestKey('route')];
   return loadError(['ai']) + actionRecovery(a && a.recovery) + sdDead + panel('Состояние DNS', kv([
     ['Smart DNS', !a ? 'нет данных' : !a.smartdns_enabled ? 'Выключен' : sd.alive === 'yes' && !noSd ? 'Сервер отвечает' : 'Ответ сервера не подтверждён', a && a.smartdns_enabled && (sd.alive !== 'yes' || noSd) ? 'warn' : ''],
-    ['Ручные DNS-зоны', mediaText[media] || 'нет данных', mediaText[media] && media !== 'ready' ? 'warn' : '']
-  ])) + aiQuestion(sd) + aiRoomPanel(sd) +
+    mediaDnsStatusRow(S.route, resourceIssue('route'), mediaLoading)
+  ]) + '<div class="panel-actions">' + btn('dns-media-reload', 'refresh', 'Обновить состояние DNS', '', mediaLoading ? ' disabled' : '') + '</div>') + aiQuestion(sd) + aiRoomPanel(sd) +
     panel('Расширенные · Smart DNS', '<dl class="kv">' + ctrlRow('Smart DNS', sw('data-sd-feature', !!(a && a.smartdns_enabled), 'Smart DNS', !cfgOk() || !a || (!a.smartdns_enabled && !sd.own)),
         a && a.smartdns_enabled ? 'включён: режим «DNS» доступен, пока сервер отвечает; Keenetic - не больше 8 строк' :
           'выключен: VWARD не пишет строки Smart DNS в Keenetic и AdGuard Home и не проверяет сервер; ' +
@@ -2491,11 +2500,11 @@ const RENDER = {
         ['Что нового', 'открыть', '', 'd-notes']
       ]), { desc: 'Сведения доступны в домашней сети. Для ссылок нужен интернет.' }) +
       panel('Лицензии', kv([
-        ['VWARD', 'MIT', '', 'https://github.com/Ziegfe1d/VWARD/blob/dev/LICENSE'],
-        ['AdGuard dnsproxy', 'Apache-2.0', '', 'https://github.com/AdguardTeam/dnsproxy/blob/master/LICENSE'],
-        ['miekg/dns', 'BSD-3-Clause', '', 'https://github.com/miekg/dns/blob/master/LICENSE'],
-        ['Xray-core', 'MPL-2.0', '', 'https://github.com/XTLS/Xray-core/blob/main/LICENSE'],
-        ['amneziawg-go', 'MIT', '', 'https://github.com/amnezia-vpn/amneziawg-go/blob/master/LICENSE']
+        ['VWARD', 'MIT', '', 'https://github.com/Ziegfe1d/VWARD/blob/dev/LICENSE', '', '', false, 'VWARD: MIT'],
+        ['AdGuard dnsproxy', 'Apache-2.0', '', 'https://github.com/AdguardTeam/dnsproxy/blob/master/LICENSE', '', '', false, 'AdGuard dnsproxy: Apache-2.0'],
+        ['miekg/dns', 'BSD-3-Clause', '', 'https://github.com/miekg/dns/blob/master/LICENSE', '', '', false, 'miekg/dns: BSD-3-Clause'],
+        ['Xray-core', 'MPL-2.0', '', 'https://github.com/XTLS/Xray-core/blob/main/LICENSE', '', '', false, 'Xray-core: MPL-2.0'],
+        ['amneziawg-go', 'MIT', '', 'https://github.com/amnezia-vpn/amneziawg-go/blob/master/LICENSE', '', '', false, 'amneziawg-go: MIT']
       ]) + '<details class="ai-detail"><summary>Текст лицензии VWARD</summary><pre class="logbox">' +
         esc("MIT License\n\nCopyright (c) 2026 Ziegfe1d\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n") + '</pre></details>',
       { desc: 'Лицензии компонентов проекта; список не подтверждает, что компонент установлен.' });
@@ -5286,8 +5295,10 @@ function schedulePageDraw(id) {
 document.addEventListener('focusout', () => {
   if (pendingPageDraw !== null) schedulePageDraw(pendingPageDraw);
 });
+// Manual DNS zones use existing route-data on entry/explicit refresh, not on DNS timer ticks.
+const pageReadKeys = (id, auto) => DATA_FOR(id).filter(k => !(auto && id === 'ai' && k === 'route'));
 async function refreshPage(busy, auto) {
-  const id = current, keys = DATA_FOR(id).concat('off', 'notes'), b = busy ? busyStart(id, keys) : null;
+  const id = current, keys = pageReadKeys(id, auto).concat('off', 'notes'), b = busy ? busyStart(id, keys) : null;
   // owner 12.11.2026: «Журналы» load on «Показать журнал» only; a history loads on opening and on
   // «Обновить», never by the 15 s refresh.
   if (id === 'logs') { busyEnd(b); load('journal').then(() => { if (current === 'logs') render(); }, () => {}); return; }
@@ -6036,6 +6047,11 @@ document.addEventListener('click', e => {
     // Read at once here; the router keeps it for the other devices.
     S.notes = Object.assign({}, S.notes || {}, { read_at: Math.floor(Date.now() / 1000) }); renderNav(); openNotes();
     apiPost('notes', { op: 'read' }).then(x => { if (x && x.ok) { S.notes = x; cacheWrite('notes'); renderNav(); } }, () => {});
+  }
+  else if (a === 'dns-media-reload') {
+    const request = load('route', true);
+    render();
+    request.then(() => { if (current === 'ai') render(); });
   }
   else if (a === 'reload') {
     const id = current, b = busyStart(id);

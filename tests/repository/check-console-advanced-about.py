@@ -41,4 +41,52 @@ subprocess.run(["node", "-"], input=fold + """
 if (!foldDefault('routes|Расширенные') || !foldDefault('vpn|Расширенные · История VPN')
     || foldDefault('settings|Вход в Панель')) process.exit(1);
 """, text=True, check=True)
+
+# The DNS view must fetch route-data on a cold direct entry, but not during routine timer ticks.
+ai_entry = next(line for line in js.splitlines() if "{ id: 'ai'," in line).strip().rstrip(",")
+status = js[js.index("function mediaDnsStatusRow("):js.index("function aiPage(")]
+reads = js[js.index("const pageReadKeys"):js.index("// The open journal follows")]
+manual = js[js.index("  else if (a === 'dns-media-reload')"):js.index("  else if (a === 'reload')")].replace("else if", "if", 1)
+dns_harness = """
+const assert = require('node:assert/strict');
+const page = """ + ai_entry + """;
+const DATA_FOR = () => page.data;
+const S = { route: null };
+let current = 'ai', result, pending = false, error = '', calls = [];
+const inflight = {};
+const resourceRequestKey = key => key, freshResource = () => false;
+const resourceIssue = () => error, schedulePageDraw = () => {};
+const render = () => {};
+const load = async (key, force) => {
+  calls.push([key, force === true]);
+  if (key !== 'route') return;
+  if (result instanceof Error) error = result.message;
+  else { error = ''; S.route = result; }
+};
+""" + status + reads + """
+const row = () => mediaDnsStatusRow(S.route, resourceIssue('route'), pending);
+(async () => {
+  assert.equal(row()[1], 'Проверяем…');
+  result = {media_dns: {state: 'ready'}};
+  await refreshPage(false, false);
+  assert.deepEqual(calls.filter(([key]) => key === 'route'), [['route', false]]);
+  assert.equal(row()[1], 'Подключены');
+  calls = [];
+  await refreshPage(false, true);
+  assert.ok(!calls.some(([key]) => key === 'route'));
+  const a = 'dns-media-reload';
+  result = new Error('test failure');
+""" + manual + """
+  assert.deepEqual(calls.filter(([key]) => key === 'route'), [['route', true]]);
+  assert.equal(row()[1], 'Не удалось получить состояние');
+  pending = true;
+  assert.equal(row()[1], 'Проверяем…');
+  pending = false;
+  result = {media_dns: {state: 'off'}};
+""" + manual + """
+  assert.equal(row()[1], 'Выключены');
+  assert.equal(mediaDnsStatusRow({}, '', false)[1], 'нет данных');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+subprocess.run(["node", "-"], input=dns_harness, text=True, check=True)
 print("CONSOLE_ADVANCED_ABOUT=PASS")
