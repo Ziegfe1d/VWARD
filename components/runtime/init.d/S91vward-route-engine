@@ -573,10 +573,10 @@ core_install()
     CI_WANT=$(core_sum "$CI_A") || { echo "error=arch_unsupported"; exit 1; }
     # Hold the original inodes until revalidation so an update followed
     # by rollback cannot recycle either inode during the download.
-    exec 8< "$CORE_SELF" || exit 75
+    command exec 8< "$CORE_SELF" || exit 75
     CI_HAS_COMMITTED=0
     if [ -e "$CORE_COMMITTED" ]; then
-        exec 9< "$CORE_COMMITTED" || exit 75
+        command exec 9< "$CORE_COMMITTED" || exit 75
         CI_HAS_COMMITTED=1
     fi
     CI_GEN=$(core_generation) || exit 75
