@@ -33,6 +33,9 @@ assert.throws(()=>portableFromRouter('another',{...valid.list,ok:true}));
 assert.throws(()=>portableFromRouter('domain-list2',{...valid.list,ok:false}));
 assert.throws(()=>portableFromRouter('domain-list2',{...valid.list,ok:true,include:null}));
 assert.deepEqual(portableParse(portableFromRouter('domain-list2',{...valid.list,ok:true,include:['new.example'],exclude:['new-exclude.example']})).list, {...valid.list,include:['new.example'],exclude:['new-exclude.example']});
+assert.match(portableExportReason('portable_provenance_unavailable', false), /происхождение/);
+assert.match(portableExportReason('router_config_unavailable', false), /свежий/);
+assert.match(portableExportReason('portable_list_not_manual', true), /обнови список/);
 console.log('CONSOLE_PORTABLE_LIST=PASS');
 """
 subprocess.run(["node", "-e", script], check=True)
@@ -90,6 +93,22 @@ with tempfile.TemporaryDirectory() as d:
     enabled.write_text("video\tservice\tOpkgTun0\nother\tmanual\tOpkgTun0\n")
     assert get() == {"ok": True, "names": []} and not get("manual")["ok"]
     enabled.write_text("")
+    rci = root / "rci.json"
+    rci.write_text(json.dumps({"message": groups.read_text().splitlines()}))
+    rci_prefix = prefix + """
+vward_rci_get() {
+    [ "$1" = show/running-config ] && [ "$2" = 12 ] || return 1
+    [ "$FIXTURE_RCI_OK" = 1 ] || return 1
+    cat "$FIXTURE_DIR/rci.json"
+}
+"""
+    def get_rci(ok):
+        return json.loads(subprocess.run(["sh", "-c", rci_prefix + handler], text=True, capture_output=True,
+                          check=True, env=dict(env, VWARD_NDMC="", FIXTURE_NAME="manual", FIXTURE_RCI_OK=str(ok))).stdout)
+    assert get_rci(1) == get("manual")
+    assert get_rci(0) == {"ok": False, "error": "router_config_unavailable"}
+    snapshot("new.example extra-token", "new-exclude.example")
+    assert get("manual") == {"ok": False, "error": "portable_rule_unsupported"}
     groups.write_text("object-group fqdn manual\n include truncated.example\n")
     assert not get("manual")["ok"]
 print("CONSOLE_PORTABLE_CGI=PASS")

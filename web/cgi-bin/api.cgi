@@ -3424,8 +3424,17 @@ if [ "$ACTION" = portable-list ]; then
             { echo '{"ok":false,"error":"portable_list_not_manual"}'; exit 0; }
     fi
     # Fresh and uncached, only in response to a picker/export action.
-    PL_RAW="$("${VWARD_NDMC:-ndmc}" -c 'show running-config' 2>/dev/null)" && [ -n "$PL_RAW" ] ||
-        { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
+    if [ -z "${VWARD_NDMC:-}" ] && command -v vward_rci_get >/dev/null 2>&1; then
+        PL_RCI="$(vward_rci_get show/running-config 12)" &&
+            PL_RAW="$(printf '%s\n' "$PL_RCI" | "$JQ" -er '.message |
+               if type=="array" and length>0 and all(.[];type=="string") then .[] else error("invalid configuration") end' 2>/dev/null)" ||
+            PL_RAW=
+    elif command -v timeout >/dev/null 2>&1; then
+        PL_RAW="$(timeout -k 2 12 "${VWARD_NDMC:-ndmc}" -c 'show running-config' 2>/dev/null)" || PL_RAW=
+    else
+        PL_RAW=
+    fi
+    [ -n "$PL_RAW" ] || { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
     PL_AFTER="$(portable_inventory)" && [ "$PL_AFTER" = "$PL_OWN" ] ||
         { echo '{"ok":false,"error":"portable_provenance_changed"}'; exit 0; }
     PL_ROWS=$(printf '%s\n' "$PL_RAW" | tr -d '\r' | LC_ALL=C awk -v names="$PL_OWN" -v wanted="$NAME" '
@@ -3435,6 +3444,7 @@ if [ "$ACTION" = portable-list ]; then
         /^(dns-proxy$|interface |ip |system$)/ {seen=1}
         /^!/ {if (g!="" && (g in manual) && (g==wanted || (wanted=="" && ++listed<=129))) print "G\t" g; g=""; next}
         g!="" && g==wanted && ($1=="include" || $1=="exclude") {
+            if (NF!=2) {if (!unsupported++) print "U\t" g; next}
             if (++rules<=1001) print ($1=="include"?"I":"E") "\t" tolower($2)
         }
         END {exit bad || !seen || g!=""}') ||
@@ -3443,6 +3453,7 @@ if [ "$ACTION" = portable-list ]; then
       [inputs | split("\t") | select(length==2)] as $r |
       if $name=="" then {ok:true,names:[$r[] | select(.[0]=="G") | .[1]]}
       elif ($r | map(select(.[0]=="G")) | length)!=1 then {ok:false,error:"list_not_found"}
+      elif any($r[]; .[0]=="U") then {ok:false,error:"portable_rule_unsupported"}
       elif ($r | length)>1001 then {ok:false,error:"portable_list_too_large"}
       else {ok:true,name:$name,include:[$r[] | select(.[0]=="I") | .[1]],exclude:[$r[] | select(.[0]=="E") | .[1]]}
       end') && [ -n "$PL_JSON" ] || PL_JSON='{"ok":false,"error":"router_config_unavailable"}'
