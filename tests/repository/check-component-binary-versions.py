@@ -36,14 +36,20 @@ with tempfile.TemporaryDirectory() as td:
     check("echo 'vward-dns 1.2.3'; echo 'noise'", "vward-dns", "")
     check("echo 'vward-dns 1.2.3'; exit 2", "vward-dns", "")
     check("exec sleep 30", "vward-dns", "")
+    check("printf 'Xray 26.12.18 (Xray) Go\\nsecond line\\n'", "Xray", "26.12.18")
+    check("printf 'not Xray 26.12.18\\nXray 26.12.18\\n'", "Xray", "")
+    check("printf 'Xray 26.12.18\\n'; exit 2", "Xray", "")
+
 
     # Execute the real CGI resource without contacting Keenetic.
-    core, dns = Path(td)/"core", Path(td)/"dns"
+    core, dns, xray = Path(td)/"core", Path(td)/"dns", Path(td)/"xray"
     core.write_text("#!/bin/sh\nprintf 'vward-core 1.2.3\\n'\n")
     dns.write_text("#!/bin/sh\nprintf 'vward-dns 2.3.4\\n'\n")
+    xray.write_text("#!/bin/sh\nprintf 'Xray 26.12.18 (Xray) Go\\nAdditional build line\\n'\n")
+    xray.chmod(0o700)
     core.chmod(0o700)
     dns.chmod(0o700)
-    e = env | {"VWARD_CORE_BIN": str(core), "VWARD_DNS_BIN": str(dns),
+    e = env | {"VWARD_CORE_BIN": str(core), "VWARD_DNS_BIN": str(dns), "VWARD_XRAY_BIN": str(xray),
                "VWARD_PROFILE_LIB": str(Path(td)/"missing-profile"),
                "VWARD_CONSOLE_AUTH_CONF": str(Path(td)/"missing-auth"),
                "REQUEST_METHOD": "GET", "QUERY_STRING": "action=component-versions",
@@ -51,12 +57,12 @@ with tempfile.TemporaryDirectory() as td:
     r = subprocess.run(["sh", str(ROOT/"web/cgi-bin/api.cgi")],
                        text=True, capture_output=True, check=True, timeout=6, env=e)
     result = json.loads(r.stdout.split("\n\n", 1)[1])
-    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4"}}, result
+    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}}, result
 
     # Status does not execute either version probe: keep the test tied to the
     # actual action guard and make arbitrary metadata keys unavailable to POST.
     endpoint = api.index('if [ "$ACTION" = component-versions ]; then')
-    assert api.count('$(part_binary_version') == 2
+    assert api.count('$(part_binary_version') == 3
     assert api.index('$(part_binary_version') > endpoint
 
 a = ui.index("function partRow(")
@@ -76,4 +82,24 @@ rows = [json.loads(l)[0] for l in r.stdout.splitlines()]
 assert "1.2.3" in rows[0][5] and rows[0][1] == "Stopped"
 assert "не определена" in rows[1][5] and rows[1][1] == "Stopped"
 assert rows[2][5] == rows[3][5] == "Help"
+i = ui.index("function componentDependencyRows(")
+j = ui.index("\nfunction componentDependencyDetails", i)
+script = """
+const S = { componentVersions: { installed_versions: { 'vward-dns': '2.3.4', vless: '26.12.18' } },
+  awg: { installed: true, version: '0.1.4' }, update: {available_version:'0.2.0'} };
+""" + ui[i:j] + """
+const r = ['vward-dns','vless','awg'].map(componentDependencyRows);
+S.awg.installed = false;
+console.log(JSON.stringify([r, componentDependencyRows('awg')]));
+"""
+r = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+rows, absent = json.loads(r.stdout)
+known = [dict(x[:2] for x in group) for group in rows]
+assert known[0]["Установленная версия"] == "2.3.4"
+assert known[1]["Установленная версия"] == "26.12.18"
+assert known[2]["Версия в локальной записи установки"] == "0.1.4"
+assert dict(x[:2] for x in absent)["Версия в локальной записи установки"] == "Нет данных"
+assert known[0]["В составе сборки"] == "dnsproxy, miekg/dns"
+assert known[2]["В составе сборки"] == "amneziawg-go"
+assert all(x["Последняя версия у автора"] == x["Проверенный пакет VWARD"] == "Нет данных" for x in known)
 print("COMPONENT_BINARY_VERSIONS=PASS")

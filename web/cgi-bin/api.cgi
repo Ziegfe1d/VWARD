@@ -783,7 +783,7 @@ part_binary_version() (
         NR == 1 && $1 == component && length($2) <= 64 &&
           ($2 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/ ||
             (component == "vward-core" && $2 == "proto-5")) { ver=$2 }
-        END {if (NR == 1 && ver != "") print ver; else exit 1}
+        END {if ((NR == 1 || component == "Xray") && ver != "") print ver; else exit 1}
     ' "$pbv_tmp"
 )
 part_dns_binary() {
@@ -809,10 +809,12 @@ if [ "$ACTION" = component-versions ]; then
     [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
     part_core_ver=$(part_binary_version "$PART_CORE_BINARY" vward-core) || part_core_ver=
     part_dns_ver=$(part_binary_version "$PART_DNS_BINARY" vward-dns) || part_dns_ver=
-    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" '
+    part_xray_ver=$(part_binary_version "${VWARD_XRAY_BIN:-${VWARD_ROOT_PREFIX:-}/opt/share/vward/vless-engine/xray}" Xray) || part_xray_ver=
+    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" --arg xray "$part_xray_ver" '
         {ok: true, installed_versions: {
             "routing-core": ($core | if . == "" then null else . end),
-            "vward-dns": ($dns | if . == "" then null else . end)
+            "vward-dns": ($dns | if . == "" then null else . end),
+            vless: ($xray | if . == "" then null else . end)
         }}'
     exit 0
 fi
