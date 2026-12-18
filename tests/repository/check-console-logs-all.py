@@ -197,8 +197,22 @@ with tempfile.TemporaryDirectory() as tmp:
     if out.strip() != f"{now}|DNS_RULES|result=gave_up|config=16|live=15|tries=3":
         fail(f"recent DNS events must survive the count and hour filters: {out!r}")
     # «Скачать» (owner 13.11.2026): the whole live journal, not the entries shown.
+    listener = tmp / "opt/bin/vward-dns-media.sh"
+    listener.parent.mkdir()
+    listener.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = faults ] && [ "$VWARD_DNS_AUTO_ROLE" = 0 ] || exit 1\n'
+        "echo '2026-11-12T10:04:02Z reason=answered name=www.example.org type=1 addresses=192.0.2.1'\n"
+        "echo 'unexpected https://private.example/'\n"
+    )
+    listener.chmod(0o755)
     e["QUERY_STRING"] = "action=log&name=all&count=20&full=1"
     out = subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], env=e, capture_output=True, text=True).stdout.split("\n\n", 1)[-1]
+    if ("|DNS_LISTENER|role=media|reason=answered name=www.example.org type=1 addresses=192.0.2.1" not in out
+            or "|DNS_LISTENER_STATUS|role=auto result=unavailable" not in out
+            or "https://private.example/" in out):
+        fail("the full journal omitted valid DNS listener evidence or exposed raw listener output")
+
     if out.count("|OK") != 40 or "10:00:00|OK" not in out:
         fail(f"RED: full=1 must answer the whole live journal: {out.count('|OK')} entries")
     check_diagnostics(out)

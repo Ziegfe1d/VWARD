@@ -672,7 +672,7 @@ if [ "$1" = trial ]; then
 fi
 # The signed VWARD package includes the resolver for each supported CPU.
 # Temporary pilot bundles still use their adjacent binary.
-case "$1" in media-enable|media-reconcile|media-disable)
+case "$1" in media-enable|media-reconcile|media-disable|faults)
     if [ -z "${VWARD_DNS_BIN:-}" ]; then
         case "$(uname -m)" in
             aarch64|arm64) media_arch=arm64 ;;
@@ -731,6 +731,7 @@ case "$PILOT_ADDRESS" in
     0.*) fail invalid_pilot_address ;;
     127.*) [ "$LEGACY_RECORD" = 1 ] || fail invalid_pilot_address ;;
 esac
+[ "$1" != faults ] || exec "$BIN" faults -port "$PORT" -address "$PILOT_ADDRESS"
 [ "$1" != probe ] || exec "$BIN" probe -port "$PORT" -address "$PILOT_ADDRESS"
 TUNNEL=${VWARD_TUNNEL_INTERFACE:-}
 DEVICE=${VWARD_TUNNEL_DEVICE:-}
