@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/plan"
@@ -74,6 +75,34 @@ func main() {
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
 			os.Exit(1)
 		}
+	case "service-route-plan":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := servicePolicyPlan(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "service-route-plan-fresh":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		r := router.New(rci.New("127.0.0.1:79", true), false)
+		j := &journal.Journal{Dir: defaultJournal}
+		if err := servicePolicyPlanFrom(os.Args[2], os.Stdin, os.Stdout, func() (*ndm.Model, error) {
+			return r.Read(nil)
+		}, j); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "service-route-apply":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		if err := serviceRouteApply(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "list":
 		listCmd(os.Args[2:])
 	default:
@@ -85,7 +114,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: vward-core version | probe [--rci ADDR] | dry-run [--rci ADDR] [--etc DIR] [--full]\n"+
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
-		"       | dns-auto-verify DEV SCOPE (running-config on stdin)\n"+
+		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
+		"       | service-route-plan-fresh CATALOG (read-only running-config, JSON on stdin)\n"+
 		"       | list add|remove|exclude|unexclude|pin LIST DOMAIN | unadapt DOMAIN | clear|delete LIST | merge SRC DST\n"+
 		"       | list route LIST IFACE|none | retarget FROM TO GROUP...")
 	os.Exit(2)

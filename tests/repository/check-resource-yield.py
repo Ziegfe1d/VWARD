@@ -67,8 +67,15 @@ with tempfile.TemporaryDirectory() as tmp:
     out, calls = sh('vward_background; echo "${VWARD_BACKGROUND:-0}"', env={"VWARD_FOREGROUND": "1"})
     if out != "0" or calls:
         fail("the Panel's requests keep their priority")
-    if "    vward_background\n" not in LIB.read_text().split("vward_admission_enter() {", 1)[1][:200]:
-        fail("every admitted job becomes background work")
+    (tmp / "tmp").mkdir()
+    admitted = 'vward_admission_enter priority-test && vward_admission_leave && printf "%s %s\\n" "$$" "${VWARD_BACKGROUND:-0}"'
+    job_env = {"VWARD_ROOT_PREFIX": str(tmp), "VWARD_CPU_DIR": str(tmp / "admission-cpu")}
+    for foreground in ("0", "1"):
+        out, calls = sh(admitted, env=job_env | {"VWARD_FOREGROUND": foreground})
+        pid, _, background = out.partition(" ")
+        expected = f"renice -n 19 -p {pid}\n" if foreground == "0" else ""
+        if not pid.isdecimal() or background != ("1" if foreground == "0" else "0") or calls != expected:
+            fail(f"admission must lower a background job's priority and preserve a Panel request's priority: {out!r} {calls!r}")
 
     # CPU per component, measured on the router by the shell's own `times`.
     cpu = tmp / "cpu"

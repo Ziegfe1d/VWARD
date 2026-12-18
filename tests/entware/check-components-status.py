@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Panel report: new components show "Не установлен" / "Установлен, выключен" from the real
 package state; never "Работает"; DNS mode and the owner's update permissions (off by default)."""
-import os, subprocess, sys, tempfile
+import os, subprocess, sys, tempfile, time
 from pathlib import Path
 from standin import write_daemon
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,8 +29,19 @@ with tempfile.TemporaryDirectory() as td:
     (R/'opt/etc/init.d/S56dnsmasq').write_text('#!/bin/sh\nENABLED=yes\n')
     if rep()['dnsmasq-full'][1:] != ['enabled-not-running', '2.90-1', 'Включён, не запущен']: fail('enabled')
     write_daemon(R/'opt/sbin/dnsmasq')
-    p = subprocess.Popen([str(R/'opt/sbin/dnsmasq'), '30'])
+    daemon = R/'opt/sbin/dnsmasq'
+    p = subprocess.Popen([str(daemon), '30'])
     try:
+        # Popen returns after the shebang interpreter starts. This fixture
+        # subsequently execs again to set the argv[0] that production checks.
+        cmdline = Path(f'/proc/{p.pid}/cmdline')
+        deadline = time.monotonic() + 5
+        while p.poll() is None and time.monotonic() < deadline:
+            if cmdline.read_bytes().split(b'\0', 1)[0] == os.fsencode(daemon):
+                break
+            time.sleep(0.01)
+        else:
+            fail('test daemon did not reach its running command line')
         got = rep()['dnsmasq-full']
         if got[1:] != ['running-unverified', '2.90-1', 'Запущен, не проверен']: fail('running: ' + str(got))
     finally:

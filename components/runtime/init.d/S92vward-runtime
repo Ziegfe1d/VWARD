@@ -5,7 +5,6 @@ export PATH
 
 SUP_DAEMON="/opt/bin/vward-cron-supervisor.sh"
 SUP_PIDFILE="/opt/var/run/vward/cron-supervisor.pid"
-SUP_LOCK="/tmp/vward-cron-supervisor.lock"
 SUP_LOG="/opt/var/log/vward-cron-supervisor.log"
 
 SUP_WAIT=6
@@ -92,9 +91,8 @@ _sup_start()
         return 0
     fi
 
-    rm -f "$SUP_PIDFILE"
-    rm -rf "${SUP_LOCK:?}"
-
+    # The daemon owns the startup lock. It may have acquired it before the PID
+    # file becomes visible to this caller.
     if command -v setsid >/dev/null 2>&1; then
         setsid "$SUP_DAEMON" >> "$SUP_LOG" 2>&1 &
     else
