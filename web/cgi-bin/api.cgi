@@ -107,7 +107,7 @@ fi
 fetch_json()
 {
     DATA="$("$CURL" --fail --silent --show-error \
-        --connect-timeout 2 --max-time "${2:-3}" "$1" 2>/dev/null)"
+        --connect-timeout 2 --max-time "${2:-3}" "$1" 2>/dev/null)" || DATA=
 
     FETCH_OUT="$(printf '%s\n' "$DATA" |
         "$JQ" -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else {} end' 2>/dev/null)"
@@ -865,6 +865,7 @@ if [ "$ACTION" = config-data ]; then
     TG=true; [ -e "$CONFIG_ETC/tunnel-guard.disabled" ] && TG=false
     WG_ON=true; [ -e "$CONFIG_ETC/wan-guard.disabled" ] && WG_ON=false
     AD_ON=true; [ -e "$CONFIG_ETC/route-engine/adaptive.disabled" ] && AD_ON=false
+    AD_PER_DOMAIN=false; [ ! -e "$CONFIG_ETC/route-engine/adaptive-per-domain.on" ] || AD_PER_DOMAIN=true
     # «Реклама и счётчики» of Autopodbor (fix.39): off | sandbox.
     AD_ADS=off; [ ! -e "$CONFIG_ETC/route-engine/ads.sandbox" ] || AD_ADS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/ads.on" ] || AD_ADS=on
     AD_DNS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/dnsblock.off" ] || AD_DNS=off
@@ -908,7 +909,7 @@ if [ "$ACTION" = config-data ]; then
       --arg group "${VWARD_POLICY_GROUP:-}" --argjson groups "${TGROUPS:-[]}" --argjson router "$ROUTER" \
       --argjson route_domains "${ROUTE_DOMAINS:-[]}" --argjson force "${FORCE:-[]}" --argjson adaptive "${ADAPT:-[]}" \
       --argjson categories "${CATS:-[]}" --argjson tunnel_guard "$TG" --argjson wan_guard "$WG_ON" --argjson components "$COMPONENTS" \
-      --argjson adaptive_on "$AD_ON" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson adaptive_dns_auto "$AD_DNS_AUTO" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
+      --argjson adaptive_on "$AD_ON" --argjson adaptive_per_domain "$AD_PER_DOMAIN" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson adaptive_dns_auto "$AD_DNS_AUTO" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
       --argjson w_en "$W_EN" --argjson w_ctl "$W_CTL" \
       --argjson wan_params "$WAN_PARAMS" --argjson agents_mode "$AGENTS_MODE" --argjson proposed "$PROPOSED" \
       --arg w_window "$(wnum "$W_WIN" 86400)" --arg w_switch "$(wnum "$W_SW" 20)" \
@@ -917,7 +918,7 @@ if [ "$ACTION" = config-data ]; then
       --arg u_feed "$(printf '%s\n' "$U_URL" | sed -n -E 's#^https://raw[.]githubusercontent[.]com/[^/]+/[^/]+/(main|beta|dev)/updates/[a-z0-9-]+/update-manifest[.]json$#\1#p')" \
       --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
       '{ok:true,writable:$writable,
-        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
+        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_per_domain:$adaptive_per_domain,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
         agents:{mode:$agents_mode,proposed:$proposed},
         tunnel_guard:{enabled:$tunnel_guard},wan_guard:{enabled:$wan_guard,params:$wan_params},components:$components,
         wifi:{ENABLED:($w_en==1),CONTROL_ENABLED:($w_ctl==1),WINDOW_SEC:($w_window|(tonumber? // null)),BAND_SWITCH_WARN:($w_switch|(tonumber? // null)),WEAK_5G_SAMPLE_WARN:($w_weak|(tonumber? // null)),WEAK_5G_RSSI:($w_rssi|(tonumber? // null))},
@@ -1016,11 +1017,11 @@ fi
 # log-archive: every journal, the archived ones included, in one .tar.gz, streamed as it is
 # made (nothing is gathered in the router's memory first).
 if [ "$ACTION" = log-archive ]; then
-    [ "${REQUEST_METHOD:-GET}" = GET ] || { header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
-    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo 'Status: 405 Method Not Allowed'; echo 'Allow: GET'; header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    LA_LIST="$(umask 077; mktemp /tmp/vward-console-journals.XXXXXX 2>/dev/null)" || { echo 'Status: 503 Service Unavailable'; header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -f "$LA_LIST"' EXIT
     journal_files > "$LA_LIST"
-    [ -s "$LA_LIST" ] || { header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
+    [ -s "$LA_LIST" ] || { echo 'Status: 404 Not Found'; header_json; echo '{"ok":false,"error":"not_found"}'; exit 0; }
     echo 'Content-Type: application/gzip'
     echo "Content-Disposition: attachment; filename=\"vward-journals-$(date '+%Y%m%d-%H%M').tar.gz\""
     echo 'Cache-Control: no-store'
@@ -1929,8 +1930,12 @@ EOF_ISTATS
       --argjson itdog_ip_categories "$ITDOG_IP_CATEGORIES" \
       --argjson loyal_ip_categories "$LOYAL_IP_CATEGORIES" \
       --argjson ip_index "$IP_INDEX_JSON" --argjson smartdns_held "$SD_HELD_JSON" --argjson services "$SERVICES_JSON" \
-      --argjson route_sources "$(awk -F'|' 'NF >= 4 && $1 ~ /^[a-z0-9-]+$/ {print $1 "\t" $2 "\t" $3 "\t" $4}' "${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}" 2>/dev/null |
-          "$JQ" -Rn '[inputs | split("\t") | {id: .[0], ts: (.[1] | tonumber? // 0), ok: (.[2] == "ok"), count: (.[3] | tonumber? // 0)}]' 2>/dev/null || echo '[]')" \
+      --argjson route_sources "$(awk -F'|' 'NF >= 4 && $1 ~ /^[a-z0-9-]+$/ {print}' "${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}" 2>/dev/null |
+          "$JQ" -Rn '[inputs | split("|") | (.[1] | tonumber? // 0) as $ts |
+            {id: .[0], ts: $ts, ok: (.[2] == "ok"), count: (.[3] | tonumber? // 0),
+             status: (if .[2] == "fail" then "fail" elif .[2] == "ok" then (if .[6] == "unchanged" then "unchanged" else "ok" end) else "unknown" end),
+             last_success: ((.[4] | tonumber?) // (if .[2] == "ok" and $ts > 0 then $ts else null end)),
+             copy: (if .[5] == "catalog" or .[5] == "retained" or .[5] == "missing" then .[5] else null end)}]' 2>/dev/null || echo '[]')" \
       '{
         ok:true,
         ts:$ts,
@@ -3878,6 +3883,27 @@ if [ "$ACTION" = "log" ]; then
         esac
     }
 
+    # Pull the bounded history in the DNS journal and in complete exports. The
+    # resolver accepts these diagnostic queries from the router itself.
+    log_dns_listener_history() {
+        DNS_PILOT="${VWARD_ROOT_PREFIX:-}/opt/bin/vward-dns-media.sh"
+        [ -x "$DNS_PILOT" ] || return 0
+        for DNS_ROLE in 0 1; do
+            if [ "$DNS_ROLE" = 0 ]; then DNS_NAME=media; else DNS_NAME=auto; fi
+            if DNS_RECORDS="$(VWARD_DNS_AUTO_ROLE="$DNS_ROLE" "$DNS_PILOT" faults 2>/dev/null)"; then
+                printf '%s\n' "$DNS_RECORDS" | LC_ALL=C awk -v role="$DNS_NAME" '
+                    $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ &&
+                    $2 ~ /^reason=[a-z_]+$/ && NF<=12 && length($0)<=255 && $0 !~ /[^a-zA-Z0-9: .,_=-]/ {
+                        print $1 "|DNS_LISTENER|role=" role "|" substr($0,length($1)+2)
+                    }'
+                DNS_STATE=read_ok
+            else
+                DNS_STATE=unavailable
+            fi
+            printf '%s|DNS_LISTENER_STATUS|role=%s result=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DNS_NAME" "$DNS_STATE"
+        done
+    }
+
     # log_show FILE SOURCE: live records, with the same limits applied after projection.
     log_show() {
         FILE="$1"
@@ -3937,6 +3963,7 @@ if [ "$ACTION" = "log" ]; then
         else
             echo "Журнал ещё не создан: программа пока ничего не записала."
         fi
+        if [ "$2" = dnsrules ] && { [ "$NAME" = dnsrules ] || [ -n "$FULL" ]; }; then log_dns_listener_history; fi
     }
 
     header_text
@@ -3984,12 +4011,12 @@ fi
 # Keenetic busy (right after a tunnel is created or removed) answers nothing within the time:
 # the last answer of the last 10 minutes stands in, with its age; none - «unknown», never
 # «no tunnels» (a Viva 2026-10-12: «Туннели WireGuard не найдены» with three tunnels).
-IFACES_CACHE="${VWARD_CONSOLE_IFACES_CACHE:-/tmp/vward-console-ifaces.json}" IFACES_AGE=0 IFACES_UNKNOWN=false
+IFACES_CACHE="${VWARD_CONSOLE_IFACES_CACHE:-/tmp/vward-console-ifaces.json}" IFACES_AGE=0 IFACES_UNKNOWN=false IFACES_CACHED=false
 if [ "$IFACES" != '{}' ]; then
     printf '%s\n' "$IFACES" > "$IFACES_CACHE.$$" 2>/dev/null && mv -f "$IFACES_CACHE.$$" "$IFACES_CACHE" 2>/dev/null || rm -f "$IFACES_CACHE.$$"
 elif [ -s "$IFACES_CACHE" ]; then
     IFACES_AGE=$(( $(date +%s) - $(date -r "$IFACES_CACHE" +%s 2>/dev/null || echo 0) ))
-    if [ "$IFACES_AGE" -ge 0 ] && [ "$IFACES_AGE" -lt 600 ]; then IFACES="$(cat "$IFACES_CACHE")"; else IFACES_AGE=0 IFACES_UNKNOWN=true; fi
+    if [ "$IFACES_AGE" -ge 0 ] && [ "$IFACES_AGE" -lt 600 ]; then IFACES="$(cat "$IFACES_CACHE")"; IFACES_CACHED=true; else IFACES_AGE=0 IFACES_UNKNOWN=true; fi
 else
     IFACES_UNKNOWN=true
 fi
@@ -4269,6 +4296,8 @@ header_json
   --argjson isp "$ISP" \
   --argjson inet "$INET" \
   --argjson wg_interfaces "$WG_INTERFACES" \
+  --arg wan_interface "${VWARD_WAN_INTERFACE:-}" \
+  --arg wan_device "${VWARD_WAN_DEVICE:-}" \
   --arg managed_tunnel "${VWARD_TUNNEL_DEVICE:-}" \
   --arg gv "$GVERSION" \
   --arg gm "$GMODE" \
@@ -4318,7 +4347,7 @@ header_json
   --arg tcpdump_count "$TCPDUMP_COUNT" \
   --arg down_streak "$DOWN_STREAK" \
   --arg failopen_active "$FAILOPEN_ACTIVE" --argjson failopen_at "$FAILOPEN_AT" --arg failopen_reason "$FAILOPEN_REASON" \
-  --argjson ifaces_age "$IFACES_AGE" --argjson ifaces_unknown "$IFACES_UNKNOWN" \
+  --argjson ifaces_age "$IFACES_AGE" --argjson ifaces_unknown "$IFACES_UNKNOWN" --argjson ifaces_cached "$IFACES_CACHED" \
   --argjson components "$COMPONENTS" \
   --arg opt_total_kb "$OPT_TOTAL_KB" \
   --arg opt_used_kb "$OPT_USED_KB" \
@@ -4388,6 +4417,8 @@ header_json
     mode:$gm,
     action:$ga,
 
+    interface:$wan_interface,
+    device:$wan_device,
     link:($isp.link // ""),
     connected:($isp.connected // ""),
     state:($isp.state // ""),
@@ -4395,15 +4426,16 @@ header_json
     address:($isp.address // ""),
     gateway:($inet.gateway.address // ""),
 
-    speed:($isp.port.speed // ""),
-    duplex:($isp.port.duplex // ""),
+    port_link:(($isp.port | objects | .link) // null | if . == "up" or . == "down" then . else null end),
+    speed:(($isp.port | objects | .speed) // ""),
+    duplex:(($isp.port | objects | .duplex) // ""),
     carrier:$carrier,
 
     gateway_accessible:
-      ($inet["gateway-accessible"] // false),
+      ($inet["gateway-accessible"] | if type == "boolean" then . else null end),
 
     dns_accessible:
-      ($inet["dns-accessible"] // false),
+      ($inet["dns-accessible"] | if type == "boolean" then . else null end),
 
     # Keenetic busy past the time limit answers nothing: unknown (null), not «no internet» (a Viva
     # 2026-10-13: «Нет интернета» while the provider never dropped).
@@ -4423,6 +4455,7 @@ header_json
   wg:{
     interfaces:$wg_interfaces,
     interfaces_unknown:$ifaces_unknown,
+    interfaces_cached:$ifaces_cached,
     interfaces_age:(if $ifaces_age > 0 then $ifaces_age else null end),
     managed_device:$managed_tunnel,
     total:($wg_interfaces|length),

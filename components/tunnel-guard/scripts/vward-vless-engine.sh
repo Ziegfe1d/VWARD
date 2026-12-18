@@ -781,6 +781,14 @@ op_supervise() {
             # on the same adapter before a restart or automatic server switch.
             [ -e "$ENGINE_RUN/v$n.miss" ] || { : > "$ENGINE_RUN/v$n.miss"; continue; }
             connected "$name" "$SECONDARY_CHECK_URL" && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            # Tests of an already running tunnel are part of VPN recovery,
+            # even when the components agent executes the restart itself.
+            recovery_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+            if ! { [ -r "$recovery_lib" ] && . "$recovery_lib" &&
+                   vward_agent_acts network "restart-vless:$name" "Перезапустить $name после двух неудачных проверок"; }; then
+                rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"
+                continue
+            fi
             restart_reason=both_probes_failed
         fi
         rm -f "$ENGINE_RUN/v$n.miss"

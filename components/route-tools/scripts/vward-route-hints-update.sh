@@ -22,13 +22,14 @@ DEST="$DIR/hints.conf"
 CATALOG="$DIR/hints-catalog.tsv"
 INCLUDES="$DIR/hints-includes.tsv"
 LOG="/opt/var/log/vward-route-hints.log"
-# Each source's last result for the Panel: id|epoch|ok or fail|entries kept.
+# Publish last attempts and copies for the Panel after building the catalog.
 SOURCES_STATUS="${VWARD_ROUTE_SOURCES_STATUS:-/opt/var/lib/vward/route-sources.status}"
 MAX_SOURCE_ARCHIVE_BYTES=${MAX_SOURCE_ARCHIVE_BYTES:-33554432}
 MAX_SOURCE_UNPACKED_BYTES=${MAX_SOURCE_UNPACKED_BYTES:-67108864}
 MAX_SOURCE_ARCHIVE_ENTRIES=${MAX_SOURCE_ARCHIVE_ENTRIES:-20000}
 
 WORK="/tmp/vward-route-hints.$$"
+SOURCE_CATALOG_READY=0
 ITDOG_ARCH="$WORK/itdog.tar.gz"
 V2_ARCH="$WORK/v2fly.tar.gz"
 
@@ -36,6 +37,7 @@ mkdir -p "$DIR" "$CACHE" "$WORK"
 
 cleanup()
 {
+    vward_route_sources_publish "$SOURCES_STATUS" "$WORK/source-results.tsv" "$SOURCE_CATALOG_READY" || :
     rm -rf "${WORK:?}"
     vward_admission_leave 2>/dev/null || true
 }
@@ -177,6 +179,8 @@ update_itdog()
         return 1
     fi
 
+    SOURCE_EQUAL=0
+    ! cmp -s "$TMP" "$CACHE/itdog.tsv" || SOURCE_EQUAL=1
     cp "$TMP" "$CACHE/itdog.tsv.new" || return 1
     mv "$CACHE/itdog.tsv.new" "$CACHE/itdog.tsv" || return 1
 
@@ -257,6 +261,8 @@ update_v2fly()
         return 1
     fi
 
+    SOURCE_EQUAL=0
+    if cmp -s "$TMP" "$CACHE/v2fly.tsv" && cmp -s "$INC" "$CACHE/v2fly-includes.tsv"; then SOURCE_EQUAL=1; fi
     cp "$TMP" "$CACHE/v2fly.tsv.new" || return 1
     mv "$CACHE/v2fly.tsv.new" "$CACHE/v2fly.tsv" || return 1
 
@@ -283,6 +289,8 @@ update_text_list()
         echo "SOURCE_$1=BAD_COUNT:$COUNT"
         return 1
     fi
+    SOURCE_EQUAL=0
+    ! cmp -s "$TMP" "$CACHE/$1.tsv" || SOURCE_EQUAL=1
     cp "$TMP" "$CACHE/$1.tsv.new" && mv "$CACHE/$1.tsv.new" "$CACHE/$1.tsv" || return 1
     echo "SOURCE_$1=OK:$COUNT"
 }
@@ -291,11 +299,13 @@ update_text_list()
 # source goes on with its last good copy).
 source_status()
 {
-    ss_n=0
-    [ ! -s "$CACHE/$1.tsv" ] || ss_n="$(wc -l < "$CACHE/$1.tsv" | tr -d ' ')"
-    mkdir -p "$(dirname "$SOURCES_STATUS")" 2>/dev/null
-    { [ ! -r "$SOURCES_STATUS" ] || awk -F'|' -v id="$1" '$1 != id' "$SOURCES_STATUS"
-      echo "$1|$(date +%s)|$2|$ss_n"; } > "$SOURCES_STATUS.tmp.$$" && mv -f "$SOURCES_STATUS.tmp.$$" "$SOURCES_STATUS"
+    ss_n=0 ss_copy=missing ss_result=$2
+    if [ -s "$CACHE/$1.tsv" ]; then
+        ss_n="$(wc -l < "$CACHE/$1.tsv" | tr -d ' ')"
+        ss_copy=retained
+    fi
+    [ "$ss_result:${SOURCE_EQUAL:-0}" != ok:1 ] || ss_result=unchanged
+    printf '%s|%s|%s|%s|%s\n' "$1" "$(date +%s)" "$ss_result" "$ss_n" "$ss_copy" >> "$WORK/source-results.tsv"
 }
 
 if update_itdog; then source_status itdog ok; else source_status itdog fail; fi
@@ -350,6 +360,7 @@ mv "$INCLUDES.new" "$INCLUDES" || exit 8
 
 cp "$WORK/hints.conf" "$DEST.new" || exit 9
 mv "$DEST.new" "$DEST" || exit 10
+SOURCE_CATALOG_READY=1
 
 echo "$(date '+%Y-%m-%d %H:%M:%S')|OK|version=$VERSION|rows=$TOTAL_ROWS|domains=$TOTAL_DOMAINS|categories=$TOTAL_CATS" \
 >> "$LOG"

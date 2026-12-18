@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Dead reclaimers must not block forever or erase the next live lock owner."""
 import os,signal,subprocess,time
+from pathlib import Path
 from fixture import PipelineFixture,SHELL,LIBDIR,function_source
 
 def until(path):
@@ -12,6 +13,19 @@ def stop(p):
         try:os.killpg(p.pid,signal.SIGKILL)
         except ProcessLookupError:pass
         p.communicate(timeout=5)
+
+def wait_worker_exit(pid):
+    stat = Path(f'/proc/{pid}/stat')
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            state = stat.read_text().rsplit(') ', 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        if state == 'Z':
+            return
+        time.sleep(.02)
+    raise AssertionError(f'leased worker {pid} did not exit')
 
 def paused_exec_source():
     # Static BusyBox may exec its own rm applet without PATH lookup. Pause the
@@ -109,12 +123,7 @@ with PipelineFixture() as f:
         assert r.returncode!=0,'orphan final rm lost its exclusion lease'
         assert (path/'pid').read_text()==str(dead.pid)+'\n','contender replaced the lock under a live final rm'
         resume.touch()
-        end=time.monotonic()+5
-        from pathlib import Path
-        while time.monotonic()<end:
-            stat=Path(f'/proc/{worker}/stat')
-            if not stat.exists() or stat.read_text().rsplit(') ',1)[1].split()[0]=='Z':break
-            time.sleep(.02)
+        wait_worker_exit(worker)
         r=f.invoke('vward_lock_take',path)
         assert r.returncode==0,(r.returncode,r.stderr,'a completed final writer blocked recovery forever')
     finally:stop(p)
@@ -135,12 +144,7 @@ with PipelineFixture() as f:
         r=f.invoke('vrj2_lock',j)
         assert r.returncode==75 and path.exists(),'v2 bypassed an orphan release utility'
         resume.touch()
-        end=time.monotonic()+5
-        from pathlib import Path
-        while time.monotonic()<end:
-            stat=Path(f'/proc/{worker}/stat')
-            if not stat.exists() or stat.read_text().rsplit(') ',1)[1].split()[0]=='Z':break
-            time.sleep(.02)
+        wait_worker_exit(worker)
         held=f.p/'new-held'
         q=subprocess.Popen(SHELL+['-c',f.script('vrj2_lock "$1" || exit $?; : > "$2";sleep 30'),'new',*map(str,f.libs),str(j),str(held)],
             env=f.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
@@ -181,12 +185,7 @@ for metadata_kind in ('journal','legacy'):
             assert (path/'pid').read_text()==str(q.pid)+'\n'
             resume.touch()
             if writer!=p.pid:
-                end=time.monotonic()+5
-                from pathlib import Path
-                while time.monotonic()<end:
-                    stat=Path(f'/proc/{writer}/stat')
-                    if not stat.exists() or stat.read_text().rsplit(') ',1)[1].split()[0]=='Z':break
-                    time.sleep(.02)
+                wait_worker_exit(writer)
             after={x.name:(x.read_bytes(),x.stat().st_mode&0o777) for x in path.iterdir()}
             assert after==baseline,'orphan metadata writer corrupted a replacement live owner'
         finally:stop(q);stop(p)
