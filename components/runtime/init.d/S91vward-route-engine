@@ -557,14 +557,24 @@ core_current()
     return 0
 }
 
-# core_fetch: the pinned build fetched in the background - started at most once an hour, a
-# failed download tried again every 10 minutes within it.
+# Throttle retries per expected digest, not across release changes or rollbacks.
 core_fetch()
 {
-    [ -z "$(find "$CORE_FETCH_TRY" -mmin -60 2>/dev/null)" ] || return 1
-    printf '' > "$CORE_FETCH_TRY" 2>/dev/null
+    CF_ARCH=$(core_arch) && CF_PIN=$(core_sum "$CF_ARCH") && [ -n "$CF_PIN" ] || return 1
+    CF_PREVIOUS=
+    if [ -f "$CORE_FETCH_TRY" ] && read -r CF_PREVIOUS < "$CORE_FETCH_TRY" &&
+       [ "$CF_PREVIOUS" = "$CF_PIN" ] &&
+       [ -n "$(find "$CORE_FETCH_TRY" -mmin -60 2>/dev/null)" ]; then
+        return 1
+    fi
+    CF_MARK=$(mktemp "$CORE_FETCH_TRY.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$CF_PIN" > "$CF_MARK" || ! mv -f "$CF_MARK" "$CORE_FETCH_TRY"; then
+        rm -f "$CF_MARK"
+        return 1
+    fi
     ( CF_N=0
       while [ "$CF_N" -lt 6 ]; do
+          read -r CF_ACTIVE < "$CORE_FETCH_TRY" && [ "$CF_ACTIVE" = "$CF_PIN" ] || break
           "$CORE_SELF" core-install && break
           CF_N=$((CF_N + 1)); sleep "${VWARD_CORE_FETCH_RETRY:-600}"
       done </dev/null >/dev/null 2>&1 & )

@@ -9,6 +9,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -19,6 +20,58 @@ DOMAINS = ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com",
 OLD = sorted(f"ip name-server {ip} {d} on OpkgTun0" for ip in ("1.1.1.1", "8.8.8.8") for d in DOMAINS)
 BUSYBOX = shutil.which("busybox")
 SHELL = [BUSYBOX, "sh"] if BUSYBOX else ["sh"]
+
+def test_auto_proof_refresh():
+    """Exercise the production pre-attachment gate without touching Keenetic."""
+    script = (HERE / "pilot.sh").read_text()
+    owned = next(line for line in script.splitlines() if line.startswith("owned_file()"))
+    helper = ""
+    if "\nauto_snapshot_current() {" in script:
+        helper = script.split("\nauto_snapshot_current() {", 1)[1].split("\n}", 1)[0]
+        helper = "auto_snapshot_current() {" + helper + "\n}"
+    gate = script.rsplit('fail media_dns_requires_zero_rules', 1)[1].split(
+        'record "$WORK/recovery"', 1)[0]
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        before, current = tmp / "before", tmp / "current"
+        start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+        now = int(time.time())
+
+        def proof(at, owner=f"{os.getpid()} {start}", tunnel="opkgtun0", zone="auto.example.edu"):
+            return f"tunnel={tunnel}\nowner={owner}\nobserved={at}\n{zone}\n"
+
+        baseline = proof(now - 5)
+        before.write_text(baseline)
+        cases = [
+            ("unchanged", baseline, True), ("refreshed", proof(now - 2), True),
+            ("changed owner", proof(now - 2, owner=f"{os.getpid()} 0"), False),
+            ("changed tunnel", proof(now - 2, tunnel="opkgtun1"), False),
+            ("changed scope", proof(now - 2, zone="other.example.edu"), False),
+            ("stale", proof(now - 901), False), ("future", proof(now + 600), False),
+            ("bad timestamp", proof("unavailable"), False),
+            ("incomplete", proof(now - 2).rstrip("\n"), False),
+        ]
+        for label, content, expected in cases:
+            current.write_text(content)
+            r = subprocess.run(SHELL + ["-c", f"""
+. "$ADMISSION"
+{owned}
+{helper}
+auto_routes_current() {{ :; }}
+fail() {{ printf '%s\\n' "$1" >&2; exit 1; }}
+{gate}
+"""], env=os.environ | {
+                "ADMISSION": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
+                "WORK": directory, "DEVICE": "opkgtun0", "VWARD_DNS_AUTO_ROLE": "1",
+                "VWARD_DNS_AUTO_PROOF": str(before), "VWARD_DNS_AUTO_STATE": str(current),
+            }, text=True, capture_output=True, timeout=5)
+            assert (r.returncode == 0) == expected, (label, r)
+
+
+test_auto_proof_refresh()
+if sys.argv[1:] == ["--proof-only"]:
+    print("DNS_AUTO_PROOF_REFRESH=PASS")
+    raise SystemExit(0)
 
 with tempfile.TemporaryDirectory() as temp:
     fake = Path(temp)

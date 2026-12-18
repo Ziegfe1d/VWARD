@@ -55,7 +55,7 @@ BLOCK = S91[S91.index("# ---- Autopodbor in Go"):S91.index('\ncase "$1" in')]
 
 def run(tmp: Path, script: str, stale=False) -> str:
     # The pinned sum: the stand-in core's own (the build this release wants) or another one.
-    pinned = "echo 0000" if stale else 'sha256sum "$VWARD_CORE_BIN" 2>/dev/null | cut -d" " -f1'
+    pinned = "echo 0000" if stale else '[ -f "$VWARD_CORE_BIN" ] && sha256sum "$VWARD_CORE_BIN" 2>/dev/null | cut -d" " -f1 || echo fixture-pin'
     h = tmp / "h.sh"
     h.write_text(f"""EVENT_LOG="{tmp}/events.log"
 VWARD_CORE_BIN="{tmp}/share/vward-core" VWARD_CORE_SELF="{tmp}/install.sh"
@@ -190,6 +190,21 @@ with tempfile.TemporaryDirectory() as t:
     run(tmp, "engine_start")
     if calls(tmp) != ["shell-start"]:
         fail("within the hour after a failed start: the shell engine")
+
+# A marker for a previous release must not delay the newly pinned core.
+with tempfile.TemporaryDirectory() as t:
+    tmp = Path(t)
+    (tmp / "install.sh").write_text(f'#!/bin/sh\necho "$@" >> "{tmp}/installed"\n')
+    (tmp / "install.sh").chmod(0o755)
+    (tmp / "try").write_text("previous-pin\n")
+    run(tmp, "core_fetch", stale=True)
+    time.sleep(0.5)
+    if not (tmp / "installed").exists() or (tmp / "installed").read_text().split() != ["core-install"]:
+        fail("a fresh marker for the old pin delayed the new core")
+    run(tmp, "core_fetch", stale=True)
+    time.sleep(0.5)
+    if (tmp / "installed").read_text().split() != ["core-install"]:
+        fail("a fresh marker for the current pin did not throttle a duplicate download")
 
 # fix.39.1: the core that already runs is checked too - an update of VWARD does not restart it
 # (15.11.2026: fix.39 installed, the core of fix.37 kept running). core_check_running: the pinned

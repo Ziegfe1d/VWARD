@@ -251,6 +251,32 @@ auto_routes_current() {
         date +%s > "$WORK/route-checked" && mv -f "$WORK/route-checked" "$MEDIA_RUN/route-checked"
 }
 
+auto_snapshot_current() {
+    auto_current=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
+    owned_file "$auto_current" && owned_file "${VWARD_DNS_AUTO_PROOF:-}" || return 1
+    # Compare one bounded snapshot. Only the observation time may change.
+    dd if="$auto_current" bs=9000 count=1 > "$WORK/auto-targets" 2>/dev/null &&
+        [ "$(wc -c < "$WORK/auto-targets")" -lt 9000 ] &&
+        [ "$(tail -c 1 "$WORK/auto-targets" | wc -l)" -eq 1 ] || return 1
+    {
+        IFS= read -r proof_header && IFS= read -r proof_owner && IFS= read -r proof_observed
+    } < "$WORK/auto-targets" || return 1
+    [ "$proof_header" = "tunnel=$DEVICE" ] || return 1
+    case "$proof_owner" in owner=*) proof_owner=${proof_owner#owner=} ;; *) return 1 ;; esac
+    proof_pid=${proof_owner%% *}
+    proof_started=${proof_owner#* }
+    case "$proof_observed" in observed=*) proof_observed=${proof_observed#observed=} ;; *) return 1 ;; esac
+    case "$proof_pid:$proof_started:$proof_observed" in *[!0-9:]*|:*|*::*|*:) return 1 ;; esac
+    [ "$proof_owner" = "$proof_pid $proof_started" ] || return 1
+    proof_now=$(date +%s) || return 1
+    [ "$proof_observed" -le "$proof_now" ] && [ "$proof_observed" -gt "$((proof_now - 900))" ] &&
+        [ "$proof_pid" -gt 1 ] && vward_pid_start_var "$proof_pid" && [ "$VA_PS" = "$proof_started" ] || return 1
+    case "$va_rest" in Z\ *|X\ *|x\ *) return 1 ;; esac
+    sed '3d' "$VWARD_DNS_AUTO_PROOF" > "$WORK/auto-before" &&
+        sed '3d' "$WORK/auto-targets" > "$WORK/auto-current" &&
+        cmp -s "$WORK/auto-before" "$WORK/auto-current"
+}
+
 auto_route_proof_fresh() {
     [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
     owned_file "$MEDIA_RUN/route-checked" && read -r auto_checked < "$MEDIA_RUN/route-checked" || return 1
@@ -888,8 +914,7 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
             capture_baseline
             [ ! -s "$WORK/before" ] || fail media_dns_requires_zero_rules
             if [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ]; then
-                auto_current=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
-                owned_file "$auto_current" && cmp -s "${VWARD_DNS_AUTO_PROOF:-}" "$auto_current" || fail dns_auto_snapshot_changed
+                auto_snapshot_current || fail dns_auto_snapshot_changed
                 auto_routes_current || fail dns_auto_route_unverified
             fi
             record "$WORK/recovery" "$RECOVERY" || fail cannot_record_restore
