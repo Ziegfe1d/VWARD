@@ -3860,6 +3860,27 @@ if [ "$ACTION" = "log" ]; then
         esac
     }
 
+    # Pull the bounded history in the DNS journal and in complete exports. The
+    # resolver accepts these diagnostic queries from the router itself.
+    log_dns_listener_history() {
+        DNS_PILOT="${VWARD_ROOT_PREFIX:-}/opt/bin/vward-dns-media.sh"
+        [ -x "$DNS_PILOT" ] || return 0
+        for DNS_ROLE in 0 1; do
+            if [ "$DNS_ROLE" = 0 ]; then DNS_NAME=media; else DNS_NAME=auto; fi
+            if DNS_RECORDS="$(VWARD_DNS_AUTO_ROLE="$DNS_ROLE" "$DNS_PILOT" faults 2>/dev/null)"; then
+                printf '%s\n' "$DNS_RECORDS" | LC_ALL=C awk -v role="$DNS_NAME" '
+                    $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ &&
+                    $2 ~ /^reason=[a-z_]+$/ && NF<=12 && length($0)<=255 && $0 !~ /[^a-zA-Z0-9: .,_=-]/ {
+                        print $1 "|DNS_LISTENER|role=" role "|" substr($0,length($1)+2)
+                    }'
+                DNS_STATE=read_ok
+            else
+                DNS_STATE=unavailable
+            fi
+            printf '%s|DNS_LISTENER_STATUS|role=%s result=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DNS_NAME" "$DNS_STATE"
+        done
+    }
+
     # log_show FILE SOURCE: live records, with the same limits applied after projection.
     log_show() {
         FILE="$1"
@@ -3919,6 +3940,7 @@ if [ "$ACTION" = "log" ]; then
         else
             echo "Журнал ещё не создан: программа пока ничего не записала."
         fi
+        if [ "$2" = dnsrules ] && { [ "$NAME" = dnsrules ] || [ -n "$FULL" ]; }; then log_dns_listener_history; fi
     }
 
     header_text
