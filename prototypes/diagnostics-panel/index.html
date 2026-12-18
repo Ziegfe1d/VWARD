@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>VWARD · Диагностика — макет</title>
+<style>
+:root{color-scheme:light;--bg:#f2f4f8;--surface:#fff;--line:#dde3eb;--text:#16202c;--muted:#5a6778;--accent:#0b6bcb;--accent-soft:#e6f0fb;--btn:#fff;--well:#f7f9fc;--warn:#794809;--warn-bg:#fbf0dc}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0e131a;--surface:#161d27;--line:#263241;--text:#e6ebf2;--muted:#a9b5c5;--accent:#84bcff;--accent-soft:#16304c;--btn:#0b1320;--well:#1b2430;--warn:#ffd280;--warn-bg:#3a2c14}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0e131a;--surface:#161d27;--line:#263241;--text:#e6ebf2;--muted:#a9b5c5;--accent:#84bcff;--accent-soft:#16304c;--btn:#0b1320;--well:#1b2430;--warn:#ffd280;--warn-bg:#3a2c14}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button{font:inherit}button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}button:not(:disabled){cursor:pointer}
+header{height:56px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 16px}
+.bar{margin:auto;max-width:1080px;width:100%;display:flex;align-items:center;gap:12px}.bar h1{margin:0;font-size:18px;font-weight:650;flex:1}
+.icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.icon-button{border:0;background:transparent;color:var(--muted);height:40px;width:40px;border-radius:12px;display:grid;place-items:center}
+main{width:min(100%,1080px);padding:16px 16px 102px;margin:auto}.crumb{font-size:13px;color:var(--muted);margin:0 0 16px 4px}.mock{font-size:12px;color:var(--muted)}
+h2{display:flex;gap:8px;align-items:center;font-size:15px;margin:0 0 8px 4px}h2 svg{color:var(--accent)}
+.panel{border:1px solid var(--line);background:var(--surface);border-radius:16px;padding:0 16px}
+.row{padding:14px 0;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px}.row+.row,.offline{border-top:1px solid var(--line)}.copy{flex:1 1 190px}.copy strong{font-weight:650}.hint{margin:4px 0 0;font-size:13px;color:var(--muted)}.save{background:var(--accent);color:var(--btn);border:0;border-radius:10px;min-height:44px;padding:8px 14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-weight:650}
+.pill{display:inline-block;background:var(--warn-bg);color:var(--warn);padding:4px 9px;border-radius:99px;font-size:12px;font-weight:650;white-space:nowrap}
+.offline{padding:14px 0 16px}.offline .row{padding:12px 0 10px}.offline .row:first-child{padding-top:0}.send{min-height:42px;border:1px solid var(--line);color:var(--muted);background:var(--well);padding:7px 12px;border-radius:10px}.toggle{width:42px;height:24px;padding:2px;border-radius:99px;background:var(--line);border:0;display:flex;align-items:center}.toggle:before{content:"";width:18px;height:18px;background:var(--surface);border-radius:50%;box-shadow:0 1px 3px #0003}.modes{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);padding:3px;gap:3px;background:var(--well);border-radius:11px}.modes button{min-width:0;min-height:40px;border:0;border-radius:8px;background:transparent;color:var(--muted);font-size:13px;padding:6px}.modes button[aria-pressed=true]{background:var(--surface);box-shadow:0 1px 3px #0001;font-weight:650}.note{font-size:13px;color:var(--muted);margin:12px 4px 0}.note:empty{display:none}.demo{margin:20px 4px;color:var(--muted);font-size:12px}
+@media(max-width:480px){.save{width:100%}.copy{flex-basis:160px}.panel{padding-inline:13px}main{padding-inline:12px}}
+[hidden]{display:none!important}.segments{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:4px;border-radius:999px;background:var(--well);margin-bottom:8px}.segments.two{grid-template-columns:repeat(2,minmax(0,1fr))}.segments button{min-width:0;min-height:42px;padding:6px;border:0;border-radius:999px;color:var(--muted);background:none;font-size:14px;font-weight:650;line-height:1.15}.segments button[aria-pressed=true]{color:var(--btn);background:var(--accent);box-shadow:0 2px 6px #0002}.extra{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.setting{margin:0 0 8px;color:var(--muted)}[data-theme=dark]{--accent:#4f9cf0}.nav{position:fixed;bottom:calc(10px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);width:min(1080px,calc(100% - 14px));border:1px solid var(--line);border-radius:29px;background:var(--surface);display:grid;grid-template-columns:repeat(5,minmax(0,1fr));padding:5px;color:var(--muted);box-shadow:0 8px 24px #0002}.nav span{display:grid;justify-items:center;gap:3px;padding:7px 0;border-radius:23px;font-size:11px;white-space:nowrap}.nav .selected{background:var(--accent-soft);color:var(--accent)}</style></head>
+<body><header><div class="bar"><span aria-hidden="true" style="color:var(--muted);font-size:22px">‹</span><h1>VWARD</h1><span class="mock">VWARD · Макет</span><button class="icon-button" id="theme" type="button" aria-label="Сменить тему"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.9 13.4a9 9 0 1 1-10.3-10.3 7 7 0 0 0 10.3 10.3Z"/></svg></button></div></header>
+<main><p class="crumb">Система / Диагностика</p>
+<section aria-labelledby="diag"><h2 id="diag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H5v15h14V5h-4M9 3h6v4H9zM8 13h2l2-3 2 6 2-3h1"/></svg>Диагностика</h2>
+<div class="panel">
+  <div class="row"><div class="copy"><strong>Локальный отчёт</strong><p class="hint">Сохраняется на устройство. Ничего не отправляется.</p></div><button id="save" class="save" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg>Сохранить диагностику</button></div>
+  <div class="offline">
+  <div class="row"><div class="copy"><strong id="send-label">Отправка диагностики</strong><p class="hint" id="later">Сервер приёма отчётов пока не подключён.</p></div><span class="pill">В разработке</span></div>
+  <div class="segments" role="group" aria-labelledby="send-label">
+    <button type="button" aria-pressed="true" data-mode="off">Выкл</button>
+    <button type="button" aria-pressed="false" data-mode="manual">Вручную</button>
+    <button type="button" aria-pressed="false" data-mode="auto">Авто</button>
+  </div>
+  <p class="hint" id="mode-note" aria-live="polite" hidden></p>
+  <div class="extra" id="manual" hidden><button class="send" disabled aria-describedby="later">Отправить отчёт</button><p class="hint">После подключения сервера перед отправкой можно будет посмотреть отчёт.</p></div>
+  <div class="extra" id="auto" hidden><p id="auto-label" class="setting">Что отправлять автоматически</p>
+  <div class="segments two" role="group" aria-labelledby="auto-label"><button type="button" aria-pressed="true">Только сбои</button><button type="button" aria-pressed="false">Сбои и сводка работы</button></div></div>
+  </div></div><p class="note" role="status" id="state"></p></section>
+<p class="demo">Это макет. Режимы можно переключать для примера, но ничего не отправляется. Кнопка сохранения скачивает отчёт с вымышленными данными.</p>
+<noscript><p class="demo">Для скачивания примера открой HTML в браузере с JavaScript.</p></noscript></main><div aria-hidden="true" class="nav"><span><svg class="icon" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8M5 10v11h5v-6h4v6h5V10"/></svg>Обзор</span><span><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Сеть</span><span><svg class="icon" viewBox="0 0 24 24"><path d="m12 3 8 4v5c0 4-3 7-8 9-5-2-8-5-8-9V7zM8 12l3 3 5-6"/></svg>VPN</span><span><svg class="icon" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/></svg>Маршруты</span><span class="selected"><svg class="icon" viewBox="0 0 24 24"><path d="M5 12h.01m7 0h.01m7 0h.01" stroke-width="3"/></svg>Ещё</span></div>
+<script>
+const modeNotes = {off: '', manual: 'После подключения сервера отчёт можно будет отправить вручную.', auto: 'После подключения сервера отчёты смогут отправляться автоматически.'};
+document.querySelectorAll('.segments').forEach(group => {
+  group.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || !group.contains(button)) return;
+    group.querySelectorAll('button').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+    const mode = button.dataset.mode;
+    if (!mode) return;
+    document.getElementById('manual').hidden = mode !== 'manual';
+    document.getElementById('auto').hidden = mode !== 'auto';
+    const note = document.getElementById('mode-note');
+    note.textContent = modeNotes[mode];
+    note.hidden = mode === 'off';
+  });
+});
+
+document.getElementById('theme').onclick = () => {
+  const page = document.documentElement;
+  const dark = page.dataset.theme ? page.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  page.dataset.theme = dark ? 'light' : 'dark';
+};
+document.getElementById('save').onclick = () => {
+  const sample = { example: true, model: 'Keenetic Viva', vward_version: 'demo', events: [{ component: 'DNS', code: 'UPSTREAM_TIMEOUT', count: 2 }] };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(sample, null, 2) + '\n'], {type: 'application/json'}));
+  const link = document.createElement('a');
+  link.href = url; link.download = 'vward-diagnostics-example.json';
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  document.getElementById('state').textContent = 'Пример отчёта подготовлен для скачивания.';
+};
+</script></body></html>
