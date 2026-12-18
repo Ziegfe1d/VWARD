@@ -45,7 +45,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
 
-var version = "proto-5"
+const componentVersion = "0.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -53,7 +53,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", componentVersion, runtime.GOOS, runtime.GOARCH)
 	case "probe":
 		probe(os.Args[2:])
 	case "dry-run":
