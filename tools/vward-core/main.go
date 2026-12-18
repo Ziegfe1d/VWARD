@@ -75,6 +75,14 @@ func main() {
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
 			os.Exit(1)
 		}
+	case "ru-wan-preview":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := ruWANPreview(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "service-route-plan":
 		if len(os.Args) != 3 {
 			usage()
@@ -115,6 +123,7 @@ func usage() {
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
+		"       | ru-wan-preview WAN (saved running-config on stdin; no writes)\n"+
 		"       | service-route-plan-fresh CATALOG (read-only running-config, JSON on stdin)\n"+
 		"       | list add|remove|exclude|unexclude|pin LIST DOMAIN | unadapt DOMAIN | clear|delete LIST | merge SRC DST\n"+
 		"       | list route LIST IFACE|none | retarget FROM TO GROUP...")
