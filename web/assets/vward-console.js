@@ -1084,6 +1084,7 @@ function logFeed(text) {
   return out.join('');
 }
 const DETAILS = {
+  'd-about': { title: 'О программе', parent: 'system', data: ['status'] },
   'd-diag': { title: 'Диагностика', parent: 'system' },
   'd-stability': { title: 'Стабильность', parent: 'system', data: ['stab', 'status'] },
   'd-files': { title: 'Файлы VWARD', parent: 'system', data: ['files'] },
@@ -1171,6 +1172,7 @@ function idOf(path) {
   let p = '/' + String(path || '').split(/[?#]/)[0].replace(/^\/+|\/+$/g, '');
   // «Обновления» live in «Система» since 2026-10-17: old links still open.
   if (p === '/updates' || p.startsWith('/updates/')) p = '/system' + p.slice(8);
+  if (p === '/vpn/events-policy') return 'a-policy'; // Bookmark from the previous location.
   if (p === '/' || p === '/index.html') return 'overview';
   const hit = PAGES.map(x => x.id).concat(Object.keys(DETAILS)).find(id => pathOf(id) === p);
   if (hit) return hit;
@@ -1235,7 +1237,7 @@ const FOLDED = store.get('vward-folded', {});
 const foldKey = title => current + '|' + title;
 // «В разработке» starts folded (owner 13.11.2026: a third of the screen for two «скоро»); the owner's own
 // choice is kept: 1 folded, 0 open, none - as by default.
-const foldDefault = key => /\|В разработке$/.test(key);
+const foldDefault = key => /\|(?:В разработке|Расширенные(?: · .*)?)$/.test(key);
 const isFolded = key => Object.prototype.hasOwnProperty.call(FOLDED, key) ? !!FOLDED[key] : foldDefault(key);
 function foldToggle(key) {
   const to = !isFolded(key);
@@ -2161,8 +2163,13 @@ function aiPage() {
   // The server does not answer (01.11.2026: the subscription ended): its domains do not resolve.
   const sdDead = a && sd.alive === 'no' ? panel('Smart DNS не отвечает', '<p class="result-note warn">Сервер Smart DNS не отвечает на DNS-запросы: сайты, привязанные к нему (' +
     fmtInt((sd.keenetic || 0) + (sd.agh_domains || 0)) + '), не открываются. Уберите сервер кнопкой ниже или переведите сервисы на VPN.</p>') : '';
-  return loadError(['ai']) + actionRecovery(a && a.recovery) + sdDead + aiQuestion(sd) + aiRoomPanel(sd) +
-    panel('Smart DNS', '<dl class="kv">' + ctrlRow('Smart DNS', sw('data-sd-feature', !!(a && a.smartdns_enabled), 'Smart DNS', !cfgOk() || !a || (!a.smartdns_enabled && !sd.own)),
+  const media = ((S.route || {}).media_dns || {}).state;
+  const mediaText = { ready: 'Подключены', waiting_vpn: 'Ожидают VPN', recovering: 'Проверяются', recovery_required: 'Требуется восстановление', unverified: 'Состояние не подтверждено' };
+  return loadError(['ai']) + actionRecovery(a && a.recovery) + sdDead + panel('Состояние DNS', kv([
+    ['Smart DNS', !a ? 'нет данных' : !a.smartdns_enabled ? 'Выключен' : sd.alive === 'yes' && !noSd ? 'Сервер отвечает' : 'Ответ сервера не подтверждён', a && a.smartdns_enabled && (sd.alive !== 'yes' || noSd) ? 'warn' : ''],
+    ['Ручные DNS-зоны', mediaText[media] || 'нет данных', mediaText[media] && media !== 'ready' ? 'warn' : '']
+  ])) + aiQuestion(sd) + aiRoomPanel(sd) +
+    panel('Расширенные · Smart DNS', '<dl class="kv">' + ctrlRow('Smart DNS', sw('data-sd-feature', !!(a && a.smartdns_enabled), 'Smart DNS', !cfgOk() || !a || (!a.smartdns_enabled && !sd.own)),
         a && a.smartdns_enabled ? 'включён: режим «DNS» доступен, пока сервер отвечает; Keenetic - не больше 8 строк' :
           'выключен: VWARD не пишет строки Smart DNS в Keenetic и AdGuard Home и не проверяет сервер; ' +
           (a && !sd.own ? 'включить можно, когда задан свой сервер DoH (ниже)' : 'включается, только если сервер отвечает')) + '</dl>' +
@@ -2364,28 +2371,20 @@ function resetPanel() {
 }
 
 /* ---------- Управление ----------
-   Every switch of VWARD in one place (owner 2026-10-17): the same switches, handlers and
-   confirmations as on their own pages, so nothing new runs on the router. */
+   Shortcut directory: each setting has one owner screen and its existing handler. */
 function controlPage() {
-  const ok = cfgOk(), a = S.ads || {}, g = a.dns_guard || {}, L = S.lists, x = S.ext || {}, fw = x.firmware || {};
-  // A group with nothing to set is left out (fix.38: no empty cards).
-  const group = (title, rows, after) => rows.filter(Boolean).length ? panel(title, '<dl class="kv">' + rows.filter(Boolean).join('') + '</dl>' + (after || '')) : '';
-  // fix.38: the parts' own switches (components, agents) live in «Компоненты» only; here the settings.
+  const x = S.ext || {}, a = S.ads || {};
   return loadError(['config']) + cfgNote() +
-    panel('Компоненты и агенты', kv([['Включить или выключить часть VWARD', 'в «Компонентах»', '', 'utils']])) +
-    group('Маршруты', [
-      ctrlRow('Маршрутизация по доменам', sw('data-cfg-rt="adaptive-mode"', cfgRoute().adaptive_per_domain === true, 'Маршрутизация по доменам', !ok), 'Выкл — единый маршрут для сервиса. Вкл — отдельный маршрут для каждого домена.'),
-      L ? ctrlRow('Агент Smart DNS', sw('data-smartdns-guard', L.smartdns_guard !== false, 'Агент Smart DNS', !ok), 'не пускать домены Smart DNS в VPN') : ''],
-      '') +
-    group('Реклама и DNS', [
-      a.agh_connected ? ctrlRow('Все устройства через AdGuard Home', sw('data-dnsg="enforce"', g.enforce === '1', 'Все устройства через AdGuard Home', g.upstream !== 'encrypted' && g.enforce !== '1')) : '',
-      a.agh_connected ? ctrlRow('Выводить AdGuard Home из DNS при сбое', sw('data-dnsg="chain"', g.chain !== '0', 'Выводить AdGuard Home из DNS при сбое')) : ''],
-      '') +
-    group('Автоматика', [S.ext ? ctrlRow('Обновлять AdGuard Home', sw('data-ext-auto="agh"', x.auto && x.auto.agh, 'Обновлять AdGuard Home автоматически')) : '',
-      S.ext ? ctrlRow('Обновлять Entware', sw('data-ext-auto="entware"', x.auto && x.auto.entware, 'Обновлять пакеты Entware автоматически')) : '',
-      S.ext && fw.auto_update != null ? ctrlRow('Обновлять прошивку', sw('data-fw-auto', fw.auto_update, 'Обновлять прошивку автоматически')) : '',
-      ''], '') +
-    panel('Отключить VWARD целиком', kv([['Аварийное отключение', 'в «Системе»', '', 'system']]), { icon: 'power' });
+    panel('Компоненты и агенты', kv([['Включить или выключить часть VWARD', 'открыть', '', 'utils']])) +
+    panel('Настройки', kv([
+      ['Маршрутизация по доменам', 'открыть', '', 'd-adaptive'],
+      ['Агент Smart DNS', 'открыть', '', 'd-smartdns'],
+      a.agh_connected ? ['Параметры AdGuard Home', 'открыть', '', 'd-agh'] : null,
+      x.agh ? ['Обновлять AdGuard Home', 'открыть', '', 'u-agh'] : null,
+      ['Обновлять Entware', 'открыть', '', 'u-opkg'],
+      ['Обновлять прошивку', 'открыть', '', 'u-fw'],
+      ['Аварийное отключение', 'в «Системе»', '', 'system']
+    ]));
 }
 
 /* ---------- В разработке ----------
@@ -2479,6 +2478,28 @@ const wifiClientRow = c => '<li class="row link" role="button" tabindex="0" data
 
 const RENDER = {
   'd-control'() { return controlPage(); },
+  'd-about'() {
+    const p = plat();
+    return panel('О программе', kv([
+      ['Программа', 'VWARD'], ['Установленная версия', p.version || 'нет данных'],
+      ['Номер сборки', p.last_sequence || 'нет данных'],
+      ['Подпись установленной сборки', 'не проверялась на этой странице']
+    ])) +
+      panel('Исходный код и поддержка', kv([
+        ['Исходный код', 'Открыть GitHub', '', 'https://github.com/Ziegfe1d/VWARD'],
+        ['Сообщить о проблеме', 'Открыть Issues', '', 'https://github.com/Ziegfe1d/VWARD/issues/new/choose'],
+        ['Что нового', 'открыть', '', 'd-notes']
+      ]), { desc: 'Сведения доступны в домашней сети. Для ссылок нужен интернет.' }) +
+      panel('Лицензии', kv([
+        ['VWARD', 'MIT', '', 'https://github.com/Ziegfe1d/VWARD/blob/dev/LICENSE'],
+        ['AdGuard dnsproxy', 'Apache-2.0', '', 'https://github.com/AdguardTeam/dnsproxy/blob/master/LICENSE'],
+        ['miekg/dns', 'BSD-3-Clause', '', 'https://github.com/miekg/dns/blob/master/LICENSE'],
+        ['Xray-core', 'MPL-2.0', '', 'https://github.com/XTLS/Xray-core/blob/main/LICENSE'],
+        ['amneziawg-go', 'MIT', '', 'https://github.com/amnezia-vpn/amneziawg-go/blob/master/LICENSE']
+      ]) + '<details class="ai-detail"><summary>Текст лицензии VWARD</summary><pre class="logbox">' +
+        esc("MIT License\n\nCopyright (c) 2026 Ziegfe1d\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n") + '</pre></details>',
+      { desc: 'Лицензии компонентов проекта; список не подтверждает, что компонент установлен.' });
+  },
   ai() { return aiPage(); },
   overview() {
     const list = cardOrder.filter(id => editing || !hiddenCards.includes(id));
@@ -2565,25 +2586,27 @@ const RENDER = {
       recovery_required: 'Требуется восстановление',
       unverified: 'Состояние не подтверждено'
     }[mediaDns];
+    const sources = routeSourcesRow(r);
     return loadError(['route']) + sitePanel() +
-      panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
-        cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
-        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>') +
+      ((mediaDnsLabel && mediaDns !== 'ready') || sources[2] ? panel('Требует внимания', kv([
+        mediaDnsLabel && mediaDns !== 'ready' ? ['Ручные DNS-зоны', mediaDnsLabel, 'warn', 'ai'] : null,
+        sources[2] ? sources : null
+      ])) : '') +
       panel('Домены через VPN', kv([
         ['Доменные списки', lists ? fmtInt(lists.length) + ' ' + plural(lists.length, 'список', 'списка', 'списков') : '—', '', 'lists', '', lists ? fmtInt(doms) + ' ' + plural(doms, 'домен', 'домена', 'доменов') : ''],
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',
           svc && svc.length ? svc.slice(0, 2).map(e => svcName(e.id || e)).join(', ') + (svc.length > 2 ? ' и другие' : '') : 'YouTube, ChatGPT и другие'],
-        ['Автоподбор доменов', auto ? countText(nAd) : 'выключен', auto ? '' : 'warn', 'd-adaptive', '', ''],
-        mediaDnsLabel ? ['Ручные DNS-зоны', mediaDnsLabel, mediaDns === 'ready' ? '' : 'warn'] : null,
-        routeSourcesRow(r)
+        ['Автоподбор доменов', auto ? countText(nAd) : 'выключен', auto ? '' : 'warn', 'd-adaptive', '', '']
       ])) +
-      panel('Подсети через VPN', kv([
+      panel('Расширенные', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
+        cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
+        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>' + kv([
+        sources[2] ? null : sources,
         ['Подсети туннелей', rs.nets == null ? '—' : rs.nets ? fmtInt(rs.nets) : 'нет', '', null, '', rs.nets ? 'подсети, добавленные в туннели' : ''],
         ['IP-категории', !rs.ipOn ? 'выкл' : rs.ipCategories === 0 ? 'нет' : rs.ipCategories != null ? fmtInt(rs.ipActive) + ' из ' + fmtInt(rs.ipCategories) : '—', '', 'd-ipcats', '',
           r.ip && r.ip.managed_routes ? fmtInt(r.ip.managed_routes) + ' ' + plural(num(r.ip.managed_routes) || 0, 'подсеть', 'подсети', 'подсетей') : ''],
-        ['Обновление IP-категорий', ipSyncStamp((r.ip || {}).last_sync), '', 'a-policy']
-      ])) +
-      panel('История', kv([['Сверка маршрутов', '', '', 'a-routing']]));
+        ['Сверка маршрутов', 'открыть', '', 'a-routing']
+      ]));
   },
 
 
@@ -2849,26 +2872,29 @@ const RENDER = {
           // fix.38.1: the number on the right, the names under it (six lines on a phone before).
           return ['Управление', off.length ? 'выключено ' + off.length : 'всё включено', odd ? 'warn' : '', 'd-control', '', off.length ? off.join(', ') : 'все выключатели VWARD']; })(),
         agentsRow(),
+        ['О программе', 'открыть', '', 'd-about'],
         ['Диагностика', dg.length ? (dg.length - bad) + ' из ' + dg.length + ' в норме' : 'не запускалась', bad ? 'warn' : '', 'd-diag'],
         (() => { const sc = stabScore(stabRows(S.stab, 86400), stabChecks(S.stab)); return ['Стабильность', sc && sc.index != null ? sc.index + '% за сутки' : S.stab ? 'не проверено' : '…', stabCls(sc && sc.index), 'd-stability']; })()
       ])) +
-      panel('Хранилище', kv([['Свободно', fmtKB(g.free_kb) + ' из ' + fmtKB(g.total_kb)], ['Файловая система', g.filesystem || '—'],
+      panel('Хранилище', kv([['Свободно', fmtKB(g.free_kb) + ' из ' + fmtKB(g.total_kb)],
         (() => { const f = !fl ? ['', '—'] : fl.errors ? ST.bad : ST.on;
           return ['Флешка', f[1], f[0], '', '', !fl ? '' : fl.errors ? 'ошибок: ' + fl.errors + (fl.io ? ', из них чтения и записи: ' + fl.io : '') + (fl.where && fl.where.length ? ' · ' + fl.where.join(', ') : '') : 'ошибок нет']; })(),
         (() => { const it = g.integrity || null;
           // The maintenance agent's daily look at the program files (fix.28.3).
           if (!it || !it.at) return ['Целостность файлов', 'ещё не проверялась', '', 'a-integrity', '', 'раз в сутки, ночью'];
           return ['Целостность файлов', it.spoiled ? 'испорчено: ' + it.spoiled : 'в порядке', it.spoiled ? 'crit' : '', 'a-integrity', '',
-            'проверено ' + fmtInt(it.files) + ' ' + plural(it.files, 'файл', 'файла', 'файлов') + ' · ' + fmtStamp(it.at) + (it.unknown ? ' · изменено неизвестно кем: ' + it.unknown : '')]; })(),
-        ['Файлы VWARD', 'открыть', '', 'd-files']])) +
-      cleanupPanel() +
+            'проверено ' + fmtInt(it.files) + ' ' + plural(it.files, 'файл', 'файла', 'файлов') + ' · ' + fmtStamp(it.at) + (it.unknown ? ' · изменено неизвестно кем: ' + it.unknown : '')]; })()])) +
       backupPanel() +
+      panel('Расширенные', kv([
+        ['Файловая система', g.filesystem || '—'],
+        ['Файлы VWARD', 'открыть', '', 'd-files'],
+        ['Время работы', fmtUptime(r.uptime_sec)]
+      ]) + cleanupPanel() + resetPanel()) +
       panel('Устройство', kv([
         ['Модель', r.model || '—'], ['KeeneticOS', r.version || '—'],
-        ['Веб-интерфейс Keenetic', prof().lan_address || location.hostname, '', 'http://' + (prof().lan_address || location.hostname) + '/'],
-        ['Время работы', fmtUptime(r.uptime_sec)]
+        ['Веб-интерфейс Keenetic', prof().lan_address || location.hostname, '', 'http://' + (prof().lan_address || location.hostname) + '/']
       ])) +
-      soonPanel('system') + resetPanel() + offPanel();
+      soonPanel('system') + offPanel();
   },
 
   updatesPanel() {
@@ -2879,6 +2905,7 @@ const RENDER = {
     const fwVal = !x.firmware ? (S.ext ? 'нет данных' : '—') : fw.update_available ? 'доступна новая' : fw.title || fw.release;
     return panel('Обновления', kv([
         ['VWARD', vwardVal, pon ? 'info' : '', 'u-vward', '', pon ? 'установлена ' + (verHuman(p.version, p.last_sequence) || '—') : autoText(isTrue(p.auto_apply))],
+        ['Компоненты VWARD', 'открыть', '', 'utils'],
         ['AdGuard Home', aghVal, agh.available ? 'info' : '', 'u-agh', '', agh.available ? 'установлена ' + extVer(agh.installed) : autoText(x.auto && x.auto.agh)],
         ['Прошивка Keenetic', fwVal, fw.update_available ? 'info' : '', 'u-fw', '', fw.channel ? 'канал ' + fwChannel(fw.channel) + ' · ' + autoText(fw.auto_update) : ''],
         ['Пакеты Entware', pk.length ? pk.length + ' ' + plural(pk.length, 'обновление', 'обновления', 'обновлений') : S.ext && !x.checked_at ? 'не проверялись' : 'актуальны', pk.length ? 'info' : '', 'u-opkg', '', x.installed_count ? 'установлено ' + x.installed_count + ' · ' + autoText(x.auto && x.auto.entware) : '']
@@ -2983,7 +3010,8 @@ const RENDER = {
       panel('Настройки обновлений', '<dl class="kv">' +
         ctrlRow('Установка обновлений', choiceSlider('upd-mode', [['auto', 'Сама'], ['schedule', 'По времени'], ['manual', 'Вручную']], mode, 'Установка обновлений'), ({ auto: 'сразу после проверки подписи', schedule: 'критические исправления - сразу', manual: 'только проверка и уведомление' })[mode]) +
         (mode === 'schedule' ? ctrlRow('Время установки', sel('data-cfg-upd="install_time"', 'Время установки', withCur(HOURS, winStart, ''), winStart), 'обновление ставится при первой проверке после этого времени') : '') +
-        ctrlRow('Интервал проверки', segSel('data-cfg-upd="check_interval_seconds"', 'Интервал проверки', [[900, '15 мин'], [3600, '1 час'], [21600, '6 часов'], [86400, '24 часа']], interval)) +
+        '</dl>' + kv([['Канал обновлений', ({ main: 'Стабильная', dev: 'Разработка', custom: 'свой адрес' })[feed] || 'нет данных']])) +
+      panel('Расширенные', '<dl class="kv">' + ctrlRow('Интервал проверки', segSel('data-cfg-upd="check_interval_seconds"', 'Интервал проверки', [[900, '15 мин'], [3600, '1 час'], [21600, '6 часов'], [86400, '24 часа']], interval)) +
         ctrlRow('Способ обновления', choiceSlider('upd-method', [['full', 'Целиком'], ['files', 'Изменённые файлы']], uc.update_method === 'files' ? 'files' : 'full', 'Способ обновления'),
           uc.update_method === 'files' ? 'скачиваются только изменённые файлы; если не вышло - пакет целиком' : 'скачивается весь пакет; если не вышло - изменённые файлы') +
         (FEED_HINT[feed] ? ctrlRow('Канал', choiceSlider('upd-feed', [['main', 'Стабильная'], ['dev', 'Разработка']], feed, 'Канал обновлений'), FEED_HINT[feed]) : '') +
@@ -2996,8 +3024,7 @@ const RENDER = {
     const sec = S.security || {}, l = sec.listener || {}, au = S.auth || {};
     return loadError(['security']) +
       // Four short choices: a slider like the Wi-Fi bands (owner 2026-10-17).
-      panel('Оформление', '<p class="panel-desc" data-key="Тема">Тема' + (theme === 'time' ? ': светлая с 07:00 до 20:00, тёмная ночью' : '') + '</p>' + themeSlider() +
-        '<div class="panel-actions">' + btn('view-reset', 'reset', 'Вид Панели по умолчанию') + '</div>',
+      panel('Оформление', '<p class="panel-desc" data-key="Тема">Тема' + (theme === 'time' ? ': светлая с 07:00 до 20:00, тёмная ночью' : '') + '</p>' + themeSlider(),
         { desc: 'Тема, меню и порядок карточек хранятся в этом браузере.' }) +
       panel('Вход в Панель', '<dl class="kv">' + ctrlRow('Вход по учётной записи Keenetic', sw('data-auth', !!(au.enabled || authForm), 'Вход по учётной записи Keenetic', !S.auth),
           au.enabled ? (au.logged_in ? 'вы вошли как ' + au.login + ' · сессия ' + au.session_hours + ' ч' : 'нужен вход') : 'выключен: Панель открыта всем в домашней сети') +
@@ -3007,10 +3034,10 @@ const RENDER = {
         kv([['Адрес Панели', (l.address || location.hostname) + ':' + (l.port || location.port || '80')]]) +
         (au.enabled && au.logged_in ? '<div class="panel-actions">' + btn('logout', 'logout', 'Выйти') + '</div>' : ''),
       { desc: au.enabled ? 'Сессия действует ' + (au.session_hours || 12) + ' ч. После 5 неверных попыток вход блокируется на 5 минут.' + (au.devices_only ? ' Устройства вне списка Keenetic входят логином и паролем Keenetic. Если доступ потерян: по SSH выполните /opt/bin/vward-console-config.sh console-devices 0.' : '') : '' }) +
-      panel('Меню', '<div class="tabbar preview" data-key="Разделы на панели">' + tabsHtml() + '</div><dl class="kv">' + PAGES.map(p => {
+      panel('Расширенные', '<div class="tabbar preview" data-key="Разделы на панели">' + tabsHtml() + '</div><dl class="kv">' + PAGES.map(p => {
         const on = tabIds.includes(p.id), i = tabIds.indexOf(p.id);
         return ctrlRow(p.title, (on ? '<span class="order-btns"><button class="icon-btn" type="button" data-move="' + p.id + ':up" aria-label="Выше"' + (i === 0 ? ' disabled' : '') + '>' + ico('up') + '</button><button class="icon-btn" type="button" data-move="' + p.id + ':down" aria-label="Ниже"' + (i === tabIds.length - 1 ? ' disabled' : '') + '>' + ico('down') + '</button></span>' : '') + sw('data-tabpick="' + p.id + '"', on, 'Показывать «' + p.title + '» на панели'));
-      }).join('') + '</dl>', { desc: 'До ' + TAB_MAX + ' разделов и их порядок. Остальные разделы - в меню «Ещё».' }) +
+      }).join('') + '</dl><div class="panel-actions">' + btn('view-reset', 'reset', 'Вид Панели по умолчанию') + '</div>', { desc: 'До ' + TAB_MAX + ' разделов и их порядок. Остальные разделы - в меню «Ещё».' }) +
       soonPanel('settings');
   },
 
@@ -3259,9 +3286,9 @@ const RENDER = {
   'd-ipcats'() {
     const ip = (S.route && S.route.ip) || {}, act = ip.active || [], idx = (ip.index || []).slice().sort((a, b) => (act.includes(b.name) - act.includes(a.name)) || a.name.localeCompare(b.name)), off = cfgRoute().ip_excluded || [], held = {};
     (ip.smartdns_held || []).forEach(h => { held[h.category] = held[h.category] || h.domain; });
-    return cfgNote() + panel('IP-категории', idx.length ? '<dl class="kv">' + idx.map(x => ctrlRow(x.name, sw('data-ipcat="' + esc(x.name) + '"', !off.includes(x.name), 'IP-категория ' + x.name, !cfgOk()), fmtInt(x.cidr) + ' ' + plural(x.cidr, 'сеть', 'сети', 'сетей') + (act.includes(x.name) ? ' · сейчас через VPN' : held[x.name] ? ' · не включена: в ней адрес Smart DNS (' + esc(held[x.name]) + ')' : ''))).join('') + '</dl>' : empty('Каталог IP-категорий ещё не загружен'),
+    return cfgNote() + panel('Обновление IP-категорий', kv([['Последнее обновление и история', ipSyncStamp(ip.last_sync), '', 'a-policy']])) + panel('IP-категории', idx.length ? '<dl class="kv">' + idx.map(x => ctrlRow(x.name, sw('data-ipcat="' + esc(x.name) + '"', !off.includes(x.name), 'IP-категория ' + x.name, !cfgOk()), fmtInt(x.cidr) + ' ' + plural(x.cidr, 'сеть', 'сети', 'сетей') + (act.includes(x.name) ? ' · маршруты применены' : held[x.name] ? ' · не включена: в ней адрес Smart DNS (' + esc(held[x.name]) + ')' : ''))).join('') + '</dl>' : empty('Каталог IP-категорий ещё не загружен'),
       { desc: compOn('policy-sync') ? 'Подсети сервисов, которые идут через VPN.' :
-        'IP-категории выключены в «Компонентах»: ночная сверка не идёт, выбор ниже сохраняется и применится после включения. Метка «сейчас через VPN» - маршруты, которые уже есть в Keenetic.' });
+        'IP-категории выключены в «Компонентах»: ночная сверка не идёт, выбор ниже сохраняется и применится после включения. Метка «маршруты применены» означает, что маршруты есть в Keenetic, а не что измерен путь трафика.' });
   },
   'd-querylog'() {
     const q = S.qlog, f = [['all', 'Все'], ['blocked', 'Заблокированные'], ['allowed', 'Разрешённые'], ['review', 'На проверке']];
@@ -3555,8 +3582,8 @@ function tunnelsQualityPanel() {
   const cur = prof().tunnel_interface, a = x.auto || {};
   // Settings only: the tunnels and their quality are in «Туннели» above (owner 2026-10-12: one
   // place to open a tunnel from).
-  return panel('Резервный туннель', (x.fallback_from ? '<p class="field-warn">«' + esc(tunLabel(x.fallback_from)) + '» не отвечал' + (x.fallback_at ? ' с ' + esc(fmtTime(x.fallback_at * 1000)) : '') + ': маршруты VWARD переведены на «' + esc(tunLabel(cur)) + '».' + (x.return_home ? ' Вернутся, когда он будет отвечать 3 минуты подряд.' : '') + '</p>' : '') +
-    ((x.lists_moved || []).length ? '<p class="field-warn">Списки со своим туннелем на запасном' + (x.return_home ? ': вернутся, когда их туннель будет отвечать 3 минуты подряд' : '') + '.</p>' + kv(x.lists_moved.map(m => [listLabel(m.name), tunLabel(m.to), 'warn', 'l-' + m.name, '', 'свой туннель «' + tunLabel(m.from) + '»' + (m.at ? ', переведён ' + fmtTime(m.at * 1000) : '')])) : '') + '<dl class="kv">' +
+  return (x.fallback_from || (x.lists_moved || []).length ? panel('Резервный туннель', (x.fallback_from ? '<p class="field-warn">«' + esc(tunLabel(x.fallback_from)) + '» не отвечал' + (x.fallback_at ? ' с ' + esc(fmtTime(x.fallback_at * 1000)) : '') + ': маршруты VWARD переведены на «' + esc(tunLabel(cur)) + '».' + (x.return_home ? ' Вернутся, когда он будет отвечать 3 минуты подряд.' : '') + '</p>' : '') +
+    ((x.lists_moved || []).length ? '<p class="field-warn">Списки со своим туннелем на запасном' + (x.return_home ? ': вернутся, когда их туннель будет отвечать 3 минуты подряд' : '') + '.</p>' + kv(x.lists_moved.map(m => [listLabel(m.name), tunLabel(m.to), 'warn', 'l-' + m.name, '', 'свой туннель «' + tunLabel(m.from) + '»' + (m.at ? ', переведён ' + fmtTime(m.at * 1000) : '')])) : '')) : '') + panel('Расширенные · Резервный туннель', '<dl class="kv">' +
     ctrlRow('Запасной туннель', sw('data-cfg-tq="tunnel-fallback"', x.fallback !== false, 'Запасной туннель', !cfgOk()), 'туннель не отвечает - его маршруты и списки переходят на лучший отвечающий туннель; если такого нет - идут напрямую') +
     ctrlRow('Возвращать на основной', sw('data-cfg-tq="tunnel-return"', x.return_home !== false, 'Возвращать на основной', !cfgOk()), 'туннель отвечает 15 минут подряд - маршруты и списки возвращаются на него') +
     ctrlRow('Выбирать лучший туннель', sw('data-cfg-ta="enabled"', a.enabled === true, 'Выбирать лучший туннель', !cfgOk()), 'маршруты VWARD переходят на туннель, который лучше на 30% 15 минут подряд; не чаще раза в 30 минут - переключение рвёт открытые соединения') +
@@ -3578,17 +3605,15 @@ function vpnGuardPanel() {
   const wg = st().wg || {}, ti = prof().tunnel_interface, dt = (wg.interfaces || []).find(t => t.name === ti);
   // Keenetic's «auto» routes skip a tunnel that is down: the lists then go direct whatever the agent did.
   const direct = isTrue(wg.failopen_active) || (dt && !isTrue(dt.connected)), watch = agentsMode().network === 'watch';
+  const unknown = !isTrue(wg.failopen_active) && (wg.interfaces_unknown || !dt);
   return panel('Агент VPN', '<dl class="kv">' + ctrlRow('Агент VPN', sw('data-cfg-tg', guardOn(), 'Агент VPN', !cfgOk())) + '</dl>' +
     confirmBox('tg-off', 'Выключить агент VPN? При отказе туннеля маршрутизация списков VPN не переключится на резервный канал.', 'Выключить', true) + kv([
-    ['Маршрутизация списков', direct ? 'Напрямую' : 'VPN', direct ? 'warn' : 'ok', null, '', direct && dt && tunLost(dt) ? 'у туннеля по умолчанию нет настроек' : direct && !isTrue(wg.failopen_active) ? 'туннель по умолчанию не в сети' : ''],
-    current === 'a-tunnel' ? null : ['История агента VPN', '', '', 'a-tunnel']
+    ['Ожидаемый путь списков', unknown ? 'Нет данных' : direct ? 'Напрямую' : 'VPN', unknown ? '' : direct ? 'warn' : '', null, '', direct && dt && tunLost(dt) ? 'у туннеля по умолчанию нет настроек' : direct && !isTrue(wg.failopen_active) ? 'туннель по умолчанию не в сети' : ''],
+    ['Режим агента сети', watch ? 'Песочница' : 'Вкл', '', 'd-agents', '', 'Общий режим для VPN, интернета и DNS']
   ]) +
-    // fix.38.1 (owner 12.11.2026): the mode is chosen here, the row no longer leads to the agents' list.
-    '<dl class="kv">' + ctrlRow('Восстановление VPN', modeSlider('network', watch ? 'watch' : 'act', 'Режим агента сети'),
-      (watch ? 'песочница: только записывает, что сделал бы' : 'вкл: проверка туннеля каждые 6 минут') + '; это режим агента сети - и для интернета, и для DNS') + '</dl>' +
     // fix.38.1 (owner 12.11.2026): the counter only when the tunnel failed; «0» said nothing.
-    (num(wg.down_streak) ? kv([['Отказов подряд', String(num(wg.down_streak))]]) : '') + '<div class="panel-actions even">' + btn('tunnel-health', 'check', 'Проверить') + '</div>' + resultBox('tunnel-health'),
-  {});
+    (num(wg.down_streak) ? kv([['Отказов подряд', String(num(wg.down_streak))]]) : '') + '<div class="panel-actions even">' + btn('tunnel-health', 'check', 'Проверить') + '</div>' + resultBox('tunnel-health')) +
+    (current === 'a-tunnel' ? '' : panel('Расширенные · История VPN', kv([['История агента VPN', 'открыть', '', 'a-tunnel']])));
 }
 // wanNowRows: the manual repair buttons of «Восстановление интернета».
 function wanNowRows() {
@@ -3735,7 +3760,7 @@ const ACTIVITY = {
   adaptive: { title: 'История автоподбора', parent: 'routes', logs: ['adaptive'], read: l => routeEvent(l, ROUTE_ADAPTIVE), desc: 'Что автоподбор отправил в VPN или вернул.', data: ['config', 'route'] },
   routing: { title: 'История сверки маршрутов', parent: 'routes', logs: ['adaptive', 'routing'], read: (l, n) => n === 'adaptive' ? routeEvent(l, ROUTE_MAINT) : null, desc: 'Проверка, какие домены можно вернуть напрямую.', data: ['config', 'route'],
     top: () => cfgNote() + (confirmBox('route-reconcile', 'Сверить маршруты роутера с каталогом сейчас?', 'Выполнить') || '<div class="panel-actions">' + btn('ask', 'check', 'Сверить сейчас', '', ' data-confirm="route-reconcile"') + '</div>') + resultBox('routes') },
-  policy: { title: 'История IP-категорий', parent: 'vpn', logs: ['policysync', 'policy'], read: policyEvent, desc: 'Обновление подсетей сервисов.', data: ['config', 'route'],
+  policy: { title: 'История IP-категорий', parent: 'd-ipcats', logs: ['policysync', 'policy'], read: policyEvent, desc: 'Обновление подсетей сервисов.', data: ['config', 'route'],
     top: () => (confirmBox('policy-refresh', 'Скачать IP-категории заново и пересобрать маршруты? Это займёт 1-2 минуты.', 'Выполнить') || '<div class="panel-actions">' + btn('ask', 'refresh', 'Обновить сейчас', '', ' data-confirm="policy-refresh"') + '</div>') + resultBox('routes') },
   tunnel: { title: 'История агента VPN', parent: 'vpn', logs: ['tunnel'], read: l => { const p = l.split('|'), m = TUNNEL_EV[p[0]]; return m ? { tone: m[0], text: m[1] } : null; }, desc: 'Что делала агент VPN.', data: ['status', 'config'] },
   wan: { title: 'История подключения', parent: 'wan', logs: ['wan', 'recovery'], read: wanEvent, desc: 'Когда пропадал интернет и что сделал VWARD.', data: ['status', 'config'] },
@@ -5218,6 +5243,8 @@ function go(id, key, mode) {
   // Autopick's live feed: read when its page opens, then with each refresh while it is open.
   if (id === 'd-adaptive' && current !== 'd-adaptive') { ADV.open = ''; ADV.lim = 50; ADV.tried = false; }
   current = id; editing = false; confirm = null; actionResult = null; FERR = null;
+  const searchFold = key && SEARCH_FOLDS[id] && SEARCH_FOLDS[id][key];
+  if (searchFold && isFolded(foldKey(searchFold))) foldToggle(foldKey(searchFold));
   closeLayer(true); render(); window.scrollTo(0, 0);
   if (key) { const row = [...document.querySelectorAll('[data-key]')].find(r => r.dataset.key === key); if (row) { row.scrollIntoView({ block: 'center' }); row.classList.add('flash'); } }
   refreshPage(true);
@@ -5465,12 +5492,20 @@ function openNotes() {
   const past = shown.length ? '<div class="result-group">История</div>' + shown.map(x => noteItem(x, x.at > (nt.read_at || 0) ? 'unread' : '', noteWhen(x.at))).join('') : '';
   openSheet('Уведомления', '<div class="sheet-body">' + (n.length || hist.length ? head + now + past : empty('Всё работает штатно')) + '</div>', 'notes', 'bellBtn');
 }
+// Search and existing key-based shortcuts must open their advanced destination before scrolling.
+const SEARCH_FOLDS = {
+  system: { 'Файлы VWARD': 'Расширенные' },
+  routes: { 'Источники': 'Расширенные' },
+  settings: { 'Разделы на панели': 'Расширенные' },
+  vpn: { 'История агента VPN': 'Расширенные · История VPN' },
+  'u-vward': { 'Интервал проверки': 'Расширенные', 'Канал': 'Расширенные' }
+};
 const SEARCH_INDEX = [
-  ['system', 'Модель'], ['system', 'KeeneticOS'], ['system', 'Веб-интерфейс Keenetic'], ['system', 'VWARD'], ['system', 'Диагностика'], ['system', 'Файлы VWARD'], ['system', 'Свободно'],
+  ['system', 'Модель'], ['system', 'KeeneticOS'], ['system', 'Веб-интерфейс Keenetic'], ['system', 'VWARD'], ['system', 'Диагностика'], ['system', 'Файлы VWARD'], ['system', 'Свободно'], ['system', 'О программе'],
   ['wan', 'Интерфейс'], ['wan', 'IPv4'], ['wan', 'Шлюз системы'], ['wan', 'Восстанавливать автоматически'], ['wan', 'Проверять'], ['wan', 'Обновить адрес'], ['wan', 'Переподключить'], ['d-wanrec', 'Неудачных проверок подряд'],
-  ['settings', 'Только зарегистрированные устройства'], ['vpn', 'Агент VPN'], ['vpn', 'Маршрутизация списков'], ['vpn', 'История агента VPN'],
+  ['settings', 'Только зарегистрированные устройства'], ['vpn', 'Агент VPN'], ['vpn', 'Ожидаемый путь списков'], ['vpn', 'История агента VPN'],
   ['d-smartdns', 'Агент Smart DNS'],
-  ['routes', 'Автоподбор доменов'], ['routes', 'Доменные списки'], ['routes', 'Источники'], ['vpn', 'IP-категории'],
+  ['routes', 'Автоподбор доменов'], ['routes', 'Доменные списки'], ['routes', 'Источники'], ['d-ipcats', 'IP-категории'],
   ['utils', 'AdGuard Home'], ['d-agh', 'Имена устройств из Keenetic'], ['d-agh', 'Все устройства через AdGuard Home'], ['d-agh', 'Не давать обходить фильтрацию'], ['d-agh', 'Выводить AdGuard Home из DNS при сбое'], ['ads', 'Последняя проверка'], ['ads', 'Правила в AdGuard Home'], ['ads', 'Журнал запросов'], ['ads', 'На проверке'], ['ads', 'Категории блокировки'], ['ads', 'Не опубликовано'], ['ads', 'Мои правила'], ['ads', 'Источники'], ['ads', 'HTTPS-фильтр'], ['ads', 'Режим работы'],
   ['u-vward', 'Установка обновлений'], ['u-vward', 'Время установки'], ['u-vward', 'Интервал проверки'], ['u-vward', 'Канал'],
   ['settings', 'Адрес Панели'], ['settings', 'Тема'], ['u-vward', 'Версия'], ['d-diag', 'Задания по расписанию'], ['settings', 'Вход по учётной записи Keenetic'], ['settings', 'Разделы на панели']
@@ -6197,7 +6232,7 @@ document.addEventListener('change', e => {
   }
   if (t.dataset.cfgRt) { cfgSet({ op: t.dataset.cfgRt, value: t.checked ? '1' : '0' }, 'Сохранено'); return; }
   if (t.dataset.extra) { const id = t.dataset.extra; cfgSet({ op: 'extra', target: id, value: t.checked ? '1' : '0' }, compName(id) + (t.checked ? ': включено' : ': выключено'), ['status']); return; }
-  if (t.dataset.ipcat) { cfgSet({ op: 'ip-category', target: t.dataset.ipcat, value: t.checked ? '1' : '0' }, t.checked ? 'Категория включена' : 'Категория выключена - применится при следующей сверке'); return; }
+  if (t.dataset.ipcat) { cfgSet({ op: 'ip-category', target: t.dataset.ipcat, value: t.checked ? '1' : '0' }, 'Выбор сохранён. Применённые маршруты проверяются отдельно.'); return; }
   if (t.dataset.cfgCat) { cfgSet({ op: 'domain-category', target: t.dataset.cfgCat, value: t.checked ? '1' : '0' }, t.checked ? 'Категория включена' : 'Категория выключена'); return; }
   if (t.dataset.wifiAccess) {
     if (!t.checked) { t.checked = true; confirm = { id: 'wifi-deny', mac: t.dataset.wifiAccess }; render(); return; }

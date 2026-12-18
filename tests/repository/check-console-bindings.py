@@ -136,13 +136,13 @@ if "data-log-go" in js or "'open-log'" in js:
 # fix.38: autopick's history is «Вся история» on its own page; route reconciliation keeps its row.
 if 'data-go="a-adaptive">' not in js:
     fail("autopick's page lacks «Вся история»")
-for row in ("['Сверка маршрутов', '', '', 'a-routing']",
-            "['История агента VPN', '', '', 'a-tunnel']", "ctrlRow('Восстановление VPN', modeSlider('network',"):
+for row in ("['Сверка маршрутов', 'открыть', '', 'a-routing']",
+            "['История агента VPN', 'открыть', '', 'a-tunnel']", "['Режим агента сети', watch ? 'Песочница' : 'Вкл', '', 'd-agents'"):
     if row not in js:
         fail(f"Panel row changed: {row}")
 
-# fix.38.1 (owner 12.11.2026): the service's tunnel is a slider when it fits; «Восстановление VPN» is the
-# network agent's mode in place (no jump to the agents' list); each agent is one switch, no stack of sliders.
+# The service's tunnel is a slider when it fits; the VPN screen links to the owner's
+# network mode under Agents rather than exposing a second switch.
 for need in ("tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id,", "else if (key.startsWith('svc-tun:'))",
              "sw('data-agent-act=\"' + a[0] + '\"'", "if (t.dataset.agentAct) {"):
     if need not in js:
