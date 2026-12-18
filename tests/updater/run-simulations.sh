@@ -2,6 +2,10 @@
 
 set -eu
 
+# Feed simulations exercise update application, not the wall-clock window.
+# Use a time strictly inside the configured 00:00-23:59 window.
+export VWARD_TEST_NOW_HM=12:00
+
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 UPDATER=$REPO/components/update-engine
 . "$REPO/tests/updater/seed-runtime.sh"
