@@ -476,6 +476,7 @@ CORE_LOG=${VWARD_CORE_LOG:-/opt/var/log/vward-core-adaptive.log}
 CORE_FALLBACK=${VWARD_CORE_FALLBACK:-/tmp/vward-core-adaptive.fallback}
 CORE_FETCH_TRY=${VWARD_CORE_FETCH_TRY:-/tmp/vward-core-install.try}
 CORE_ETC=${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}
+CORE_COMMITTED=${VWARD_UPDATE_STATE_DIR:-${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/updater}/committed.state
 VWARD_CORE_PIDFILE=${VWARD_CORE_PIDFILE:-/opt/var/run/vward/core-adaptive.pid}
 command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() {
     _vca=; read -r _vca 2>/dev/null < "$VWARD_CORE_PIDFILE" || :
@@ -512,34 +513,116 @@ core_arch()
     esac
 }
 
-core_install()
+# Keenetic's BusyBox stat does not support -c. The inode changes on an
+# atomic package replacement, even when a rollback restores identical bytes.
+core_generation()
 {
-    CI_A=$(core_arch) || { echo "error=arch_unsupported"; return 1; }
-    CI_WANT=$(core_sum "$CI_A") || { echo "error=arch_unsupported"; return 1; }
-    if [ -x "$CORE_BIN" ] && [ "$(sha256sum "$CORE_BIN" 2>/dev/null | cut -d' ' -f1)" = "$CI_WANT" ]; then
-        echo "result=unchanged"
-        return 0
+    CG_INODE=$(ls -di "$CORE_SELF" 2>/dev/null) || return 1
+    CG_HASH=$(sha256sum "$CORE_SELF" 2>/dev/null) || return 1
+    CG_COMMITTED=none
+    if [ -e "$CORE_COMMITTED" ]; then
+        CG_COMMITTED=$(ls -di "$CORE_COMMITTED" 2>/dev/null) || return 1
     fi
-    CI_DIR=${CORE_BIN%/*}
-    mkdir -p "$CI_DIR" || { echo "error=write_failed"; return 1; }
-    CI_T=$(mktemp -d "$CI_DIR/.install.XXXXXX" 2>/dev/null) || { echo "error=write_failed"; return 1; }
-    CI_ERR=
-    if ! { command -v vward_fetch >/dev/null 2>&1 && vward_fetch -fsSL --connect-timeout 15 --max-time 300 --max-filesize 16777216 \
-            -o "$CI_T/c.gz" "$CORE_URL/vward-core-linux-$CI_A.gz"; } 2>/dev/null; then CI_ERR=download_failed
-    elif ! gunzip -c "$CI_T/c.gz" > "$CI_T/vward-core" 2>/dev/null; then CI_ERR=package_damaged
-    elif [ "$(sha256sum "$CI_T/vward-core" | cut -d' ' -f1)" != "$CI_WANT" ]; then CI_ERR=checksum_mismatch
-    elif ! chmod 0755 "$CI_T/vward-core" || ! "$CI_T/vward-core" version >/dev/null 2>&1; then CI_ERR=binary_not_runnable
-    elif ! mv -f "$CI_T/vward-core" "$CORE_BIN"; then CI_ERR=write_failed
+    # The updater also atomically rewrites committed.state on rollback.
+    printf '%s:%s:%s\n' "${CG_INODE%% *}" "${CG_HASH%% *}" "${CG_COMMITTED%% *}"
+}
+
+core_release_pin()
+{
+    "$CORE_SELF" core-release-pin
+}
+
+core_live_current()
+{
+    CL_PID=$(vward_core_adaptive_pid) || return 1
+    [ "$CORE_BIN" -ef "/proc/$CL_PID/exe" ] &&
+        [ "$(vward_core_adaptive_pid)" = "$CL_PID" ]
+}
+
+core_marker_matches()
+{
+    {
+        read -r CM_PIN && read -r CM_TOKEN
+    } 2>/dev/null < "$CORE_FETCH_TRY" &&
+        [ "$CM_PIN" = "$1" ] && [ "$CM_TOKEN" = "$2" ]
+}
+
+core_install()
+(
+    CI_A=$(core_arch) || { echo "error=arch_unsupported"; exit 1; }
+    CI_WANT=$(core_sum "$CI_A") || { echo "error=arch_unsupported"; exit 1; }
+    # Hold the original inodes until revalidation so an update followed
+    # by rollback cannot recycle either inode during the download.
+    exec 8< "$CORE_SELF" || exit 75
+    CI_HAS_COMMITTED=0
+    if [ -e "$CORE_COMMITTED" ]; then
+        exec 9< "$CORE_COMMITTED" || exit 75
+        CI_HAS_COMMITTED=1
     fi
-    rm -rf "${CI_T:?}"
-    if [ -n "$CI_ERR" ]; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALL_FAILED|$CI_ERR|arch=$CI_A" >> "$EVENT_LOG" 2>/dev/null
-        echo "error=$CI_ERR"
-        return 1
+    CI_GEN=$(core_generation) || exit 75
+    [ "$CORE_SELF" -ef /proc/self/fd/8 ] &&
+        { [ "$CI_HAS_COMMITTED" = 0 ] || [ "$CORE_COMMITTED" -ef /proc/self/fd/9 ]; } || exit 75
+    CI_TOKEN=${VWARD_CORE_FETCH_TOKEN:-}
+    [ -z "$CI_TOKEN" ] || {
+        [ "$CI_GEN" = "${VWARD_CORE_FETCH_GENERATION:-$CI_GEN}" ] &&
+            core_marker_matches "$CI_WANT" "$CI_TOKEN"
+    } || exit 75
+    CI_T= CI_CONTROL=0
+    VWARD_ADMISSION_SLOT= VWARD_ADMISSION_OWNED=0
+    trap '[ "$CI_CONTROL" = 0 ] || control_unlock; vward_admission_leave; [ -z "$CI_T" ] || rm -rf "$CI_T"' EXIT
+    trap 'exit 1' HUP INT TERM
+    if ! core_disk_matches "$CI_WANT"; then
+        CI_DIR=${CORE_BIN%/*}
+        mkdir -p "$CI_DIR" || { echo "error=write_failed"; exit 1; }
+        CI_T=$(mktemp -d "$CI_DIR/.install.XXXXXX" 2>/dev/null) || { echo "error=write_failed"; exit 1; }
+        CI_ERR=
+        if ! { command -v vward_fetch >/dev/null 2>&1 && vward_fetch -fsSL --connect-timeout 15 --max-time 300 --max-filesize 16777216 \
+                -o "$CI_T/c.gz" "$CORE_URL/vward-core-linux-$CI_A.gz"; } 2>/dev/null; then CI_ERR=download_failed
+        elif ! gunzip -c "$CI_T/c.gz" > "$CI_T/vward-core" 2>/dev/null; then CI_ERR=package_damaged
+        elif [ "$(sha256sum "$CI_T/vward-core" | cut -d' ' -f1)" != "$CI_WANT" ]; then CI_ERR=checksum_mismatch
+        elif ! chmod 0755 "$CI_T/vward-core" || ! "$CI_T/vward-core" version >/dev/null 2>&1; then CI_ERR=binary_not_runnable
+        fi
+        if [ -n "$CI_ERR" ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALL_FAILED|$CI_ERR|arch=$CI_A" >> "$EVENT_LOG" 2>/dev/null
+            echo "error=$CI_ERR"
+            exit 1
+        fi
     fi
-    echo "$CI_WANT" > "$CORE_BIN.sum" 2>/dev/null || :
-    echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALLED|arch=$CI_A" >> "$EVENT_LOG" 2>/dev/null
-    echo "result=changed"
+
+    # Download outside the updater barrier. Only commit and activation need
+    # admission and the same lifecycle lock as start/stop/restart.
+    vward_admission_enter route-engine self || exit 75
+    control_lock || { echo "result=activation_pending"; exit 75; }
+    CI_CONTROL=1
+    [ "$(core_generation)" = "$CI_GEN" ] &&
+        [ "$(core_release_pin)" = "$CI_WANT" ] &&
+        { [ -z "$CI_TOKEN" ] || core_marker_matches "$CI_WANT" "$CI_TOKEN"; } ||
+        { echo "error=release_changed"; exit 75; }
+    CI_RESULT=unchanged
+    if ! core_disk_matches "$CI_WANT"; then
+        [ -n "$CI_T" ] && mv -f "$CI_T/vward-core" "$CORE_BIN" ||
+            { echo "error=write_failed"; exit 1; }
+        echo "$CI_WANT" > "$CORE_BIN.sum" 2>/dev/null || :
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALLED|arch=$CI_A" >> "$EVENT_LOG" 2>/dev/null
+        CI_RESULT=changed
+    fi
+    exec 8<&- 9<&-
+    if vward_component_enabled route-engine && [ ! -e "$CORE_ETC/engine.shell" ] && ! core_live_current; then
+        if [ -n "$(find "$CORE_FALLBACK" -mmin -60 2>/dev/null)" ]; then
+            echo "result=activation_pending"
+            exit 75
+        fi
+        core_restart
+        core_live_current || { echo "result=activation_pending"; exit 75; }
+        CI_RESULT=activated
+    fi
+    echo "result=$CI_RESULT"
+)
+
+core_disk_matches()
+{
+    [ -x "$CORE_BIN" ] &&
+        [ "$(sha256sum "$CORE_BIN" 2>/dev/null | cut -d' ' -f1)" = "$1" ]
 }
 
 # core_current: the installed core is the build this release pins. Before fix.39 only «is there a
@@ -557,25 +640,26 @@ core_current()
     return 0
 }
 
-# Throttle retries per expected digest, not across release changes or rollbacks.
+# Throttle retries for the same digest and release generation.
 core_fetch()
 {
     CF_ARCH=$(core_arch) && CF_PIN=$(core_sum "$CF_ARCH") && [ -n "$CF_PIN" ] || return 1
-    CF_PREVIOUS=
-    if [ -f "$CORE_FETCH_TRY" ] && read -r CF_PREVIOUS < "$CORE_FETCH_TRY" &&
-       [ "$CF_PREVIOUS" = "$CF_PIN" ] &&
+    CF_GEN=$(core_generation) || return 1
+    if [ -f "$CORE_FETCH_TRY" ] &&
+       { read -r CF_PREVIOUS && read -r CF_OLD_TOKEN && read -r CF_OLD_GEN; } < "$CORE_FETCH_TRY" &&
+       [ "$CF_PREVIOUS" = "$CF_PIN" ] && [ "$CF_OLD_GEN" = "$CF_GEN" ] &&
        [ -n "$(find "$CORE_FETCH_TRY" -mmin -60 2>/dev/null)" ]; then
         return 1
     fi
     CF_MARK=$(mktemp "$CORE_FETCH_TRY.XXXXXX" 2>/dev/null) || return 1
-    if ! printf '%s\n' "$CF_PIN" > "$CF_MARK" || ! mv -f "$CF_MARK" "$CORE_FETCH_TRY"; then
+    if ! printf '%s\n%s\n%s\n' "$CF_PIN" "${CF_MARK##*/}" "$CF_GEN" > "$CF_MARK" || ! mv -f "$CF_MARK" "$CORE_FETCH_TRY"; then
         rm -f "$CF_MARK"
         return 1
     fi
     ( CF_N=0
       while [ "$CF_N" -lt 6 ]; do
-          read -r CF_ACTIVE < "$CORE_FETCH_TRY" && [ "$CF_ACTIVE" = "$CF_PIN" ] || break
-          "$CORE_SELF" core-install && break
+          core_marker_matches "$CF_PIN" "${CF_MARK##*/}" || break
+          VWARD_CORE_FETCH_TOKEN="${CF_MARK##*/}" VWARD_CORE_FETCH_GENERATION="$CF_GEN" "$CORE_SELF" core-install && break
           CF_N=$((CF_N + 1)); sleep "${VWARD_CORE_FETCH_RETRY:-600}"
       done </dev/null >/dev/null 2>&1 & )
 }
@@ -590,7 +674,11 @@ core_fetch()
 core_check_running()
 {
     vward_core_adaptive_pid >/dev/null || { echo "result=not_running"; return 0; }
-    core_current && { echo "result=unchanged"; return 0; }
+    if core_current; then
+        core_live_current && { echo "result=unchanged"; return 0; }
+        core_install
+        return $?
+    fi
     if core_fetch; then
         CK_A=$(core_arch 2>/dev/null)
         echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_OUTDATED|the running core is not this release's build: the pinned one is fetched|arch=$CK_A" >> "$EVENT_LOG" 2>/dev/null
@@ -674,6 +762,19 @@ engine_start()
     start_service
 }
 
+core_restart()
+{
+    # A planned restart (a tunnel switch): the real-time agent sees the engine go
+    # and must not start it again in the same second (Viva 2026-10-19).
+    printf '' > "$PLANNED_FLAG" 2>/dev/null
+    core_stop
+    stop_request restart
+    stop_service
+    sleep 1
+    engine_start
+    rm -f "$PLANNED_FLAG"
+}
+
 # Serialize access to native state under the same admission and route lock as
 # configuration operations. The caller chooses one pinned core operation.
 core_service_operation()
@@ -704,12 +805,11 @@ core_service_operation()
 
 case "$1" in
 
+    core-release-pin)
+        CR_ARCH=$(core_arch) && core_sum "$CR_ARCH"
+        ;;
     core-install)
-        # The core fetched (in the background from core_wanted): Autopodbor moves to it at once.
-        CI_OUT=$(core_install)
-        echo "$CI_OUT"
-        [ "$CI_OUT" != "result=changed" ] || exec "$0" restart
-        case "$CI_OUT" in result=*) exit 0 ;; *) exit 1 ;; esac
+        core_install
         ;;
 
     core-service-plan)
@@ -757,21 +857,13 @@ case "$1" in
                 stop_service
                 ;;
             restart)
-                # A planned restart (a tunnel switch): the real-time agent sees the engine go
-                # and must not start it again in the same second (Viva 2026-10-19).
-                printf '' > "$PLANNED_FLAG" 2>/dev/null
-                core_stop
-                stop_request restart
-                stop_service
-                sleep 1
-                engine_start
-                rm -f "$PLANNED_FLAG"
+                core_restart
                 ;;
         esac
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|core-install|core-check|core-service-plan|core-service-apply}"
+        echo "Usage: $0 {start|stop|restart|status|core-release-pin|core-install|core-check|core-service-plan|core-service-apply}"
         exit 1
         ;;
 esac

@@ -21,6 +21,9 @@ import gzip
 import hashlib
 import json
 import os
+import shlex
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -68,6 +71,8 @@ start_service() {{ echo shell-start >> "{tmp}/calls"; }}
 {BLOCK}
 core_arch() {{ echo test; }}
 core_sum() {{ {pinned}; }}
+# These legacy fixtures run through /bin/sh, not as actual ELF processes.
+core_live_current() {{ vward_core_adaptive_pid >/dev/null; }}
 {script}
 """)
     return subprocess.run(["sh", str(h)], capture_output=True, text=True, timeout=60).stdout
@@ -206,6 +211,103 @@ with tempfile.TemporaryDirectory() as t:
     if (tmp / "installed").read_text().split() != ["core-install"]:
         fail("a fresh marker for the current pin did not throttle a duplicate download")
 
+
+
+def verify_activation_generation(s91):
+    production = s91[s91.index("# ---- Autopodbor in Go"):s91.index('\ncase "$1" in')]
+    for mode in ("pending", "rollback", "replaced", "committed"):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            script = root / "S91"
+            script.write_text("generation A\n")
+            (root / "committed.state").write_text("installed_version=A\n")
+            installed = root / "core"
+            shutil.copyfile("/bin/tail" if mode == "pending" else "/bin/false", installed)
+            installed.chmod(0o755)
+            active = subprocess.Popen([str(installed), "-f", "/dev/null"]) if mode == "pending" else None
+            try:
+                wanted = root / "wanted"
+                shutil.copyfile("/bin/sleep" if active else "/bin/true", wanted)
+                pin = hashlib.sha256(wanted.read_bytes()).hexdigest()
+                marker = root / "try"
+                marker.write_text(pin + "\ngeneration-A\n")
+                if active:
+                    replacement = root / "replacement"
+                    shutil.copyfile(wanted, replacement)
+                    replacement.chmod(0o755)
+                    replacement.replace(installed)
+                harness = f'''
+VWARD_CORE_BIN={shlex.quote(str(installed))}
+VWARD_CORE_SELF={shlex.quote(str(script))}
+VWARD_CORE_FETCH_TRY={shlex.quote(str(marker))}
+VWARD_CORE_FALLBACK={shlex.quote(str(root / "fallback"))}
+VWARD_UPDATE_STATE_DIR={shlex.quote(d)}
+VWARD_ROUTE_ENGINE_ETC={shlex.quote(d)}
+EVENT_LOG={shlex.quote(str(root / "events"))}
+COMPONENT_ENABLED=1
+{production}
+core_arch() {{ echo fixture; }}
+core_sum() {{ echo {pin}; }}
+vward_core_adaptive_pid() {{ if [ -f "{d}/replacement.pid" ]; then cat "{d}/replacement.pid"; else {"echo " + str(active.pid) if active else "return 1"}; fi; }}
+core_release_pin() {{ echo {pin}; }}
+vward_component_enabled() {{ :; }}
+vward_admission_enter() {{ :; }}
+vward_admission_leave() {{ :; }}
+control_lock() {{ [ -f "{d}/available" ]; }}
+control_unlock() {{ :; }}
+core_restart() {{
+    echo restarted >> "{d}/restarts"
+    "$CORE_BIN" 30 </dev/null >/dev/null 2>&1 &
+    echo "$!" > "{d}/replacement.pid"
+    sleep 0.1
+}}
+vward_fetch() {{
+    while [ "$1" != -o ]; do shift; done
+    shift
+    gzip -c "{wanted}" > "$1"
+    touch "{d}/downloaded"
+    if [ "{mode}" = rollback ]; then
+        printf '%s\\n' "{pin}" generation-B > "{marker}"
+        printf '%s\\n' "{pin}" generation-A2 > "{marker}"
+    elif [ "{mode}" = committed ]; then
+        cp "$CORE_COMMITTED" "$CORE_COMMITTED.next"
+        mv "$CORE_COMMITTED.next" "$CORE_COMMITTED"
+    else
+        cp "$CORE_SELF" "$CORE_SELF.next"
+        mv "$CORE_SELF.next" "$CORE_SELF"
+    fi
+}}
+'''
+                if mode == "pending":
+                    harness += f'''
+result=$(core_install)
+rc=$?
+[ "$rc" = 75 ] && [ "$result" = "result=activation_pending" ] || exit 91
+[ ! -e "{d}/restarts" ] && [ ! -e "{d}/downloaded" ] || exit 92
+touch "{d}/available"
+[ "$(core_install)" = "result=activated" ] || exit 93
+[ "$(cat "{d}/restarts")" = restarted ]
+'''
+                else:
+                    harness += f'''
+touch "{d}/available"
+result=$(VWARD_CORE_FETCH_TOKEN=generation-A core_install)
+rc=$?
+[ "$rc" = 75 ] && [ "$result" = "error=release_changed" ] || exit 94
+[ -e "{d}/downloaded" ] &&
+    [ "$(sha256sum "$CORE_BIN" | cut -d' ' -f1)" != "{pin}" ]
+'''
+                proc = subprocess.run(["sh", "-c", harness], capture_output=True, text=True, timeout=30)
+                assert proc.returncode == 0, (mode, proc.returncode, proc.stdout, proc.stderr)
+            finally:
+                if (root / "replacement.pid").exists():
+                    os.kill(int((root / "replacement.pid").read_text()), signal.SIGTERM)
+                if active is not None:
+                    active.terminate()
+                    active.wait()
+
+verify_activation_generation(S91)
+
 # fix.39.1: the core that already runs is checked too - an update of VWARD does not restart it
 # (15.11.2026: fix.39 installed, the core of fix.37 kept running). core_check_running: the pinned
 # build running - nothing; another build running - the pinned one fetched in the background, once
@@ -293,8 +395,14 @@ with tempfile.TemporaryDirectory() as t:
         h.write_text(f"""EVENT_LOG="{tmp}/events.log" VWARD_CORE_BIN="{tmp}/share/vward-core" VWARD_CORE_URL="file://{dist}"
 VWARD_CORE_ARCH={arch}
 vward_fetch() {{ curl "$@"; }}
+vward_admission_enter() {{ :; }}
+vward_admission_leave() {{ :; }}
+control_lock() {{ :; }}
+control_unlock() {{ :; }}
+vward_component_enabled() {{ return 1; }}
 {BLOCK}
 {extra}
+core_release_pin() {{ core_sum "$(core_arch)"; }}
 core_install
 """)
         return subprocess.run(["sh", str(h)], capture_output=True, text=True, timeout=120).stdout.strip()
