@@ -1519,7 +1519,7 @@ function routeSummary() {
   };
 }
 // VWARD's routes go direct right now: the default tunnel is off or not connected (Keenetic's «auto» routes skip it).
-const vpnDirect = () => { const t = ((st().wg || {}).interfaces || []).find(x => x.name === prof().tunnel_interface); return !!st().wg && (!t || !isTrue(t.connected)); };
+const vpnDirect = () => { const wg = st().wg; if (!wg || wg.interfaces_unknown || wg.interfaces_cached || !Array.isArray(wg.interfaces)) return null; const t = wg.interfaces.find(x => x.name === prof().tunnel_interface); return !t || !isTrue(t.connected); };
 // Which Wi-Fi client needs attention and why, in one line; several - how many.
 function wifiWarnText(wf) {
   const w = (wf.clients || []).filter(c => c.health === 'WARNING');
@@ -1675,16 +1675,19 @@ function cardData(id) {
     case 'lists': {
       const rs = routeSummary(), vpn = rs.vpnLists || 0, around = rs.bypassLists || 0, auto = rs.autoMoved || 0;
       const known = rs.all != null;
-      return { icon: 'list', title: 'Доменные списки', to: 'lists', value: known ? vpn + ' через VPN' : '—', sub: known ? (vpn && vpnDirect() ? 'сейчас напрямую' : around + ' в обход') : 'открыть списки Keenetic', pill: listsAge || (!known ? ['', '—'] : vpn && vpnDirect() ? ['warn', 'Напрямую'] : auto ? ['warn', 'Переведено авто: ' + auto] : ['info', rs.all + ' ' + plural(rs.all, 'список', 'списка', 'списков')]) };
+      const direct = vpnDirect();
+      if (direct === null) return { icon: 'list', title: 'Доменные списки', to: 'lists', value: known ? vpn + ' через VPN' : '—', sub: 'Нет данных', pill: ['', 'Нет данных'] };
+      return { icon: 'list', title: 'Доменные списки', to: 'lists', value: known ? vpn + ' через VPN' : '—', sub: known ? (vpn && direct ? 'сейчас напрямую' : around + ' в обход') : 'открыть списки Keenetic', pill: listsAge || (!known ? ['', '—'] : vpn && direct ? ['warn', 'Напрямую'] : auto ? ['warn', 'Переведено авто: ' + auto] : ['info', rs.all + ' ' + plural(rs.all, 'список', 'списка', 'списков')]) };
     }
     // What goes through VPN, from the one summary: the tunnels' subnets (the IP categories' routes among them),
     // and the domains of the lists under them; no subnets - the domains first. One short line under the value.
     case 'routes': { const rs = routeSummary(), doms = fmtInt(rs.domains) + '\u00a0' + plural(rs.domains, 'домен', 'домена', 'доменов'),
         inl = 'в ' + fmtInt(rs.lists) + '\u00a0' + plural(rs.lists, 'списке', 'списках', 'списках');
+      const direct = vpnDirect();
       return { icon: 'route', title: 'Маршруты', to: 'routes',
         value: rs.lists == null ? '—' : rs.nets ? fmtInt(rs.nets) + ' ' + plural(rs.nets, 'подсеть', 'подсети', 'подсетей') : doms,
-        sub: vpnDirect() ? 'сейчас напрямую' : rs.lists == null ? 'списки и подсети' : rs.nets ? doms + ' ' + inl : inl,
-        pill: listsAge || (!S.route && rs.all == null ? ['', '—'] : vpnDirect() ? ['warn', 'Напрямую'] : ['ok', 'Работает']) }; }
+        sub: direct === null ? 'Нет данных' : direct ? 'сейчас напрямую' : rs.lists == null ? 'списки и подсети' : rs.nets ? doms + ' ' + inl : inl,
+        pill: direct === null ? ['', 'Нет данных'] : listsAge || (!S.route && rs.all == null ? ['', '—'] : direct ? ['warn', 'Напрямую'] : ['ok', 'Работает']) }; }
     case 'wifi': return { icon: 'wifi', title: 'Wi-Fi клиенты', to: 'wifi', value: S.wifi && !wf.enabled ? '—' : fmtInt(wf.count) + ' ' + plural(num(wf.count) || 0, 'клиент', 'клиента', 'клиентов'), sub: wf.enabled ? (warnWifi ? wifiWarnText(wf) : 'без замечаний') : 'сбор данных выключен', pill: !S.wifi ? ['', '—'] : warnWifi ? ['warn', 'Внимание'] : wf.enabled ? ['ok', 'Работает'] : ['', 'Выключен'] };
     // What AdGuard Home blocked today (the domains VWARD itself blocked are a handful and read as
     // «almost nothing blocked»: they are on the Ads page).
@@ -2371,7 +2374,7 @@ function controlPage() {
   return loadError(['config']) + cfgNote() +
     panel('Компоненты и агенты', kv([['Включить или выключить часть VWARD', 'в «Компонентах»', '', 'utils']])) +
     group('Маршруты', [
-      ctrlRow('Автоподбор доменов', sw('data-cfg-rt="adaptive-mode"', cfgRoute().adaptive_enabled !== false, 'Автоподбор доменов', !ok), 'отправлять через VPN домены, недоступные напрямую'),
+      ctrlRow('Маршрутизация по доменам', sw('data-cfg-rt="adaptive-mode"', cfgRoute().adaptive_per_domain === true, 'Маршрутизация по доменам', !ok), 'Выкл — единый маршрут для сервиса. Вкл — отдельный маршрут для каждого домена.'),
       L ? ctrlRow('Агент Smart DNS', sw('data-smartdns-guard', L.smartdns_guard !== false, 'Агент Smart DNS', !ok), 'не пускать домены Smart DNS в VPN') : ''],
       '') +
     group('Реклама и DNS', [
@@ -3202,7 +3205,7 @@ const RENDER = {
     // Провайдер» and «Проверить». The Panel's own look, words instead of badges.
     const ad = (S.route && S.route.adaptive) || {}, raw = ad.names || [];
     const names = raw.length ? raw : (cfgRoute().adaptive || []).map(d => ({ d: typeof d === 'string' ? d : d.domain || '' }));
-    const on = cfgRoute().adaptive_enabled !== false, day = Date.now() - 86400000;
+    const perDomain = cfgRoute().adaptive_per_domain === true, day = Date.now() - 86400000;
     const when = n => { const t = Date.parse(n.added || ''); return isNaN(t) ? '' : new Date(t).toDateString() === new Date().toDateString() ? 'с сегодня ' + adHm(t) : 'с ' + new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }); };
     // fix.39: the core's marks - a content network's common name, a name that fails through the
     // VPN too (it leaves after 3 such checks), an advert or a counter (the sandbox).
@@ -3227,7 +3230,7 @@ const RENDER = {
     // Opened by its address too (not only through go()): the feed is read once on the first draw.
     if (!ADV.feed && !ADV.busy && !ADV.tried) { ADV.tried = true; setTimeout(adFeedLoad, 0); }
     return cfgNote() +
-      panel('Автоподбор доменов', '<dl class="kv">' + ctrlRow('Автоподбор доменов', sw('data-cfg-rt="adaptive-mode"', on, 'Автоподбор доменов', !cfgOk()), 'не открылся напрямую - идёт через VPN') +
+      panel('Автоподбор доменов', '<dl class="kv">' + ctrlRow('Маршрутизация по доменам', sw('data-cfg-rt="adaptive-mode"', perDomain, 'Маршрутизация по доменам', !cfgOk()), 'Выкл — единый маршрут для сервиса. Вкл — отдельный маршрут для каждого домена.') +
         // fix.39 (owner 13.11.2026, «сначала песочница»); fix.39.5 (owner 16.11.2026): «Выкл · Песочница · Вкл»
         // always, «Вкл» inactive until the core can act (docs/TASK_SANDBOX_ON_2026-11-16.md).
         ctrlRow('Реклама и счётчики мимо VPN', choiceSlider('ad-ads', [['off', 'Выкл'], ['sandbox', 'Песочница'], ['on', 'Вкл']], adsMode, 'Реклама и счётчики мимо VPN'),
@@ -3419,6 +3422,8 @@ const AD_EV = {
   ISP_UNRELIABLE: ['warn', 'провайдер сейчас не отвечает - не проверялся'], MAINT_DIRECT_CONFIRM: ['ok', 'снова открывается напрямую'],
   MAINT_REMOVE: ['ok', 'вернулся напрямую'], REMOVED: ['ok', 'вернулся напрямую'], MAINT_DIRECT_FAIL: ['', 'проверка: напрямую не открывается, остаётся в VPN'],
   MAINT_DIRECT_UNKNOWN: ['warn', 'результат проверки неоднозначен, маршрут сохранён'],
+  PROTOCOL_UNCHECKED: ['info', 'протокол NTP не проверялся, маршрут сохранён'],
+  MAINT_PROTOCOL_UNCHECKED: ['info', 'протокол NTP не проверялся, маршрут сохранён'],
   // fix.39: checked through the VPN too; an advert or a counter named by the sandbox.
   MAINT_NO_PATH: ['', 'проверка: не открывается ни напрямую, ни через VPN'], DROPPED: ['warn', 'убран: не открывается ни напрямую, ни через VPN'],
   SANDBOX_AD_SKIP: ['info', 'Песочница: не отправил бы в VPN - реклама или счётчик'],

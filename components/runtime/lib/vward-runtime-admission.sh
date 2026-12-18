@@ -157,15 +157,19 @@ vward_isp_control() {
     # a curl that cannot do HTTPS cannot tell (2).
     [ -z "$(find "${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}" -mmin -60 2>/dev/null)" ] || return 2
     ! command -v vward_tls_take >/dev/null 2>&1 || vward_tls_take || return 2
-    vic_r=1 vic_rc=0
+    vic_r=1 vic_rc=0 vic_tls_unknown=0
     for vic_u in ${VWARD_ISP_CONTROL_URLS:-https://ya.ru/ https://vk.com/}; do
-        vic_c=$(curl --http1.1 -4 --noproxy '*' --interface "$VWARD_WAN_DEVICE" \
+        vic_c=$(curl --http1.1 -4 --no-insecure --noproxy '*' --interface "$VWARD_WAN_DEVICE" \
             --connect-timeout "${VWARD_ISP_CONTROL_CT:-2}" --max-time "${VWARD_ISP_CONTROL_MT:-3}" \
             -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code}' "$vic_u" 2>/dev/null)
         vic_rc=$?
         [ "$vic_rc" = 0 ] && [ "${vic_c:-000}" != 000 ] && { vic_r=0; break; }
-        case "$vic_rc" in 132|134|135|136|139) vic_r=2; break ;; esac
+        case "$vic_rc" in
+            51|60) vic_tls_unknown=1 ;;
+            132|134|135|136|139) vic_r=2; break ;;
+        esac
     done
+    [ "$vic_r" != 1 ] || [ "$vic_tls_unknown" = 0 ] || vic_r=2
     ! command -v vward_tls_done >/dev/null 2>&1 || vward_tls_done "$vic_rc"
     [ "$vic_r" = 2 ] && return 2
     printf '%s %s\n' "$vic_now" "$vic_r" > "$vic_f" 2>/dev/null
@@ -281,6 +285,27 @@ vward_pid_start_var() {
 vward_admission_pid_start() {
     vward_pid_start_var "${1:-$$}" || return 1
     printf '%s\n' "$VA_PS"
+}
+
+# Builtins only: a function body, not a subshell (one fork per check saved).
+vward_routing_legacy_recovery_gate() {
+    vrgr_backup=${VWARD_CONSOLE_BACKUP_DIR:-${VWARD_ROOT_PREFIX:-}/opt/var/backups/vward/console-config}
+    for vrgr_dir in "$vrgr_backup" "$vrgr_backup/service-transactions" "$vrgr_backup-recovery"; do
+        [ -e "$vrgr_dir" ] || [ -L "$vrgr_dir" ] || continue
+        [ -d "$vrgr_dir" ] && [ ! -L "$vrgr_dir" ] && [ -r "$vrgr_dir" ] && [ -x "$vrgr_dir" ] || return 75
+    done
+    for vrgr_txn in "$vrgr_backup/service-transactions"/*; do
+        [ -e "$vrgr_txn" ] || [ -L "$vrgr_txn" ] || continue
+        [ -d "$vrgr_txn" ] && [ ! -L "$vrgr_txn" ] || return 75
+        [ ! -e "$vrgr_txn/pending" ] && [ ! -L "$vrgr_txn/pending" ] || return 75
+    done
+    # AGH reserves its directory before POST evidence exists. Even an empty
+    # reservation is unresolved; never replay/delete it on a dead-PID guess.
+    # Service transactions use their existing durable pending protocol: a
+    # completed directory left after pending removal is harmless and retained.
+    for vrgr_pending in "$vrgr_backup-recovery"/smartdns.*; do
+        [ ! -e "$vrgr_pending" ] && [ ! -L "$vrgr_pending" ] || return 75
+    done
 }
 
 vward_admission_leave() {
