@@ -251,6 +251,8 @@ core_sum() {{ echo {pin}; }}
 vward_core_adaptive_pid() {{ if [ -f "{d}/replacement.pid" ]; then cat "{d}/replacement.pid"; else {"echo " + str(active.pid) if active else "return 1"}; fi; }}
 core_release_pin() {{ echo {pin}; }}
 vward_component_enabled() {{ :; }}
+# BusyBox ls -i pads the inode field to seven columns.
+ls() {{ command ls "$@" | sed 's/^/    /'; }}
 vward_admission_enter() {{ :; }}
 vward_admission_leave() {{ :; }}
 control_lock() {{ [ -f "{d}/available" ]; }}
@@ -301,12 +303,41 @@ rc=$?
                 assert proc.returncode == 0, (mode, proc.returncode, proc.stdout, proc.stderr)
             finally:
                 if (root / "replacement.pid").exists():
-                    os.kill(int((root / "replacement.pid").read_text()), signal.SIGTERM)
+                    try:
+                        os.kill(int((root / "replacement.pid").read_text()), signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
                 if active is not None:
                     active.terminate()
                     active.wait()
 
 verify_activation_generation(S91)
+
+def verify_control_lock_owner(s91):
+    production = s91[s91.index("control_owner_alive()\n"):s91.index("\n\n", s91.index("}", s91.index("control_unlock()\n")))]
+    with tempfile.TemporaryDirectory() as d:
+        harness = f'''
+CONTROL_LOCK="{d}/lock"
+EVENT_LOG="{d}/events"
+CONTROL_WAIT=0
+{production}
+(
+    control_lock || exit 10
+    IFS=' ' read -r self_pid _ < /proc/self/stat || exit 11
+    [ "$(cat "$CONTROL_LOCK/pid")" = "$self_pid" ] || exit 12
+    control_unlock
+    [ ! -e "$CONTROL_LOCK" ] || exit 13
+    control_lock || exit 14
+    printf '%s\\n' "$$" > "$CONTROL_LOCK/pid"
+    control_unlock
+    [ "$(cat "$CONTROL_LOCK/pid")" = "$$" ] || exit 15
+)
+'''
+        r = subprocess.run(["sh", "-c", harness], capture_output=True, text=True, timeout=5)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+
+
+verify_control_lock_owner(S91)
 
 # fix.39.1: the core that already runs is checked too - an update of VWARD does not restart it
 # (15.11.2026: fix.39 installed, the core of fix.37 kept running). core_check_running: the pinned

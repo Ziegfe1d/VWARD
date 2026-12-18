@@ -73,6 +73,9 @@ control_owner_alive()
 
 control_lock()
 {
+    # $$ remains the parent PID in ash/dash subshells.
+    IFS=' ' read -r CONTROL_OWNER _ < /proc/self/stat || return 1
+    case "$CONTROL_OWNER" in ''|*[!0-9]*) return 1 ;; esac
     N=0
     EMPTY=0
 
@@ -100,13 +103,19 @@ control_lock()
         [ "$N" -gt "$CONTROL_WAIT" ] && return 1
     done
 
-    echo $$ > "$CONTROL_LOCK/pid"
+    if ! printf '%s\n' "$CONTROL_OWNER" > "$CONTROL_LOCK/pid"; then
+        rm -f "$CONTROL_LOCK/pid"
+        rmdir "$CONTROL_LOCK" 2>/dev/null
+        return 1
+    fi
     return 0
 }
 
 
 control_unlock()
 {
+    [ -n "${CONTROL_OWNER:-}" ] &&
+        [ "$(cat "$CONTROL_LOCK/pid" 2>/dev/null)" = "$CONTROL_OWNER" ] || return 0
     rm -rf "${CONTROL_LOCK:?}"
 }
 
@@ -513,18 +522,29 @@ core_arch()
     esac
 }
 
-# Keenetic's BusyBox stat does not support -c. The inode changes on an
-# atomic package replacement, even when a rollback restores identical bytes.
+# Keenetic's BusyBox stat does not support -c. ls -i may pad the number.
+core_inode()
+{
+    CG_LINE=$(LC_ALL=C ls -di "$1" 2>/dev/null) || return 1
+    IFS=' ' read -r CG_NUMBER CG_PATH <<EOF
+$CG_LINE
+EOF
+    case "$CG_NUMBER" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$CG_PATH" ] || return 1
+    printf '%s\n' "$CG_NUMBER"
+}
+
+# Atomic replacement changes the inode even if a rollback restores the bytes.
 core_generation()
 {
-    CG_INODE=$(ls -di "$CORE_SELF" 2>/dev/null) || return 1
+    CG_INODE=$(core_inode "$CORE_SELF") || return 1
     CG_HASH=$(sha256sum "$CORE_SELF" 2>/dev/null) || return 1
     CG_COMMITTED=none
     if [ -e "$CORE_COMMITTED" ]; then
-        CG_COMMITTED=$(ls -di "$CORE_COMMITTED" 2>/dev/null) || return 1
+        CG_COMMITTED=$(core_inode "$CORE_COMMITTED") || return 1
     fi
     # The updater also atomically rewrites committed.state on rollback.
-    printf '%s:%s:%s\n' "${CG_INODE%% *}" "${CG_HASH%% *}" "${CG_COMMITTED%% *}"
+    printf '%s:%s:%s\n' "$CG_INODE" "${CG_HASH%% *}" "$CG_COMMITTED"
 }
 
 core_release_pin()
