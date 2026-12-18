@@ -34,6 +34,7 @@ JOURNAL_CONF=${VWARD_JOURNAL_CONF:-$ETC/journal.conf}
 LISTS_STATE="$ETC/route-engine/domain-lists"
 WAN_GUARD_FLAG="$ETC/wan-guard.disabled"
 ADAPTIVE_FLAG="$ETC/route-engine/adaptive.disabled"
+ADAPTIVE_PER_DOMAIN="$ETC/route-engine/adaptive-per-domain.on"
 ADAPTIVE_ADS_FLAG="$ETC/route-engine/ads.sandbox"
 # «Вкл» (fix.39.5, owner 17.11.2026): adverts and counters are not sent to the VPN (the core reads it).
 ADAPTIVE_ADS_ON="$ETC/route-engine/ads.on"
@@ -112,7 +113,15 @@ die() {
     # The journal keeps every refusal with the router's answer (fix.30: a failed tunnel
     # creation left only «rc=1»).
     die_r=${die_r:-${RELAY_REASON:-}}
-    audit "${OP:-helper} ${ARG1:-} error=$1${die_r:+ reason=$die_r}"
+    die_target=
+    case "${OP:-}:${ARG1:-}" in
+        service:on|service:off|service:tunnel|service:reference)
+            case "${ARG2:-}" in
+                ''|[!a-z0-9]*|*[!a-z0-9.@_-]*) ;;
+                *) [ "${#ARG2}" -gt 63 ] || die_target=" $ARG2" ;;
+            esac ;;
+    esac
+    audit "${OP:-helper} ${ARG1:-}$die_target error=$1${die_r:+ reason=$die_r}"
     printf 'error=%s\n' "$1"; exit "${2:-1}"
 }
 
@@ -191,7 +200,13 @@ trap 'exit 1' HUP INT TERM
 
 audit() {
     mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null
-    printf '%s|CONSOLE_CONFIG|%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$AUDIT_LOG" 2>/dev/null
+    # An agent can include its requester in VWARD_ACTOR. Keep just the known role.
+    audit_actor=${VWARD_ACTOR%% *}
+    case "$audit_actor" in
+        panel-owner|components-agent|network-agent|maintenance-agent|realtime-agent|vward-off) ;;
+        *) audit_actor=unknown ;;
+    esac
+    printf '%s|CONSOLE_CONFIG|%s|actor=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" "$audit_actor" >> "$AUDIT_LOG" 2>/dev/null
     return 0
 }
 
@@ -766,6 +781,20 @@ op_guard_flag() {
         *) die invalid_value 64 ;;
     esac
     done_ok "$1 enabled=$3" changed
+}
+
+# adaptive-mode 0|1: the mode marker is independent of the legacy write lock.
+op_adaptive_mode() {
+    case "$1" in
+        0) [ -e "$ADAPTIVE_PER_DOMAIN" ] || done_ok "adaptive-mode service" unchanged
+           rm -f "$ADAPTIVE_PER_DOMAIN" || die write_failed ;;
+        1) [ ! -e "$ADAPTIVE_PER_DOMAIN" ] || done_ok "adaptive-mode per-domain" unchanged
+           new_tmp "$ADAPTIVE_PER_DOMAIN" || die write_failed
+           printf '%s\n' per-domain > "$TMPFILE" &&
+               install_tmp "$ADAPTIVE_PER_DOMAIN" 0644 || die write_failed ;;
+        *) die invalid_value 64 ;;
+    esac
+    done_ok "adaptive-mode $1" changed
 }
 
 # adaptive-ads off|sandbox|on: «Реклама и счётчики» of Autopodbor (owner 13.11.2026; the rule «сначала
@@ -3025,10 +3054,18 @@ op_services_refresh() {
     JOURNAL=$(mktemp /tmp/vward-console-service.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     snapshot
     moved=0
+    sv_tab=$(printf '\t')
     : > "$JOURNAL.owned"
     if [ -s "$SERVICES_STATE" ]; then
-        while IFS="$(printf '\t')" read -r id grp pin; do
+        while IFS="$sv_tab" read -r id grp pin; do
             service_owned "$grp" || continue
+            # The grouped writer owns functional coverage on an exclusive
+            # tunnel route. A downloaded membership catalog can omit its
+            # learned dependencies or include unrelated infrastructure.
+            sv_routes=$(group_routes "$grp") || die config_unavailable
+            case "$sv_routes" in
+                OpkgTun[0-9]"$sv_tab-") continue ;;
+            esac
             service_domains "$id" "$JOURNAL.doh" || die catalog_invalid
             [ "$(grep -c . "$JOURNAL.doh")" -le "$SERVICE_LIMIT" ] || die service_too_big 64
             service_txn_group "$grp"
@@ -4129,7 +4166,7 @@ op_reset() {
     ( op_backup_create prereset ) >/dev/null || die backup_failed
     rs_route=
     [ ! -e "$COMPONENT_STATE/route-engine.disabled" ] || rs_route=1
-    rm -f "$TUNNEL_GUARD_FLAG" "$TUNNEL_FALLBACK_FLAG" "$TUNNEL_RETURN_FLAG" "$WAN_GUARD_FLAG" "$ADAPTIVE_FLAG" "$ADAPTIVE_ADS_FLAG" "$ADAPTIVE_ADS_ON" \
+    rm -f "$TUNNEL_GUARD_FLAG" "$TUNNEL_FALLBACK_FLAG" "$TUNNEL_RETURN_FLAG" "$WAN_GUARD_FLAG" "$ADAPTIVE_FLAG" "$ADAPTIVE_PER_DOMAIN" "$ADAPTIVE_ADS_FLAG" "$ADAPTIVE_ADS_ON" \
         "$ETC/agents.conf" "$TUNNEL_AUTO_CONF" "$JOURNAL_CONF" "$COMPONENT_STATE"/*.disabled 2>/dev/null
     [ ! -f "$LISTS_CONF" ] || set_kv "$LISTS_CONF" smartdns_guard 1 0644 || true
     [ ! -f "$EXT_CONF" ] || { set_kv "$EXT_CONF" AGH_AUTO 0 0600; set_kv "$EXT_CONF" ENTWARE_AUTO 0 0600; } || true
@@ -6083,7 +6120,7 @@ case "$OP" in
     tunnel-auto) op_tunnel_auto "$ARG1" "$ARG2" ;;
     wan-guard) op_guard_flag wan-guard "$WAN_GUARD_FLAG" "$ARG1" ;;
     component) op_component "$ARG1" "$ARG2" ;;
-    adaptive-mode) op_guard_flag adaptive "$ADAPTIVE_FLAG" "$ARG1" ;;
+    adaptive-mode) op_adaptive_mode "$ARG1" ;;
     adaptive-ads) op_adaptive_ads "$ARG1" ;;
     adaptive-dnsblock) op_adaptive_dnsblock "$ARG1" ;;
     adaptive-dns-auto) op_guard_flag adaptive-dns-auto "$ADAPTIVE_DNS_AUTO_OFF" "$ARG1" ;;

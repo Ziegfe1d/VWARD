@@ -157,15 +157,19 @@ vward_isp_control() {
     # a curl that cannot do HTTPS cannot tell (2).
     [ -z "$(find "${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}" -mmin -60 2>/dev/null)" ] || return 2
     ! command -v vward_tls_take >/dev/null 2>&1 || vward_tls_take || return 2
-    vic_r=1 vic_rc=0
+    vic_r=1 vic_rc=0 vic_tls_unknown=0
     for vic_u in ${VWARD_ISP_CONTROL_URLS:-https://ya.ru/ https://vk.com/}; do
-        vic_c=$(curl --http1.1 -4 --noproxy '*' --interface "$VWARD_WAN_DEVICE" \
+        vic_c=$(curl --http1.1 -4 --no-insecure --noproxy '*' --interface "$VWARD_WAN_DEVICE" \
             --connect-timeout "${VWARD_ISP_CONTROL_CT:-2}" --max-time "${VWARD_ISP_CONTROL_MT:-3}" \
             -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code}' "$vic_u" 2>/dev/null)
         vic_rc=$?
         [ "$vic_rc" = 0 ] && [ "${vic_c:-000}" != 000 ] && { vic_r=0; break; }
-        case "$vic_rc" in 132|134|135|136|139) vic_r=2; break ;; esac
+        case "$vic_rc" in
+            51|60) vic_tls_unknown=1 ;;
+            132|134|135|136|139) vic_r=2; break ;;
+        esac
     done
+    [ "$vic_r" != 1 ] || [ "$vic_tls_unknown" = 0 ] || vic_r=2
     ! command -v vward_tls_done >/dev/null 2>&1 || vward_tls_done "$vic_rc"
     [ "$vic_r" = 2 ] && return 2
     printf '%s %s\n' "$vic_now" "$vic_r" > "$vic_f" 2>/dev/null
@@ -283,6 +287,27 @@ vward_admission_pid_start() {
     printf '%s\n' "$VA_PS"
 }
 
+# Builtins only: a function body, not a subshell (one fork per check saved).
+vward_routing_legacy_recovery_gate() {
+    vrgr_backup=${VWARD_CONSOLE_BACKUP_DIR:-${VWARD_ROOT_PREFIX:-}/opt/var/backups/vward/console-config}
+    for vrgr_dir in "$vrgr_backup" "$vrgr_backup/service-transactions" "$vrgr_backup-recovery"; do
+        [ -e "$vrgr_dir" ] || [ -L "$vrgr_dir" ] || continue
+        [ -d "$vrgr_dir" ] && [ ! -L "$vrgr_dir" ] && [ -r "$vrgr_dir" ] && [ -x "$vrgr_dir" ] || return 75
+    done
+    for vrgr_txn in "$vrgr_backup/service-transactions"/*; do
+        [ -e "$vrgr_txn" ] || [ -L "$vrgr_txn" ] || continue
+        [ -d "$vrgr_txn" ] && [ ! -L "$vrgr_txn" ] || return 75
+        [ ! -e "$vrgr_txn/pending" ] && [ ! -L "$vrgr_txn/pending" ] || return 75
+    done
+    # AGH reserves its directory before POST evidence exists. Even an empty
+    # reservation is unresolved; never replay/delete it on a dead-PID guess.
+    # Service transactions use their existing durable pending protocol: a
+    # completed directory left after pending removal is harmless and retained.
+    for vrgr_pending in "$vrgr_backup-recovery"/smartdns.*; do
+        [ ! -e "$vrgr_pending" ] && [ ! -L "$vrgr_pending" ] || return 75
+    done
+}
+
 vward_admission_leave() {
     [ "${VWARD_ADMISSION_OWNED:-0}" = 1 ] || return 0
     vward_cpu_account "${VWARD_ADMISSION_COMPONENT:-}"
@@ -291,16 +316,27 @@ vward_admission_leave() {
     va_owner= va_saved_start=
     [ -r "$va_slot/pid" ] && read -r va_owner < "$va_slot/pid" || return 1
     [ -r "$va_slot/pid_start" ] && read -r va_saved_start < "$va_slot/pid_start" || return 1
-    vward_pid_start_var $$ || return 1
-    [ "$va_owner" = "$$" ] && [ "$va_saved_start" = "$VA_PS" ] || return 1
+    va_self=$$
+    if [ "${VWARD_ADMISSION_SELF:-}" = self ]; then
+        IFS=' ' read -r va_self _ < /proc/self/stat || return 1
+    fi
+    vward_pid_start_var "$va_self" || return 1
+    [ "$va_owner" = "$va_self" ] && [ "$va_saved_start" = "$VA_PS" ] || return 1
     rm -f "$va_slot/pid" "$va_slot/pid_start" "$va_slot/component" 2>/dev/null || return 1
     rmdir "$va_slot" 2>/dev/null || return 1
     VWARD_ADMISSION_OWNED=0
     VWARD_ADMISSION_SLOT=
+    VWARD_ADMISSION_SELF=
 }
 
+# A shell worker uses "self" if its actual PID differs from $$.
 vward_admission_enter() {
     va_component=${1:-runtime}
+    va_self=$$
+    va_self_mode=${2:-}
+    if [ "$va_self_mode" = self ]; then
+        IFS=' ' read -r va_self _ < /proc/self/stat || return 1
+    fi
     VWARD_ADMISSION_COMPONENT=$va_component
     vward_background
     case "$va_component" in ''|*[!A-Za-z0-9_.-]*) return 64 ;; esac
@@ -327,13 +363,13 @@ vward_admission_enter() {
     else
         [ -O "$va_active" ] || return 1
     fi
-    vward_pid_start_var $$ || return 1
+    vward_pid_start_var "$va_self" || return 1
     va_start=$VA_PS
-    va_slot="$va_active/$va_component.$$.$va_start"
+    va_slot="$va_active/$va_component.$va_self.$va_start"
     (umask 077; mkdir "$va_slot") 2>/dev/null || return 1
     # Written under umask 077: the files are 0600 without a chmod.
     if ! (umask 077
-          printf '%s\n' "$$" > "$va_slot/pid" &&
+          printf '%s\n' "$va_self" > "$va_slot/pid" &&
           printf '%s\n' "$va_start" > "$va_slot/pid_start" &&
           printf '%s\n' "$va_component" > "$va_slot/component") 2>/dev/null; then
         rm -f "$va_slot/pid" "$va_slot/pid_start" "$va_slot/component" 2>/dev/null
@@ -341,6 +377,7 @@ vward_admission_enter() {
         return 1
     fi
     VWARD_ADMISSION_SLOT=$va_slot
+    VWARD_ADMISSION_SELF=$va_self_mode
     VWARD_ADMISSION_OWNED=1
     [ "${VWARD_ADMISSION_TEST_REQUEST_AFTER_REGISTER:-0}" != 1 ] || printf 'test-request\n' > "$va_request"
     if [ -e "$va_request" ] || [ -L "$va_request" ] || [ -e "$va_barrier" ] || [ -L "$va_barrier" ]; then
@@ -416,19 +453,23 @@ vward_lock_gate_number() {
     [ "${#vlg_n}" -le 10 ] && [ "$vlg_n" -lt 2147483647 ] || return 2
     printf '%s\n' "$vlg_n"
 }
-# A final filesystem utility may outlive the shell which called it. Its own
-# actual identity is registered before exec, just as for DATA publication.
-vward_lock_gate_exec() (
-    # Final mkdir must create a private lock independently of the caller's
-    # ambient umask; this affects only the leased utility's own process.
-    umask 077
+# Register the actual worker identity before starting the protected work.
+vward_lock_gate_pin() {
     vward_lock_gate_dir "$vlg_claim" && vward_lock_gate_live "$vlg_key" || return 75
     IFS=' ' read -r vlg_exec_pid _ < /proc/self/stat || return 75
     vward_pid_start_var "$vlg_exec_pid" || return 75;vlg_exec_start=$VA_PS
-    (umask 077;printf '%s\n' "$vlg_boot" > "$vlg_claim/exec.$vlg_exec_pid.$vlg_exec_start") || return 75
+    vlg_exec_file=$vlg_claim/exec.$vlg_exec_pid.$vlg_exec_start
+    (umask 077;printf '%s\n' "$vlg_boot" > "$vlg_exec_file") || return 75
     # If the parent died before registration, no write may start. If it dies
     # after this test, contenders see this actual exec PID until it is gone.
     vward_lock_gate_dir "$vlg_claim" && vward_lock_gate_live "$vlg_key" || return 75
+}
+
+# A final filesystem utility may outlive the shell which called it.
+vward_lock_gate_exec() (
+    # Keep mkdir private independently of the caller's ambient umask.
+    umask 077
+    vward_lock_gate_pin || return 75
     exec "$@"
 )
 vward_lock_gate_quiet() {
@@ -651,6 +692,40 @@ vward_lock_release() {
     vward_lock_gate_leave "$1" || return 1
     return "$vl_release_rc"
 }
+
+# vward_route_sources_publish STATUS ATTEMPTS CATALOG_READY
+# The existing four columns remain readable after a downgrade.
+vward_route_sources_publish()
+(
+    [ -s "$2" ] || exit 0
+    vrsp_dir=${1%/*}
+    [ "$vrsp_dir" != "$1" ] || vrsp_dir=.
+    mkdir -p "$vrsp_dir" || exit 1
+    vrsp_lock=$1.lock
+    if ! vward_lock_take "$vrsp_lock"; then
+        sleep 1
+        vward_lock_take "$vrsp_lock" || exit 1
+    fi
+    vrsp_tmp=$1.tmp.$$
+    trap 'rm -f "$vrsp_tmp"; vward_lock_release "$vrsp_lock" >/dev/null 2>&1 || :' EXIT
+    vrsp_old=$1
+    [ -r "$vrsp_old" ] || vrsp_old=/dev/null
+    awk -F'|' -v OFS='|' -v published="$3" '
+        FILENAME == ARGV[1] {
+            rows[$1]=$0; attempt[$1]=$2+0
+            good[$1]=($5 ~ /^[0-9]+$/ ? $5 : ($3=="ok" ? $2 : ""))
+            next
+        }
+        NF==5 && $2+0 >= attempt[$1] {
+            id=$1; outcome=$3; copy=$5
+            if (outcome!="fail") good[id]=$2
+            if (published=="1" && copy=="retained") copy="catalog"
+            rows[id]=id OFS $2 OFS (outcome=="fail" ? "fail" : "ok") OFS $4 OFS good[id] OFS copy OFS outcome
+            attempt[id]=$2+0
+        }
+        END {for (id in rows) print rows[id]}
+    ' "$vrsp_old" "$2" > "$vrsp_tmp" && mv -f "$vrsp_tmp" "$1"
+)
 
 # Sweep and take participate in the SAME short election. The stale test is
 # inside it; a stale value observed before entering grants no deletion right.
@@ -895,32 +970,49 @@ vward_agent_acts() {
 VWARD_AGENT_REQ=${VWARD_AGENT_REQ:-${VWARD_ROOT_PREFIX:-}/tmp/vward-agent-components}
 VWARD_AGENT_PIDFILE=${VWARD_AGENT_PIDFILE:-${VWARD_ROOT_PREFIX:-}/opt/var/run/vward/cron-supervisor.pid}
 
-# vward_agent_ask REQUEST [WAIT]: 0 = queued (no WAIT) or done within WAIT seconds. A components
-# agent that is not running is started first, so a request is never left alone.
+# vward_agent_ask REQUEST [WAIT]: 0 = queued (no WAIT) or no longer pending/running
+# within WAIT seconds. The supervisor logs the action's outcome.
 # An update is stopping or replacing VWARD's programs: nothing is started meanwhile.
 vward_update_pending() {
     [ -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] || [ -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ]
 }
 
+vward_agent_request_pending() {
+    [ -e "$VWARD_AGENT_REQ/$1" ] || [ -e "$VWARD_AGENT_REQ/.running.$1" ]
+}
+
 vward_agent_ask() {
     # Capitals too: Keenetic names its tunnels with them (without them every
     # «engine-kick:OpkgTun2» of the tunnel guard was refused before it was sent).
-    case "$1" in ''|*[!A-Za-z0-9:._-]*) return 64 ;; esac
+    case "$1" in ''|.*|*[!A-Za-z0-9:._-]*) return 64 ;; esac
     # During an update the components agent is stopped on purpose: asking would start it.
     ! vward_update_pending || return 75
     mkdir -p "$VWARD_AGENT_REQ" 2>/dev/null || return 1
+    [ ! -d "$VWARD_AGENT_REQ/$1" ] || return 1
     # Who asks (VWARD_ACTOR), for the journals: «started by the components agent, asked by…».
-    printf '%s\n' "${VWARD_ACTOR:-}" | tr -cd 'A-Za-z0-9 ._:=\n-' > "$VWARD_AGENT_REQ/$1" 2>/dev/null || return 1
+    _va_tmp=$(mktemp "$VWARD_AGENT_REQ/.request.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "${VWARD_ACTOR:-}" | tr -cd 'A-Za-z0-9 ._:=\n-' > "$_va_tmp"; then
+        rm -f "$_va_tmp"
+        return 1
+    fi
+    if vward_update_pending; then
+        rm -f "$_va_tmp"
+        return 75
+    fi
+    if ! mv -f "$_va_tmp" "$VWARD_AGENT_REQ/$1"; then
+        rm -f "$_va_tmp"
+        return 1
+    fi
     [ ! -p "$VWARD_AGENT_REQ/.wake" ] || printf 'x\n' 1<>"$VWARD_AGENT_REQ/.wake" 2>/dev/null || :
     _va_p=
     [ ! -r "$VWARD_AGENT_PIDFILE" ] || read -r _va_p 2>/dev/null < "$VWARD_AGENT_PIDFILE" || :
     case "$_va_p" in ''|*[!0-9]*) _va_p=0 ;; esac
-    if [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; then
+    if { [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; } && ! vward_update_pending; then
         "${VWARD_AGENT_INIT:-/opt/etc/init.d/S92vward-runtime}" start </dev/null >/dev/null 2>&1 || :
     fi
     _va_w=${2:-0}
     case "$_va_w" in ''|*[!0-9]*) _va_w=0 ;; esac
     _va_n=0
-    while [ -e "$VWARD_AGENT_REQ/$1" ] && [ "$_va_n" -lt "$_va_w" ]; do sleep 1; _va_n=$((_va_n + 1)); done
-    [ "$_va_w" = 0 ] || [ ! -e "$VWARD_AGENT_REQ/$1" ]
+    while vward_agent_request_pending "$1" && [ "$_va_n" -lt "$_va_w" ]; do sleep 1; _va_n=$((_va_n + 1)); done
+    [ "$_va_w" = 0 ] || ! vward_agent_request_pending "$1"
 }

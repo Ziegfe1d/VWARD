@@ -100,6 +100,13 @@ func TestVerifyDNSAutoScopeRejectsUnfamiliarOrConflictingRules(t *testing.T) {
 		start + " exclude *.app.example.org\n" + route,
 		start + " include extra example.org\n" + route,
 		start + route + " filter unfamiliar-option\n",
+		start + route + " filter engine public\n",
+		start + route + " filter profile Test\n filter assign interface profile Bridge0 Test\n",
+		start + route + " filter assign host preset 02:00:00:00:00:01 opendns-family\n",
+		start + route + " filter profile Test unfamiliar\n",
+		start + route + " rebind-protect unfamiliar\n",
+		start + route + "!\nip hotspot host 02:00:00:00:00:01 filter profile Test\n",
+		start + route + "!\nip hotspot\n host 02:00:00:00:00:01 filter profile Test\n",
 		start + route + " route object-group Route ISP auto\n",
 	} {
 		if VerifyDNSAutoScope(candidate, "opkgtun0", "app.example.org") {
@@ -108,6 +115,54 @@ func TestVerifyDNSAutoScopeRejectsUnfamiliarOrConflictingRules(t *testing.T) {
 	}
 	if !VerifyDNSAutoScope(start+route, "opkgtun0", "app.example.org") {
 		t.Fatal("unambiguous VPN rule refused")
+	}
+}
+
+func TestVerifyDNSAutoScopeAcceptsUnassignedProfiles(t *testing.T) {
+	const config = `interface OpkgTun0
+!
+object-group fqdn Site
+ include app.example.org
+!
+dns-proxy
+ route object-group Site OpkgTun0 auto
+ filter profile Test
+ filter profile Test description "Test profile"
+ filter profile Test dns53 upstream 192.0.2.1
+ filter profile Test intercept enable
+`
+	for _, policy := range []string{"rebind-protect auto", "rebind-protect strict", "no filter engine"} {
+		if !VerifyDNSAutoScope(config+" "+policy+"\n!\n", "opkgtun0", "app.example.org") {
+			t.Errorf("unambiguous VPN route refused with %q", policy)
+		}
+	}
+}
+
+func TestDNSAutoTargetsRespondToFilterPolicyInRCI(t *testing.T) {
+	const routes = `"route":[{"object-group":"Route","interface":"OpkgTun0","auto":true}]`
+	const host = "app.example.org"
+	cfg := DefaultConfig()
+	cfg.DNSAuto, cfg.TunnelDev = true, "opkgtun0"
+	e := New(cfg, nil)
+	owned := &Owned{Names: map[string]*Name{host: {DNSVia: cfg.TunnelDev}}}
+	model := ndm.ParseRunning("object-group fqdn Route\n include " + host + "\n!\n")
+	for _, tc := range []struct {
+		filter string
+		count  int
+	}{
+		{`,"filter":{"profile":[{"name":"Test"}],"engine":"","assign":{"host":{"profile":[]}}}`, 1},
+		{`,"filter":{"engine":"public","profile":[{"name":"Test"}]}`, 0},
+		{`,"filter":{"assign":{"interface":{"profile":[{"name":"Test"}]}}}`, 0},
+		{`,"filter":"unknown"`, 0},
+		{"", 1},
+	} {
+		if err := ndm.DNSProxyFromRCI([]byte("{"+routes+tc.filter+"}"), model); err != nil {
+			t.Fatal(err)
+		}
+		e.SetConfig(model)
+		if got := e.DNSAutoTargets(owned); len(got) != tc.count {
+			t.Errorf("RCI %q: got %v, want %d target(s)", tc.filter, got, tc.count)
+		}
 	}
 }
 

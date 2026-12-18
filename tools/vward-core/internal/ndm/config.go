@@ -56,15 +56,17 @@ type IPRoute struct {
 // Model is what the core knows of the router. Areas a narrow read did not fetch are nil
 // (unknown), never empty: an empty slice means «read, and there is none».
 type Model struct {
-	Groups      map[string]*Group
-	GroupOrder  []string
-	Routes      []Route
-	DoH         []DoH
-	NameServers []NameServer
-	IPRoutes    []IPRoute
-	Interfaces  []string
-	DNSOther    []string        // every other line of dns-proxy (filter profiles ...), verbatim; never written
-	Read        map[string]bool // area -> was read (groups, routes, doh, nameservers, iproutes, interfaces)
+	Groups            map[string]*Group
+	GroupOrder        []string
+	Routes            []Route
+	DoH               []DoH
+	NameServers       []NameServer
+	IPRoutes          []IPRoute
+	Interfaces        []string
+	DNSOther          []string        // every other line of dns-proxy, verbatim; never written
+	DNSFilterMayApply bool            // filter engine/assignments from RCI or a legacy host filter in CLI
+	Read              map[string]bool // area -> was read (groups, routes, doh, nameservers, iproutes, interfaces)
+	groupReferences   map[string]int  // occurrences including the declaration, full reads only
 }
 
 func newModel() *Model {
@@ -103,13 +105,21 @@ func ParseRunning(text string) *Model {
 			switch {
 			case len(f) == 3 && f[0] == "object-group" && f[1] == "fqdn":
 				cur = &Group{Name: f[2]}
-				if _, dup := m.Groups[f[2]]; !dup {
+				if _, dup := m.Groups[f[2]]; dup {
+					m.Read["groups"] = false
+				} else {
 					m.GroupOrder = append(m.GroupOrder, f[2])
 				}
 				m.Groups[f[2]] = cur
 				ctx = "group"
 			case len(f) == 1 && f[0] == "dns-proxy":
 				ctx = "dns-proxy"
+			case len(f) >= 2 && f[0] == "ip" && f[1] == "hotspot":
+				if len(f) == 2 {
+					ctx = "hotspot"
+				} else if hasLegacyDNSFilter(f[2:]) {
+					m.DNSFilterMayApply = true
+				}
 			case len(f) >= 2 && f[0] == "interface":
 				m.Interfaces = append(m.Interfaces, f[1])
 			case len(f) >= 3 && f[0] == "ip" && f[1] == "name-server":
@@ -142,9 +152,38 @@ func ParseRunning(text string) *Model {
 			default:
 				m.DNSOther = append(m.DNSOther, body)
 			}
+		case "hotspot":
+			if hasLegacyDNSFilter(f) {
+				m.DNSFilterMayApply = true
+			}
+		}
+	}
+	if sc.Err() != nil {
+		clear(m.Read)
+	}
+	if m.Read["groups"] {
+		m.groupReferences = make(map[string]int, len(m.Groups))
+		groupNames := make(map[string]bool, len(m.Groups))
+		for name := range m.Groups {
+			groupNames[strings.ToLower(name)] = true
+		}
+		// Treat any use of a group name anywhere in the complete configuration
+		// as a reference. Unrecognized syntax can only retain a group.
+		for _, token := range strings.FieldsFunc(text, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
+		}) {
+			name := strings.ToLower(token)
+			if groupNames[name] || strings.HasPrefix(name, "vwardservice-") {
+				m.groupReferences[name]++
+			}
 		}
 	}
 	return m
+}
+
+func hasLegacyDNSFilter(f []string) bool {
+	return len(f) >= 3 && f[0] == "host" && f[2] == "filter"
 }
 
 func parseDoH(raw string) DoH {
@@ -244,4 +283,19 @@ func canonicalDescription(l string) string {
 		}
 	}
 	return l
+}
+
+// GroupHasNoReferences requires a complete configuration and a single
+// occurrence of the name (its declaration). A narrow read cannot prove it.
+func (m *Model) GroupHasNoReferences(group string) bool {
+	return m.Read["groups"] && m.Read["routes"] && m.Groups[group] != nil &&
+		m.groupReferences[strings.ToLower(group)] == 1 && len(m.RoutesOf(group)) == 0
+}
+
+// ServiceGroupNameUnused also rejects dangling native references to an absent
+// group. A narrow or incomplete read cannot authorize creation.
+func (m *Model) ServiceGroupNameUnused(group string) bool {
+	return m.Read["groups"] && m.Read["routes"] && m.groupReferences != nil &&
+		m.Groups[group] == nil && m.groupReferences[strings.ToLower(group)] == 0 &&
+		len(m.RoutesOf(group)) == 0
 }

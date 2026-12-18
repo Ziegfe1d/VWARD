@@ -63,18 +63,28 @@ ndmc_timed() {
 # Includes both suffix directions to catch overlapping user bindings, as well
 # as domain-specific encrypted upstreams. The global chain is outside the scope.
 snapshot() {
-    ndmc_timed "${2:-show running-config}" > "$WORK/config" 2>/dev/null || return 1
-    awk -v domains="$DOMAINS" -v iface="$TUNNEL" "$SCOPE_AWK"'
+    config_kind=${2:-running}
+    case "$config_kind" in
+        running) ndmc_timed 'show running-config' > "$WORK/config" 2>/dev/null ;;
+        # A tunnel can exist in the running configuration before it is saved.
+        startup) ndmc_timed 'more flash:startup-config' > "$WORK/config" 2>&1 ;;
+        *) return 1 ;;
+    esac || return 1
+    awk -v domains="$DOMAINS" -v iface="$TUNNEL" -v kind="$config_kind" "$SCOPE_AWK"'
         {sub(/\r$/, "")}
         $1 == "interface" && $2 == iface {seen_interface = 1}
+        /^interface[[:space:]]/ && NF >= 2 {seen_config_interface = 1}
         $1 == "!" {seen_separator = 1}
+        kind == "startup" && /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {exit 1}
         ($1 == "ip" || $1 == "ipv6") && $2 == "name-server" && NF >= 4 && overlaps($4) {
             $1 = $1; print; next
         }
         $1 == "https" || $1 == "tls" || $1 == "dns-proxy" || $1 == "filter" {
             for (i = 1; i < NF; i++) if ($i == "domain" && overlaps($(i+1))) {print "foreign encrypted DNS rule"; next}
         }
-        END {if (!seen_interface || !seen_separator) exit 1}
+        END {
+            if (!seen_separator || (kind == "startup" ? !seen_config_interface : !seen_interface)) exit 1
+        }
     ' "$WORK/config" > "$WORK/rows" || return 1
     LC_ALL=C sort "$WORK/rows" > "$1"
 }
@@ -128,15 +138,15 @@ restore() {
         done
         # An unrelated VWARD or Keenetic change may have saved the running
         # config while the DNS override was active. Remove its saved copy too.
-        snapshot "$WORK/startup" 'show startup-config' &&
+        snapshot "$WORK/startup" startup &&
             compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" || return 1
         if [ -s "$WORK/saved" ]; then
             ndm 'system configuration save' &&
-                snapshot "$WORK/startup" 'show startup-config' &&
+                snapshot "$WORK/startup" startup &&
                 compare_rules -12 "$WORK/startup" "$WORK/pilot" > "$WORK/saved" &&
                 [ ! -s "$WORK/saved" ] || return 1
         fi
-        rm -f "$RECOVERY"
+        [ "${1:-}" = keep-record ] || rm -f "$RECOVERY"
         return $?
     fi
     compare_rules -23 "$WORK/current" "$WORK/allowed" > "$WORK/diff" && [ ! -s "$WORK/diff" ] || return 1
@@ -156,7 +166,7 @@ restore() {
     if ! wait_live_rules "$WORK/before"; then
         [ -s "$WORK/before" ] && repair_legacy_live || return 1
     fi
-    rm -f "$RECOVERY"
+    [ "${1:-}" = keep-record ] || rm -f "$RECOVERY"
 }
 
 cleanup() {
@@ -237,7 +247,17 @@ auto_default_dns_unfiltered() {
 
 auto_routes_current() {
     [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
-    "${VWARD_CORE_BIN:-$ROOT/opt/share/vward/core/vward-core}" dns-auto-verify "$DEVICE" "$DOMAINS" < "$WORK/config"
+    "${VWARD_CORE_BIN:-$ROOT/opt/share/vward/core/vward-core}" dns-auto-verify "$DEVICE" "$DOMAINS" < "$WORK/config" &&
+        date +%s > "$WORK/route-checked" && mv -f "$WORK/route-checked" "$MEDIA_RUN/route-checked"
+}
+
+auto_route_proof_fresh() {
+    [ "${VWARD_DNS_AUTO_ROLE:-0}" = 1 ] || return 0
+    owned_file "$MEDIA_RUN/route-checked" && read -r auto_checked < "$MEDIA_RUN/route-checked" || return 1
+    case "$auto_checked" in ''|*[!0-9]*) return 1 ;; esac
+    auto_check_now=$(date +%s) || return 1
+    [ "$auto_checked" -gt 0 ] && [ "$auto_checked" -le "$auto_check_now" ] &&
+        [ "$((auto_check_now-auto_checked))" -lt 300 ]
 }
 
 auto_update_owner() {
@@ -320,6 +340,12 @@ media_pid() {
     vward_pid_start_var "$MEDIA_PID" && [ "$VA_PS" = "$media_start_time" ]
 }
 
+media_current_pid() {
+    # media_pid also identifies the old process after an atomic update, so
+    # media_stop can retire it. Only the executable on disk may be reused.
+    media_pid && [ "/proc/$MEDIA_PID/exe" -ef "$MEDIA_EXE" ]
+}
+
 media_stop() {
     if media_pid; then
         kill -TERM "$MEDIA_PID" 2>/dev/null || return 1
@@ -342,7 +368,7 @@ media_probe() {
 }
 
 media_listener() {
-    if media_pid && media_health >/dev/null 2>&1; then return 0; fi
+    if media_current_pid && media_health >/dev/null 2>&1; then return 0; fi
     [ -x "$BIN" ] || return 1
     [ -n "$MEDIA_SCOPE" ] || [ "$("$BIN" domains)" = "$DOMAINS" ] || return 1
     private_dir "$MEDIA_RUN" && media_stop || return 1
@@ -362,7 +388,7 @@ media_listener() {
     fi
     for media_wait in 1 2 3; do
         sleep 1
-        media_pid || return 1
+        media_current_pid || return 1
         if media_health >/dev/null 2>&1; then return 0; fi
     done
     return 1
@@ -394,9 +420,11 @@ media_disable() {
     if present "$MEDIA_ENABLED"; then
         rm -f "$MEDIA_ENABLED" && sync || fail cannot_disable_media_dns
     fi
-    restore || fail dns_restore_unverified
+    # Keep ownership visible to the updater until the listener is stopped.
+    restore keep-record || fail dns_restore_unverified
     media_stop || fail resolver_stop_unverified
-    rm -f "$MEDIA_RUN/interface"
+    rm -f "$RECOVERY" || fail cannot_clear_recovery_record
+    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked" "$MEDIA_RUN/answer-checked"
     echo "result=original_dns_configuration_restored"
 }
 
@@ -412,23 +440,51 @@ media_interface() {
 
 media_ready() {
     printf '%s\n' "$MEDIA_INTERFACE" >"$MEDIA_RUN/interface" || fail media_interface_unverified
+    date +%s >"$MEDIA_RUN/answer-checked" || fail media_answer_time_unverified
     MEDIA_STATUS=ready
+}
+
+media_answer_fresh() {
+    [ -r "$MEDIA_RUN/answer-checked" ] && read -r media_checked < "$MEDIA_RUN/answer-checked" || return 1
+    case "$media_checked" in ''|*[!0-9]*) return 1 ;; esac
+    media_now=$(date +%s) || return 1
+    [ "$media_checked" -gt 0 ] && [ "$media_checked" -le "$media_now" ] &&
+        [ "$((media_now-media_checked))" -lt 300 ]
 }
 
 media_reconcile() {
     [ "$PROFILE_LAN" = "$PILOT_ADDRESS" ] || fail media_lan_changed
     [ "$MEDIA_TUNNEL" = "$TUNNEL" ] || fail media_tunnel_changed
+    # A legacy filter assigned since activation may be absent from narrow RCI.
+    # Reuse a recent full proof during healthy one-minute checks.
+    if ! auto_route_proof_fresh; then
+        snapshot "$WORK/current" || fail media_dns_snapshot_unverified
+        if ! auto_routes_current; then
+            MEDIA_STATUS=dns_auto_route_unverified
+            media_disable
+            return
+        fi
+    fi
     if ! media_interface 2>/dev/null; then
         rm -f "$MEDIA_RUN/interface"
         MEDIA_STATUS=waiting_vpn
         echo "result=media_dns_waiting_vpn"
         return 0
     fi
-    # A healthy listener and matching live rules need no Keenetic CLI reads.
-    if media_pid && media_health >/dev/null 2>&1 &&
+    # Matching live rules need no full Keenetic read. The local health TXT
+    # can succeed during an upstream outage, so renew the DNS answer proof.
+    if media_current_pid && media_health >/dev/null 2>&1 &&
        read_live_rules && cmp -s "$WORK/live" "$WORK/pilot"; then
-        if [ "$(cat "$MEDIA_RUN/interface" 2>/dev/null)" != "$MEDIA_INTERFACE" ]; then
-            media_prove_forwarded
+        media_checked_interface=$(cat "$MEDIA_RUN/interface" 2>/dev/null)
+        if [ "$media_checked_interface" != "$MEDIA_INTERFACE" ] || ! media_answer_fresh; then
+            media_probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_dns_probe_failed
+            if [ "$media_checked_interface" != "$MEDIA_INTERFACE" ]; then
+                media_prove_forwarded
+            else
+                # Keenetic can answer from cache when the established
+                # binding is healthy. This check leaves the rules intact.
+                media_probe -port 53 || fail keenetic_probe_failed
+            fi
             media_ready
         fi
         MEDIA_STATUS=ready
@@ -474,25 +530,34 @@ auto_sync() {
     auto_targets=${VWARD_DNS_AUTO_STATE:-$ROOT/tmp/vward-dns-auto.targets}
     auto_switch=${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off
     auto_lock=$ROOT/tmp/vward-dns-auto-sync.lock
-    [ -r "$ADMISSION" ] || exit 1
+    [ -r "$ADMISSION" ] || fail admission_library_missing
     . "$ADMISSION"
+    auto_updating=0
     if [ "$1" = auto-suspend ] && [ -n "${VWARD_DNS_AUTO_UPDATE_TOKEN:-}" ]; then
-        auto_update_owner || exit 1
+        auto_update_owner || fail updater_busy
+        auto_updating=1
     else
         vward_admission_enter dns-auto || exit 1
     fi
-    if ! vward_lock_take "$auto_lock"; then vward_admission_leave; exit 0; fi
+    if ! vward_lock_take "$auto_lock"; then
+        vward_admission_leave
+        [ "$auto_updating" = 0 ] || fail dns_auto_sync_busy
+        exit 0
+    fi
     auto_tmp=
     trap '[ -z "$auto_tmp" ] || rm -rf "$auto_tmp"; vward_lock_release "$auto_lock"; vward_admission_leave' EXIT
     trap 'exit 130' HUP INT TERM
-    auto_tmp=$(mktemp -d "$ROOT/tmp/vward-dns-auto.XXXXXX") || exit 1
+    auto_tmp=$(mktemp -d "$ROOT/tmp/vward-dns-auto.XXXXXX") || fail work_directory
     auto_call() {
         VWARD_DNS_AUTO_ROLE=1 VWARD_DNS_AUTO_SCOPE="$auto_tmp/scope" \
             VWARD_DNS_AUTO_PROOF="$auto_tmp/targets" VWARD_DNS_AUTO_TUNNEL="${auto_device:-}" \
             VWARD_DNS_PILOT_STATE="$auto_state" "$0" "$1"
     }
     auto_owned() { present "$auto_state/media-owned" || present "$auto_state/media-enabled"; }
-    [ ! -e "$TRIAL_PENDING" ] || exit 0
+    if [ -e "$TRIAL_PENDING" ]; then
+        [ "$auto_updating" = 0 ] || fail prior_trial_requires_restore
+        exit 0
+    fi
 
     # This path is written atomically by the Go core. A missing or incomplete
     # routing snapshot cannot authorize a new attachment.
@@ -607,7 +672,7 @@ if [ "$1" = trial ]; then
 fi
 # The signed VWARD package includes the resolver for each supported CPU.
 # Temporary pilot bundles still use their adjacent binary.
-case "$1" in media-enable|media-reconcile|media-disable)
+case "$1" in media-enable|media-reconcile|media-disable|faults)
     if [ -z "${VWARD_DNS_BIN:-}" ]; then
         case "$(uname -m)" in
             aarch64|arm64) media_arch=arm64 ;;
@@ -666,6 +731,7 @@ case "$PILOT_ADDRESS" in
     0.*) fail invalid_pilot_address ;;
     127.*) [ "$LEGACY_RECORD" = 1 ] || fail invalid_pilot_address ;;
 esac
+[ "$1" != faults ] || exec "$BIN" faults -port "$PORT" -address "$PILOT_ADDRESS"
 [ "$1" != probe ] || exec "$BIN" probe -port "$PORT" -address "$PILOT_ADDRESS"
 TUNNEL=${VWARD_TUNNEL_INTERFACE:-}
 DEVICE=${VWARD_TUNNEL_DEVICE:-}
@@ -807,7 +873,7 @@ if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
                 [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-$ROOT/opt/etc/vward/route-engine}/dns-auto.off" ] || fail dns_auto_is_off
                 auto_default_dns_unfiltered || fail dns_auto_local_filter_unverified
                 grep -q '^vu_dns_auto_quiesce()' "${VWARD_UPDATER_ROOT:-$ROOT/opt/share/vward/updater}/current/vward-update-common-base.sh" || fail dns_auto_updater_unverified
-                snapshot "$WORK/startup" 'show startup-config' || fail startup_dns_unverified
+                snapshot "$WORK/startup" startup || fail startup_dns_unverified
             fi
             ! present "$RECOVERY" || fail media_dns_already_owned
             capture_baseline

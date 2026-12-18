@@ -45,10 +45,10 @@ code = "".join([
     line("const tunOff = "), line("const viaIs = "), line("const vpnDirect = "),
     grab("function tunDupAddresses("), grab("function vpnSummary() {"), grab("function updateSummary() {"),
     grab("function visibleLists() {"), grab("function routeSummary() {"), line("const compsOff = "), line("const compsOffUnexpected = "),
-    grab("function notifications() {"), grab("function cardData(id) {"),
+    grab("function adsStatusKey() {"), grab("function notifications() {"), grab("function cardData(id) {"),
 ])
 harness = """
-let current = 'overview', STATUS = null; const S = { errors: {}, lists: null };
+let current = 'overview', STATUS = null; const S = { errors: {}, lists: null, loadedAt: {}, cached: {} };
 const st = () => STATUS || {}; const prof = () => ({ tunnel_interface: 'OpkgTun2' }); const plat = () => ({});
 const tunLabel = n => n; const fmtTime = t => 'T' + t; const num = v => v == null ? null : Number(v); const fmtKB = v => v; const fmtInt = v => v;
 const TUNBUSY = {}, TUNUP = {}; const TUN_BUSY = { up: 'Включение', down: 'Выключение', restart: 'Перезапуск' };
@@ -77,12 +77,18 @@ current = 'vpn'; out.detail = tunLost(L('OpkgTun1', 'up')); current = 'overview'
 S.awg = { tunnels: [] }; out.unknown = run({ interfaces: [L('OpkgTun1', 'up')] }).pills;
 delete S.awg;
 TUNUP.OpkgTun0 = 1; out.connecting = run({ interfaces: [T('OpkgTun0', false, 'up')] }).pills; delete TUNUP.OpkgTun0;
+S.ads = { paused: false }; S.loadedAt.ads = 10;
+S.adsOverview = { paused: true }; S.loadedAt.adsOverview = 20;
+out.adsPaused = notifications().some(n => n.title === 'Блокировка рекламы на паузе');
 console.log(JSON.stringify(out));
 """
 r = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
 if r.returncode != 0:
     fail(r.stderr[-1200:])
 o = json.loads(r.stdout)
+
+if not o["adsPaused"]:
+    fail("the bell uses the newer Ads summary for the pause notification")
 
 if o["busy"] != [":Выключение"] or o["connecting"] != [":Подключение"]:
     fail(f"the status while switching: {o['busy']} {o['connecting']}")

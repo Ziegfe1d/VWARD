@@ -62,6 +62,9 @@ diagnostics = [
     ("POLICY_SCAN_ABORT|audit_rc=1", "Проверка IP-категорий завершилась с ошибкой (код 1)", "warn"),
     ("POLICY_SCAN_ABORT|signal=TERM", "Проверка IP-категорий прервана", "warn"),
     ("POLICY_SCAN_ABORT|reason=summary_unconfirmed", "Проверка IP-категорий остановлена. Итог скана не подтверждён", "warn"),
+    ("POLICY_SYNC_START", "Синхронизация подсетей запущена", "info"),
+    ("POLICY_SYNC_RESULT|rc=0", "Задание синхронизации подсетей завершено", "ok"),
+    ("POLICY_SYNC_RESULT|rc=75", "Синхронизация подсетей завершилась с ошибкой (код 75)", "warn"),
     ("SKIPPED_TUNNEL_DOWN|health=none", "Проверка IP-категорий пропущена. Доступность VPN не подтверждена", "warn"),
     ("VLESS_ENGINE|failover OpkgTun0: applied server country could not be verified, current server kept", "Не удалось определить страну действующего VPN-сервера. Сервер сохранён.", "warn"),
     ("duration=1785s|targets=538|checked=538|ok=23", "Проверка IP-категорий завершена. Проверено 538 из 538", "ok"),
@@ -95,6 +98,33 @@ want = [["Настройки Панели VWARD: проверены", "vless-ser
         ["Настройки Панели VWARD: действие не выполнено: роутер отклонил команду", "vless-server servers OpkgTun4 error=router_rejected"]]
 if [g[:2] for g in got] != want or got[3][2] != "warn":
     fail(f"RED: CONSOLE_CONFIG must follow its real result: {got}")
+
+attributed = h.split("const T = [")[0] + """
+const API_ERRORS = {router_rejected: 'роутер отклонил команду'};
+const event = logEntry('2026-11-02T21:41:47+0300|CONSOLE_CONFIG|service on example error=router_rejected reason=library said result=changed|actor=network-agent');
+console.log(JSON.stringify([event.text, event.more, event.level]));
+"""
+r = subprocess.run(["node", "-e", attributed], capture_output=True, text=True, check=True)
+if json.loads(r.stdout) != ["Настройки Панели VWARD: действие не выполнено: роутер отклонил команду",
+                            ["service on example error=router_rejected reason=library said result=changed", "Исполнитель: Агент сети"], "warn"]:
+    fail(f"the result and actor must come from the audit record, not from its reason: {r.stdout}")
+success = attributed.split("\nconst event = logEntry")[0] + """
+console.log(logEntry('2026-11-02T21:41:47+0300|CONSOLE_CONFIG|route-domain add error.example result=changed|actor=panel-owner').level);
+"""
+r = subprocess.run(["node", "-e", success], capture_output=True, text=True, check=True)
+if r.stdout.strip() != "ok":
+    fail("a successful change must not be flagged as an error because of a domain name")
+
+grouped = attributed.split("const API_ERRORS =")[0].replace("const ico=n=>'{'+n+'}';",
+    "let icons=0; const ico=n=>{icons++; return '{'+n+'}';};") + """
+const API_ERRORS = {router_rejected: 'роутер отклонил команду'};
+const row = '2026-11-02T21:41:47+0300|CONSOLE_CONFIG|service on example error=router_rejected';
+const html = logFeed(Array(100).fill(row + '|actor=network-agent').concat(row + '|actor=panel-owner').join('\\n'));
+console.log(JSON.stringify([icons, html.includes('Повторилось 100 раз подряд'), (html.match(/class="log-e /g) || []).length]));
+"""
+r = subprocess.run(["node", "-e", grouped], capture_output=True, text=True, check=True)
+if json.loads(r.stdout) != [2, True, 2]:
+    fail(f"a repeat renders once per actor and keeps its count: {r.stdout}")
 
 # fix.35.2 (owner 02.11): the DNS guard's events in words with their level, a reason in words, the
 # same entry repeated in a row folded into one card that says how often and when.

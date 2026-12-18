@@ -41,7 +41,13 @@ func GroupsFromRCI(b []byte, m *Model) error {
 			v = inner
 		}
 	}
-	add := func(name string, body map[string]any) {
+	add := func(name string, body map[string]any) error {
+		if name == "" || body == nil {
+			return fmt.Errorf("fqdn groups: invalid group record")
+		}
+		if _, exists := m.Groups[name]; exists {
+			return fmt.Errorf("fqdn groups: duplicate group %s", name)
+		}
 		g := &Group{Name: name}
 		if d, ok := body["description"].(string); ok && d != "" {
 			g.Description = d
@@ -54,7 +60,7 @@ func GroupsFromRCI(b []byte, m *Model) error {
 			for _, x := range list(body[kind]) {
 				d := strings.ToLower(addr(x))
 				if d == "" {
-					continue
+					return fmt.Errorf("fqdn groups: invalid %s in %s", kind, name)
 				}
 				if kind == "include" {
 					g.Include = append(g.Include, d)
@@ -66,6 +72,7 @@ func GroupsFromRCI(b []byte, m *Model) error {
 		}
 		m.Groups[name] = g
 		m.GroupOrder = append(m.GroupOrder, name)
+		return nil
 	}
 	switch t := v.(type) {
 	case map[string]any:
@@ -76,19 +83,17 @@ func GroupsFromRCI(b []byte, m *Model) error {
 		sort.Strings(names)
 		for _, k := range names {
 			body, _ := t[k].(map[string]any)
-			if body == nil {
-				body = map[string]any{}
+			if err := add(k, body); err != nil {
+				return err
 			}
-			add(k, body)
 		}
 	case []any:
 		for _, x := range t {
 			body, _ := x.(map[string]any)
 			name, _ := body["name"].(string)
-			if name == "" {
-				return fmt.Errorf("fqdn groups: element without name")
+			if err := add(name, body); err != nil {
+				return err
 			}
-			add(name, body)
 		}
 	default:
 		return fmt.Errorf("fqdn groups: unknown answer shape")
@@ -105,6 +110,12 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 	var o map[string]any
 	if err := json.Unmarshal(b, &o); err != nil {
 		return err
+	}
+	if raw := o["filter"]; raw != nil {
+		filter, ok := raw.(map[string]any)
+		m.DNSFilterMayApply = !ok || filterConfigPresent(filter["engine"]) || filterConfigPresent(filter["assign"])
+	} else {
+		m.DNSFilterMayApply = false
 	}
 	m.Routes, m.DoH = []Route{}, []DoH{}
 	for _, x := range list(o["route"]) {
@@ -147,6 +158,27 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 	}
 	m.Read["routes"], m.Read["doh"] = true, true
 	return nil
+}
+
+// Keenetic can return empty objects for unconfigured assignment subtrees.
+func filterConfigPresent(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return x != ""
+	case map[string]any:
+		for _, field := range x {
+			if filterConfigPresent(field) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		return len(x) != 0
+	default:
+		return true
+	}
 }
 
 func list(v any) []any {
