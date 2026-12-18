@@ -30,8 +30,7 @@ m = re.search(r"^vward_isp_control\(\) \{\n.*?^\}\n", lib, re.S | re.M)
 if not m:
     fail("missing vward_isp_control")
 fn = m.group(0)
-busybox = shutil.which("busybox")
-shells = [["sh"]] + ([[busybox, "sh"]] if busybox else [])
+shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
@@ -41,6 +40,7 @@ for shell in shells:
                                     'h=${u#*://}; h=${h%%/*}\n[ ! -e "$T/crash" ] || kill -ILL $$\n'
                                     'if [ "$h" = "${VWARD_FIXTURE_HTTP_ERROR:-}" ]; then printf 503; exit 0; fi\n'
                                     'if grep -qx "$h" "$T/up" 2>/dev/null; then printf 200; exit 0; fi\n'
+                                    'if [ -n "${BAD_CERT:-}" ] && [ "$h" = "$BAD_CERT" ]; then printf 000; exit 60; fi\n'
                                     'printf 000; exit 28\n')
         (t / "bin/curl").chmod(0o755)
 
@@ -83,6 +83,12 @@ for shell in shells:
         out, calls = run(["ya.ru"], {"VWARD_ISP_CONTROL_TTL": "0"}, keep=True)
         if out != "rc=0" or len(calls) != 1:
             fail(f"an old answer is checked again: {out} {calls}")
+        out, calls = run([], {"BAD_CERT": "ya.ru"})
+        if out != "rc=2" or len(calls) != 2 or (t / "state").exists():
+            fail(f"certificate failure cannot establish that the provider is down: {out} {calls}")
+        out, calls = run(["vk.com"], {"BAD_CERT": "ya.ru"})
+        if out != "rc=0" or len(calls) != 2:
+            fail(f"the other verified site can establish that the provider works: {out} {calls}")
         out, calls = run([], {"VWARD_ISP_CONTROL": "0"})
         if out != "rc=0" or calls:
             fail("VWARD_ISP_CONTROL=0 turns it off")

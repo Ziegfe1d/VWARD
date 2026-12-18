@@ -204,6 +204,78 @@ printf 'EXTRA-DATA-THAT-EXCEEDS-SIGNED-SIZE' >> "$PACKAGE"
 COMMAND=--dry-run; set +e; run_update >/dev/null 2>&1; rc=$?; set -e; unset COMMAND
 [ "$rc" -eq 31 ] && [ ! -e "$STATE/pending/package.tar.gz" ] && ok 'oversized package body is rejected' || bad 'bounded package body'
 
+# An interrupted commit has a real backup and installed package files but no
+# committed snapshot. Neither the CLI nor the watcher may consume that journal.
+new_root recover-before-feed; make_package recover-before-feed; make_manifest recover-before-feed CRITICAL
+expect_code 'fixture interrupts a real commit before publishing the installed state' 99 run_update VWARD_TEST_CRASH_COMMIT=before_snapshot
+journal=$STATE/journal.state
+cp "$journal" "$WORK/crashed.journal"
+backup=$(sed -n 's/^active_backup=//p' "$journal")
+sha256sum "$backup/files.tsv" "$backup/files/opt/bin/vward-route.sh" > "$WORK/recovery-sums"
+staged_manifest=$ROOT/opt/var/cache/vward/updater/update-manifest.json
+printf 'staging sentinel\n' > "$staged_manifest"
+jq '.signature="AAAA"' "$MANIFEST" > "$WORK/recovery-invalid.json"
+ATTEMPT_FILE=$WORK/recovery-attempts
+printf '0\n' > "$ATTEMPT_FILE"
+for phase in INSTALLING VERIFYING COMMIT_PREPARED ROLLING_BACK RECOVERY_REQUIRED; do
+    sed "s/^phase=.*/phase=$phase/" "$WORK/crashed.journal" > "$WORK/expected.journal"
+    cp "$WORK/expected.journal" "$journal"
+    COMMAND=--check expect_code "valid feed check waits in $phase" 33 run_update
+    COMMAND=--check expect_code "invalid feed check waits in $phase" 33 run_update VWARD_TEST_MANIFEST="$WORK/recovery-invalid.json"
+    for status in 200 304 503; do
+        expect_code "watcher skips HTTP $status in $phase" 33 run_watch "$status"
+    done
+    cmp -s "$journal" "$WORK/expected.journal" && ok "journal preserved in $phase" || bad "journal changed in $phase"
+done
+cp "$WORK/crashed.journal" "$journal"
+for op in --dry-run --apply --apply-pending; do
+    COMMAND=$op expect_code "$op waits while recovery is required" 33 run_update
+done
+[ "$(cat "$ATTEMPT_FILE")" = 0 ] && [ ! -e "$ROOT/tmp/vward-update-feed.state" ] &&
+    [ "$(cat "$ROOT/opt/bin/vward-route.sh")" = new-recover-before-feed ] &&
+    grep -qx 'staging sentinel' "$staged_manifest" &&
+    [ -z "$(find "$ROOT/tmp" -maxdepth 1 -name 'vward-updater-dryrun.*' -print)" ] &&
+    cmp -s "$journal" "$WORK/crashed.journal" && sha256sum --quiet -c "$WORK/recovery-sums" &&
+    ok 'no feed request, state write or backup replacement during recovery' || bad 'recovery artifacts changed'
+COMMAND=--recover expect_code 'explicit recovery still uses the original backup' 0 run_update
+[ "$(cat "$ROOT/opt/bin/vward-route.sh")" = old ] && grep -qx 'installed_update_id=bootstrap' "$STATE/committed.state" &&
+    ok 'recovery restores the old files and committed snapshot' || bad 'recovery did not roll back'
+make_package post-recovery; make_manifest post-recovery CRITICAL 2 0.1.2-dev
+COMMAND=--check expect_code 'feed checking resumes once recovery is complete' 0 run_update
+
+# The watcher passed its first check, then an updater left a recovery record
+# while the response was in flight. The CLI must check again under its lock.
+new_root recover-during-feed; make_package recover-during-feed; make_manifest recover-during-feed CRITICAL
+race_bin=$WORK/watch-race-bin
+mkdir "$race_bin"
+cat > "$race_bin/cp" <<'EOF'
+#!/bin/sh
+"$FIXTURE_REAL_CP" "$@" || exit $?
+case "${2:-}" in
+    */watcher-manifest.json.part.*)
+        printf 'phase=INSTALLING\nactive_backup=fixture\n' > "$FIXTURE_JOURNAL" ;;
+esac
+EOF
+chmod +x "$race_bin/cp"
+feed_state=$ROOT/tmp/vward-update-feed.state
+printf 'ok_at=12345\nfail_at=12346\nfail_rc=34\n' > "$feed_state"
+cp "$feed_state" "$WORK/expected-feed.state"
+FIXTURE_REAL_CP=$(command -v cp) FIXTURE_JOURNAL=$STATE/journal.state PATH="$race_bin:$PATH" \
+    expect_code 'a feed request already in flight defers to recovery' 33 run_watch 200
+cmp -s "$feed_state" "$WORK/expected-feed.state" && grep -qx 'phase=INSTALLING' "$STATE/journal.state" &&
+    ok 'an in-flight response does not rewrite recovery or the feed status' || bad 'in-flight response altered status'
+
+new_root dry-run-stale-update; make_package dry-run-stale-update; make_manifest dry-run-stale-update CRITICAL
+marker=$ROOT/tmp/vward-update-requested
+barrier=$ROOT/tmp/vward-update.lock
+mkdir "$barrier"
+printf '999999:%s:vward-update\n' "$(date +%s)" > "$marker"
+cp "$marker" "$barrier/owner"
+cp "$marker" "$WORK/expected-marker"
+COMMAND=--dry-run expect_code 'a dry run cannot acquire authority over a shared barrier under its private lock' 33 run_update
+cmp -s "$marker" "$WORK/expected-marker" && cmp -s "$barrier/owner" "$WORK/expected-marker" &&
+    ok 'a dry run leaves both stale markers for the owner of the production lock' || bad 'a dry run removed shared markers'
+
 printf '1..%s\n' "$number"
 printf '# passed=%s failed=%s\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

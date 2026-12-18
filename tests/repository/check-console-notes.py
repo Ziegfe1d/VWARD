@@ -104,4 +104,77 @@ if re.search(r"toast\([^;]*\); return;", sub):
 toasts = re.search(r"#toasts\{[^}]*\}", CSS)
 if not toasts or "top:" not in toasts.group(0) or "bottom:" in toasts.group(0) or re.search(r"\.toast\{[^}]*bottom:", CSS):
     fail("pop-ups are not top right under the bell")
+
+def js_section(start, end):
+    a = JS.index(start)
+    return JS[a:JS.index(end, a)]
+
+
+downloads = js_section("else if (a === 'log-save')", "\n});")
+fixture = r'''
+const assert = require('node:assert/strict');
+const notices = [], saved = [], posted = [], links = [];
+const S = {notes: {read_at: 5, items: [
+  {at: 6, sev: 'ok', title: 'Журнал скачивается'},
+  {at: 6, sev: 'ok', title: 'Архив журналов скачивается'},
+  {at: 6, sev: 'warn', title: 'Агент VPN выключен', to: 'vpn', text: 'при падении туннеля сайты из списков VPN будут недоступны'},
+  {at: 6, sev: 'ok', title: 'Установлено обновление fix.39.21'}
+]}};
+const API = '/cgi-bin/api.cgi', logTab = 'wan', today = () => '2026-12-04';
+let response = 'journal line', savedSheet = '';
+const popup = n => notices.push(n), renderNav = () => {};
+const apiPost = (action, fields) => { posted.push({ action, fields }); return Promise.resolve(); };
+const apiText = async () => { if (response instanceof Error) throw response; return response; };
+const LOG_TABS = [{id: 'wan', label: 'Интернет'}, {id: 'tunnel', label: 'VPN'}, {id: 'cron', label: 'Расписание'}];
+const logNewest = true, mergeLogs = parts => parts.map(p => p.text.trim()).join('\n');
+const download = (name, data) => saved.push({ name, data });
+const store = {get: () => []};
+const document = { body: { appendChild() {} }, createElement: () => ({ click() { links.push(this.href); }, remove() {} }) };
+const notifications = () => [], ico = () => '', esc = String, noteWhen = String;
+const verHuman = String, tunLabel = String, empty = String;
+const openSheet = (name, html) => { savedSheet = html; };
+'''
+fixture += js_section('const noteTun =', 'const SEARCH_INDEX')
+fixture += js_section('const NOTE_QUIET =', '// One line and the time;')
+fixture += js_section('function noteKeep(', '// An input error stays')
+fixture += js_section('const logFailed =', 'async function loadLogOnce')
+fixture += js_section('function logSplit(', 'const LOGPARTS')
+fixture += "function click(a) { if (false) {} " + downloads + "\n}\n"
+fixture += r'''
+(async () => {
+  assert.equal(notesUnread().length, 1, 'only the real update remains unread');
+  openNotes();
+  assert.match(savedSheet, /Установлено обновление/);
+  assert.doesNotMatch(savedSheet, /скачивается|при падении туннеля/);
+  click('log-save');
+  await new Promise(setImmediate);
+  assert.deepEqual(saved, [{name: 'vward-wan-2026-12-04.txt', data: 'journal line'}]);
+  assert.equal(notices.at(-1).sev, 'info');
+  assert.equal(posted.length, 0, 'start does not write history');
+  response = 'Журнал недоступен: нет прав на чтение.';
+  click('log-save');
+  await new Promise(setImmediate);
+  assert.equal(saved.length, 1, 'a permissions error must not be downloaded as a log');
+  assert.equal(notices.at(-1).sev, 'err');
+  assert.match(posted[0].fields.title, /Журнал не скачан/);
+  response = new Error('ответ роутера оборвался');
+  click('log-save');
+  await new Promise(setImmediate);
+  assert.equal(saved.length, 1);
+  assert.equal(notices.at(-1).sev, 'err');
+  click('log-save-all');
+  assert.deepEqual(links, ['/cgi-bin/api.cgi?action=log-archive']);
+  assert.equal(notices.at(-1).sev, 'info');
+  assert.equal(posted.length, 2, 'only the two failures reach history');
+  response = '@@VWARD-LOG wan\nInternet log';
+  await assert.rejects(logFull('all'), /нет журнала «VPN»/);
+  response += '\n@@VWARD-LOG tunnel\nVPN log';
+  assert.equal(await logFull('all'), 'Internet log\nVPN log');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+'''
+r = subprocess.run(["node", "-"], input=fixture, capture_output=True, text=True, timeout=30)
+if r.returncode:
+    fail(r.stderr.strip())
+if "title: 'Автовосстановление VPN выключено', to: 'vpn'" not in JS:
+    fail("a disabled setting must describe only automatic VPN recovery")
 print("CONSOLE_NOTES=PASS")

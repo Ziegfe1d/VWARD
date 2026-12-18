@@ -8,6 +8,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -66,7 +67,16 @@ func equal(a, b map[string]string) bool {
 
 // Options of one run. NoSave: no «system configuration save» after a proven batch (a caller
 // that writes often, Autopodbor, saves on its own schedule).
-type Options struct{ NoSave bool }
+type Options struct {
+	NoSave          bool
+	BeforeWrite     func(*ndm.Model) error // read-only recheck of policy inputs beyond the areas changed
+	BeforeWriteRead []string               // additional router areas needed by BeforeWrite
+	// Compensate limits a shared-object transaction to its own changes. It
+	// returns the expected fingerprint after applying the inverse commands.
+	Compensate func(*ndm.Model) ([]string, *ndm.Model)
+	Verify     func(*ndm.Model) error // confirm policy and references after a shared-object write
+	AfterSave  func(*ndm.Model) error // advance pre-existing local proof before recording success
+}
 
 // Run executes p, planned from the model planned, and saves the configuration once proven.
 func Run(r Router, j *journal.Journal, op string, planned *ndm.Model, p *plan.Plan) (*Result, error) {
@@ -94,13 +104,24 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 	}
 	post := prints(expected, areas)
 	// CAS right before the batch: only the affected areas, read narrowly.
-	now, err := r.Read(readAreas(areas))
+	read := readAreas(areas)
+	for _, area := range opt.BeforeWriteRead {
+		if !slices.Contains(read, area) {
+			read = append(read, area)
+		}
+	}
+	now, err := r.Read(read)
 	res.Reads++
 	if err != nil {
 		return nil, fmt.Errorf("exec: read before the batch: %w", err)
 	}
 	if !equal(prints(now, areas), pre) {
 		return res, ErrChanged
+	}
+	if opt.BeforeWrite != nil {
+		if err := opt.BeforeWrite(now); err != nil {
+			return res, err
+		}
 	}
 	if err := j.Begin(journal.Pending{Op: op, Commands: p.Commands(), Undo: p.Undo(len(p.Steps)), Pre: pre, Post: post}); err != nil {
 		return nil, err
@@ -113,18 +134,29 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 			notes = append(notes, x.Command+": "+x.Message)
 		}
 	}
-	after, err := r.Read(readAreas(areas))
+	afterRead := readAreas(areas)
+	if opt.Verify != nil {
+		afterRead = read
+	}
+	after, err := r.Read(afterRead)
 	res.Reads++
+	if err == nil {
+		err = checkReadAreas(after, afterRead)
+	}
 	if err != nil {
 		// No proof either way: unknown, blocks until recovery reads again.
 		o := journal.Outcome{State: "unknown", Reason: "no read after the batch: " + err.Error(), Results: notes}
-		j.Finish(op, o)
 		res.Outcome = o
-		return res, nil
+		return res, j.Finish(op, o)
 	}
 	got := prints(after, areas)
 	switch {
 	case equal(got, post):
+		if opt.Verify != nil {
+			if err := opt.Verify(after); err != nil {
+				return compensate(r, j, op, res, planned, after, areas, p, opt, err.Error(), notes)
+			}
+		}
 		o := journal.Outcome{State: "done", Reason: "verified", Applied: len(p.Steps), Results: notes}
 		if !opt.NoSave {
 			if sr, err := r.Send([]string{"system configuration save"}); err == nil && len(sr) == 1 && sr[0].Status != "error" {
@@ -132,38 +164,67 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 			}
 			res.Batches++
 		}
-		j.Finish(op, o)
+		if opt.Compensate != nil && !o.Saved && !opt.NoSave {
+			return compensate(r, j, op, res, planned, after, areas, p, opt, "configuration save not confirmed", notes)
+		}
+		if o.Saved && opt.AfterSave != nil {
+			if err := opt.AfterSave(after); err != nil {
+				return compensate(r, j, op, res, planned, after, areas, p, opt, err.Error(), notes)
+			}
+		}
 		res.Outcome = o
-		return res, nil
+		return res, j.Finish(op, o)
 	case equal(got, pre):
 		why := "not applied"
 		if sendErr != nil {
 			why += ": " + sendErr.Error()
 		}
 		o := journal.Outcome{State: "failed", Reason: why, Results: notes}
-		j.Finish(op, o)
 		res.Outcome = o
-		return res, nil
+		return res, j.Finish(op, o)
 	}
-	// Partial: put every affected area back to its pre-image, owned areas only (the
-	// plan touched nothing else), then prove it.
-	back := restore(after, planned, areas, touchedDoH(p))
+	return compensate(r, j, op, res, planned, after, areas, p, opt, "partial batch", notes)
+}
+
+func compensate(r Router, j *journal.Journal, op string, res *Result, planned, after *ndm.Model,
+	areas []string, p *plan.Plan, opt Options, reason string, notes []string) (*Result, error) {
+	want := planned
+	var back []string
+	if opt.Compensate == nil {
+		back = restore(after, planned, areas, touchedDoH(p))
+	} else {
+		back, want = opt.Compensate(after)
+	}
 	if len(back) > 0 {
 		r.Send(back)
 		res.Batches++
 	}
-	again, err := r.Read(readAreas(areas))
+	restoredRead := readAreas(areas)
+	again, err := r.Read(restoredRead)
 	res.Reads++
-	if err == nil && equal(prints(again, areas), pre) {
-		o := journal.Outcome{State: "failed", Reason: "partial, compensated: " + strings.Join(notes, "; "), Results: notes}
-		j.Finish(op, o)
-		res.Outcome = o
-		return res, nil
+	o := journal.Outcome{State: "unknown", Reason: reason + ", compensation not proven", Results: notes}
+	if err == nil && checkReadAreas(again, restoredRead) == nil && want != nil && equal(prints(again, areas), prints(want, areas)) {
+		o.State, o.Reason = "failed", reason+", compensated"
+		// A lost save reply can mean the changed configuration reached disk.
+		if opt.Compensate != nil {
+			saved, err := r.Send([]string{"system configuration save"})
+			res.Batches++
+			if err != nil || len(saved) != 1 || saved[0].Status == "error" {
+				o.State, o.Reason = "unknown", reason+", compensation save not proven"
+			}
+		}
 	}
-	o := journal.Outcome{State: "unknown", Reason: "partial, compensation not proven", Results: notes}
-	j.Finish(op, o)
 	res.Outcome = o
-	return res, nil
+	return res, j.Finish(op, o)
+}
+
+func checkReadAreas(model *ndm.Model, areas []string) error {
+	for _, area := range areas {
+		if !model.Read[area] {
+			return fmt.Errorf("incomplete router configuration: %s", area)
+		}
+	}
+	return nil
 }
 
 // ReadAreas: the router areas behind plan areas (recovery reads the same ones).

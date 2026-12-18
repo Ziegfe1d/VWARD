@@ -44,9 +44,9 @@ func TestAdaptiveNeedsUsableHTTPResponse(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &certScript{results: map[string]ProbeResult{
+			p := probeSequence{certScript: &certScript{results: map[string]ProbeResult{
 				"wan " + host: tc.directRetry, "vpn " + host: tc.vpnRetry, "wan " + control: tc.control,
-			}, first: map[string]ProbeResult{"wan " + host: tc.direct, "vpn " + host: tc.vpn}}
+			}}, next: map[string][]ProbeResult{"wan " + host: {tc.direct}, "vpn " + host: {tc.vpn}}}
 			cfg := DefaultConfig()
 			cfg.WanDev, cfg.TunnelDev, cfg.Retry = "wan", "vpn", time.Millisecond
 			cfg.Control = []string{control}
@@ -63,6 +63,7 @@ func TestAdaptiveNeedsUsableHTTPResponse(t *testing.T) {
 }
 
 func TestAdaptiveHTTPSResponseEvidence(t *testing.T) {
+	needRoot(t)
 	for _, tc := range []struct {
 		status int
 		host   string

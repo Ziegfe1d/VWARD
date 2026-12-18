@@ -129,6 +129,9 @@ func NewProber(timeout time.Duration, dns string) *NetProber {
 // the first kilobytes are said in the Why for the comparison with the VPN. The certificate is
 // not checked: only whether the site answers matters, and a router may have no CA list.
 func (p *NetProber) Probe(ctx context.Context, host, dev string) ProbeResult {
+	if ntpPool(normalizeName(host)) {
+		return ProbeResult{Unknown, ntpUnchecked}
+	}
 	if dev == "" {
 		return ProbeResult{Unknown, "no device"}
 	}
@@ -141,7 +144,7 @@ func (p *NetProber) Probe(ctx context.Context, host, dev string) ProbeResult {
 	if err != nil || len(ips) == 0 {
 		return ProbeResult{Unknown, "no address"}
 	}
-	return p.probeAt(ctx, host, dev, ips)
+	return p.probeAt(ctx, host, dev, "/", ips)
 }
 
 // NameMissing distinguishes a negative DNS answer from a timeout or
@@ -191,6 +194,9 @@ func (p *NetProber) LookupVia(ctx context.Context, host, dev string) []net.IP {
 
 // ProbeAt: Probe with the addresses given (the ones found through the tunnel), not the router's DNS.
 func (p *NetProber) ProbeAt(ctx context.Context, host, dev string, ips []net.IP) ProbeResult {
+	if ntpPool(normalizeName(host)) {
+		return ProbeResult{Unknown, ntpUnchecked}
+	}
 	if dev == "" {
 		return ProbeResult{Unknown, "no device"}
 	}
@@ -200,10 +206,26 @@ func (p *NetProber) ProbeAt(ctx context.Context, host, dev string, ips []net.IP)
 	if len(ips) == 0 {
 		return ProbeResult{Unknown, "no address"}
 	}
-	return p.probeAt(ctx, host, dev, ips)
+	return p.probeAt(ctx, host, dev, "/", ips)
 }
 
-func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP) ProbeResult {
+// ProbeWANFunction uses a fresh WAN-bound DNS answer and HTTPS connection.
+// It never borrows the router resolver's cached tunnel answer.
+func (p *NetProber) ProbeWANFunction(ctx context.Context, host, dev, path string) ProbeResult {
+	if ntpPool(normalizeName(host)) {
+		return ProbeResult{Unknown, ntpUnchecked}
+	}
+	if normalizeName(host) != host || host == "" || !pathOK(path) || dev == "" {
+		return ProbeResult{Unknown, "WAN function is not configured"}
+	}
+	ips := p.LookupVia(ctx, host, dev)
+	if len(ips) == 0 {
+		return ProbeResult{Unknown, "direct DNS not independently confirmed"}
+	}
+	return p.probeAt(ctx, host, dev, path, ips)
+}
+
+func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []net.IP) ProbeResult {
 	// 0.0.0.0 from DNS: a DNS filter blocks the name (AdGuard Home, the provider) -
 	// an advert or a tracker, not a site VPN would open: never a reason for a route
 	// (ad.doubleclick.net, api.mixpanel.com in the owner's autopick, 12.11.2026).
@@ -246,20 +268,24 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 	}
 	// GET, not HEAD (fix.39.2): a refusal of the country is said in the body of a 403 (only that
 	// body is read; any other answer is closed after its headers).
-	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")); err != nil {
-		return classify(err, "write")
+	if _, err := conn.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")); err != nil {
+		result := classify(err, "write")
+		result.Why += wrongCert
+		return result
 	}
 	br := bufio.NewReader(conn)
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return classify(err, "answer")
+		result := classify(err, "answer")
+		result.Why += wrongCert
+		return result
 	}
 	f := strings.Fields(line)
 	if len(f) < 2 || !strings.HasPrefix(f[0], "HTTP/") {
-		return ProbeResult{Blocked, "not http"}
+		return ProbeResult{Blocked, "not http" + wrongCert}
 	}
 	if f[1] == "451" {
-		return ProbeResult{Blocked, "http 451"}
+		return ProbeResult{Blocked, "http 451" + wrongCert}
 	}
 	// A 403 that names the country is a refusal of the country (owner's router 16.11.2026:
 	// api.openai.com «unsupported_country_region_territory»; Cloudflare's 1009 «banned the
@@ -275,7 +301,7 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 			}
 		}
 		if RegionRefusal(string(body)) {
-			return ProbeResult{Blocked, "http 403 region"}
+			return ProbeResult{Blocked, "http 403 region" + wrongCert}
 		}
 	}
 	// A redirect to a «not available in your region» page is the site refusing this country:
@@ -289,20 +315,16 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev string, ips []net.IP)
 				break
 			}
 			if k, v, ok := strings.Cut(h, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "location") && GeoBlockPage(v) {
-				return ProbeResult{Blocked, "http " + f[1] + " region"}
+				return ProbeResult{Blocked, "http " + f[1] + " region" + wrongCert}
 			}
 		}
 	}
-	// The refusals above come first (a block is a block whatever the certificate); an answer
-	// with a certificate for another name says so, and one that froze after its first kilobytes.
-	answer := ProbeResult{Open, "http " + f[1] + wrongCert}
-	if serverError(answer) {
-		return answer
+	// Also report certificates for another name and answers that froze after their first kilobytes.
+	stall := ""
+	if !strings.HasPrefix(f[1], "5") && !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
+		stall = " stall"
 	}
-	if !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
-		answer.Why += " stall"
-	}
-	return answer
+	return ProbeResult{Open, "http " + f[1] + wrongCert + stall}
 }
 
 // froze: the rest of the answer is read up to stallCap bytes from the server, for at most limit;
@@ -360,10 +382,10 @@ func serverError(r ProbeResult) bool {
 	return len(code) == 3 && code[0] == '5'
 }
 
-// pathVerdict distinguishes a reachable peer from a usable response for route decisions.
-// The original Why survives so the journal keeps the status and certificate marker.
-func pathVerdict(r ProbeResult) Verdict {
-	if r.Verdict == Open && (serverError(r) || WrongCert(r)) {
+// verifiedVerdict rejects TLS name mismatches and HTTP server errors. The
+// raw result stays available for explaining a refusal corroborated by the VPN.
+func (r ProbeResult) verifiedVerdict() Verdict {
+	if WrongCert(r) || serverError(r) {
 		return Unknown
 	}
 	return r.Verdict
@@ -394,10 +416,10 @@ func Suspect(r ProbeResult) bool {
 // not allowed» directly, without a word of the country); or a certificate for another name
 // directly and the right one through the VPN (a stub of the provider, a spoofed DNS answer).
 func RefusedHere(direct, vpn ProbeResult) bool {
-	if direct.Verdict != Open || serverError(direct) || pathVerdict(vpn) != Open || HTTPCode(vpn.Why) == "" {
+	if direct.Verdict != Open || serverError(direct) || vpn.verifiedVerdict() != Open || HTTPCode(vpn.Why) == "" {
 		return false
 	}
-	clean := !Stalled(vpn)
+	clean := !WrongCert(vpn) && !Stalled(vpn)
 	if HTTPCode(direct.Why) == "403" && HTTPCode(vpn.Why) != "403" && clean {
 		return true
 	}
