@@ -146,7 +146,7 @@ func (e *Engine) dnsAllowedLocked(h string, now time.Time) bool {
 // a VPN route. The normal route decision and owner lists are untouched.
 func (e *Engine) CheckConfiguredDNS(ctx context.Context, h string) bool {
 	h = normalizeName(h)
-	if h == "" || (!e.cfg.AllowRU && ruZone(h)) || routerOwn(h) || AdName(h) != "" {
+	if h == "" || ntpPool(h) || (!e.cfg.AllowRU && ruZone(h)) || routerOwn(h) || AdName(h) != "" {
 		return false
 	}
 	now := e.Now()

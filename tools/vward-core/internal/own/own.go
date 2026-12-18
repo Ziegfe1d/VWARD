@@ -8,6 +8,7 @@ package own
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -278,4 +279,101 @@ func Service(p Paths, m *ndm.Model, id, group, pin, defaultTunnel string) Verdic
 		return Verdict{group, Route, "adopted"}
 	}
 	return Verdict{group, None, "no-proof"}
+}
+
+// CheckAutomaticMembership honors explicit opt-outs without conferring group
+// ownership. A missing preferences file means no opt-out was configured.
+func CheckAutomaticMembership(p Paths, group string) error {
+	if !validGroup(group) {
+		return fmt.Errorf("invalid automatic membership group %q", group)
+	}
+	device, err := os.ReadFile(filepath.Join(p.Etc, "device.conf"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, line := range strings.Split(string(device), "\n") {
+		if value, ok := strings.CutPrefix(line, "VWARD_POLICY_GROUP="); ok &&
+			strings.Trim(value, `"' `) == group {
+			return fmt.Errorf("group %s is reserved for the device policy", group)
+		}
+	}
+	file := filepath.Join(p.Etc, "route-engine/domain-lists.conf")
+	b, err := os.ReadFile(file)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		if value == "0" && (key == "service_adopt" || key == "managed."+group) {
+			return fmt.Errorf("automatic membership forbidden by %s", key)
+		}
+	}
+	return nil
+}
+
+func CheckAutomaticGroupCleanup(p Paths, group string) error {
+	if err := CheckAutomaticMembership(p, group); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(filepath.Join(p.Etc, "route-engine/domain-lists.conf"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		key, _, _ := strings.Cut(line, "=")
+		if strings.HasSuffix(key, "."+group) {
+			return fmt.Errorf("group %s has list setting %s", group, key)
+		}
+	}
+	for _, f := range []string{"services/owned/" + group, "route-engine/domain-lists/" + group,
+		"route-engine/domain-lists.dns/" + group} {
+		if _, err := os.Lstat(filepath.Join(p.Etc, f)); !os.IsNotExist(err) {
+			return fmt.Errorf("group %s has existing state %s", group, f)
+		}
+	}
+	return nil
+}
+
+// ContinueClaim advances only an existing exact claim. A borrowed group never
+// receives a claim, and a mismatched claim is never made valid again here.
+func ContinueClaim(p Paths, before, after *ndm.Model, group string) error {
+	if ok, _ := Claim(p, before, group); !ok {
+		return nil
+	}
+	sig, ok := after.Signature(group)
+	if !ok {
+		return fmt.Errorf("owned group %s disappeared after membership write", group)
+	}
+	file := filepath.Join(p.Etc, "services/owned", group)
+	st, err := os.Lstat(file)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(file), ".membership-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := fmt.Fprintln(tmp, sig); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(st.Mode().Perm()); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if ok, _ := Claim(p, before, group); !ok {
+		return fmt.Errorf("ownership claim for %s changed during membership write", group)
+	}
+	return os.Rename(tmp.Name(), file)
 }

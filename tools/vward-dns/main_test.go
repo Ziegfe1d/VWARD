@@ -70,10 +70,10 @@ func TestPilotExchange(t *testing.T) {
 
 	var networks []string
 	dialer := &net.Dialer{}
-	bound := &tunnelUpstream{address: packet.LocalAddr().String(), dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	bound := newTunnelUpstream(packet.LocalAddr().String(), func(ctx context.Context, network, addr string) (net.Conn, error) {
 		networks = append(networks, network)
 		return dialer.DialContext(ctx, network, addr)
-	}}
+	})
 	request := new(dns.Msg).SetQuestion("www.youtube.com.", dns.TypeA)
 	response, err := bound.Exchange(request)
 	if err != nil || len(response.Answer) != 1 || response.Id != request.Id {
@@ -82,6 +82,42 @@ func TestPilotExchange(t *testing.T) {
 	if len(networks) != 2 || networks[0] != "udp4" || networks[1] != "tcp4" {
 		t.Fatalf("both transports must use the supplied VPN dialer: %v", networks)
 	}
+}
+
+func TestTunnelDNSFailureFitsForwarderDeadline(t *testing.T) {
+	var servers []upstream.Upstream
+	for range 2 {
+		// Keep the sockets open without sending answers. Each real upstream
+		// exchange waits for its deadline instead of getting an immediate ICMP error.
+		sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+		dialer := &net.Dialer{}
+		servers = append(servers, newTunnelUpstream(sink.LocalAddr().String(), dialer.DialContext))
+	}
+
+	p, err := newProxy(routerLoopback, 0, servers, []string{"example.org"}, "www.example.org.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := p.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Shutdown(ctx) })
+	client := &dns.Client{Timeout: 4 * time.Second}
+	query := new(dns.Msg).SetQuestion("www.example.org.", dns.TypeA)
+	started := time.Now()
+	reply, _, err := client.Exchange(query, p.Addr(proxy.ProtoUDP).String())
+	if err != nil {
+		t.Fatalf("no DNS response before the forwarder's deadline (%s): %v", time.Since(started), err)
+	}
+	if reply.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("both VPN resolvers timed out: want SERVFAIL, got %v", reply)
+	}
+	t.Logf("SERVFAIL took %s", time.Since(started))
 }
 
 type testUpstream struct {

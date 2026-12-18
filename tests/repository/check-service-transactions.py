@@ -55,5 +55,25 @@ for case in ('retarget', 'refresh-failure', 'save-failure', 'capacity', 'rollbac
                     errors.append('incomplete rollback lost recovery')
             elif r.returncode == 0 or s.cfg.read_text() != before or Path(s.env['VWARD_SERVICES_FETCHED']).exists():
                 errors.append(case + ': partial router/catalog commit')
+with tempfile.TemporaryDirectory() as d:
+    s = Services(Path(d))
+    s.cfg.write_text(s.cfg.read_text() + 'interface OpkgTun1\n!\n')
+    r = s.run('service', 'on', 'claude.ai', 'OpkgTun1')
+    assert r.returncode == 0, r.stdout
+    before = s.cfg.read_text().replace('domain-list0 OpkgTun1 auto', 'domain-list0 OpkgTun1').replace(
+        '    include claude.ai\n', '    include claude.ai\n    include learned.example\n')
+    s.cfg.write_text(before)
+    claim = s.etc / 'services/owned/domain-list0'
+    claim.write_text(claim.read_text().replace('route=OpkgTun1\tauto', 'route=OpkgTun1\t-') + 'include learned.example\n')
+    newer = json.loads(json.dumps(s.catalog))
+    newer['services'][0]['domains'] = ['anthropic.com', 'claude.ai', 'catalog-only.example']
+    s.served.write_text(json.dumps(newer))
+    r = s.run('services-refresh', 'run')
+    if r.returncode or s.cfg.read_text() != before or not Path(s.env['VWARD_SERVICES_FETCHED']).is_file():
+        errors.append('catalog refresh rewrote the exclusive group or failed to save the catalog')
+    repeat = s.run('services-refresh', 'run')
+    if repeat.returncode or 'result=unchanged' not in repeat.stdout or s.cfg.read_text() != before:
+        errors.append('exclusive service refresh is not idempotent')
+
 if errors: raise SystemExit('SERVICE_TRANSACTIONS=FAIL: ' + '; '.join(errors))
 print('SERVICE_TRANSACTIONS=PASS')

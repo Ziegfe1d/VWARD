@@ -104,7 +104,7 @@ qget()
 fetch_json()
 {
     DATA="$("$CURL" --fail --silent --show-error \
-        --connect-timeout 2 --max-time "${2:-3}" "$1" 2>/dev/null)"
+        --connect-timeout 2 --max-time "${2:-3}" "$1" 2>/dev/null)" || DATA=
 
     FETCH_OUT="$(printf '%s\n' "$DATA" |
         "$JQ" -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else {} end' 2>/dev/null)"
@@ -865,6 +865,7 @@ if [ "$ACTION" = config-data ]; then
     TG=true; [ -e "$CONFIG_ETC/tunnel-guard.disabled" ] && TG=false
     WG_ON=true; [ -e "$CONFIG_ETC/wan-guard.disabled" ] && WG_ON=false
     AD_ON=true; [ -e "$CONFIG_ETC/route-engine/adaptive.disabled" ] && AD_ON=false
+    AD_PER_DOMAIN=false; [ ! -e "$CONFIG_ETC/route-engine/adaptive-per-domain.on" ] || AD_PER_DOMAIN=true
     # «Реклама и счётчики» of Autopodbor (fix.39): off | sandbox.
     AD_ADS=off; [ ! -e "$CONFIG_ETC/route-engine/ads.sandbox" ] || AD_ADS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/ads.on" ] || AD_ADS=on
     AD_DNS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/dnsblock.off" ] || AD_DNS=off
@@ -908,7 +909,7 @@ if [ "$ACTION" = config-data ]; then
       --arg group "${VWARD_POLICY_GROUP:-}" --argjson groups "${TGROUPS:-[]}" --argjson router "$ROUTER" \
       --argjson route_domains "${ROUTE_DOMAINS:-[]}" --argjson force "${FORCE:-[]}" --argjson adaptive "${ADAPT:-[]}" \
       --argjson categories "${CATS:-[]}" --argjson tunnel_guard "$TG" --argjson wan_guard "$WG_ON" --argjson components "$COMPONENTS" \
-      --argjson adaptive_on "$AD_ON" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson adaptive_dns_auto "$AD_DNS_AUTO" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
+      --argjson adaptive_on "$AD_ON" --argjson adaptive_per_domain "$AD_PER_DOMAIN" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson adaptive_dns_auto "$AD_DNS_AUTO" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
       --argjson w_en "$W_EN" --argjson w_ctl "$W_CTL" \
       --argjson wan_params "$WAN_PARAMS" --argjson agents_mode "$AGENTS_MODE" --argjson proposed "$PROPOSED" \
       --arg w_window "$(wnum "$W_WIN" 86400)" --arg w_switch "$(wnum "$W_SW" 20)" \
@@ -917,7 +918,7 @@ if [ "$ACTION" = config-data ]; then
       --arg u_feed "$(printf '%s\n' "$U_URL" | sed -n -E 's#^https://raw[.]githubusercontent[.]com/[^/]+/[^/]+/(main|beta|dev)/updates/[a-z0-9-]+/update-manifest[.]json$#\1#p')" \
       --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
       '{ok:true,writable:$writable,
-        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
+        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_per_domain:$adaptive_per_domain,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
         agents:{mode:$agents_mode,proposed:$proposed},
         tunnel_guard:{enabled:$tunnel_guard},wan_guard:{enabled:$wan_guard,params:$wan_params},components:$components,
         wifi:{ENABLED:($w_en==1),CONTROL_ENABLED:($w_ctl==1),WINDOW_SEC:($w_window|(tonumber? // null)),BAND_SWITCH_WARN:($w_switch|(tonumber? // null)),WEAK_5G_SAMPLE_WARN:($w_weak|(tonumber? // null)),WEAK_5G_RSSI:($w_rssi|(tonumber? // null))},
@@ -4005,17 +4006,49 @@ if [ "$ACTION" = "log" ]; then
                 --max-filesize 524288 --header 'Content-Type: application/json' --data '{"once":true,"max-lines":500}' \
                 "$VWARD_RCI_BASE/show/log") > "$dir/lock/raw" 2>/dev/null &&
                 "$JQ" -er --arg today "$(date '+%Y-%m-%d %H:%M:%S')" --arg zone "$LOG_TZ" '
+                    def digits($len):
+                        length == $len and all(explode[]; . >= 48 and . <= 57);
+                    def clock:
+                        length == 8 and .[2:3] == ":" and .[5:6] == ":" and
+                        (.[0:2] | digits(2)) and (.[3:5] | digits(2)) and (.[6:8] | digits(2));
+                    def timezone:
+                        . == "Z" or (
+                            (.[0:1] == "+" or .[0:1] == "-") and
+                            ((length == 5 and (.[1:] | digits(4))) or
+                             (length == 6 and .[3:4] == ":" and
+                              (.[1:3] | digits(2)) and (.[4:] | digits(2)))));
+                    def stamp_zone:
+                        (if startswith(".") then
+                            .[1:] | . as $rest |
+                            ((explode | map(. < 48 or . > 57) | index(true)) // length) as $first |
+                            select($first > 0) | $rest[$first:]
+                         else . end) | select(. == "" or timezone);
                     def native_stamp:
-                        if test("^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?$") then
-                            if test("(Z|[+-][0-9]{2}:?[0-9]{2})$") then . else . + $zone end
+                        if length >= 19 and .[4:5] == "-" and .[7:8] == "-" and
+                            (.[10:11] == " " or .[10:11] == "T") and
+                            (.[0:4] | digits(4)) and (.[5:7] | digits(2)) and
+                            (.[8:10] | digits(2)) and (.[11:19] | clock) then
+                            . as $stamp | (.[19:] | stamp_zone) as $suffix |
+                            if $suffix == "" then $stamp + $zone else $stamp end
                         else
-                            capture("^(?<month>[A-Z][a-z]{2}) +(?<day>[0-9]{1,2}) (?<clock>[0-9]{2}:[0-9]{2}:[0-9]{2})$") |
-                            . as $m | (["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"] | index($m.month)) as $i |
+                            split(" ") | map(select(length > 0)) |
+                            select(length == 3 and ((.[1] | digits(1)) or (.[1] | digits(2))) and (.[2] | clock)) |
+                            . as $m | (["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"] | index($m[0])) as $i |
                             select($i != null) |
-                            (("0"+(($i+1)|tostring))[-2:] + "-" + ("0"+$m.day)[-2:] + " " + $m.clock) as $tail |
+                            (("0"+(($i+1)|tostring))[-2:] + "-" + ("0"+$m[1])[-2:] + " " + $m[2]) as $tail |
                             (($today[0:4]|tonumber) - (if $tail > $today[5:] then 1 else 0 end) | tostring) + "-" + $tail + $zone
                         end;
-                    def component_name: tostring | gsub("[^a-zA-Z0-9_.:-]"; "_") | .[:80];
+                    def component_name:
+                        tostring | .[:80] | explode |
+                        map(if (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or
+                            (. >= 97 and . <= 122) or . == 45 or . == 46 or . == 58 or . == 95
+                            then . else 95 end) | implode;
+                    def level_name:
+                        . as $level |
+                        if ["e","err","error","crit","critical","alert","emerg","emergency"] | index($level) then "error"
+                        elif ["w","warn","warning"] | index($level) then "warn"
+                        elif ["i","info","information","notice","debug","d"] | index($level) then "info"
+                        else "unknown" end;
                     select((.log | type) == "object" or (.log | type) == "array") |
                     .continued as $continued |
                     (.log | to_entries | sort_by((.value.id // .key | tonumber?) // 0)) as $rows |
@@ -4024,12 +4057,10 @@ if [ "$ACTION" = "log" ]; then
                         (.message | if type=="object" then .message else . end | strings) as $msg |
                         ((.message | if type=="object" then .level else null end) // .level // ((.topics // "") | tostring | split(",") | last) // "" |
                             tostring | ascii_downcase |
-                            if test("^(e|err|error|crit|critical|alert|emerg|emergency)$") then "error"
-                            elif test("^(w|warn|warning)$") then "warn"
-                            elif test("^(i|info|information|notice|debug|d)$") then "info" else "unknown" end) as $level |
+                            level_name) as $level |
                         (.ident // .component // ((.topics // "") | tostring | split(",") | first) // "" | component_name) as $component |
                         $time + "|KEENETIC|" + $level + "|" + $component + "|" +
-                          ($msg | gsub("\r";"") | gsub("\n";"\n    "))] as $events |
+                          ($msg | split("\r") | join("") | split("\n") | join("\n    "))] as $events |
                     if ($rows|length)>0 and ($events|length)==0 then error("invalid log rows") else
                         (if $continued==true or ($rows|length)>=500 then "@@VWARD-NOTE Буфер Keenetic ограничен 500 записями за запрос." else empty end),
                         (if ($events|length)<([$rows|length,500]|min) then "@@VWARD-NOTE Часть записей Keenetic имеет неподдерживаемый формат." else empty end),
@@ -4162,12 +4193,12 @@ fi
 # Keenetic busy (right after a tunnel is created or removed) answers nothing within the time:
 # the last answer of the last 10 minutes stands in, with its age; none - «unknown», never
 # «no tunnels» (a Viva 2026-10-12: «Туннели WireGuard не найдены» with three tunnels).
-IFACES_CACHE="${VWARD_CONSOLE_IFACES_CACHE:-/tmp/vward-console-ifaces.json}" IFACES_AGE=0 IFACES_UNKNOWN=false
+IFACES_CACHE="${VWARD_CONSOLE_IFACES_CACHE:-/tmp/vward-console-ifaces.json}" IFACES_AGE=0 IFACES_UNKNOWN=false IFACES_CACHED=false
 if [ "$IFACES" != '{}' ]; then
     printf '%s\n' "$IFACES" > "$IFACES_CACHE.$$" 2>/dev/null && mv -f "$IFACES_CACHE.$$" "$IFACES_CACHE" 2>/dev/null || rm -f "$IFACES_CACHE.$$"
 elif [ -s "$IFACES_CACHE" ]; then
     IFACES_AGE=$(( $(date +%s) - $(date -r "$IFACES_CACHE" +%s 2>/dev/null || echo 0) ))
-    if [ "$IFACES_AGE" -ge 0 ] && [ "$IFACES_AGE" -lt 600 ]; then IFACES="$(cat "$IFACES_CACHE")"; else IFACES_AGE=0 IFACES_UNKNOWN=true; fi
+    if [ "$IFACES_AGE" -ge 0 ] && [ "$IFACES_AGE" -lt 600 ]; then IFACES="$(cat "$IFACES_CACHE")"; IFACES_CACHED=true; else IFACES_AGE=0 IFACES_UNKNOWN=true; fi
 else
     IFACES_UNKNOWN=true
 fi
@@ -4498,7 +4529,7 @@ header_json
   --arg tcpdump_count "$TCPDUMP_COUNT" \
   --arg down_streak "$DOWN_STREAK" \
   --arg failopen_active "$FAILOPEN_ACTIVE" --argjson failopen_at "$FAILOPEN_AT" --arg failopen_reason "$FAILOPEN_REASON" \
-  --argjson ifaces_age "$IFACES_AGE" --argjson ifaces_unknown "$IFACES_UNKNOWN" \
+  --argjson ifaces_age "$IFACES_AGE" --argjson ifaces_unknown "$IFACES_UNKNOWN" --argjson ifaces_cached "$IFACES_CACHED" \
   --argjson components "$COMPONENTS" \
   --arg opt_total_kb "$OPT_TOTAL_KB" \
   --arg opt_used_kb "$OPT_USED_KB" \
@@ -4606,6 +4637,7 @@ header_json
   wg:{
     interfaces:$wg_interfaces,
     interfaces_unknown:$ifaces_unknown,
+    interfaces_cached:$ifaces_cached,
     interfaces_age:(if $ifaces_age > 0 then $ifaces_age else null end),
     managed_device:$managed_tunnel,
     total:($wg_interfaces|length),

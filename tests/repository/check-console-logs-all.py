@@ -284,6 +284,12 @@ cat "$TEST_NATIVE"
                             "message": {"level": "Info", "message": f"Dns::Manager: binding {action}."}}
         rows["17"] = {"id": 17, "timestamp": "Dec 12 00:56:27", "ident": "ndm", "message": {
             "level": "Warning", "message": 'Multiline warning\n  continuation now\n  "token":"private-fixture-value"'}}
+        rows["18"] = {"id": 18, "timestamp": "2026-12-11T21:56:30.123Z", "ident": "ndm|test", "message": {
+            "level": "ERR", "message": "ISO fractional marker"}}
+        rows["19"] = {"id": 19, "timestamp": "2026-12-12 00:56:31.123", "ident": "ndm", "message": {
+            "level": "INFO", "message": "ISO local marker"}}
+        rows["20"] = {"id": 20, "timestamp": "2026-12-12 00:56:32.+0300", "ident": "ndm", "message": {
+            "level": "INFO", "message": "INVALID_NATIVE_STAMP"}}
         native = root / "native"
         native.write_text(json.dumps({"log": rows, "continued": False}))
         live = logs / "vward-tunnel-health.log"
@@ -306,6 +312,11 @@ cat "$TEST_NATIVE"
         screen = read(screen_query)
         if read(screen_query) != screen:
             fail("re-reading the same snapshot changes or duplicates records")
+        if ("2026-12-11T21:56:30.123Z|KEENETIC|error|ndm_test|ISO fractional marker" not in screen or
+                "2026-12-12 00:56:31.123+0300|KEENETIC|info|ndm|ISO local marker" not in screen or
+                "INVALID_NATIVE_STAMP" in screen):
+            fail(f"native ISO time/zone, component validation or level failed: {screen}")
+
         # The first VWARD record rotates into the .gz before export.
         live.write_text(observed.format("00:57:05"))
         export = read(history_query)
