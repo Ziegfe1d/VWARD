@@ -38,7 +38,6 @@ VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admissio
 COMPONENT_ENABLED=1
 if [ -r "$VWARD_ADMISSION_LIB" ]; then
     . "$VWARD_ADMISSION_LIB"
-    vward_component_enabled route-engine || COMPONENT_ENABLED=0
 fi
 
 PIDFILE="/opt/var/run/vward/route-engine.pid"
@@ -567,6 +566,13 @@ core_marker_matches()
         [ "$CM_PIN" = "$1" ] && [ "$CM_TOKEN" = "$2" ]
 }
 
+# Share the entry-point gate, but reread it under the lifecycle lock before activation.
+route_engine_enabled()
+{
+    command -v vward_component_enabled >/dev/null 2>&1 || return 0
+    vward_component_enabled route-engine
+}
+
 core_install()
 (
     CI_A=$(core_arch) || { echo "error=arch_unsupported"; exit 1; }
@@ -627,7 +633,7 @@ core_install()
         CI_RESULT=changed
     fi
     exec 8<&- 9<&-
-    if vward_component_enabled route-engine && [ ! -e "$CORE_ETC/engine.shell" ] && ! core_live_current; then
+    if route_engine_enabled && [ ! -e "$CORE_ETC/engine.shell" ] && ! core_live_current; then
         if [ -n "$(find "$CORE_FALLBACK" -mmin -60 2>/dev/null)" ]; then
             echo "result=activation_pending"
             exit 75
@@ -822,6 +828,8 @@ core_service_operation()
     esac
 )
 
+
+route_engine_enabled || COMPONENT_ENABLED=0
 
 case "$1" in
 
