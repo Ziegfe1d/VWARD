@@ -65,6 +65,7 @@ done
 
 sh -n web/cgi-bin/api.cgi || fail "Panel API syntax"
 python3 tests/repository/check-console-bindings.py || fail "Panel bindings"
+python3 tests/repository/check-console-advanced-about.py || fail "Panel advanced and offline About"
 python3 tests/repository/check-console-activity.py || fail "sections show their events in plain words"
 python3 tests/repository/check-console-responsive.py || fail "Panel responsive layout"
 python3 tests/repository/check-console-kv-layout.py || fail "Panel rows: a long value never runs over the name"
