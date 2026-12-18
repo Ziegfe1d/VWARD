@@ -185,7 +185,8 @@ for shell in SHELLS:
     m = re.search(r"^isp_check_ran\(\)\n\{\n.*?^\}\n", RECON, re.S | re.M)
     c = re.search(r"^classify_isp_vs_vpn\(\)\n\{\n.*?^\}\n", RECON, re.S | re.M)
     for isp, want in (("2|000|-", "UNKNOWN"), ("143|000|-", "UNKNOWN"), ("137|000|-", "UNKNOWN"),
-                      ("139|000|-", "UNKNOWN"), ("28|000|3", "ISP_BAD"), ("7|000|0", "ISP_BAD")):
+                      ("139|000|-", "UNKNOWN"), ("51|000|-", "UNKNOWN"), ("60|000|-", "UNKNOWN"),
+                      ("28|000|3", "ISP_BAD"), ("7|000|0", "ISP_BAD")):
         script = (m.group(0) if m else "") + (c.group(0) if c else "") + \
             f'probe_result() {{ if [ "$2" = eth3 ]; then echo "{isp}"; else echo "0|200|0.1"; fi; }}\nWAN=eth3 WG=nwg0\nclassify_isp_vs_vpn h 192.0.2.1'
         out = subprocess.run(shell + ["-c", script], capture_output=True, text=True).stdout.split("|")[0].strip()

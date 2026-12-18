@@ -19,16 +19,16 @@ usage() {
 cleanup() {
     vu_barrier_leave || :
     vu_runtime_resume || vu_log ERROR "Runtime resume failed"
-    vu_lock_release || :
     if [ -n "${dry_run_staging:-}" ]; then
         case "$dry_run_staging" in */tmp/vward-updater-dryrun.*) rm -rf "${dry_run_staging:?}" ;; esac
     fi
     if [ -n "${transaction_staging:-}" ]; then
         case "$transaction_staging" in "$VU_STAGING_DIR"/transaction.*) rm -rf "${transaction_staging:?}" ;; esac
     fi
-    for transient in update-manifest.json signed.json signature.bin; do
+    for transient in update-manifest.json whole-manifest.json signed.json signature.bin; do
         rm -f "$VU_STAGING_DIR/$transient"
     done
+    vu_lock_release || :
 }
 
 fetch_and_verify_manifest() {
@@ -117,24 +117,21 @@ archive_declared_size() {
     ' "$listing"
 }
 
-download_and_unpack() {
+unpack_whole_package() (
     manifest=$1
-    transaction_staging=$VU_STAGING_DIR/transaction.$$
-    mkdir -p "$transaction_staging" || vu_die "$VU_INSTALL_ERROR" "Cannot create transaction staging"
-    package=$transaction_staging/package.tar.gz
-    package_dir=$transaction_staging/package
+    mkdir -p "$whole_staging" || vu_die "$VU_INSTALL_ERROR" "Cannot create transaction staging"
+    package=$whole_staging/package.tar.gz
+    package_dir=$whole_staging/package
     expected=$(jq -r '.signed.package.sha256' "$manifest")
     expected_size=$(jq -r '.signed.package.size' "$manifest")
     expected_unpacked=$(vu_manifest_unpacked_size "$manifest") || vu_die "$VU_VERIFY_ERROR" "Missing or invalid unpacked size"
     [ "$expected_size" -le "$max_package_size" ] || vu_die "$VU_SAFETY_ERROR" "Package size exceeds configured maximum"
     [ "$expected_unpacked" -le "$max_unpacked_size" ] || vu_die "$VU_SAFETY_ERROR" "Unpacked size exceeds configured maximum"
 
-    if [ -r "$VU_PENDING_DIR/package.tar.gz" ] && [ "$(sha256sum "$VU_PENDING_DIR/package.tar.gz" | awk '{print $1}')" = "$expected" ]; then
-        cached_size=$(wc -c < "$VU_PENDING_DIR/package.tar.gz" | tr -d ' ')
-        [ "$cached_size" = "$expected_size" ] || rm -f "$VU_PENDING_DIR/package.tar.gz"
-    fi
-    if [ -r "$VU_PENDING_DIR/package.tar.gz" ]; then
-        cp "$VU_PENDING_DIR/package.tar.gz" "$package" || vu_die "$VU_VERIFY_ERROR" "Cannot read pending package"
+    cached=$VU_PENDING_DIR/package.tar.gz
+    if [ -r "$cached" ] && [ "$(wc -c < "$cached" | tr -d ' ')" = "$expected_size" ] &&
+        [ "$(sha256sum "$cached" | awk '{print $1}')" = "$expected" ]; then
+        cp "$cached" "$package" || vu_die "$VU_VERIFY_ERROR" "Cannot read pending package"
     elif [ -n "$VU_ROOT_PREFIX" ] && [ -n "${VWARD_TEST_PACKAGE:-}" ]; then
         test_size=$(wc -c < "$VWARD_TEST_PACKAGE" | tr -d ' ')
         [ "$test_size" -le "$expected_size" ] || vu_die "$VU_VERIFY_ERROR" "Test package exceeds signed size"
@@ -148,11 +145,7 @@ download_and_unpack() {
     actual=$(sha256sum "$package" | awk '{print $1}')
     [ "$actual" = "$expected" ] || vu_die "$VU_VERIFY_ERROR" "Package SHA-256 mismatch"
 
-    if [ "${persist_pending:-1}" = 1 ]; then
-        vu_atomic_write "$VU_PENDING_DIR/package.tar.gz" "$package" || vu_die "$VU_INSTALL_ERROR" "Cannot cache verified package"
-    fi
-
-    listing=$transaction_staging/tar.list
+    listing=$whole_staging/tar.list
     declared=$(archive_declared_size "$package" "$listing") || vu_die "$VU_VERIFY_ERROR" "Package links, special entries or malformed tar listing are forbidden"
     [ "$declared" -eq "$expected_unpacked" ] || vu_die "$VU_VERIFY_ERROR" "Signed unpacked size does not match archive"
     [ "$declared" -le "$max_unpacked_size" ] || vu_die "$VU_SAFETY_ERROR" "Archive unpacked size exceeds configured maximum"
@@ -166,7 +159,21 @@ download_and_unpack() {
     actual_unpacked=$(find "$package_dir" -type f -exec wc -c {} \; | awk '{sum += $1} END {print sum+0}')
     [ "$actual_unpacked" -eq "$expected_unpacked" ] || vu_die "$VU_VERIFY_ERROR" "Extracted size mismatch"
     vu_package_validate "$package_dir" "$manifest" || vu_die "$VU_VERIFY_ERROR" "Package/component registry validation failed"
-    VU_PACKAGE_DIR=$package_dir
+)
+
+download_and_unpack() {
+    transaction_staging=$VU_STAGING_DIR/transaction.$$
+    whole_staging=$transaction_staging/whole
+    unpack_whole_package "$1" || {
+        whole_unpack_rc=$?
+        rm -rf "${whole_staging:?}" || vu_die "$VU_INSTALL_ERROR" "Cannot clear whole-package staging"
+        return "$whole_unpack_rc"
+    }
+    if [ "${persist_pending:-1}" = 1 ]; then
+        vu_atomic_write "$VU_PENDING_DIR/package.tar.gz" "$whole_staging/package.tar.gz" ||
+            vu_die "$VU_INSTALL_ERROR" "Cannot cache verified package"
+    fi
+    VU_PACKAGE_DIR=$whole_staging/package
 }
 
 print_plan() {
@@ -503,9 +510,22 @@ esac
 
 [ "$update_enabled" = 1 ] || vu_die "$VU_DEFERRED" "Updater is disabled"
 vu_lock_acquire || vu_die "$VU_DEFERRED" "Another updater process is active"
-trap cleanup EXIT
+trap 'if [ "$command" = --dry-run ]; then cleanup; else vu_lock_release || :; fi' EXIT
 trap 'exit 1' HUP INT TERM
-vu_barrier_recover_stale || vu_die "$VU_SAFETY_ERROR" "Stale or foreign update barrier cannot be recovered safely"
+if recovery_phase=$(vu_recovery_phase); then
+    vu_die "$VU_SAFETY_ERROR" "Update recovery required ($recovery_phase)"
+fi
+trap cleanup EXIT
+if [ "$command" = --dry-run ]; then
+    # This command holds only its private lock. Recovery of the shared
+    # request or barrier belongs to the owner of the production lock.
+    if [ -e "$VU_REQUEST_MARKER" ] || [ -L "$VU_REQUEST_MARKER" ] ||
+       [ -e "$VU_BARRIER_LOCK" ] || [ -L "$VU_BARRIER_LOCK" ]; then
+        vu_die "$VU_SAFETY_ERROR" "Update request or barrier present during dry run"
+    fi
+else
+    vu_barrier_recover_stale || vu_die "$VU_SAFETY_ERROR" "Stale or foreign update barrier cannot be recovered safely"
+fi
 vu_staging_cleanup_orphans || vu_die "$VU_SAFETY_ERROR" "Cannot clean stale updater staging"
 [ "$command" = --dry-run ] || vu_transition CHECKING
 
@@ -559,22 +579,34 @@ if [ "$schema" = 2 ]; then
     if [ "$update_method" = files ] && vu_v2_stage "$manifest"; then
         package_dir=$VU_PACKAGE_DIR
         method_used=files
-    elif vu_whole_manifest "$manifest"; then
-        [ "$update_method" = full ] || vu_log WARN "Per-file update failed; the whole package instead"
-        manifest=$VU_WHOLE_MANIFEST
-        download_and_unpack "$manifest"
-        package_dir=$VU_PACKAGE_DIR
-        method_used=full
-    elif [ "$update_method" = full ]; then
-        vu_log WARN "Whole package unavailable; the changed files instead"
-        vu_v2_stage "$manifest" || vu_die "$VU_VERIFY_ERROR" "Per-file update: plan, download or check failed"
-        package_dir=$VU_PACKAGE_DIR
-        method_used=files
     else
-        vu_die "$VU_VERIFY_ERROR" "Per-file update: plan, download or check failed"
+        whole_rc=
+        if vu_whole_manifest "$manifest"; then
+            [ "$update_method" = full ] || vu_log WARN "Per-file update failed; the whole package instead"
+            download_and_unpack "$VU_WHOLE_MANIFEST"
+            whole_rc=$?
+        fi
+        if [ "$whole_rc" = 0 ]; then
+            manifest=$VU_WHOLE_MANIFEST
+            package_dir=$VU_PACKAGE_DIR
+            method_used=full
+        else
+            case "$whole_rc" in
+                ''|"$VU_NETWORK_ERROR"|"$VU_VERIFY_ERROR") ;;
+                *) exit "$whole_rc" ;;
+            esac
+            if [ "$update_method" = files ]; then
+                [ -z "$whole_rc" ] || exit "$whole_rc"
+                vu_die "$VU_VERIFY_ERROR" "Per-file update: plan, download or check failed"
+            fi
+            vu_log WARN "Whole package unavailable; the changed files instead"
+            vu_v2_stage "$manifest" || vu_die "$VU_VERIFY_ERROR" "Per-file update: plan, download or check failed"
+            package_dir=$VU_PACKAGE_DIR
+            method_used=files
+        fi
     fi
 else
-    download_and_unpack "$manifest"
+    download_and_unpack "$manifest" || exit $?
     package_dir=$VU_PACKAGE_DIR
     method_used=full
 fi

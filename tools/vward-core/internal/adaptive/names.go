@@ -77,6 +77,14 @@ func routerOwn(name string) bool {
 	return false
 }
 
+// ntpPool is the public NTP Pool namespace, including its regional and
+// vendor pools. An unrelated hostname containing "ntp" is still a web target.
+func ntpPool(host string) bool {
+	return host == "pool.ntp.org" || strings.HasSuffix(host, ".pool.ntp.org")
+}
+
+const ntpUnchecked = "NTP protocol not checked"
+
 // ruZone: names the owner keeps on the provider (ROADMAP: «.ru не в Автоподбор»; the shell
 // engine's ru_zone): .ru, .рф, .su and the Russian services that answer the same either way.
 func ruZone(name string) bool {
