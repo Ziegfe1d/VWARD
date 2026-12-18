@@ -1121,8 +1121,9 @@ const DETAILS = {
   'd-https': { title: 'HTTPS-фильтр', parent: 'ads' },
   'd-agh': { title: 'AdGuard Home', parent: 'utils', data: ['status', 'ads', 'agh', 'security', 'ext', 'adsstats'] },
   'd-dnsex': { title: 'Исключения фильтрации', parent: 'd-agh', data: ['ads'] },
+  'd-vward-dns': { title: 'VWARD DNS', parent: 'utils', data: ['status', 'componentVersions'] },
   'd-awg': { title: 'AmneziaWG', parent: 'utils', data: ['awg', 'status', 'ext', 'lists'] },
-  'd-vless': { title: 'Модуль VLESS', parent: 'utils', data: ['awg', 'status', 'lists'] },
+  'd-vless': { title: 'Модуль VLESS', parent: 'utils', data: ['awg', 'status', 'lists', 'componentVersions'] },
   'd-dnsmasq': { title: 'dnsmasq', parent: 'utils', data: ['status'] },
   'd-singbox': { title: 'sing-box', parent: 'utils', data: ['status', 'awg'] },
   'd-dnscap': { title: 'Захват DNS-запросов', parent: 'utils', data: ['status'] },
@@ -1150,7 +1151,7 @@ function page(id) {
 const parentOf = id => { const p = page(id); return p && p.parent; };
 // Every page has its own address, built from the way to it: /network, /vpn/tunnel/<name>,
 // /domains/lists/<list>/ip.  Old #addresses still open.
-const SLUG = { ai: 'ai', 'd-control': 'control', overview: '', wan: 'network', vpn: 'vpn', routes: 'domains', lists: 'lists', wifi: 'wifi', ads: 'ads', system: 'system', settings: 'settings', logs: 'logs', utils: 'utilities', 'd-agh': 'adguard-home', 'd-awg': 'amneziawg',
+const SLUG = { ai: 'ai', 'd-control': 'control', overview: '', wan: 'network', vpn: 'vpn', routes: 'domains', lists: 'lists', wifi: 'wifi', ads: 'ads', system: 'system', settings: 'settings', logs: 'logs', utils: 'utilities', 'd-agh': 'adguard-home', 'd-vward-dns': 'vward-dns', 'd-awg': 'amneziawg',
   'd-mydomains': 'my', 'd-force': 'always-vpn', 'd-adaptive': 'autopick', 'd-rsources': 'sources', 'd-services': 'services', 'd-ipcats': 'ip-categories', 'd-wanrec': 'recovery', 'd-wificlients': 'clients',
   'u-vward': 'vward', 'u-agh': 'adguard-home-update', 'u-fw': 'firmware', 'u-opkg': 'entware', 'd-dnsex': 'exceptions', 'd-aghfilters': 'filters', 'd-aghservices': 'services', 'd-adcats': 'categories',
   'd-adrecent': 'recent', 'd-adspub': 'publish', 'd-adprobe': 'probe', 'd-adsettings': 'settings',
@@ -1236,7 +1237,7 @@ const FOLDED = store.get('vward-folded', {});
 const foldKey = title => current + '|' + title;
 // «В разработке» starts folded (owner 13.11.2026: a third of the screen for two «скоро»); the owner's own
 // choice is kept: 1 folded, 0 open, none - as by default.
-const foldDefault = key => /\|В разработке$/.test(key);
+const foldDefault = key => /\|(?:В разработке|Версии и зависимости)$/.test(key);
 const isFolded = key => Object.prototype.hasOwnProperty.call(FOLDED, key) ? !!FOLDED[key] : foldDefault(key);
 function foldToggle(key) {
   const to = !isFolded(key);
@@ -1551,7 +1552,7 @@ function verHuman(v, seq) {
 }
 // ---- VWARD's parts (fix.38): one registry, one name, one state, one switch ----
 // Where a part's own page is (a component's is «c-ID»).
-const PART_PAGE = { agh: 'd-agh', awg: 'd-awg', vless: 'd-vless', dnsmasq: 'd-dnsmasq', singbox: 'd-singbox', doh: 'd-doh', dnscap: 'd-dnscap', sentinel: 'd-stability', 'routing-core': 'c-route-engine' };
+const PART_PAGE = { 'vward-dns': 'd-vward-dns', agh: 'd-agh', awg: 'd-awg', vless: 'd-vless', dnsmasq: 'd-dnsmasq', singbox: 'd-singbox', doh: 'd-doh', dnscap: 'd-dnscap', sentinel: 'd-stability', 'routing-core': 'c-route-engine' };
 // Parts that run by the clock (their last run's result), not all the time.
 const PART_RUNS = ['route-reconciler', 'tunnel-guard', 'wan-guard'];
 const partsList = () => (st().parts && st().parts.list) || [];
@@ -1593,6 +1594,26 @@ function partPill(p) {
     p.kind === 'component' ? ['crit', 'Не работает'] : ['off', 'Не запущен'];
   return ['ok', 'Вкл'];
 }
+function componentDependencyRows(id) {
+  const versions = (S.componentVersions || {}).installed_versions || {};
+  const awg = S.awg || {};
+  const awgVersion = awg.installed && /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/.test(awg.version || '') ? awg.version : null;
+  const labels = [['Последняя версия у автора', 'Нет данных'], ['Проверенный пакет VWARD', 'Нет данных']];
+  if (id === 'awg') return [
+    ['Версия в локальной записи установки', awgVersion || 'Нет данных'],
+    ['В составе сборки', 'amneziawg-go', '', null, '', 'Штатная сборка; версия библиотеки на роутере не считана.'],
+    ...labels
+  ];
+  return [
+    ['Установленная версия', versions[id] || 'Нет данных'],
+    ...(id === 'vward-dns' ? [['В составе сборки', 'dnsproxy, miekg/dns', '', null, '', 'Штатная сборка; версии библиотек на роутере не считаны.']] : []),
+    ...labels
+  ];
+}
+function componentDependencyDetails(id) {
+  return panel('Версии и зависимости', kv(componentDependencyRows(id)), { icon: 'tools', readonly: true });
+}
+
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
 function partRow(p) {
   const pill = partPill(p), page = partPage(p), why = p.why || pill[2] || '';
@@ -2771,6 +2792,12 @@ const RENDER = {
     return loadError(['status']) + panel('DoH-клиент', kv([['Состояние', c[1], c[0]], ['Программа', d.installed ? 'https-dns-proxy' : 'не найдена'], ['Процесс', d.running ? 'запущен' : 'не запущен'],
       ['Подтверждение работы', 'проверки ответов пока нет']]), { desc: 'Отправляет запросы своего Smart DNS через DoH.' });
   },
+  'd-vward-dns'() {
+    const p = partsList().find(x => x.id === 'vward-dns');
+    const pill = p ? partPill(p) : CS.unknown;
+    return panel('VWARD DNS', kv([['Состояние', pill[1], pill[0]]]),
+      { desc: 'Резолвер VWARD для выбранных доменов через VPN.' }) + componentDependencyDetails('vward-dns');
+  },
   'd-awg'() {
     const w = S.awg;
     if (!w) return panel('AmneziaWG', empty('Загрузка…'));
@@ -2780,10 +2807,10 @@ const RENDER = {
       '</small></div><span class="pill ' + (t.running && t.handshake != null ? 'ok' : 'warn') + '">' + (t.running ? (t.handshake != null ? 'Работает' : 'Нет связи') : 'Не работает') + '</span>' + ico('chevron', 'chev') + '</li>';
     return awgLostPanel() + nativePanel() + panel('AmneziaWG', kv([
         // Not installed: plain text, no link (ROADMAP 5.0a); «Установить» is in «Управление».
-        w.installed ? ['Программа', 'vward-awg ' + (w.version || ''), '', 'https://github.com/Ziegfe1d/VWARD/tree/dev/tools/vward-awg', '', 'процессор ' + (w.arch || '—')]
+        w.installed ? ['Программа', 'vward-awg', '', 'https://github.com/Ziegfe1d/VWARD/tree/dev/tools/vward-awg', '', 'процессор ' + (w.arch || '—')]
           : ['Программа', 'не установлена', '', null, '', 'кнопка «Установить» ниже или сама при первом туннеле'],
         ['Туннели', fmtInt(tl.length)]]) + (tl.length ? '<ul class="rows">' + tl.map(row).join('') + '</ul>' : ''),
-      { desc: 'Держит туннели AmneziaWG 3.x, пока прошивка Keenetic их не умеет (до KeeneticOS 5.2). В Keenetic такой туннель - подключение OpkgTun. Скорость ниже встроенного WireGuard.' }) + compPanel('awg') + soonPanel('awg');
+      { desc: 'Держит туннели AmneziaWG 3.x, пока прошивка Keenetic их не умеет (до KeeneticOS 5.2). В Keenetic такой туннель - подключение OpkgTun. Скорость ниже встроенного WireGuard.' }) + compPanel('awg') + componentDependencyDetails('awg') + soonPanel('awg');
   },
   'd-agents'() {
     const am = agentsMode(), pr = ((S.config && S.config.agents) || {}).proposed || [];
@@ -2819,7 +2846,7 @@ const RENDER = {
       (t.running ? 'Работает' : 'Остановлен') + '</span></li>';
     return panel('Модуль VLESS', tl.length ? '<ul class="rows">' + tl.map(row).join('') + '</ul>' : empty('Туннелей VLESS нет'),
       { desc: 'Держит туннели VLESS и Trojan: программа Xray на каждый туннель.' }) +
-      (compButtons('vless').length ? compPanel('vless') : mgmtNote('Программа Xray ставится сама при добавлении первого туннеля VLESS или Trojan; отключать пока нечего.'));
+      (compButtons('vless').length ? compPanel('vless') : mgmtNote('Программа Xray ставится сама при добавлении первого туннеля VLESS или Trojan; отключать пока нечего.')) + componentDependencyDetails('vless');
   },
   'd-agh'() {
     const a = S.ads || {}, g = S.agh, st1 = S.adsstats, ag = (S.security && S.security.external_services && S.security.external_services.adguard) || {};
@@ -2885,6 +2912,7 @@ const RENDER = {
     const fwVal = !x.firmware ? (S.ext ? 'нет данных' : '—') : fw.update_available ? 'доступна новая' : fw.title || fw.release;
     return panel('Обновления', kv([
         ['VWARD', vwardVal, pon ? 'info' : '', 'u-vward', '', pon ? 'установлена ' + (verHuman(p.version, p.last_sequence) || '—') : autoText(isTrue(p.auto_apply))],
+        ['Компоненты VWARD', 'Версии и зависимости', '', 'utils'],
         ['AdGuard Home', aghVal, agh.available ? 'info' : '', 'u-agh', '', agh.available ? 'установлена ' + extVer(agh.installed) : autoText(x.auto && x.auto.agh)],
         ['Прошивка Keenetic', fwVal, fw.update_available ? 'info' : '', 'u-fw', '', fw.channel ? 'канал ' + fwChannel(fw.channel) + ' · ' + autoText(fw.auto_update) : ''],
         ['Пакеты Entware', pk.length ? pk.length + ' ' + plural(pk.length, 'обновление', 'обновления', 'обновлений') : S.ext && !x.checked_at ? 'не проверялись' : 'актуальны', pk.length ? 'info' : '', 'u-opkg', '', x.installed_count ? 'установлено ' + x.installed_count + ' · ' + autoText(x.auto && x.auto.entware) : '']
