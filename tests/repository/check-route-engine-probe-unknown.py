@@ -7,7 +7,8 @@ vward_tls_take/vward_tls_done run under sh and BusyBox ash with a curl stand-in.
 UNKNOWN (shared HTTPS turn not given, curl broken/crashed, stopped from outside
 137/141/143, no IPv4 to check, ISP control unable to tell) must not become
 ISP_FAIL_WG_FAIL/BROKEN/AUTO_VPN, must not touch an existing trusted state and
-must not count toward LIST_AUTO_VPN. Real failures (curl 7/28/35/52/60, 451)
+must not count toward LIST_AUTO_VPN. Certificate errors (curl 51/60) are UNKNOWN.
+Real failures (curl 7/28/35/52, 451)
 keep their old meaning, confirmations and cooldowns.
 """
 import os
@@ -102,6 +103,10 @@ for shell in SHELLS:
         "vpn-crash-139": dict(curl={"eth3": [(28, "000|1.0")] * 2, "nwg0": [(139, "")]}),
         "vpn-crash-132": dict(curl={"eth3": [(35, "000|0.1")] * 2, "nwg0": [(132, "")]}),
         "vpn-retry-143": dict(curl={"eth3": [(7, "000|-")] * 2, "nwg0": [(0, "200|0.1"), (143, "")]}),
+        "direct-cert-51": dict(curl={"eth3": [(51, "000|0.1")]}),
+        "direct-cert-retry-60": dict(curl={"eth3": [(7, "000|0.1"), (60, "000|0.1")]}),
+        "vpn-cert-60": dict(curl={"eth3": [(7, "000|0.1")] * 2, "nwg0": [(60, "000|0.1")]}),
+        "vpn-cert-retry-60": dict(curl={"eth3": [(7, "000|0.1")] * 2, "nwg0": [(0, "200|0.1"), (60, "000|0.1")]}),
         "no-curl-127": dict(curl={"eth3": [(127, "")]}),
     }.items():
         with tempfile.TemporaryDirectory() as tmp:
@@ -118,6 +123,8 @@ for shell in SHELLS:
             check(f"{sname} handle_new {case}", read(t / "opt/site.example.state").endswith("STATUS=AUTO_VPN\nLAST_CHECK=1\n"),
                   "trusted persistent AUTO_VPN state was removed or changed")
             check(f"{sname} handle_new {case}", "PROBE_UNKNOWN|site.example|" in ev, f"no bounded UNKNOWN record: {ev!r}")
+            if "-cert-" in case:
+                check(f"{sname} handle_new {case} evidence", "why=tls_verification" in ev, ev)
             calls = read(t / "curl.calls").count("\n")
             # A repeat within UNKNOWN_COOLDOWN runs no curl at all.
             r2 = run(shell, tmp, 'add_adaptive() { :; }\nhandle_new site.example', **kw)
@@ -152,7 +159,7 @@ for shell in SHELLS:
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
         run(shell, tmp, 'add_adaptive() { echo "ADD $1" >> "$EVENT_LOG"; }\nhandle_new site.example',
-            curl={"eth3": [(0, "451|0.1"), (60, "000|0.1")], "nwg0": [(0, "200|0.1"), (0, "200|0.1")]})
+            curl={"eth3": [(0, "451|0.1"), (7, "000|0.1")], "nwg0": [(0, "200|0.1"), (0, "200|0.1")]})
         check(f"{sname} real ISP fail + WG ok x2", "ADD site.example" in read(t / "events"), read(t / "events"))
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
@@ -206,6 +213,7 @@ for shell in SHELLS:
         ("killed-143", [(143, "")] * 3, None, False),
         ("pipe-141", [(141, "")] * 3, None, False),
         ("turn-refused", [(28, "000 ")] * 3, 1, False),
+        ("tls-verification", [(60, "000 ")] * 3, None, False),
         ("timeout-28", [(28, "000 ")] * 2, None, True),
         ("451", [(0, "451 ")] * 2, None, True),
     ):
