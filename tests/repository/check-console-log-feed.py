@@ -232,4 +232,41 @@ console.log(JSON.stringify({entries: adFeedParse(feed).map(x => ({host:x.host, c
     if "через VPN настоящий" in data["why"] or "доступ напрямую не подтверждён" not in data["why"]:
         fail("certificate tooltip claims an unverified VPN recovery: " + repr(data["why"]))
 
+
+# Real export categories, synthetic times and content. Non-adjacent periodic
+# records are collapsed only in Important; no DNS probe, warning or action is hidden.
+routine = h.split("const T = [")[0] + r"""
+const T = [
+ '[VPN] 2026-12-18 08:20:00+0300|DISABLED_BY_USER|restored=0',
+ '[Обновления] 2026-12-18 08:19:00+0300 [ERROR] dns_restore_unverified',
+ '[VPN] 2026-12-18 08:18:00+0300|DISABLED_BY_USER|restored=0',
+ '[Обслуживание] 2026-12-18 08:17:00+0300|rotated=0|errors=0',
+ '[Обслуживание] 2026-12-18 08:16:00+0300|retention_errors=0',
+ '[Обновления] 2026-12-18 08:15:00+0300 [INFO] Manifest unchanged; no pending update',
+ '[VPN] 2026-12-18 08:14:00+0300|DISABLED_BY_USER|restored=1',
+ '[DNS через VPN] 2026-12-18 08:13:00+0300|DNS_RULES|result=ok|config=0|live=0|tries=0|resolves=skipped',
+ '[Автоподбор (Go)] 2026-12-18 08:12:00+0300|SERVICE_LIST_VERIFIED|example.test|group=one host=sub.example.test result=covered',
+ '[DNS через VPN] 2026-12-18 08:10:00+0300|DNS_LISTENER_STATUS|role=auto result=unavailable',
+ '[Обслуживание] 2026-12-18 08:09:00+0300|rotated=0|errors=1'
+].join('\n');
+const important = logFeed(T), all = (logImportant = false, logFeed(T));
+console.log(JSON.stringify({important,all}));
+"""
+r = subprocess.run(["node", "-e", routine], capture_output=True, text=True, env=os.environ | {"TZ": "Europe/Moscow"})
+if r.returncode:
+    fail(r.stderr[-400:])
+v = json.loads(r.stdout)
+main, sep, brief = v["important"].partition('class="log-group log-routine"')
+if not sep or "Фоновые проверки: 5 записей" not in brief or "За день: 2 раза, 08:18:00–08:20:00" not in brief or "подряд" in brief:
+    fail("routine check counts must fold non-adjacent repeats without saying consecutive")
+for visible in ("dns_restore_unverified", "Команда включения туннеля принята, связь не проверена", "Контрольный запрос не выполнялся",
+                "Домен найден в группе. Путь трафика не проверялся",
+                "Не прочитана история DNS через VPN", "errors: 1"):
+    if visible not in main.replace("<wbr>", ""):
+        fail(f"important view hides or mislabels {visible!r}")
+if 'class="log-e err"><time>08:17:00' in v["all"] or 'class="log-e err"><time>08:16:00' in v["all"]:
+    fail("zero housekeeping errors must not be red even in All")
+if 'log-routine' in v["all"] or v["all"].count('class="log-e ') != 11:
+    fail("all view must not hide these eleven original entries by routine grouping")
+
 print("CONSOLE_LOG_FEED=PASS")
