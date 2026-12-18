@@ -299,6 +299,11 @@ while IFS='|' read GROUP HOST; do
                 echo "ABORTED: the direct check does not work (control sites fail through the provider)"
                 exit 75
             fi
+            if [ "$ISPC" != 0 ]; then
+                echo "$(date '+%Y-%m-%d %H:%M:%S')|ABORTED_ISP_PROBE_UNKNOWN|wan=$WAN|checked=$((CHECKED - 1))" >> "$SUMMARY_LOG"
+                echo "ABORTED: the WAN control result is inconclusive"
+                exit 75
+            fi
         fi
 
         if [ "$NEED_VPN" -eq 1 ]; then
