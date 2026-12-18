@@ -65,15 +65,16 @@ func DefaultConfig() Config {
 type Outcome string
 
 const (
-	Skip           Outcome = "SKIP"           // not a name for Autopodbor
-	Known          Outcome = "IN_GROUP"       // already in the group
-	Cached         Outcome = "CACHED"         // checked recently
-	DirectOK       Outcome = "DIRECT_OK"      // opens directly
-	ISPUnreliable  Outcome = "ISP_UNRELIABLE" // the direct path itself does not work now
-	TunnelFail     Outcome = "ISP_FAIL_VPN_FAIL"
-	TunnelUnstable Outcome = "ISP_FAIL_VPN_UNSTABLE"
-	ProbeUnknown   Outcome = "PROBE_UNKNOWN" // could not tell: nothing happens
-	Add            Outcome = "AUTO_VPN"      // opens only through the VPN: into the group
+	Skip              Outcome = "SKIP"           // not a name for Autopodbor
+	Known             Outcome = "IN_GROUP"       // already in the group
+	Cached            Outcome = "CACHED"         // checked recently
+	DirectOK          Outcome = "DIRECT_OK"      // opens directly
+	ISPUnreliable     Outcome = "ISP_UNRELIABLE" // the direct path itself does not work now
+	TunnelFail        Outcome = "ISP_FAIL_VPN_FAIL"
+	TunnelUnstable    Outcome = "ISP_FAIL_VPN_UNSTABLE"
+	ProtocolUnchecked Outcome = "PROTOCOL_UNCHECKED"
+	ProbeUnknown      Outcome = "PROBE_UNKNOWN" // could not tell: nothing happens
+	Add               Outcome = "AUTO_VPN"      // opens only through the VPN: into the group
 )
 
 type Result struct {
@@ -84,8 +85,9 @@ type Result struct {
 	Ad      string // AUTO_VPN: the name is an advert or a counter (AdName's entry)
 	// DNSBlock (sandbox): the router's DNS has no address, the tunnel's has and the site opens through the
 	// VPN - what would be done, «DOMAIN|why»; the outcome stays PROBE_UNKNOWN.
-	DNSBlock string
-	DNSAuto  bool // verified negative resolver answer in addition to the VPN checks
+	DNSBlock        string
+	DNSAuto         bool // verified negative resolver answer in addition to the VPN checks
+	ServiceEvidence ServiceEvidence
 }
 
 type memo struct {
@@ -208,6 +210,9 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	if h == "" {
 		return Result{Host: raw, Outcome: Skip, Why: "not a public name"}
 	}
+	if ntpPool(h) {
+		return Result{Host: h, Outcome: ProtocolUnchecked, Why: ntpUnchecked}
+	}
 	if !e.cfg.AllowRU && ruZone(h) {
 		return Result{Host: h, Outcome: Skip, Why: "ru zone stays on the provider"}
 	}
@@ -253,6 +258,9 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	}
 
 	d1 := e.p.Probe(ctx, h, e.cfg.WanDev)
+	if d1.Verdict != Open {
+		d1.Verdict = d1.verifiedVerdict()
+	}
 	switch d1.Verdict {
 	case Open:
 		// A direct 403 or a certificate not for this name: the VPN asked once - another answer
@@ -282,7 +290,7 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	vpn := make(chan pair, 1)
 	go func() {
 		a := e.p.Probe(ctx, h, e.cfg.TunnelDev)
-		if a.Verdict != Open {
+		if a.verifiedVerdict() != Open {
 			vpn <- pair{a, ProbeResult{}}
 			return
 		}
@@ -291,6 +299,7 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	}()
 	sleep(ctx, e.cfg.Retry)
 	d2 := e.p.Probe(ctx, h, e.cfg.WanDev)
+	d2.Verdict = d2.verifiedVerdict()
 	ctl := Verdict(Open)
 	if d2.Verdict == Blocked {
 		ctl = e.control(ctx)
@@ -305,16 +314,17 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 		return e.remember(Result{Host: h, Outcome: ISPUnreliable, Why: "the control sites do not open directly either"}, e.cfg.UnknownFor)
 	case ctl == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "control sites could not be checked"}, e.cfg.UnknownFor)
-	case v.a.Verdict == Unknown:
+	case v.a.verifiedVerdict() == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "vpn: " + v.a.Why}, e.cfg.UnknownFor)
-	case v.a.Verdict == Blocked:
+	case v.a.verifiedVerdict() == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelFail, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why}, e.cfg.FailFor)
-	case v.b.Verdict == Unknown:
+	case v.b.verifiedVerdict() == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "vpn retry: " + v.b.Why}, e.cfg.UnknownFor)
-	case v.b.Verdict == Blocked:
+	case v.b.verifiedVerdict() == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelUnstable, Why: "vpn retry: " + v.b.Why}, e.cfg.FailFor)
 	}
-	return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why, Direct: d1.Why, Ad: AdName(h)}, e.cfg.FailFor)
+	return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d1.Why + "; vpn: " + v.a.Why, Direct: d1.Why, Ad: AdName(h),
+		ServiceEvidence: ServiceEvidence{Direct: d1, DirectRetry: d2, VPN: v.a, VPNRetry: v.b, DirectControl: ctl == Open}}, e.cfg.FailFor)
 }
 
 // checkHinted: a name of the domain sources. Directly and through the VPN at the same time; a
@@ -325,6 +335,9 @@ func (e *Engine) checkHinted(ctx context.Context, h string) Result {
 	vpn := make(chan ProbeResult, 1)
 	go func() { vpn <- e.p.Probe(ctx, h, e.cfg.TunnelDev) }()
 	d := e.p.Probe(ctx, h, e.cfg.WanDev)
+	if d.Verdict != Open {
+		d.Verdict = d.verifiedVerdict()
+	}
 	switch d.Verdict {
 	case Open:
 		if Suspect(d) {
@@ -347,9 +360,10 @@ func (e *Engine) checkHinted(ctx context.Context, h string) Result {
 		return e.remember(Result{Host: h, Outcome: ISPUnreliable, Why: "the control sites do not open directly either"}, e.cfg.UnknownFor)
 	case ctl == Unknown:
 		return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "control sites could not be checked"}, e.cfg.UnknownFor)
-	case v.Verdict == Open:
-		return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d.Why + "; vpn: " + v.Why + "; source lists", Direct: d.Why, Ad: AdName(h)}, e.cfg.FailFor)
-	case v.Verdict == Blocked:
+	case v.verifiedVerdict() == Open:
+		return e.remember(Result{Host: h, Outcome: Add, Why: "direct: " + d.Why + "; vpn: " + v.Why + "; source lists", Direct: d.Why, Ad: AdName(h),
+			ServiceEvidence: ServiceEvidence{Direct: d, VPN: v, DirectControl: true}}, e.cfg.FailFor)
+	case v.verifiedVerdict() == Blocked:
 		return e.remember(Result{Host: h, Outcome: TunnelFail, Why: "direct: " + d.Why + "; vpn: " + v.Why}, e.cfg.FailFor)
 	}
 	return e.remember(Result{Host: h, Outcome: ProbeUnknown, Why: "vpn: " + v.Why}, e.cfg.UnknownFor)
@@ -377,6 +391,8 @@ func (e *Engine) dnsBlocked(ctx context.Context, r Result, d ProbeResult) Result
 	}
 	r.DNSBlock = strings.TrimPrefix(r.Host, "www.") + "|the router's DNS has no address; through the tunnel " + ips[0].String() + "; vpn: " + v.Why
 	r.DNSAuto = confirmedMissing(ctx, e.p, r.Host)
+	// DNSAuto checks the router resolver. It does not identify a WAN DNS response.
+	r.ServiceEvidence = ServiceEvidence{Direct: d, VPN: v}
 	return r
 }
 
@@ -394,7 +410,7 @@ func (e *Engine) control(ctx context.Context) Verdict {
 	e.mu.Unlock()
 	res := Blocked
 	for _, c := range e.cfg.Control {
-		switch e.p.Probe(ctx, c, e.cfg.WanDev).Verdict {
+		switch e.p.Probe(ctx, c, e.cfg.WanDev).verifiedVerdict() {
 		case Open:
 			res = Open
 		case Unknown:

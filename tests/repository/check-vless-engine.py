@@ -90,10 +90,14 @@ exit 2
     for f in bin_.iterdir():
         f.chmod(0o755)
     (tmp / "ca.crt").write_text("-----BEGIN CERTIFICATE-----\n")
+    agents = tmp / "agents.conf"
+    agents.write_text("network=act\n")
     env = {k: v for k, v in os.environ.items() if k != "SSL_CERT_FILE"} | {"PATH": f"{bin_}:{os.environ['PATH']}", "VWARD_VLESS_ETC": str(etc), "VWARD_VLESS_SHARE": str(share),
                         "VWARD_VLESS_RUN": str(run_), "VWARD_VLESS_LOG": str(tmp / "engine.log"), "VWARD_NDMC": str(bin_ / "ndmc"),
                         "VWARD_CURL_BIN": str(bin_ / "curl"), "JQ": shutil.which("jq"), "VWARD_VLESS_CONNECT_WAIT": "4", "VWARD_ENGINE_COOLDOWN": "0", "VWARD_ENGINE_STARTS_DIR": str(tmp / "starts"), "VWARD_ENGINE_BACKOFF": "0", "VWARD_ENGINE_STARTS_MAX": "1000", "VWARD_CA_BUNDLE": f"{tmp}/no-such.crt {tmp}/ca.crt",
-                        "VWARD_XRAY_URL": "https://xray.example/d", "VWARD_VLESS_ARCH": "mipsle"}
+                        "VWARD_XRAY_URL": "https://xray.example/d", "VWARD_VLESS_ARCH": "mipsle",
+                        "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
+                        "VWARD_AGENTS_CONF": str(agents), "VWARD_PROPOSED": str(tmp / "proposed.tsv")}
     env["VWARD_VLESS_DNS_PROBE_BIN"] = str(bin_ / "dns-path")
 
     def engine(*args):
@@ -311,6 +315,13 @@ exit 2
             fail("VWARD's tunnel for routes is the tunnel guard's: the module must not restart it")
     # The guard switched off (the owner): the module decides again.
     (tmp / "vetc/tunnel-guard.disabled").write_text("")
+    agents.write_text("network=watch\n")
+    for _ in range(4):
+        if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pidg:
+            fail("failed HTTP checks must not restart a running Xray in network sandbox mode")
+    if "restart-vless:OpkgTun1" not in (tmp / "proposed.tsv").read_text():
+        fail("sandbox must record the proposed restart")
+    agents.write_text("network=act\n")
     engine("supervise")
     if engine("supervise") != ["result=changed"] or (run_ / "v0.pid").read_text() == pidg:
         fail("with the tunnel guard off the module restarts its silent tunnel itself")
