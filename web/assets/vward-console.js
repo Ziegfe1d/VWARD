@@ -4920,8 +4920,8 @@ async function portableLoadLists() {
   try {
     const data = await apiGet('portable-list');
     if (ticket !== portableEpoch) return;
-    if (!data?.ok || !Array.isArray(data.names)) {
-      portableState = { info: portableExportReason(data?.error, false) }; render(); return;
+    if (!data || !data.ok || !Array.isArray(data.names)) {
+      portableState = { info: portableExportReason(data && data.error, false) }; render(); return;
     }
     const names = data.names.filter(portableName).sort();
     portableState = names.length && names.length <= 128 ? { names, info: 'Выбери ручной список.' } :
@@ -4940,8 +4940,8 @@ async function portableExportList(name) {
   try {
     const reply = await apiGet('portable-list', { name });
     if (ticket !== portableEpoch) return;
-    if (!reply?.ok) {
-      portableState = { names, info: portableExportReason(reply?.error, true) }; render(); return;
+    if (!reply || !reply.ok) {
+      portableState = { names, info: portableExportReason(reply && reply.error, true) }; render(); return;
     }
     const content = portableFromRouter(name, reply);
     download('vward-domain-list-' + today() + '.json', content, 'application/json;charset=utf-8');
