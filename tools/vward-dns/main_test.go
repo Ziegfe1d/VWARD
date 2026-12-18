@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,6 +119,11 @@ func TestTunnelDNSFailureFitsForwarderDeadline(t *testing.T) {
 		t.Fatalf("both VPN resolvers timed out: want SERVFAIL, got %v", reply)
 	}
 	t.Logf("SERVFAIL took %s", time.Since(started))
+	client.Net = "tcp"
+	status, _, err := client.Exchange(new(dns.Msg).SetQuestion(faultsName, dns.TypeTXT), p.Addr(proxy.ProtoTCP).String())
+	if err != nil || len(status.Answer) != 1 || strings.Count(status.Answer[0].(*dns.TXT).Txt[0], "=timeout") != 2 {
+		t.Fatalf("expected both upstream timeouts in fault history: %v, %v", status, err)
+	}
 }
 
 type testUpstream struct {
@@ -179,6 +185,9 @@ func TestPilotListener(t *testing.T) {
 	if res := query(otherTCP, tcp.String(), healthName, dns.TypeTXT); res.Rcode != dns.RcodeRefused {
 		t.Fatalf("TCP health check from a client other than the router was allowed: %v", res)
 	}
+	if res := query(otherTCP, tcp.String(), faultsName, dns.TypeTXT); res.Rcode != dns.RcodeRefused || len(res.Answer) != 0 {
+		t.Fatalf("fault history escaped the router: %v", res)
+	}
 	if res := query(client, udp.String(), "example.org.", dns.TypeA); res.Rcode != dns.RcodeRefused {
 		t.Fatalf("unrelated DNS query was allowed: %v", res)
 	}
@@ -199,6 +208,26 @@ func TestPilotListener(t *testing.T) {
 	healthy.failed.Store(true)
 	if res := query(client, tcp.String(), "www.youtube.com.", dns.TypeA); res.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("VPN outage must fail this pilot request: %v", res)
+	}
+	for range 20 {
+		query(client, tcp.String(), "www.youtube.com.", dns.TypeA)
+	}
+	res = query(client, tcp.String(), faultsName, dns.TypeTXT)
+	if len(res.Answer) != 18 {
+		t.Fatalf("expected 16 faults and two retained address replies: got %d", len(res.Answer))
+	}
+	for _, rr := range res.Answer[:16] {
+		line := rr.(*dns.TXT).Txt[0]
+		if !strings.Contains(line, "name=www.youtube.com type=1") || !strings.Contains(line, "rcode=2") ||
+			strings.Count(line, "test resolver=exchange_failed") != 2 {
+			t.Fatalf("missing query or upstream outcome: %q", line)
+		}
+	}
+	for _, rr := range res.Answer[16:] {
+		line := rr.(*dns.TXT).Txt[0]
+		if !strings.Contains(line, "reason=answered") || !strings.Contains(line, "addresses=") {
+			t.Fatalf("missing retained address reply: %q", line)
+		}
 	}
 }
 

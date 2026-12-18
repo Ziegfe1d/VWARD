@@ -645,7 +645,7 @@ ISP_FIELDS="$(printf '%s' "$ISP_JSON" | "$JQ" -ers '
     [.link, .port.link, .connected // "unknown", .state // "unknown",
      (if has("address") then .address // "" else "unknown" end),
      (.defaultgw | if type == "boolean" then . else "unknown" end),
-     (.summary.layer.ipv4 | if type == "string" and length > 0 then . else "unknown" end)] |
+     (.summary.layer.ipv4 | if . == "running" or . == "stopped" then . else "unknown" end)] |
     map(tostring) | select(all(explode | all(. > 31))) | join("\u001f")' 2>/dev/null)" || ISP_FIELDS=""
 
 if [ -z "$ISP_FIELDS" ]; then
@@ -710,7 +710,8 @@ then
     CLASS="PHY_DOWN"
 
 elif [ "$DEFAULTGW" = "unknown" ] || [ "$LAYER_IPV4" = "unknown" ] || \
-     { [ "$ADDRESS" = "unknown" ] && [ "$DEFAULTGW" = "true" ] && [ "$LAYER_IPV4" = "running" ]; }
+     { [ "$DEFAULTGW" = "true" ] && [ "$LAYER_IPV4" = "running" ] &&
+       { [ -z "$ADDRESS" ] || [ "$ADDRESS" = "null" ] || [ "$ADDRESS" = "unknown" ]; }; }
 then
     CLASS="UNKNOWN"
 
