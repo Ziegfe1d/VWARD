@@ -446,7 +446,11 @@ func runAdaptive(args []string) {
 			log.put("SERVICE_ROUTE_FAILED", request.Service, err.Error())
 			return false
 		}
-		log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		if request.Kind == "complete" {
+			log.put("SERVICE_LIST_VERIFIED", request.Service, "group="+request.Group+" route=auto")
+		} else {
+			log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		}
 		return true
 	}
 	serviceSnapshot := router.New(rci.New(f.rciAddr, true), true)
@@ -464,11 +468,14 @@ func runAdaptive(args []string) {
 			for id, record := range newServiceRecoveryRounds(serviceInputs).owned(j, model) {
 				changed = applyService(serviceOperation{Kind: "withdraw", Service: id, Tunnel: f.tunDev, Image: &record.Image}) || changed
 			}
-		} else if decisions, err := serviceInputs.trusted(own.Default(), model, f.tunDev); err != nil {
+		} else if plan, err := serviceInputs.selectionPlan(own.Default(), model, f.tunDev); err != nil {
 			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
 		} else {
-			for id := range decisions {
-				changed = applyService(serviceOperation{Kind: "selected", Service: id, Tunnel: f.tunDev}) || changed
+			for id, reason := range plan.refused {
+				log.put("SERVICE_ROUTE_FAILED", id, reason.Error())
+			}
+			for _, request := range plan.operations {
+				changed = applyService(request) || changed
 			}
 		}
 		if changed {

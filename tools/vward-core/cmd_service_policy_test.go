@@ -168,16 +168,16 @@ func TestTrustedServiceRequiresSelectedRouteAndOwnership(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(paths.Etc, "services/enabled.tsv"), []byte("video.example.com\tVideo\tauto\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	decisions, err := inputs.trusted(paths, model, "opkgtun0")
-	if err != nil || len(decisions) != 0 {
+	decisions, err := inputs.selectionPlan(paths, model, "opkgtun0")
+	if err != nil || len(decisions.trusted) != 0 {
 		t.Fatalf("unowned rule selected a policy: %+v %v", decisions, err)
 	}
 	sig, _ := model.Signature("Video")
 	if err := os.WriteFile(filepath.Join(paths.Etc, "services/owned/Video"), []byte(sig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	decisions, err = inputs.trusted(paths, model, "opkgtun0")
-	decision := decisions["video.example.com"]
+	decisions, err = inputs.selectionPlan(paths, model, "opkgtun0")
+	decision := decisions.trusted["video.example.com"]
 	if err != nil || decision.Policy != adaptive.ServiceTrustedVPN ||
 		!slices.Equal(decision.Domains, []string{"media.example.com", "video.example.com"}) {
 		t.Fatalf("startup ignored trusted policy: %+v %v", decisions, err)

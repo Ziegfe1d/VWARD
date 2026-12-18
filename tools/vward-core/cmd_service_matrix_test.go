@@ -148,12 +148,13 @@ func TestIssue190ServiceMatrix(t *testing.T) {
 						}
 					}
 				}
-				decisions, err := inputs.trusted(paths, router.model, tunnel)
+				decisions, err := inputs.selectionPlan(paths, router.model, tunnel)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if decision, found := decisions[svc.id]; found {
-					err = applyServiceOperation(router, j, "selected", inputs, paths, paths.Etc, serviceOperation{Kind: "selected", Service: svc.id, Tunnel: tunnel}, true)
+				if request, found := decisions.operations[svc.id]; found {
+					decision := decisions.trusted[svc.id]
+					err = applyServiceOperation(router, j, "selected", inputs, paths, paths.Etc, request, true)
 					t.Logf("known policy=%s domains=%v verify=%v", decision.Policy, decision.Domains, err)
 				}
 				for _, host := range hosts {
