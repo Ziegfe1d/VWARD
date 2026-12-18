@@ -2,6 +2,7 @@ package ndm
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 )
@@ -26,6 +27,7 @@ func (m *Model) Clone() *Model {
 	c.NameServers = append([]NameServer(nil), m.NameServers...)
 	c.IPRoutes = append([]IPRoute(nil), m.IPRoutes...)
 	c.Interfaces = append([]string(nil), m.Interfaces...)
+	c.groupReferences = maps.Clone(m.groupReferences)
 	return c
 }
 

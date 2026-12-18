@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/rci"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
@@ -36,7 +38,7 @@ const logBatch = 64
 
 // urgentEvent: written at once (the process may end right after, the owner wants to see it now).
 func urgentEvent(event string) bool {
-	return event == "START" || event == "STOP" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
+	return event == "START" || event == "STOP" || event == "SERVICE_LIST_VERIFIED" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
 }
 
 func (l *eventLog) flush() {
@@ -92,12 +94,13 @@ func (l *eventLog) put(event, host, why string) {
 }
 
 type adaptiveFlags struct {
-	rciAddr, lan, wan, tunDev, group, jdir, logPath, dns      string
-	ownedPath, shellPersist, observeIf, adsIf, adsOnIf, hints string
-	dnsBlockOff, dnsAutoPath, dnsAutoOff                      string
-	apply, reconcile                                          bool
-	workers, limit                                            int
-	batch, saveEvery, refresh, timeout, reconcileTick         time.Duration
+	rciAddr, lan, wan, tunDev, group, jdir, logPath, dns       string
+	ownedPath, shellPersist, observeIf, adsIf, adsOnIf, hints  string
+	dnsBlockOff, dnsAutoPath, dnsAutoOff                       string
+	serviceCatalog, serviceBindings, perDomainIf, serviceEntry string
+	apply, reconcile                                           bool
+	workers, limit                                             int
+	batch, saveEvery, refresh, timeout, reconcileTick          time.Duration
 }
 
 func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
@@ -119,6 +122,10 @@ func parseAdaptive(name string, args []string) (*adaptiveFlags, *flag.FlagSet) {
 	fs.StringVar(&f.dnsAutoPath, "dns-auto-state", "", "atomic list of confirmed DNS-through-VPN names")
 	fs.StringVar(&f.dnsAutoOff, "dns-auto-off-if", "", "file disabling automatic DNS through VPN")
 	fs.StringVar(&f.hints, "hints", "/opt/etc/vward/route-engine/hints-catalog.tsv", "the domain sources of blocked sites (itdog, Re:filter, antifilter; v2fly left out); empty: none")
+	fs.StringVar(&f.serviceCatalog, "service-catalog", "/opt/share/vward/console/services-catalog.json", "service membership catalog")
+	fs.StringVar(&f.serviceBindings, "service-bindings", "", "local functional service bindings; use the bundled scope if the file is absent")
+	fs.StringVar(&f.perDomainIf, "per-domain-if", "", "file selecting legacy per-domain routing")
+	fs.StringVar(&f.serviceEntry, "service-entry", "", "installed admission entry for grouped route writes")
 	fs.BoolVar(&f.reconcile, "reconcile", true, "take names out again once they open directly (3 checks in a row)")
 	fs.StringVar(&f.ownedPath, "owned", "/opt/var/lib/vward/core-adaptive/owned.json", "the names Autopodbor added itself")
 	fs.StringVar(&f.shellPersist, "shell-persist", "/opt/var/lib/vward/route-engine/adaptive-persist.txt", "the shell engine's list, taken over once")
@@ -285,6 +292,7 @@ func runAdaptive(args []string) {
 		}
 	}
 	reloadHints()
+	var checkEmptyMemberGroup func(*ndm.Model)
 	var refreshMu sync.Mutex
 	refresh := func() bool {
 		refreshMu.Lock()
@@ -318,6 +326,9 @@ func runAdaptive(args []string) {
 		if _, ok := m.Groups[f.group]; !ok || len(m.RoutesOf(f.group)) == 0 {
 			log.put("NO_ROUTE", f.group, "the group is missing or not routed to the VPN: nothing is added")
 		}
+		if checkEmptyMemberGroup != nil {
+			checkEmptyMemberGroup(m)
+		}
 		return true
 	}
 	for !refresh() {
@@ -344,6 +355,127 @@ func runAdaptive(args []string) {
 	omu.Lock()
 	syncAds()
 	omu.Unlock()
+	serviceInputs, err := loadServiceInputs(f.serviceCatalog, f.serviceBindings)
+	if err != nil {
+		log.put("SERVICE_BINDINGS_UNREAD", "-", err.Error())
+	}
+	var memberCatalog *adaptive.ServiceCatalog
+	if serviceInputs != nil {
+		memberCatalog = serviceInputs.catalog
+	} else if err == nil {
+		memberCatalog, err = readServiceCatalog(f.serviceCatalog)
+		if err != nil {
+			log.put("SERVICE_CATALOG_UNREAD", "-", err.Error())
+		}
+	}
+	var memberMu sync.Mutex
+	memberSeen := make(map[string]time.Time)
+	var memberNext time.Time
+	tryMember := func(id string, observed adaptive.Result) {
+		memberMu.Lock()
+		now := time.Now()
+		key := memberObservationKey(id, observed)
+		if now.Before(memberSeen[key]) {
+			memberMu.Unlock()
+			return
+		}
+		if now.Before(memberNext) {
+			memberMu.Unlock()
+			if observed.Outcome != adaptive.Skip {
+				e.Forget(observed.Host)
+			}
+			return
+		}
+		if len(memberSeen) >= 1024 {
+			clear(memberSeen)
+		}
+		memberSeen[key] = now.Add(5 * time.Minute)
+		memberNext = now.Add(f.batch)
+		memberMu.Unlock()
+		if !applyOn.Load() || f.serviceEntry == "" {
+			log.put("WOULD_USE_SERVICE_LIST", id, observed.Host)
+			return
+		}
+		omu.Lock()
+		msg, err := dispatchServiceOperationOutput(f.serviceEntry, serviceOperation{
+			Kind: "member", Service: id, Tunnel: f.tunDev, Observed: observed,
+		})
+		omu.Unlock()
+		if err != nil {
+			log.put("SERVICE_LIST_FAILED", id, observed.Host+" "+err.Error())
+			return
+		}
+		log.put("SERVICE_LIST_VERIFIED", id, msg)
+		if strings.HasSuffix(msg, "result=added") {
+			refresh()
+		}
+	}
+	perDomain := func() bool {
+		return f.perDomainIf != "" && anyExists([]string{f.perDomainIf})
+	}
+	var memberCleanupAt time.Time // protected by refreshMu
+	checkEmptyMemberGroup = func(m *ndm.Model) {
+		if perDomain() || !applyOn.Load() || f.serviceEntry == "" || time.Now().Before(memberCleanupAt) {
+			return
+		}
+		for _, group := range m.GroupOrder {
+			if len(m.RoutesOf(group)) != 0 || !adaptive.CanPruneServiceGroup(j, group, m.Groups[group]) {
+				continue
+			}
+			memberCleanupAt = time.Now().Add(f.refresh)
+			omu.Lock()
+			err := dispatchServiceOperation(f.serviceEntry, serviceOperation{Kind: "member-cleanup", Group: group})
+			omu.Unlock()
+			if err != nil {
+				log.put("SERVICE_LIST_CLEANUP_FAILED", group, err.Error())
+			} else {
+				log.put("SERVICE_LIST_REMOVED", group, "empty and unreferenced")
+			}
+			return
+		}
+	}
+	applyService := func(request serviceOperation) bool {
+		if !applyOn.Load() || f.serviceEntry == "" {
+			log.put("WOULD_ROUTE_SERVICE", request.Service, request.Kind)
+			return false
+		}
+		omu.Lock()
+		err := dispatchServiceOperation(f.serviceEntry, request)
+		omu.Unlock()
+		if err != nil {
+			log.put("SERVICE_ROUTE_FAILED", request.Service, err.Error())
+			return false
+		}
+		log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		return true
+	}
+	serviceSnapshot := router.New(rci.New(f.rciAddr, true), true)
+	syncServices := func() {
+		if serviceInputs == nil {
+			return
+		}
+		model, err := serviceSnapshot.Read([]string{"groups", "routes"})
+		if err != nil {
+			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
+			return
+		}
+		changed := false
+		if perDomain() {
+			for id, record := range newServiceRecoveryRounds(serviceInputs).owned(j, model) {
+				changed = applyService(serviceOperation{Kind: "withdraw", Service: id, Tunnel: f.tunDev, Image: &record.Image}) || changed
+			}
+		} else if decisions, err := serviceInputs.trusted(own.Default(), model, f.tunDev); err != nil {
+			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
+		} else {
+			for id := range decisions {
+				changed = applyService(serviceOperation{Kind: "selected", Service: id, Tunnel: f.tunDev}) || changed
+			}
+		}
+		if changed {
+			refresh()
+		}
+	}
+	syncServices()
 	openCapture := func() (dnsCapture, error) {
 		capture, err := adaptive.OpenCapture(f.lan)
 		if err != nil {
@@ -403,6 +535,11 @@ func runAdaptive(args []string) {
 	stats := map[string]int{}
 	count := func(k string, n int) { mu.Lock(); stats[k] += n; mu.Unlock() }
 	last := map[string]adaptive.Outcome{}
+	checkConfiguredDNS := func(host string) {
+		if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, host) {
+			refresh()
+		}
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < f.workers; i++ {
 		wg.Add(1)
@@ -415,13 +552,28 @@ func runAdaptive(args []string) {
 				case n := <-names:
 					res := e.Check(ctx, n)
 					count("seen", 1)
-					switch res.Outcome {
-					case adaptive.Skip, adaptive.Known:
-						if applyOn.Load() && autoDNSOn() && e.CheckConfiguredDNS(ctx, res.Host) {
+					byDomain := perDomain()
+					id, reason, handled := routeCapturedEvidence(res, byDomain, memberCatalog, checkConfiguredDNS)
+					request, err := serviceInputs.routeObservation(res, byDomain, f.tunDev)
+					if err != nil {
+						log.put("SERVICE_ROUTE_FAILED", res.Host, err.Error())
+						continue
+					}
+					if request.Kind != "" {
+						if applyService(request) {
 							refresh()
+						} else {
+							e.Forget(res.Host)
 						}
 						continue
-					case adaptive.Cached:
+					}
+					if id != "" {
+						tryMember(id, res)
+					}
+					if reason != "" && res.Outcome != adaptive.Skip {
+						log.put("SERVICE_LIST_SKIPPED", res.Host, reason)
+					}
+					if handled {
 						continue
 					}
 					// The owner's «Вкл»: an advert or a counter is not added to the group.
@@ -470,6 +622,14 @@ func runAdaptive(args []string) {
 		rc.TunnelDev = f.tunDev
 		rc.DNSBlock = cfg.DNSBlock
 		prober := adaptive.NewProber(f.timeout, f.dns)
+		var serviceRounds *serviceRecoveryRounds
+		var serviceRouter *router.RCI
+		if serviceInputs != nil {
+			serviceRounds = newServiceRecoveryRounds(serviceInputs)
+			serviceRouter = router.New(rci.New(f.rciAddr, true), true)
+		}
+		memberRouter := router.New(rci.New(f.rciAddr, true), false)
+		var memberChecks adaptive.MemberChecks
 		var vpnDownSaid time.Time
 		wg.Add(1)
 		go func() {
@@ -556,6 +716,74 @@ func runAdaptive(args []string) {
 				omu.Unlock()
 				if dnsChanged || len(remove) > 0 {
 					refresh()
+				}
+				var operations []string
+				if memberCatalog != nil && !perDomain() && applyOn.Load() && f.serviceEntry != "" && f.wan != "" {
+					operations = j.SavedMembershipOperations()
+				}
+				if len(operations) != 0 {
+					model, err := memberRouter.Read(nil)
+					if err != nil {
+						memberChecks = adaptive.MemberChecks{}
+						log.put("SERVICE_LIST_RECHECK_FAILED", "-", err.Error())
+					} else {
+						entry := memberCatalog.RetirementCandidate(model, j, operations, f.tunDev)
+						etc := filepath.Dir(f.perDomainIf)
+						if entry.Host == "" || checkMemberRetirement(own.Default(), etc, entry.Group) != nil {
+							memberChecks = adaptive.MemberChecks{}
+						} else {
+							result := prober.ProbeWANFunction(ctx, entry.Host, f.wan, "/")
+							ready := memberChecks.Observe(entry, time.Now(), result)
+							log.put("SERVICE_LIST_RECHECK", entry.Host,
+								fmt.Sprintf("group=%s direct=%s checks=%d", entry.Group, result.Verdict, memberChecks.Count))
+							if ready {
+								omu.Lock()
+								err := dispatchServiceOperation(f.serviceEntry, serviceOperation{Kind: "member-retire", Checks: &memberChecks})
+								omu.Unlock()
+								memberChecks = adaptive.MemberChecks{}
+								if err != nil {
+									log.put("SERVICE_LIST_RETIRE_FAILED", entry.Host, err.Error())
+								} else {
+									log.put("SERVICE_LIST_RETIRED", entry.Host, entry.Group)
+									refresh()
+								}
+							}
+						}
+					}
+				} else {
+					memberChecks = adaptive.MemberChecks{}
+				}
+
+				if serviceRounds != nil {
+					now := time.Now()
+					active := serviceRecoveryTime(now) && !anyExists(observeIf) &&
+						(f.perDomainIf == "" || !anyExists([]string{f.perDomainIf}))
+					var routes map[string]adaptive.OwnedServiceRoute
+					var selections map[string]serviceSelection
+					if active {
+						model, readErr := serviceRouter.Read([]string{"groups", "routes"})
+						if readErr == nil {
+							selections, readErr = readServiceSelections(own.Default())
+						}
+						active = readErr == nil
+						if active {
+							routes = serviceRounds.recoverable(j, model)
+						}
+					}
+					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					id, decision, err := serviceRounds.recheck(roundCtx, now, active, routes, selections,
+						func(ctx context.Context, host, path string) adaptive.ProbeResult {
+							return prober.ProbeWANFunction(ctx, host, f.wan, path)
+						})
+					cancel()
+					if err != nil {
+						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
+					} else if decision.Policy == adaptive.ServiceDirect {
+						record := routes[id]
+						if applyService(serviceOperation{Kind: "return", Service: id, Tunnel: f.tunDev, Image: &record.Image}) {
+							refresh()
+						}
+					}
 				}
 			}
 		}()
@@ -685,6 +913,7 @@ func runAdaptive(args []string) {
 			log.flush()
 			return
 		case <-reread.C:
+			syncServices()
 			refresh()
 			reloadHints()
 			e.Prune()
@@ -725,7 +954,7 @@ func maintLog(prev map[string]int, ev []adaptive.ReconcileEvent, threshold int, 
 			}
 			continue
 		}
-		if (x.Event == "DIRECT_FAIL" || x.Event == "DIRECT_UNKNOWN") && prev[x.Host] == 0 {
+		if (x.Event == "DIRECT_FAIL" || x.Event == "DIRECT_UNKNOWN") && prev[x.Host] == 0 && !strings.Contains(x.Why, "wrong-cert") {
 			if x.Event == "DIRECT_FAIL" {
 				still++
 			} else {
@@ -761,6 +990,35 @@ func removalLines(ev []adaptive.ReconcileEvent) map[string]removal {
 		}
 	}
 	return out
+}
+
+const ownerListReason = "in the owner's list "
+
+// An already configured route can need DNS repair even when service-list
+// verification is unavailable, rate limited, or reports coverage without a write.
+func routeCapturedEvidence(res adaptive.Result, perDomain bool, catalog *adaptive.ServiceCatalog,
+	checkConfiguredDNS func(string)) (id, reason string, handled bool) {
+	configured := res.Outcome == adaptive.Skip || res.Outcome == adaptive.Known
+	if configured {
+		checkConfiguredDNS(res.Host)
+	}
+	ownerList := res.Outcome == adaptive.Skip && strings.HasPrefix(res.Why, ownerListReason)
+	if !perDomain && (res.Outcome == adaptive.Add || res.DNSAuto || ownerList) {
+		if catalog == nil {
+			return "", "", true
+		}
+		id, reason = catalog.MemberService(res.Host)
+	}
+	return id, reason, configured || res.Outcome == adaptive.Cached || id != "" || reason != ""
+}
+
+// Coverage observations are read-only and can share a verification window.
+// Evidence for adding a new name still receives its own check per hostname.
+func memberObservationKey(id string, observed adaptive.Result) string {
+	if observed.Outcome == adaptive.Skip {
+		return id + "/" + strings.TrimPrefix(observed.Why, ownerListReason)
+	}
+	return observed.Host
 }
 
 func splitList(s string) []string {
