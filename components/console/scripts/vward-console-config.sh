@@ -352,6 +352,19 @@ change_lock() {
     dir_lock "$CHANGE_LOCK" || die route_change_busy 75
     LOCKED=1
     routing_recovery_check
+    # Core imports may have reached running-config without a proven save.
+    # Do not let a shell fallback write over an unresolved import.
+    for pi_open in "$CORE_JOURNAL"/portable-import-*/pending; do
+        [ -e "$pi_open" ] || [ -L "$pi_open" ] || continue
+        pi_dir=${pi_open%/pending}
+        [ ! -e "$pi_dir/unknown" ] && [ ! -L "$pi_dir/unknown" ] ||
+            die core_journal_blocked 75
+        if [ -f "$pi_dir/done" ] && [ ! -L "$pi_dir/done" ] &&
+            "$JQ" -e '.state == "done" and .saved == true' "$pi_dir/done" >/dev/null 2>&1; then continue; fi
+        if [ -f "$pi_dir/failed" ] && [ ! -L "$pi_dir/failed" ] &&
+            "$JQ" -e '.state == "failed"' "$pi_dir/failed" >/dev/null 2>&1; then continue; fi
+        die core_journal_blocked 75
+    done
     _crg_root=${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/routing
     if [ -e "$_crg_root" ] || [ -L "$_crg_root" ]; then routing_operation_check;fi
 }
@@ -692,6 +705,59 @@ portable_list_plan_json() {
        before: {include: ($dst.include | sort), exclude: ($dst.exclude | sort)},
        add: {include: $inc, exclude: $exc}}
     ' 2>/dev/null
+}
+
+# Import is an explicit owner edit of an existing adopted, unreferenced
+# manual list. Use the same admission and locks for preview and confirmation.
+op_portable_import() {
+    pi_target=$1 pi_confirm=$2
+    printf '%s\n' "$pi_target" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' || die invalid_group 64
+    edit_lock
+    change_lock
+    load_profile
+    [ "$pi_target" != "$VWARD_POLICY_GROUP" ] && [ "$(printf '%s' "$pi_target" | tr 'A-Z' 'a-z')" != adaptiveauto ] ||
+        die portable_list_not_manual 64
+    [ -x "$CORE_BIN" ] && [ ! -e "$CORE_PANEL_OFF" ] || die action_unavailable
+    # A pending writer blocks this operation; preview never invokes recovery.
+    for pi_pending in "$BACKUP_DIR"/service-transactions/*/pending; do
+        [ ! -e "$pi_pending" ] && [ ! -L "$pi_pending" ] || die service_recovery_required 75
+    done
+    list_dns_inactive "$pi_target"
+    [ ! -e "$SERVICES_ETC/owned/$pi_target" ] && [ ! -L "$SERVICES_ETC/owned/$pi_target" ] ||
+        die portable_list_not_manual 64
+    [ -f "$LISTS_CONF" ] && [ ! -L "$LISTS_CONF" ] &&
+      awk -F= -v key="managed.$pi_target" '$1==key {n++; if (NF!=2 || $2!="1") bad=1} END {exit bad || n!=1}' "$LISTS_CONF" ||
+        die portable_list_not_manual 64
+    if [ -e "$SERVICES_STATE" ] || [ -L "$SERVICES_STATE" ]; then
+        [ -f "$SERVICES_STATE" ] && [ ! -L "$SERVICES_STATE" ] &&
+          awk -F '\t' -v g="$pi_target" 'NF && (NF<3 || $2=="" || tolower($2)==tolower(g)) {bad=1} END {exit bad}' "$SERVICES_STATE" ||
+            die portable_list_not_manual 64
+    fi
+    pi_managed_sum=$(sha256sum "$LISTS_CONF") || die portable_provenance_unavailable 64
+    pi_service_sum=absent
+    if [ -f "$SERVICES_STATE" ]; then pi_service_sum=$(sha256sum "$SERVICES_STATE") || die portable_provenance_unavailable 64; fi
+    pi_owner=$(printf '%s\n' "$pi_managed_sum" "$pi_service_sum" "$VWARD_POLICY_GROUP" | sha256sum) ||
+        die portable_provenance_unavailable 64
+    pi_owner=${pi_owner%% *}
+    snapshot
+    [ -z "$(group_routes "$pi_target")" ] || die portable_list_routed 64
+    # Strictly parse this group's supported rules only. The core independently
+    # requires a complete reference-free read before planning and before writing.
+    pi_rows=$(awk -v g="$pi_target" '
+        /^object-group fqdn / {on=($0=="object-group fqdn "g); if (on) n++; next}
+        /^!/ {on=0; next}
+        on && ($1=="include" || $1=="exclude") {if (NF!=2) bad=1; else print $1"\t"$2; next}
+        on && NF && $1!="description" {bad=1}
+        END {exit bad || n!=1}' "$RUNCFG") || die portable_rule_unsupported 64
+    pi_state=$(printf '%s\n' "$pi_rows" | "$JQ" -Rs --arg name "$pi_target" '
+        [split("\n")[] | select(length>0) | split("\t")] |
+        {name:$name, eligible:true, route:"",
+         include:[.[]|select(.[0]=="include")|.[1]],
+         exclude:[.[]|select(.[0]=="exclude")|.[1]]}') || die helper_failed
+    pi_plan=$("$JQ" -Rs --argjson target "$pi_state" '{source:.,target:$target}' |
+        portable_list_plan_json) || die portable_plan_invalid 64
+    printf '%s\n' "$pi_plan" | "$CORE_BIN" portable-import "$pi_confirm" "$pi_owner" "$CORE_JOURNAL" ||
+        die helper_failed
 }
 
 # ---------- Operations ----------
@@ -6223,6 +6289,7 @@ case "$OP" in
     tunnel-state) op_tunnel_state "$ARG1" "$ARG2" ;;
     tunnel-subnet) op_tunnel_subnet "$ARG1" "$ARG2" "$ARG3" ;;
     list-domain) op_list_domain "$ARG1" "$ARG2" "$ARG3" ;;
+    portable-import) op_portable_import "$ARG1" "$ARG2" ;;
     service) op_service "$ARG1" "$ARG2" "$ARG3" "$ARG4" ;;
     service-category) op_service_category "$ARG1" "$ARG2" ;;
     services-refresh) op_services_refresh ;;

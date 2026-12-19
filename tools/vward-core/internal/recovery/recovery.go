@@ -38,6 +38,11 @@ func Run(r Reader, j *journal.Journal, write bool) ([]Report, error) {
 			out = append(out, rep)
 			continue
 		}
+		if p.RequireSaveProof {
+			rep.Why = "no confirmed configuration save: the owner decides"
+			out = append(out, rep)
+			continue
+		}
 		areas := make([]string, 0, len(p.Pre))
 		for a := range p.Pre {
 			areas = append(areas, a)

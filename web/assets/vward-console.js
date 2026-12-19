@@ -4905,13 +4905,24 @@ function portableBackups() {
   const options = x.names && x.names.length ?
     '<label>Список <select class="input" data-portable-list aria-label="Список для экспорта"><option value="">Выберите список</option>' +
       x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
-  return '<div class="field"><p class="panel-desc"><b>Перенос настроек (предпросмотр)</b>. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
+  const targetOptions = (x.importNames || []).map(n => '<option value="' + esc(n) + '"' + (n === x.target ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+  const importControls = !x.preview ? '' :
+    '<div class="panel-actions">' + btn('portable-import-load', 'refresh', 'Выбрать список для импорта', '', x.busy ? ' disabled' : '') + '</div>' +
+    (targetOptions ? '<label>Список назначения <select class="input" data-portable-import-target' + (x.busy ? ' disabled' : '') +
+      '><option value="">Выберите список</option>' + targetOptions + '</select></label>' : '') +
+    (x.plan ? '<p class="panel-desc">В список «' + esc(x.target) + '» будут добавлены:</p><ul>' +
+      x.plan.add.include.map(n => '<li>Включить ' + esc(n) + '</li>').join('') +
+      x.plan.add.exclude.map(n => '<li>Исключить ' + esc(n) + '</li>').join('') + '</ul>' +
+      (x.plan.add.include.length + x.plan.add.exclude.length ?
+        '<button class="btn" type="button" data-act="portable-import-apply"' + (x.busy ? ' disabled' : '') + '>Подтвердить и применить</button>' :
+        '<p class="panel-desc">Все правила уже есть в списке.</p>') : '<button class="btn" type="button" disabled>Применить</button>');
+  return '<div class="field"><p class="panel-desc"><b>Перенос настроек</b>. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Импорт добавляет только недостающие записи в существующий ручной список без маршрута.</p>' +
     '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
     options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
     (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
     (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
       ' · доменов: ' + x.preview.list.include.length + ' · исключений: ' + x.preview.list.exclude.length +
-      '. Список и маршрут не изменены.</p><button class="btn" type="button" disabled>Применить</button>' : '') +
+      '.</p>' : '') + importControls +
     '</div>';
 }
 async function portableLoadLists() {
@@ -4960,10 +4971,62 @@ async function portablePreviewFile(file) {
     if (file.size > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
     const preview = portableParse(await file.text());
     if (ticket !== portableEpoch) return;
-    portableState = { preview, info: 'Файл проверен. Применение в этой версии недоступно.' };
+    portableState = { preview, info: 'Файл проверен. Выбери список назначения.' };
   } catch (e) {
     if (ticket !== portableEpoch) return;
     portableState = { info: e.message || 'Не удалось прочитать файл.' };
+  }
+  render();
+}
+async function portableLoadImportTargets() {
+  const x = portableState;
+  if (!x || !x.preview || x.busy) return;
+  const ticket = ++portableEpoch;
+  portableState = Object.assign({}, x, { busy: true, importNames: [], target: '', plan: null, info: 'Читаем список групп…' });
+  render();
+  try {
+    const data = await apiGet('portable-list');
+    if (ticket !== portableEpoch) return;
+    if (!data || !data.ok || !Array.isArray(data.names) || data.names.length > 128 || !data.names.every(portableName)) throw Error('Списки недоступны.');
+    portableState = Object.assign({}, portableState, { busy: false, importNames: data.names, info: 'Выбери список назначения.' });
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = Object.assign({}, portableState, { busy: false, info: 'Не удалось прочитать ручные списки.' });
+  }
+  render();
+}
+async function portableImportRequest(target, apply) {
+  const x = portableState;
+  if (!x || !x.preview || x.busy) return;
+  if (!target) { ++portableEpoch; portableState=Object.assign({},x,{target:'',plan:null}); render(); return; }
+  if (!(x.importNames || []).includes(target) || (apply && (!x.plan || x.target !== target))) return;
+  const ticket = ++portableEpoch;
+  const confirm = apply ? x.plan.token : '';
+  portableState = Object.assign({}, x, { target, busy: true, plan: null,
+    info: apply ? 'Применяем один раз. Не закрывай панель.' : 'Сверяем список на роутере…' });
+  render();
+  try {
+    const r = await apiJson(await apiFetch(API + '?action=portable-import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VWARD-Request': 'console' },
+      body: JSON.stringify({ confirm, source: JSON.stringify(x.preview), target })
+    }));
+    if (ticket !== portableEpoch) return;
+    if (!r || !r.ok) {
+      if (r && r.error === 'portable_import_recovery_required') throw Error('Операция требует проверки журнала. Не повторяй импорт.');
+      throw Error('Импорт не подтверждён: проверь свежий список.');
+    }
+    if (apply && (r.result === 'changed' || r.result === 'unchanged')) {
+      portableState = Object.assign({}, portableState, { busy: false, info: r.result === 'changed' ? 'Данные добавлены и сохранены.' : 'Все правила уже есть в списке.' });
+    } else if (!apply && r.result === 'preview' && /^[a-f0-9]{64}$/.test(r.token) && r.add &&
+      Array.isArray(r.add.include) && Array.isArray(r.add.exclude) &&
+      r.add.include.every(portableDomain) && r.add.exclude.every(portableDomain)) {
+      portableState = Object.assign({}, portableState, { busy: false, info: 'Проверь, какие записи будут добавлены.', plan: r });
+    } else throw Error('Не удалось подтвердить результат.');
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = Object.assign({}, portableState, { busy: false, info: apply
+      ? 'Результат не подтверждён. Сначала проверь состояние списка, не повторяй запись.'
+      : (e.message || 'Не удалось составить план импорта.') });
   }
   render();
 }
@@ -6192,6 +6255,8 @@ document.addEventListener('click', e => {
       .then(r => { S.tprobe[n] = Object.assign(r, { at: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }); render(); });
   }
   else if (a === 'portable-list-load') portableLoadLists();
+  else if (a === 'portable-import-load') portableLoadImportTargets();
+  else if (a === 'portable-import-apply') portableImportRequest(portableState && portableState.target, true);
   else if (a === 'backup-delete-all') { confirm = { id: 'backup-delete-all', name: '' }; render(); }
   else if (a === 'backup-create') { actionResult = { id: 'backup', text: 'Создаём копию…' }; render(); apiPost('backup-control', { op: 'create' }).then(x => { toast(x.ok ? 'Копия создана' : 'Не выполнено: ' + errText(x)); actionResult = null; return load('backups', true); }, e => { toast('Ошибка: ' + e.message); actionResult = null; }).then(render); }
   else if (a === 'upd-reload') location.reload();
@@ -6277,6 +6342,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.hasAttribute('data-portable-list')) { portableExportList(t.value); return; }
+  if (t.hasAttribute('data-portable-import-target')) { portableImportRequest(t.value, false); return; }
   if (t.hasAttribute('data-portable-file')) { portablePreviewFile(t.files && t.files[0]); return; }
   if (t.dataset.tabpick) {
     const id = t.dataset.tabpick;
