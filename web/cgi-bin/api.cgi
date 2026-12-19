@@ -39,16 +39,6 @@ routing_b_outcome_json() {
     ' 2>/dev/null || return 75
 }
 
-VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
-VWARD_RCI_BASE=http://127.0.0.1:79/rci
-PROFILE_READY=false
-if [ -r "$VWARD_PROFILE_LIB" ]; then
-    . "$VWARD_PROFILE_LIB"
-    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
-fi
-# No policy group is fine: only the domain operations need one, and
-# vward-console-config.sh refuses those itself.
-[ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
 
 header_json()
 {
@@ -348,8 +338,19 @@ secret_path()
 ACTION="$(qget action)"
 [ -n "$ACTION" ] || ACTION=status
 
+VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
+VWARD_RCI_BASE=http://127.0.0.1:79/rci
+PROFILE_READY=false
+if [ "$ACTION" != diagnostic-report ] && [ -r "$VWARD_PROFILE_LIB" ]; then
+    . "$VWARD_PROFILE_LIB"
+    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
+fi
+# No policy group is fine: only the domain operations need one, and
+# vward-console-config.sh refuses those itself.
+[ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
+
 case "$ACTION" in
-    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
+    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -507,7 +508,7 @@ auth_session_valid(){
     [ -f "$af" ] && [ ! -L "$af" ] || return 1
     aexp="$(awk -F= '$1=="expires"{print $2; exit}' "$af")"
     case "$aexp" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$(date +%s)" -lt "$aexp" ] || { rm -f "$af"; return 1; }
+    [ "$(date +%s)" -lt "$aexp" ] || { [ "$ACTION" = diagnostic-report ] || rm -f "$af"; return 1; }
     AUTH_LOGIN="$(awk -F= '$1=="login"{print $2; exit}' "$af")"
 }
 
@@ -541,6 +542,112 @@ device_state(){
     fi
     echo unregistered
 }
+# Local export: do not discover profile, refresh a device cache, or run probes.
+if [ "$ACTION" = diagnostic-report ]; then
+    if [ "$DEVICES_ONLY" = 1 ] && ! auth_session_valid; then
+        lr_registered=0
+        case "$CLIENT_IP" in
+            127.0.0.1|::1) lr_registered=1 ;;
+            '') ;;
+            *) if [ -f "$DEVICES_CACHE" ] && [ ! -L "$DEVICES_CACHE" ]; then
+                   read -r lr_seen < "$DEVICES_CACHE"
+                   case "$lr_seen" in
+                       ''|*[!0-9]*) ;;
+                       *) if [ "${#lr_seen}" -le 12 ]; then
+                              lr_age=$(( $(date +%s) - lr_seen ))
+                              if [ "$lr_age" -ge 0 ] && [ "$lr_age" -lt 30 ] &&
+                                 tail -n +2 "$DEVICES_CACHE" | grep -Fxq -- "$CLIENT_IP"; then
+                                  lr_registered=1
+                              fi
+                          fi ;;
+                   esac
+               fi ;;
+        esac
+        if [ "$lr_registered" != 1 ]; then
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"device_not_registered","login":true}'
+            exit 0
+        fi
+    fi
+    if [ "$AUTH_ENABLED" = 1 ] && ! auth_session_valid; then
+        echo 'Status: 401 Unauthorized'
+        header_json
+        echo '{"ok":false,"error":"auth_required"}'
+        exit 0
+    fi
+
+    # Bounded reads of local health markers; never read diaries/configurations.
+    report_read() {
+        [ -f "$1" ] && [ ! -L "$1" ] || return 1
+        head -c "$2" "$1"
+    }
+    lr_router=$(report_read "${VWARD_CONSOLE_VERSION_CACHE:-/tmp/vward-console-version.json}" 16384) || lr_router=
+    lr_version=$(report_read "${VWARD_LOCAL_REPORT_VERSION:-/opt/share/vward/VERSION}" 128 | head -n 1)
+    lr_up=$(head -c 128 "${VWARD_LOCAL_REPORT_UPTIME:-/proc/uptime}" 2>/dev/null | awk 'NR == 1 {print $1}')
+    lr_mem=$(head -c 4096 "${VWARD_LOCAL_REPORT_MEMINFO:-/proc/meminfo}" 2>/dev/null |
+        awk '/^MemTotal:[ \t]/ && $2 ~ /^[0-9]+$/ {t=$2} /^MemAvailable:[ \t]/ && $2 ~ /^[0-9]+$/ {a=$2}
+             END {printf "%s:%s",t,a}')
+    lr_state=${VWARD_LOCAL_REPORT_STATE:-/tmp}
+    lr_events=
+    for lr_job in 'vward-wan-guard:WAN_GUARD_FAILED' \
+                  'vward-tunnel-health-chain:TUNNEL_HEALTH_FAILED' \
+                  'vward-route-reconciler-maint:ROUTE_RECONCILER_FAILED'; do
+        lr_rc=$(report_read "$lr_state/${lr_job%%:*}.cron.rc" 16 | head -n 1)
+        case "$lr_rc" in
+            [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])
+                lr_events="$lr_events ${lr_job#*:}" ;;
+        esac
+    done
+    header_json
+    "$JQ" -cn --arg router "$lr_router" --arg version "$lr_version" \
+        --arg up "$lr_up" --arg mem "$lr_mem" --arg events "$lr_events" '
+        # Router jq has no regex support; validate the same narrow allowlists.
+        def chars($lo; $hi): all(explode[]; . >= $lo and . <= $hi);
+        def digits($max): type == "string" and length >= 1 and length <= $max and chars(48; 57);
+        def version_suffix:
+            split(".") as $s |
+            (["dev","beta","alpha","rp","rc","preview"] | index($s[0])) != null and
+            ($s[1:] | if length > 0 and (.[0] | digits(4)) then .[1:] else . end |
+             length == 0 or
+             ((length == 2 or length == 3) and .[0] == "fix" and all(.[1:][]; digits(4))));
+        def vward_version: if type=="string" and length<=48 and
+            (split("-") | (length == 1 or length == 2) and
+             (.[0] | split(".") | (length == 2 or length == 3) and all(.[]; digits(4))) and
+             (length == 1 or (.[1] | version_suffix)))
+            then . else null end;
+        def firmware: if type=="string" and length<=32 and
+            (split(".") as $p | ($p[0] | digits(3)) and ($p[1] | digits(3)) and
+             (($p | length) == 3 and ($p[2] | digits(4)) or
+              ($p | length) == 5 and ($p[2] | length == 1 and chars(65; 90)) and
+              ($p[3] | digits(4)) and
+              ($p[4] | split("-") | length == 2 and all(.[]; digits(4)))))
+            then . else null end;
+        def model_id: type == "string" and startswith("KN-") and length == 7 and (.[3:] | digits(4));
+        def model: if type=="string" then
+                if startswith("Keenetic ") then .[9:]
+                elif startswith("Netcraze ") then .[9:] else . end
+            else "" end
+            | . as $m | split(" (") as $p
+            | if (($p[0] | model_id) or
+                  (["Viva","Ultra","Giga","Hero","Speedster","Hopper","Extra","Start","Lite","Air","City","Runner","Sprinter","Peak","Titan","Giant","Voyager","Explorer","Skipper","Omni","Buddy"] | index($p[0])) != null) and
+                 (($p | length) == 1 or
+                  (($p | length) == 2 and ($p[1] | endswith(")") and (.[0:-1] | model_id))))
+              then $m else null end;
+        def metric($max): if (split(".") | (length == 1 or length == 2) and
+                                  (.[0] | digits(12)) and (length == 1 or (.[1] | digits(6))))
+            then tonumber | floor | if . <= $max then . else null end else null end;
+        ($router | fromjson? // {} | if type=="object" then . else {} end) as $r |
+        ($mem | split(":")) as $m |
+        {ok:true,report:{schema:1,router:{model:(($r.model | model) // ($r.device | model)),
+            firmware:(($r.title | firmware) // ($r.release | firmware))},vward_version:($version | vward_version),
+            metrics:{uptime_seconds:($up | metric(315360000)),
+                     memory_total_kb:(($m[0] // "") | metric(16777216)),
+                     memory_available_kb:(($m[1] // "") | metric(16777216))},
+            events:($events | split(" ") | map(select(length>0)))}}'
+    exit 0
+fi
+
 # A device Keenetic does not know by address (a phone on the router's own VPN gets an address from the
 # VPN pool, not its host entry) may sign in with the Keenetic account: only the login itself (and
 # the state, and the logout) is open to it, everything else needs the session the login gives.

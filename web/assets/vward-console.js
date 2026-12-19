@@ -3052,6 +3052,7 @@ const RENDER = {
         { desc: 'Нажмите, чтобы открыть задания.' }) +
       panel('Диагностика', (d && d.checks ? '<ul class="rows">' + d.checks.map(x => { const to = x.id === 'smartdns' && /IP-категория/.test(x.detail || '') ? 'd-ipcats' : map[x.id]; return '<li class="row' + (to ? ' link" role="button" tabindex="0" data-go="' + to + '"' : '"') + '><div class="row-main"><b>' + esc(x.label) + '</b><small>' + esc(x.detail || '') + '</small></div><span class="pill ' + (x.status === 'PASS' ? 'ok' : x.status === 'FAIL' ? 'crit' : 'warn') + '">' + (x.status === 'PASS' ? 'Работает' : x.status === 'FAIL' ? 'Не работает' : x.status === 'FOREIGN' ? 'Чужой маршрут' : 'Внимание') + '</span>' + (to ? ico('chevron', 'chev') : '') + '</li>'; }).join('') + '</ul>' : empty(S.errors.diag ? 'Диагностика не выполнена: ' + S.errors.diag : 'Загрузка…')) +
       diagRunNote() + '<div class="panel-actions">' + btn('diag-run', 'check', DIAG_RUN && DIAG_RUN.busy ? 'Проверка выполняется…' : 'Запустить проверку', 'primary', DIAG_RUN && DIAG_RUN.busy ? ' disabled aria-busy="true"' : '') + '</div>') +
+      localReportPanel() +
       keeneticCallsPanel(d && d.keenetic) +
       panel('Журналы', kv([['Технические журналы', 'для сохранения и отправки', '', 'logs']]), { desc: 'Журналы как есть, для диагностики.' });
   },
@@ -5907,8 +5908,41 @@ async function adsSetting(key, value) {
   const x = await runAction('ads', 'ads-settings', fields, 'Сохранено');
   await load('ads', true); render(); return x;
 }
-function download(name, text) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+
+let LOCAL_REPORT_BUSY = false;
+function localReportPanel() {
+  const local = '<p class="seg-note muted">Файл сохраняется на устройство. Сетевые проверки не запускаются.</p>' +
+    '<div class="panel-actions">' + btn('diag-save-local', 'download', 'Сохранить диагностику', 'primary',
+      LOCAL_REPORT_BUSY ? ' disabled aria-busy="true"' : '') + '</div>';
+  const sending = '<dl class="kv">' + ctrlRow('Состояние', '<span class="pill warn">В разработке</span>',
+    'Сервер приёма отчётов пока не подключён.') + '</dl>' +
+    '<div class="seg-slider" role="group" aria-label="Режим отправки диагностики" data-i="0">' +
+    '<i class="seg-thumb" aria-hidden="true"></i><button type="button" aria-pressed="true" disabled>Выкл</button>' +
+    '<button type="button" aria-pressed="false" disabled>Вручную</button>' +
+    '<button type="button" aria-pressed="false" disabled>Авто</button></div>';
+  return panel('Локальный отчёт', local) + panel('Отправка диагностики', sending);
+}
+async function saveLocalReport() {
+  if (LOCAL_REPORT_BUSY) return;
+  LOCAL_REPORT_BUSY = true;
+  render();
+  try {
+    const x = await apiGet('diagnostic-report');
+    if (!x || x.ok !== true || !x.report || x.report.schema !== 1) {
+      toast(x && x.error ? errText(x) : 'Не удалось подготовить диагностику');
+      return;
+    }
+    download('vward-diagnostic-' + today() + '.json', JSON.stringify(x.report, null, 2) + '\n', 'application/json;charset=utf-8');
+  } catch (e) {
+    toast('Не удалось подготовить диагностику');
+  } finally {
+    LOCAL_REPORT_BUSY = false;
+    render();
+  }
+}
+
+function download(name, text, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -6098,6 +6132,7 @@ document.addEventListener('click', e => {
   else if (a === 'update-op') updateOp(t.dataset.op);
   else if (a === 'panel-reload') location.reload();
   else if (a === 'diag-run') diagRun();
+  else if (a === 'diag-save-local') saveLocalReport();
   else if (a === 'agh-clients') aghClientsOp('sync');
   else if (a === 'ads-job') adsControl({ op: 'enqueue', job: t.dataset.job }, 'Задание поставлено в очередь', 'ads-job');
   else if (a === 'ads-job-run') { t.disabled = true; adsControl({ op: 'job-run' }, 'Очередь запущена', 'ads-job-run'); }
