@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as td:
     r = subprocess.run(["sh", str(ROOT/"web/cgi-bin/api.cgi")],
                        text=True, capture_output=True, check=True, timeout=6, env=e)
     result = json.loads(r.stdout.split("\n\n", 1)[1])
-    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}}, result
+    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}, "dns_update_candidate": None}, result
 
     # Status does not execute either version probe: keep the test tied to the
     # actual action guard and make arbitrary metadata keys unavailable to POST.
@@ -82,7 +82,7 @@ rows = [json.loads(l)[0] for l in r.stdout.splitlines()]
 assert "1.2.3" in rows[0][5] and rows[0][1] == "Stopped"
 assert "не определена" in rows[1][5] and rows[1][1] == "Stopped"
 assert rows[2][5] == rows[3][5] == "Help"
-i = ui.index("function componentDependencyRows(")
+i = ui.index("function dnsUpdateCandidate(")
 j = ui.index("\nfunction componentDependencyDetails", i)
 script = """
 const S = { componentVersions: { installed_versions: { 'vward-dns': '2.3.4', vless: '26.12.18' } },
@@ -102,4 +102,20 @@ assert dict(x[:2] for x in absent)["Версия в локальной запи�
 assert known[0]["В составе сборки"] == "dnsproxy, miekg/dns"
 assert known[2]["В составе сборки"] == "amneziawg-go"
 assert all(x["Последняя версия у автора"] == x["Проверенный пакет VWARD"] == "Нет данных" for x in known)
+j = ui.index("\nfunction componentDependencyRows(", i)
+candidate_test = """const S = { componentVersions: { installed_versions: { 'vward-dns': '0.9.9' } }};
+const manifest_hash = 'a'.repeat(64);
+""" + ui[i:j] + """
+if (dnsUpdateCandidate() !== null) throw Error('unverified update shown');
+S.componentVersions.dns_update_candidate = { version: '0.10.0', manifest_hash, release: '0.2.0' };
+if (dnsUpdateCandidate().version !== '0.10.0') throw Error('new signed candidate omitted');
+S.componentVersions.dns_update_candidate.version = '0.9.9';
+if (dnsUpdateCandidate() !== null) throw Error('same version offered');
+S.componentVersions.dns_update_candidate.version = '0.9.8';
+if (dnsUpdateCandidate() !== null) throw Error('older version offered');
+S.componentVersions.dns_update_candidate.version = '0.10.0';
+S.componentVersions.dns_update_candidate.manifest_hash = 'bad';
+if (dnsUpdateCandidate() !== null) throw Error('malformed token accepted');
+"""
+subprocess.run(["node", "-e", candidate_test], check=True)
 print("COMPONENT_BINARY_VERSIONS=PASS")

@@ -121,6 +121,38 @@ vu_manifest_validate_any() {
     esac
 }
 
+# Only artifacts matching the router's native userspace architecture are eligible.
+vu_dns_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) printf '%s\n' amd64 ;;
+        aarch64|arm64) printf '%s\n' arm64 ;;
+        mips*)
+            case "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" in
+                "$(printf '\001')") printf '%s\n' mipsle ;;
+                "$(printf '\002')") printf '%s\n' mips ;;
+                *) return 1 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# The locally recorded signed hash is written by the verified pending path.
+# Checking it against the exact manifest also fails closed during a pending-state replacement.
+vu_dns_pending_candidate() (
+    dpc_manifest=$1 dpc_expected=${2:-}
+    dpc_arch=$(vu_dns_arch) || exit 1
+    dpc_hash=$(vu_signed_hash "$dpc_manifest") || exit 1
+    case "$dpc_hash" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#dpc_hash}" -eq 64 ] && [ "$(vu_pending_get manifest_hash)" = "$dpc_hash" ] || exit 1
+    [ -z "$dpc_expected" ] || [ "$dpc_expected" = "$dpc_hash" ] || exit 1
+    jq -ce --arg arch "$dpc_arch" --arg hash "$dpc_hash" '
+        .signed as $s | select($s.schema == 2) |
+        [$s.component_candidates[]? | select(.id == "vward-dns" and .arch == $arch)] |
+        select(length == 1) | .[0] |
+        {version, arch, manifest_hash:$hash, release:$s.version}
+    ' "$dpc_manifest"
+)
+
 # ---------- Files ----------
 
 # vu_v2_fetch LIST DIR: LIST rows "sha256<TAB>size<TAB>destination"; every file

@@ -810,12 +810,17 @@ if [ "$ACTION" = component-versions ]; then
     part_core_ver=$(part_binary_version "$PART_CORE_BINARY" vward-core) || part_core_ver=
     part_dns_ver=$(part_binary_version "$PART_DNS_BINARY" vward-dns) || part_dns_ver=
     part_xray_ver=$(part_binary_version "${VWARD_XRAY_BIN:-${VWARD_ROOT_PREFIX:-}/opt/share/vward/vless-engine/xray}" Xray) || part_xray_ver=
-    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" --arg xray "$part_xray_ver" '
+    part_candidate=null
+    part_updater=${VWARD_UPDATER_BIN:-/opt/share/vward/updater/current/vward-update.sh}
+    if [ -x "$part_updater" ] && [ -n "$part_dns_ver" ]; then
+        part_candidate=$("$part_updater" --status-dns-candidate 2>/dev/null) || part_candidate=null
+    fi
+    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" --arg xray "$part_xray_ver" --argjson candidate "$part_candidate" '
         {ok: true, installed_versions: {
             "routing-core": ($core | if . == "" then null else . end),
             "vward-dns": ($dns | if . == "" then null else . end),
             vless: ($xray | if . == "" then null else . end)
-        }}'
+        }, dns_update_candidate: $candidate}'
     exit 0
 fi
 
@@ -3550,11 +3555,15 @@ if [ "$ACTION" = "control" ] || [ "$ACTION" = "update-control" ]; then
     }
 
     read_body 256
-    form_only op confirm || {
-        echo '{"ok":false,"error":"unknown_parameter"}'
-        exit 0
-    }
     OP="$(form_value op)"
+    if [ "$ACTION" = update-control ] && [ "$OP" = apply-dns-candidate ]; then
+        form_only op confirm candidate || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+        CANDIDATE="$(form_value candidate)"
+        case "$CANDIDATE" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"invalid_candidate"}'; exit 0 ;; esac
+        [ "${#CANDIDATE}" -eq 64 ] || { echo '{"ok":false,"error":"invalid_candidate"}'; exit 0; }
+    else
+        form_only op confirm || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+    fi
     CONFIRM="$(form_value confirm)"
 
     # One control action at a time; a lock whose owner is gone (killed with the
@@ -3613,6 +3622,11 @@ if [ "$ACTION" = "control" ] || [ "$ACTION" = "update-control" ]; then
                 [ "$UPENDING" -eq 1 ] || { echo '{"ok":false,"error":"no_pending_update"}'; exit 0; }
                 case "$UPHASE" in AVAILABLE|VERIFIED|IDLE|COMMITTED) ;; *) echo '{"ok":false,"error":"state_action_not_allowed"}'; exit 0 ;; esac
                 ARG=--apply-pending; REQUIRED=APPLY_UPDATE; LABEL=update-apply
+                ;;
+            apply-dns-candidate)
+                [ "$UPENDING" -eq 1 ] || { echo '{"ok":false,"error":"no_pending_update"}'; exit 0; }
+                case "$UPHASE" in AVAILABLE|VERIFIED|IDLE|COMMITTED) ;; *) echo '{"ok":false,"error":"state_action_not_allowed"}'; exit 0 ;; esac
+                ARGS="--apply-pending-dns $CANDIDATE"; REQUIRED=APPLY_DNS_VWARD_UPDATE; LABEL=update-apply
                 ;;
             retry)
                 [ "$UPENDING" -eq 1 ] && [ "$UPHASE" = FAILED ] || { echo '{"ok":false,"error":"state_action_not_allowed"}'; exit 0; }
