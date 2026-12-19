@@ -237,6 +237,9 @@ func upstreamFor(raw, bootstrap string, listenPort int) (upstream.Upstream, erro
 
 func run(args []string) error {
 	if len(args) != 0 {
+		if args[0] == "binding-trial" || args[0] == "binding-restore" {
+			return runBinding(args)
+		}
 		if args[0] == "status" || args[0] == "stop" {
 			return runControl(args)
 		}
