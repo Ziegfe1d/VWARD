@@ -316,6 +316,7 @@ python3 tests/repository/check-update-schema-registry.py || fail "Updater schema
 python3 tests/repository/check-dev-release-pipeline.py || fail "Dev release pipeline"
 sh tests/repository/check-dns-component-candidate.sh || fail "DNS component candidate metadata"
 python3 tests/repository/check-xray-pinned-update.py || fail "Pinned dormant Xray update"
+python3 tests/repository/check-awg-install-transaction.py || fail "AWG installer transaction"
 python3 tests/repository/check-package-map.py || fail "Signed package map"
 python3 tests/repository/check-wifi-client-guard.py || fail "Wi-Fi Client Guard safety"
 sh tests/repository/check-update-boot-recovery.sh || fail "Updater boot recovery"
