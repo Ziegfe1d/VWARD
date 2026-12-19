@@ -75,6 +75,19 @@ func main() {
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
 			os.Exit(1)
 		}
+	case "ru-wan-status":
+		if len(os.Args) != 2 {
+			usage()
+		}
+		fmt.Println(ruWANStatus(os.Stdin))
+	case "ru-wan-apply":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		if err := ruWANApply(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "ru-wan-preview":
 		if len(os.Args) != 3 {
 			usage()

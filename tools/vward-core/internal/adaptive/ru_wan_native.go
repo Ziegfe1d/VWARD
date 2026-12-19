@@ -32,7 +32,7 @@ func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
 	}
 	// The requested WAN must be an exact existing interface from trusted
 	// device context. Tunnels and arbitrary CLI text are not allowed.
-	if !slices.Contains(m.Interfaces, wan) || !validRUWANInterface(wan) {
+	if !slices.Contains(m.Interfaces, wan) || !ValidRUWANInterface(wan) {
 		return RUWANPreview{State: "unknown", Reason: "WAN interface not established"}
 	}
 	if m.Groups[RUWANGroup] != nil || len(m.RoutesOf(RUWANGroup)) != 0 {
@@ -102,7 +102,8 @@ func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
 	return RUWANPreview{State: "candidate", Excluded: exclude, Steps: result.Steps}
 }
 
-func validRUWANInterface(wan string) bool {
+// ValidRUWANInterface restricts the target to a supported interface name shape.
+func ValidRUWANInterface(wan string) bool {
 	// Limit to recognized physical or provider link types. A LAN bridge,
 	// VPN or policy name may be present in running-config but is not a WAN.
 	for _, prefix := range []string{"PPPoE", "IPoE", "GigabitEthernet", "FastEthernet", "UsbLte", "UsbModem"} {

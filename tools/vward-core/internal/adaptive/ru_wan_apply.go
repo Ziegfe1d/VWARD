@@ -57,7 +57,7 @@ func CommitRUWAN(r exec.Router, j *journal.Journal, op, wan string, enable bool,
 			}
 			next := PreviewRUWAN(bare, wan)
 			original := make([]string, 0, len(undo.Steps)-1)
-			for i := len(undo.Steps)-1; i >= 0; i-- {
+			for i := len(undo.Steps) - 1; i >= 0; i-- {
 				cmd := undo.Steps[i].Undo
 				if !strings.HasPrefix(cmd, "object-group fqdn "+RUWANGroup+" description ") {
 					original = append(original, cmd)
@@ -79,7 +79,7 @@ func CommitRUWAN(r exec.Router, j *journal.Journal, op, wan string, enable bool,
 		if len(next.Steps) == 0 || next.Steps[0].Cmd != group {
 			return nil, fmt.Errorf("RU WAN: plan has no group creation")
 		}
-		marker := plan.Step{Area: "group:" + RUWANGroup, Cmd: group+" description "+fmt.Sprintf("%q", op), Undo: "no "+group+" description"}
+		marker := plan.Step{Area: "group:" + RUWANGroup, Cmd: group + " description " + fmt.Sprintf("%q", op), Undo: "no " + group + " description"}
 		p := &plan.Plan{Steps: slices.Insert(next.Steps, 1, marker)}
 		if _, err := reverseRUWAN(p.Commands(), p.Undo(len(p.Steps))); err != nil {
 			return nil, err
@@ -109,7 +109,7 @@ func CommitRUWAN(r exec.Router, j *journal.Journal, op, wan string, enable bool,
 					return nil, nil
 				}
 				if ruWANImagesMatch(after, prefix) {
-					return p.Undo(i+1), current
+					return p.Undo(i + 1), current
 				}
 			}
 			return nil, nil // unknown span: never overwrite potential external edits
@@ -138,7 +138,7 @@ func ruWANReceipt(j *journal.Journal, m *ndm.Model) (*plan.Plan, error) {
 		return nil, fmt.Errorf("RU WAN: no saved creation receipt")
 	}
 	p, err := j.Pending(id)
-	groupArea, routeArea := "group:" + RUWANGroup, "route:" + RUWANGroup
+	groupArea, routeArea := "group:"+RUWANGroup, "route:"+RUWANGroup
 	if err != nil || p.Pre[groupArea] != "absent" ||
 		p.Post[groupArea] != m.Fingerprint(groupArea) || p.Post[routeArea] != m.Fingerprint(routeArea) {
 		return nil, fmt.Errorf("RU WAN: owned configuration no longer matches its receipt")
@@ -187,4 +187,18 @@ func reverseRUWAN(commands, undo []string) (*plan.Plan, error) {
 		p.Steps = append(p.Steps, plan.Step{Area: a, Cmd: cmd, Undo: back})
 	}
 	return p, nil
+}
+
+// RUWANStatus describes the native configuration, not measured packet egress.
+func RUWANStatus(j *journal.Journal, model *ndm.Model) string {
+	if model == nil || !model.Read["groups"] || !model.Read["routes"] {
+		return "unknown"
+	}
+	if model.Groups[RUWANGroup] == nil && len(model.RoutesOf(RUWANGroup)) == 0 {
+		return "off"
+	}
+	if _, err := ruWANReceipt(j, model); err != nil {
+		return "conflict"
+	}
+	return "configured"
 }

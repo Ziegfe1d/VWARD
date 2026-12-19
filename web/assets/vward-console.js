@@ -2565,6 +2565,14 @@ const RENDER = {
       recovery_required: 'Требуется восстановление',
       unverified: 'Состояние не подтверждено'
     }[mediaDns];
+    const ru = cfgRoute(), ruState = ru.ru_wan_state || 'unknown';
+    const ruLabel = ruState === 'configured' ? 'Маршрут настроен. Фактический выход не измерен.'
+      : ruState === 'conflict' ? 'Конфликт правил или потеря записи о владении. Правила не меняются.'
+      : ruState === 'unknown' ? 'Состояние не подтверждено.'
+      : ru.ru_wan_proof_present !== true ? 'Доступно после стендовой проверки этой прошивки.'
+      : '.ru, .рф и известные российские ресурсы через провайдера; явные правила VPN сохраняются.';
+    const ruSwitch = ctrlRow('RU-сегмент через WAN', sw('data-cfg-rt="ru-wan"', ruState === 'configured', 'RU-сегмент через WAN',
+      !cfgOk() || (ruState !== 'configured' && !(ruState === 'off' && ru.ru_wan_proof_present === true))), ruLabel);
     return loadError(['route']) + sitePanel() +
       panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
         cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
@@ -2583,6 +2591,7 @@ const RENDER = {
           r.ip && r.ip.managed_routes ? fmtInt(r.ip.managed_routes) + ' ' + plural(num(r.ip.managed_routes) || 0, 'подсеть', 'подсети', 'подсетей') : ''],
         ['Обновление IP-категорий', ipSyncStamp((r.ip || {}).last_sync), '', 'a-policy']
       ])) +
+      '<details class="block"><summary class="block-head"><h2>Расширенные</h2></summary><div class="panel"><dl class="kv">' + ruSwitch + '</dl></div></details>' +
       panel('История', kv([['Сверка маршрутов', '', '', 'a-routing']]));
   },
 

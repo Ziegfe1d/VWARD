@@ -10,8 +10,8 @@ import (
 )
 
 type ruWANLab struct {
-	model *ndm.Model
-	batches int
+	model      *ndm.Model
+	batches    int
 	rejectSave bool
 }
 
@@ -80,7 +80,7 @@ func TestRUWANCommitLifecycle(t *testing.T) {
 		if err := CommitRUWAN(lab, j, on, wan, true, nil); err == nil || lab.batches != 0 {
 			t.Fatal("unverified activation was allowed")
 		}
-		if err := lab.model.Apply("object-group fqdn "+RUWANGroup); err != nil {
+		if err := lab.model.Apply("object-group fqdn " + RUWANGroup); err != nil {
 			t.Fatal(err)
 		}
 		if err := CommitRUWAN(lab, j, off, wan, false, nil); err == nil || lab.batches != 0 {
