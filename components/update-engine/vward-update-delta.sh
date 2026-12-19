@@ -49,6 +49,22 @@ vu_target_mode_allowed() {
 VU_JQ_V2_DEFS='
   def hex64: type == "string" and length == 64 and (explode | all(. >= 48 and . <= 57 or . >= 97 and . <= 102));
   def count: type == "number" and . >= 0 and . == floor;
+  def dns_candidate_version: type == "string" and length <= 32 and
+    (split(".") | length == 3 and all(.[];
+      length > 0 and (length == 1 or .[0:1] != "0") and (explode | all(. >= 48 and . <= 57))));
+  def component_candidates_valid:
+    if (has("component_candidates") | not) then true
+    else . as $m | .component_candidates |
+      type == "array" and length > 0 and length <= 4 and
+      (map(.arch) | length == (unique | length)) and
+      all(.[]; . as $c |
+        (keys == ["arch","id","sha256","target","version"]) and .id == "vward-dns" and
+        (.arch | IN("amd64","arm64","mips","mipsle")) and (.version | dns_candidate_version) and
+        (.sha256 | hex64) and
+        (.target == ("/opt/share/vward/dns-media/vward-dns-linux-" + .arch)) and
+        any($m.files[]; .target == $c.target and .sha256 == $c.sha256 and
+          .component == "runtime" and .mode == "0755" and .size > 0))
+    end;
   def fname: type == "string" and length > 0 and length <= 64 and
     (explode | all(. >= 48 and . <= 57 or . >= 65 and . <= 90 or . >= 97 and . <= 122 or . == 45 or . == 46 or . == 95));
 '
@@ -73,6 +89,7 @@ vu_manifest_validate_v2() {
       all(.signed.files[];
         (.target | type == "string" and startswith("/")) and (.sha256 | hex64) and (.size | count) and
         (.mode | IN("0644", "0755")) and (.component | type == "string" and length > 0)) and
+      (.signed | component_candidates_valid) and
       (.signed.engine | type == "object") and
       (.signed.engine.version | type == "string") and
       (.signed.engine.files | type == "array" and length > 0 and length <= 32) and
