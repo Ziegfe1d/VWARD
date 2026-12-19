@@ -737,6 +737,8 @@ afbd4f94df0ddc8773aca48a3fc2da66407af25acce97410a34b8e662d996138  tools/vward-co
 d6e19fb6c9ae271b1a71b103d58c2fcee2031d19bc80f80dbc286f869e141ad0  tools/vward-core/maintlog_test.go
 377637b4f350037614d4c4110aecd6e641e14f039ad2b81b79c312a24e48c355  tools/vward-dns/README.md
 d3f41254a7a15eb849720a0ee51dcc427a1a6d06bdcd1d56e8091fd624c8f114  tools/vward-dns/build.sh
+dbccff364ca01f11af6fd60d8248c1f46617b2010f49b4135df3a246fb729ffb  tools/vward-dns/cmd/vward-dns-filter/main.go
+41fffdb999970087ca924fab72c5b11feb19f425c0f66ee88a7ce60e95822778  tools/vward-dns/cmd/vward-dns-filter/main_test.go
 d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b  tools/vward-dns/dist/vward-dns-linux-amd64
 b6b20717909952a6de63d395f687f3be5b9e8f970971b04bdafd14832c51c93f  tools/vward-dns/dist/vward-dns-linux-arm64
 41fe202efd31508677bdb41e6072c5bc01255e54f177925e695624305b42705e  tools/vward-dns/dist/vward-dns-linux-mips
