@@ -236,7 +236,17 @@ func upstreamFor(raw, bootstrap string, listenPort int) (upstream.Upstream, erro
 }
 
 func run(args []string) error {
+	if len(args) != 0 {
+		if args[0] == "status" || args[0] == "stop" {
+			return runControl(args)
+		}
+		if args[0] == "start" {
+			args = args[1:]
+		}
+	}
+
 	fs := flag.NewFlagSet("vward-dns-filter", flag.ContinueOnError)
+	control := fs.String("control", "", "optional private Unix socket for status and stop")
 	port := fs.Int("port", 0, "explicit high loopback listen port")
 	next := fs.String("upstream", "", "independent 127.0.0.1:HIGH_PORT or HTTPS /dns-query")
 	bootstrap := fs.String("bootstrap", "", "static IP for HTTPS upstream; no DNS bootstrap")
@@ -267,8 +277,19 @@ func run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var ctl *net.UnixListener
+	if *control != "" {
+		ctl, err = listenControl(*control)
+		if err != nil {
+			return err
+		}
+		defer ctl.Close()
+	}
 	if err = server.Start(ctx); err != nil {
 		return err
+	}
+	if ctl != nil {
+		go controlLoop(ctl, stop)
 	}
 	<-ctx.Done()
 	shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
