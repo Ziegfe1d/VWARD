@@ -111,8 +111,12 @@ LOOP_LIMIT = 6
 
 
 def sh(root, command, timeout=JOB_TIMEOUT, background=False):
-    cmd = ["env", "-i", f"PATH={PATH_ENV}", "HOME=/root", "VWARD_EMU_DNS_INTERVAL=1",
-           "chroot", str(root), "/bin/sh", "-c", command]
+    cmd = ["env", "-i", f"PATH={PATH_ENV}", "HOME=/root", "VWARD_EMU_DNS_INTERVAL=1"]
+    # /proc is mounted from the host, whose UDP sockets cannot stand in for
+    # AdGuard Home. Scope the synthetic proc table to the DNS guard's minute job.
+    if command == "/opt/bin/vward-ads-privacy-scheduler.sh dns":
+        cmd.append("VWARD_PROC_NET=/emu/proc-net")
+    cmd += ["chroot", str(root), "/bin/sh", "-c", command]
     if background:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     t0 = time.time()
@@ -142,6 +146,7 @@ def build(tmp):
     rc = root / "emu/running-config"
     rc.write_text("ip name-server 192.0.2.1:65053\n" + rc.read_text())
     (root / "emu/agh-pid").write_text("4321\n")
+    agh_proc_sockets(root, listening=True)
     for name, body in (
         ("netstat", '#!/bin/sh\n[ -e /emu/fault-agh-down ] || echo "udp 0 0 192.0.2.1:65053 0.0.0.0:* 4321/AdGuardHome"\n'
                     'echo "udp 0 0 0.0.0.0:53 0.0.0.0:* 1/ndnproxy"\n'),
@@ -172,6 +177,16 @@ def build(tmp):
     return root
 
 
+def agh_proc_sockets(root, *, listening):
+    """Match the netstat/port fixture consumed by the actual orphan DNS guard."""
+    net = root / "emu/proc-net"
+    net.mkdir(exist_ok=True)
+    header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+    socket = "0: 010200C0:FE1D 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 4321\n"
+    (net / "udp").write_text(header + (socket if listening else ""))
+    (net / "udp6").write_text(header)
+
+
 def set_faults(root, flags, minute):
     emu = root / "emu"
     for f in ("wan", "tunnel", "dns", "ndmc-refuse", "ndmc-slow", "agh", "agh-down", *BROKEN):
@@ -195,6 +210,7 @@ def set_faults(root, flags, minute):
     # AdGuard Home restarting in a loop: a new process every minute.
     if "agh-loop" in on:
         (emu / "agh-pid").write_text(f"{5000 + minute}\n")
+    agh_proc_sockets(root, listening="agh-down" not in on)
     if "ndmc-slow" in on:
         (emu / "fault-ndmc-slow").write_text("8\n")
     internet = "wan" not in on
