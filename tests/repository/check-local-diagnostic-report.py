@@ -74,6 +74,12 @@ with tempfile.TemporaryDirectory() as td:
     metrics.write_text('MemTotal: 999999999 kB\nMemAvailable: -9 kB\n')
     assert request(HTTP_COOKIE=cookie)[1]['report'] == {'schema':1, 'router':{'model':None,'firmware':None},'vward_version':None,
                 'metrics':{'uptime_seconds':146,'memory_total_kb':None,'memory_available_kb':None},'events':['WAN_GUARD_FAILED']}
+    # Exact ASCII allowlists reject newline and Unicode digits.
+    model.write_text(json.dumps({'model':'Keenetic Viva (KN-1913)\n', 'device':'Netcraze KN-1913',
+                                 'title':'５.1.10', 'release':'5.01.C.10.0-0'}))
+    version.write_text('0.2.0-rc.2.fix.40.extra\n')
+    assert request(HTTP_COOKIE=cookie)[1]['report']['router'] == {'model':'KN-1913','firmware':'5.01.C.10.0-0'}
+    assert request(HTTP_COOKIE=cookie)[1]['report']['vward_version'] is None
     session.write_text('expires=1\nlogin=' + secret + '\n')
     assert request(HTTP_COOKIE=cookie)[1]['error'] in ('auth_required', 'device_not_registered')
     assert session.exists()  # GET does not expire/delete files, or refresh device registration.

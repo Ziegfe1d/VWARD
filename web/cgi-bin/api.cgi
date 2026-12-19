@@ -602,16 +602,40 @@ if [ "$ACTION" = diagnostic-report ]; then
     header_json
     "$JQ" -cn --arg router "$lr_router" --arg version "$lr_version" \
         --arg up "$lr_up" --arg mem "$lr_mem" --arg events "$lr_events" '
+        # Router jq has no regex support; validate the same narrow allowlists.
+        def chars($lo; $hi): all(explode[]; . >= $lo and . <= $hi);
+        def digits($max): type == "string" and length >= 1 and length <= $max and chars(48; 57);
+        def version_suffix:
+            split(".") as $s |
+            (["dev","beta","alpha","rp","rc","preview"] | index($s[0])) != null and
+            ($s[1:] | if length > 0 and (.[0] | digits(4)) then .[1:] else . end |
+             length == 0 or
+             ((length == 2 or length == 3) and .[0] == "fix" and all(.[1:][]; digits(4))));
         def vward_version: if type=="string" and length<=48 and
-            test("^[0-9]{1,4}[.][0-9]{1,4}([.][0-9]{1,4})?(-(dev|beta|alpha|rp|rc|preview)([.][0-9]{1,4})?([.]fix[.][0-9]{1,4}([.][0-9]{1,4})?)?)?$")
+            (split("-") | (length == 1 or length == 2) and
+             (.[0] | split(".") | (length == 2 or length == 3) and all(.[]; digits(4))) and
+             (length == 1 or (.[1] | version_suffix)))
             then . else null end;
         def firmware: if type=="string" and length<=32 and
-            test("^([0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,4}|[0-9]{1,3}[.][0-9]{1,3}[.][A-Z][.][0-9]{1,4}[.][0-9]{1,4}-[0-9]{1,4})$")
+            (split(".") as $p | ($p[0] | digits(3)) and ($p[1] | digits(3)) and
+             (($p | length) == 3 and ($p[2] | digits(4)) or
+              ($p | length) == 5 and ($p[2] | length == 1 and chars(65; 90)) and
+              ($p[3] | digits(4)) and
+              ($p[4] | split("-") | length == 2 and all(.[]; digits(4)))))
             then . else null end;
-        def model: if type=="string" then sub("^(Keenetic|Netcraze) "; "") else "" end
-            | if test("^(Viva|Ultra|Giga|Hero|Speedster|Hopper|Extra|Start|Lite|Air|City|Runner|Sprinter|Peak|Titan|Giant|Voyager|Explorer|Skipper|Omni|Buddy|KN-[0-9]{4})( [(]KN-[0-9]{4}[)])?$")
-              then . else null end;
-        def metric($max): if test("^[0-9]{1,12}([.][0-9]{1,6})?$")
+        def model_id: type == "string" and startswith("KN-") and length == 7 and (.[3:] | digits(4));
+        def model: if type=="string" then
+                if startswith("Keenetic ") then .[9:]
+                elif startswith("Netcraze ") then .[9:] else . end
+            else "" end
+            | . as $m | split(" (") as $p
+            | if (($p[0] | model_id) or
+                  (["Viva","Ultra","Giga","Hero","Speedster","Hopper","Extra","Start","Lite","Air","City","Runner","Sprinter","Peak","Titan","Giant","Voyager","Explorer","Skipper","Omni","Buddy"] | index($p[0])) != null) and
+                 (($p | length) == 1 or
+                  (($p | length) == 2 and ($p[1] | endswith(")") and (.[0:-1] | model_id))))
+              then $m else null end;
+        def metric($max): if (split(".") | (length == 1 or length == 2) and
+                                  (.[0] | digits(12)) and (length == 1 or (.[1] | digits(6))))
             then tonumber | floor | if . <= $max then . else null end else null end;
         ($router | fromjson? // {} | if type=="object" then . else {} end) as $r |
         ($mem | split(":")) as $m |
