@@ -150,13 +150,60 @@ func serviceRouteApply(catalog, etc, lock string) error {
 	return applyServiceOperation(r, j, "service-"+id, inputs, own.Default(), etc, request, exclusive)
 }
 
+// A saved auto selection authorizes membership only, never a route change.
+// A stale claim, opt-out or competing selection must stop the entire batch.
+func completeSelectedList(r coreexec.Router, j *journal.Journal, op string, inputs *serviceInputs, paths own.Paths, etc string, request serviceOperation) error {
+	input, found := inputs.byID[request.Service]
+	if !found {
+		return fmt.Errorf("unknown functional bindings for %s", request.Service)
+	}
+	if err := own.CheckAutomaticMembership(paths, request.Group); err != nil {
+		return err
+	}
+	return inputs.catalog.CompleteAutoList(r, j, fmt.Sprintf("member-%016x-%s", time.Now().UnixNano(), op), request.Tunnel, input,
+		func(m *ndm.Model, t adaptive.MemberTarget) error {
+			if err := checkServiceMode(etc, false); err != nil {
+				return err
+			}
+			if t.Group != request.Group || t.Create {
+				return fmt.Errorf("selected group %s conflicts with %s", request.Group, t.Group)
+			}
+			if err := own.CheckAutomaticMembership(paths, t.Group); err != nil {
+				return err
+			}
+			current, err := readServiceSelections(paths)
+			if err != nil {
+				return err
+			}
+			if current[request.Service] != (serviceSelection{group: t.Group, pin: "auto"}) {
+				return fmt.Errorf("service %s: auto selection for %s changed", request.Service, t.Group)
+			}
+			for id, entry := range current {
+				if id != request.Service && entry.group == t.Group {
+					return fmt.Errorf("group %s is selected for %s", t.Group, id)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(paths.Etc, "services/owned", t.Group)); !os.IsNotExist(err) {
+				if valid, why := own.Claim(paths, m, t.Group); !valid {
+					return fmt.Errorf("group %s ownership: %s", t.Group, why)
+				}
+			}
+			return nil
+		}, func(before, after *ndm.Model, group string) error {
+			return own.ContinueClaim(paths, before, after, group)
+		})
+}
+
 func applyServiceOperation(r coreexec.Router, j *journal.Journal, op string, inputs *serviceInputs, paths own.Paths, etc string, request serviceOperation, exclusive bool) error {
 	checkMode := func() error { return checkServiceMode(etc, request.Kind == "withdraw") }
 	if err := checkMode(); err != nil {
 		return err
 	}
+	if request.Kind == "complete" {
+		return completeSelectedList(r, j, op, inputs, paths, etc, request)
+	}
 	if !exclusive {
-		return fmt.Errorf("service route: exclusive routing is unverified for this firmware")
+		return fmt.Errorf("service route: exclusive routing is unverified for this firmware and tunnel %s (service %s)", request.Tunnel, request.Service)
 	}
 	if _, found := inputs.byID[request.Service]; !found {
 		return fmt.Errorf("service route: unknown functional bindings")
@@ -167,7 +214,7 @@ func applyServiceOperation(r coreexec.Router, j *journal.Journal, op string, inp
 	}
 	selection, selected := selections[request.Service]
 	if request.Kind == "selected" {
-		if !selected {
+		if !selected || (request.Group != "" && selection.group != request.Group) {
 			return fmt.Errorf("service route: panel selection changed")
 		}
 		return applySelectedService(r, j, op, inputs, paths, request, selection, checkMode)

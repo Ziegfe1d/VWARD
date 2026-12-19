@@ -254,6 +254,7 @@ function stabCheckRows(k) {
 const stabCls = i => i == null ? '' : i >= 95 ? 'ok' : i >= 80 ? 'warn' : 'crit';
 const pct = x => x == null ? '—' : (Math.round(x * 1000) / 10).toString().replace('.', ',') + '%';
 const API_ERRORS = {
+  service_conflict: 'настройки сервиса конфликтуют', service_confirmation_required: 'подтвердите состав списка',
   reference_preview_changed: 'настройки изменились после предпросмотра; перечитай состояние и повтори выбор',
   jq_broken: 'на роутере не работает программа jq - переустановите её: opkg install --force-reinstall jq',
   upstream_not_encrypted: 'сначала зашифруйте выход AdGuard Home (https://... в «Upstream DNS-серверы»)', invalid_mac: 'неверный MAC-адрес',
@@ -4436,7 +4437,7 @@ async function bgJob(fields, minutes) {
   const cv = (out.filter(l => /^info\.cover=/.test(l)).pop() || '').slice(11).split('|');
   const cover = cv.length >= 5 ? { group: cv[0], route: cv[1], have: +cv[2], all: +cv[3], miss: +cv[4], first: (cv[5] || '').split(',').filter(Boolean) } : null;
   return run.rc === 0 ? { ok: true, done: true, left: left, why: why, x: { ok: true, result: last.replace(/^result=/, '') } } :
-    { ok: false, done: true, left: left, why: why, cover: cover, x: { ok: false, error: /^error=/.test(last) ? last.slice(6) : 'helper_failed', reason: reason } };
+    { ok: false, done: true, out: out, left: left, why: why, cover: cover, x: { ok: false, error: /^error=/.test(last) ? last.slice(6) : 'helper_failed', reason: reason } };
 }
 // Switching on writes up to 300 domains into Keenetic: a background job, as for tunnels.
 async function serviceJob(fields, okMsg) {
@@ -4444,10 +4445,43 @@ async function serviceJob(fields, okMsg) {
   // (owner 15.11.2026): no line under the switch that stays after the switch has changed.
   const gone = popup({ sev: 'info', stay: true, title: fields.op === 'off' ? 'Выключаем…' : fields.op === 'on' ? 'Записываем домены в Keenetic…' : 'Переводим…' });
   SVC.busy = true; if (actionResult && actionResult.id === 'svc') actionResult = null; render();
-  const j = await bgJob(fields);
+  let confirmed = null;
+  let j = await bgJob(fields);
+  if (!j.ok && j.x && j.x.error === 'service_confirmation_required' && fields.op === 'on') {
+    const plan = (j.out || []).find(l => l.startsWith('info.complete='));
+    const [token, group, via, count, names] = (plan || '').slice(14).split('|');
+    const missing = (names || '').split(',').filter(Boolean);
+    if (/^[0-9a-f]{64}$/.test(token) && missing.length === Number(count)) {
+      const question = 'Подключить сервис к списку «' + group + '» через ' + via + '?\n' +
+        (missing.length ? 'Добавить следующие домены\n' + missing.join('\n') : 'Все обязательные домены уже в списке.') +
+        '\nМаршрут и исключения сохранятся.';
+      if (!window.confirm(question)) {
+        SVC.busy = false;
+        if (gone) gone();
+        render();
+        return;
+      }
+      confirmed = { group: group, via: via, missing: missing };
+      j = await bgJob(Object.assign({}, fields, { token: token, confirm: 'SERVICE_COMPLETE' }));
+    }
+  }
+  await Promise.all([load('services', true, true), load('lists', true, true)]);
   SVC.busy = false; SVREC_ACTION = !j.ok && j.done;
   if (gone) gone();
-  await Promise.all([load('services', true), load('lists', true)]); render();
+  render();
+  if (j.ok && confirmed) {
+    const row = ((S.services && S.services.enabled) || []).find(x => x.id === fields.id);
+    const list = ((S.lists && S.lists.lists) || []).find(x => x.name === confirmed.group);
+    if (S.errors.services || S.errors.lists || !row || row.group !== confirmed.group || row.tunnel !== 'auto' ||
+        !list || list.route !== confirmed.via || !confirmed.missing.every(d => (list.domains || []).includes(d))) {
+      toast('Не удалось подтвердить состав списка и маршрут после записи. Обновите данные.', 'warn', actKey(fields));
+      return;
+    }
+  }
+  if (!j.ok && j.x && j.x.error === 'service_conflict' && j.x.reason) {
+    toast('Не выполнено. ' + j.x.reason, 'err', actKey(fields));
+    return;
+  }
   // fix.39.4 (owner 16.11.2026): not «Не выполнено» for a list the owner made - it is there and works; what
   // the service would add to it is the sandbox's answer, nothing is written.
   if (!j.ok && j.cover && j.x && j.x.error === 'service_reference_only') {
@@ -6227,7 +6261,7 @@ document.addEventListener('change', e => {
     return;
   }
   if (t.dataset.svc) { const id = t.dataset.svc, x = ((S.services && S.services.services) || []).find(v => v.id === id), title = x ? x.title : id; t.disabled = true;
-    serviceJob(t.checked ? { op: 'on', id: id, tunnel: 'auto' } : { op: 'off', id: id }, t.checked ? title + ' идёт через VPN' : title + ' идёт напрямую'); return; }
+    serviceJob(t.checked ? { op: 'on', id: id, tunnel: 'auto' } : { op: 'off', id: id }, t.checked ? title + ' идёт через VPN' : title + ' выключен, ручные маршруты сохранены'); return; }
   if (t.dataset.svcCat) { const c = t.dataset.svcCat, v = t.value, ct = ((S.services && S.services.categories) || []).find(x => x.id === c); t.disabled = true;
     serviceJob({ op: 'category', id: c, tunnel: v }, (ct ? ct.title : c) + (v === 'auto' ? ': туннель выбирается автоматически' : ': через ' + tunLabel(v))); return; }
   if (t.dataset.svcTun) { const id = t.dataset.svcTun, v = t.value; t.disabled = true; serviceJob({ op: 'tunnel', id: id, tunnel: v }, v === 'auto' ? 'Туннель выбирается автоматически' : 'Закреплён за ' + tunLabel(v)); return; }
