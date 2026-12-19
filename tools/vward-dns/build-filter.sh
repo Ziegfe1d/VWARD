@@ -10,5 +10,6 @@ for arch in mipsle mips arm64 amd64; do
     dir="$OUT/vward-dns-filter-$arch"
     mkdir -p "$dir"
     GOARCH="$arch" go build -mod=readonly -trimpath -buildvcs=false -ldflags '-s -w -buildid=' -o "$dir/vward-dns-filter" ./cmd/vward-dns-filter
-    (cd "$dir" && sha256sum vward-dns-filter > SHA256SUMS)
+    cp filter-bind-trial.sh "$dir/"
+    (cd "$dir" && sha256sum vward-dns-filter filter-bind-trial.sh > SHA256SUMS)
 done
