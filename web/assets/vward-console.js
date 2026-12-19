@@ -1134,7 +1134,7 @@ const DETAILS = {
 };
 // fix.38.1 (Panel audit 12.11.2026): the «Зависимости» pages had no way in since stage 3 - gone; an old
 // address opens the component (idOf), the links between parts stay in the switch-off confirmation.
-COMPONENTS.forEach(c => { DETAILS['c-' + c.id] = { get title() { return compName(c.id); }, parent: 'utils' }; });
+COMPONENTS.forEach(c => { DETAILS['c-' + c.id] = { get title() { return compName(c.id); }, parent: 'utils', data: c.id === 'route-engine' ? ['status', 'componentVersions'] : undefined }; });
 function page(id) {
   if (!id) return null;
   const p = PAGES.find(x => x.id === id);
@@ -1615,6 +1615,13 @@ function xrayUpdateCandidate() {
   return c && c.installed === installed && version.test(c.candidate || '') &&
     /^(mips|mipsle|arm64|arm)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
 }
+function coreUpdateCandidate() {
+  const versions = S.componentVersions || {}, c = versions.core_update_candidate;
+  const installed = (versions.installed_versions || {})['routing-core'];
+  const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  return c && c.installed === installed && version.test(c.candidate || '') &&
+    /^(mips|mipsle|arm64)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
+}
 function awgUpdateCandidate() {
   const c = ((S.componentVersions || {}).awg_update_candidate);
   const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
@@ -1628,6 +1635,8 @@ function componentDependencyRows(id) {
   const candidate = id === 'vward-dns' && dnsUpdateCandidate();
   const labels = [['Последняя версия у автора', 'Нет данных'], ['Проверенный пакет VWARD', candidate ? candidate.release + ' (DNS ' + candidate.version + ')' : 'Нет данных']];
   const xray = id === 'vless' && xrayUpdateCandidate();
+  const core = id === 'routing-core' && coreUpdateCandidate();
+  if (core) labels.push(['Закреплённое Go-ядро', core.candidate + ' (' + core.arch + ')']);
   if (xray) labels.push(['Закреплённая сборка Xray', xray.candidate + ' (' + xray.arch + ')']);
   const awgCandidate = id === 'awg' && awgUpdateCandidate();
   if (awgCandidate) labels.push(['Закреплённая сборка AmneziaWG', awgCandidate.candidate + ' (Linux, ' + awgCandidate.arch + ')']);
@@ -1654,13 +1663,18 @@ function componentDependencyDetails(id) {
     ' data-confirm="update-pinned-xray" data-name="' + esc(xray.token) + '"') : '';
   const xconf = xray && confirm && confirm.name === xray.token ? confirmBox('update-pinned-xray',
     'Установить закреплённый Xray ' + xray.candidate + ' (' + xray.arch + ')? Туннели не запускаются.', 'Обновить Xray') : '';
+  const core = id === 'routing-core' && coreUpdateCandidate();
+  const cask = core && !runningId ? btn('ask', 'save', 'Обновить Go-ядро', 'primary',
+    ' data-confirm="update-pinned-core" data-name="' + esc(core.token) + '"') : '';
+  const cconf = core && confirm && confirm.name === core.token ? confirmBox('update-pinned-core',
+    'Установить Go-ядро ' + core.candidate + ' (' + core.arch + ')? Действующий Shell-режим сохраняется, ядро не запускается.', 'Обновить Go-ядро') : '';
   const awg = id === 'awg' && awgUpdateCandidate();
   const aask = awg && !runningId ? btn('ask', 'save', 'Обновить AmneziaWG', 'primary',
     ' data-confirm="update-pinned-awg" data-name="' + esc(awg.token) + '"') : '';
   const aconf = awg && confirm && confirm.name === awg.token ? confirmBox('update-pinned-awg',
     'Обновить AmneziaWG ' + awg.installed + ' → ' + awg.candidate + ' (Linux, ' + awg.arch +
     ')? Можно только без настроенных туннелей AmneziaWG.', 'Обновить AmneziaWG') : '';
-  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || '') + aask + (aconf || ''), { icon: 'tools', readonly: true });
+  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || '') + aask + (aconf || '') + cask + (cconf || ''), { icon: 'tools', readonly: true });
 }
 
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
@@ -5050,7 +5064,8 @@ function compPage(c) {
       // fix.38.1: «Версия» and «Установлен» were VWARD's own version and «—» on every part - gone.
       kv([['Запуск', c.when]]) +
       '<div class="panel-actions even">' + (c.page ? '<button class="btn" type="button" data-go="' + c.page + '">Открыть раздел</button>' : '') + (activityOf(c.log) ? '<button class="btn" type="button" data-go="a-' + activityOf(c.log) + '">События</button>' : '') + '</div>' + cfgNote(),
-    { desc: capFirst((partOf(c.id) || {}).desc || ''), right: headPill(!on ? 'warn' : x.health === 'PASS' ? 'ok' : '', !on ? 'Выкл' : x.health === 'PASS' ? 'Работает' : 'Нет данных') });
+    { desc: capFirst((partOf(c.id) || {}).desc || ''), right: headPill(!on ? 'warn' : x.health === 'PASS' ? 'ok' : '', !on ? 'Выкл' : x.health === 'PASS' ? 'Работает' : 'Нет данных') }) +
+    (c.id === 'route-engine' ? componentDependencyDetails('routing-core') : '');
 }
 
 /* ---------- Навигация ---------- */
@@ -5742,6 +5757,15 @@ const CONFIRMED = {
       { op: 'apply-dns-candidate', confirm: 'APPLY_DNS_VWARD_UPDATE', candidate: c.name },
       'update-data', 'Обновление VWARD установлено').then(() => Promise.all([
         load('update', true), load('status', true), load('componentVersions', true)
+      ])).then(render);
+  },
+  'update-pinned-core': c => {
+    const candidate = coreUpdateCandidate();
+    if (!candidate || candidate.token !== c.name) { toast('Кандидат Go-ядра изменился, обновите карточку'); render(); return; }
+    return runLong('comp-routing-core', 'services',
+      { op: 'comp', id: 'routing-core', action: 'update-pinned', confirm: 'UPDATE_PINNED_CORE', candidate: c.name },
+      'control-data', 'Go-ядро обновлено без запуска').then(() => Promise.all([
+        load('status', true), load('componentVersions', true)
       ])).then(render);
   },
   'update-pinned-xray': c => {
