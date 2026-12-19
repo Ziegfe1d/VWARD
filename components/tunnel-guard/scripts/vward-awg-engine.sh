@@ -194,8 +194,41 @@ awg_restore_install() {
     rm -rf "$ai_dir"
 }
 
+# The candidate describes the bundled pin, not the latest upstream release.
+# It is derived locally; no network request or installation lock during GET.
+awg_pinned_candidate() (
+    [ "$(uname -s)" = Linux ] || exit 1
+    awg_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || exit 1
+    ac_bin=$(awg_digest "$BIN") && ac_record=$(awg_digest "$ENGINE_SHARE/version") || exit 1
+    [ "$ac_bin" != - ] && [ "$ac_record" != - ] || exit 1
+    ac_old=$(awg_exact_version "$BIN") || exit 1
+    [ "$(cat "$ENGINE_SHARE/version")" = "$ac_old" ] || exit 1
+    LC_ALL=C awk -v old="$ac_old" -v new="$AWG_VERSION" 'BEGIN {
+        split(old,o,"."); split(new,n,".");
+        for (i=1;i<=3;i++) {
+            if (o[i] == n[i]) continue;
+            if (length(o[i]) != length(n[i])) exit (length(o[i]) < length(n[i]) ? 0 : 1);
+            exit (("s" o[i]) < ("s" n[i]) ? 0 : 1);
+        }
+        exit 1;
+    }' || exit 1
+    ac_arch=$(engine_arch) || exit 1
+    ac_pin=$(awg_sum "$ac_arch") || exit 1
+    ac_token=$(printf '%s\n' awg-update-v1 Linux "$ac_arch" "$ac_old" "$ac_bin" "$ac_record" "$AWG_VERSION" "$ac_pin" |
+        sha256sum | cut -d' ' -f1) || exit 1
+    [ "${#ac_token}" -eq 64 ] || exit 1
+    awg_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] &&
+        [ "$(awg_digest "$BIN")" = "$ac_bin" ] && [ "$(awg_digest "$ENGINE_SHARE/version")" = "$ac_record" ] || exit 1
+    printf 'installed=%s\ncandidate=%s\nos=linux\narch=%s\ntoken=%s\n' "$ac_old" "$AWG_VERSION" "$ac_arch" "$ac_token"
+)
+
 op_install_inner() {
+    ai_pin=${1:-}
     [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required 75
+    if [ -n "$ai_pin" ]; then
+        awg_dormant || die engine_in_use 75
+        [ "$(awg_pinned_candidate | sed -n 's/^token=//p')" = "$ai_pin" ] || die candidate_changed 75
+    fi
     ai_old_bin=$(awg_digest "$BIN") && ai_old_ver=$(awg_digest "$ENGINE_SHARE/version") || die unsafe_install_target
     if [ -x "$BIN" ] && [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" = "$AWG_VERSION" ] &&
        [ "$(awg_exact_version "$BIN")" = "$AWG_VERSION" ]; then echo "result=unchanged"; return 0; fi
@@ -213,6 +246,7 @@ op_install_inner() {
     printf '%s\n' "$AWG_VERSION" > "$TMPD/version.new" || die write_failed
     ai_new_ver=$(awg_digest "$TMPD/version.new") || die write_failed
     awg_dormant || die engine_in_use 75
+    [ -z "$ai_pin" ] || [ "$(awg_pinned_candidate | sed -n 's/^token=//p')" = "$ai_pin" ] || die candidate_changed 75
     [ "$(awg_digest "$BIN")" = "$ai_old_bin" ] &&
         [ "$(awg_digest "$ENGINE_SHARE/version")" = "$ai_old_ver" ] || die install_concurrent 75
     [ "$ai_old_bin" = - ] || cp -p "$BIN" "$TMPD/bin.before" || die backup_failed
@@ -692,6 +726,19 @@ sentinel_reload() { [ ! -x /opt/bin/vward-sentinel.sh ] || /opt/bin/vward-sentin
 
 case "${1:-}" in
     install) awg_install_lock; op_install_inner ;;
+    install-fresh)
+        [ "$#" -eq 1 ] || die usage 64
+        awg_install_lock
+        [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required 75
+        [ "$(awg_digest "$BIN")" = - ] && [ "$(awg_digest "$ENGINE_SHARE/version")" = - ] || die candidate_required 75
+        op_install_inner ;;
+    pinned-update) [ "$#" -eq 1 ] || die usage 64; awg_pinned_candidate || die candidate_unavailable 75 ;;
+    install-pinned)
+        [ "$#" -eq 2 ] || die usage 64
+        case "$2" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#2}" -eq 64 ] || die invalid_candidate 64
+        awg_install_lock
+        op_install_inner "$2" ;;
     install-recover)
         [ "$#" -eq 1 ] || die usage 64
         awg_install_lock

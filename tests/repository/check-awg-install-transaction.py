@@ -46,10 +46,37 @@ with tempfile.TemporaryDirectory() as work:
 
     prepare(new)
     baseline()
+    def read_candidate():
+        result = cli("pinned-update")
+        assert result.returncode == 0, result
+        data = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        assert data.keys() == {"installed", "candidate", "os", "arch", "token"}, data
+        assert (data["installed"], data["candidate"], data["os"], data["arch"]) == (
+            "1.2.0", "1.2.1", "linux", "mipsle"), data
+        return data["token"]
+
+    token = read_candidate()
+    assert len(token) == 64 and not downloads.exists() and not list(run.iterdir()), token
+    assert target.read_bytes() == old and marker.read_text() == "1.2.0\n"
+    assert cli("install-fresh").stdout == "error=candidate_required\n" and not downloads.exists()
+    target.write_bytes(old + b"# different bytes, same version\n")
+    blocked = cli("install-pinned", token)
+    assert blocked.stdout == "error=candidate_changed\n" and not downloads.exists(), blocked
+    target.write_bytes(old)
+    env["VWARD_AWG_ARCH"] = "arm64"
+    blocked = cli("install-pinned", token)
+    assert blocked.stdout == "error=candidate_changed\n" and not downloads.exists(), blocked
+    env["VWARD_AWG_ARCH"] = "mipsle"
+    (share / "install.pending").write_text("interrupted\n")
+    assert cli("pinned-update").returncode != 0
+    blocked = cli("install-pinned", token)
+    assert blocked.stdout == "error=install_recovery_required\n" and not downloads.exists(), blocked
+    (share / "install.pending").unlink()
+
     mv = fake / "mv"
     mv.write_text('#!/bin/sh\ncase "$2" in */version.new) exit 1 ;; esac\nexec /usr/bin/mv "$@"\n')
     mv.chmod(0o755)
-    result = cli("install")
+    result = cli("install-pinned", token)
     assert result.returncode != 0 and result.stdout.endswith("error=write_failed\n"), result
     assert target.read_bytes() == old and marker.read_text() == "1.2.0\n"
     assert not (share / "install.pending").exists()
@@ -58,7 +85,8 @@ with tempfile.TemporaryDirectory() as work:
     baseline()
     tunnels = etc / "tunnels.tsv"
     tunnels.write_text("configured\n")
-    result = cli("install")
+    assert cli("pinned-update").returncode != 0
+    result = cli("install-pinned", token)
     assert result.returncode != 0 and result.stdout == "error=engine_in_use\n", result
     assert not downloads.exists() and target.read_bytes() == old and marker.read_text() == "1.2.0\n"
     tunnels.unlink()
@@ -86,7 +114,9 @@ with tempfile.TemporaryDirectory() as work:
     assert target.read_bytes() == old and marker.read_text() == "1.2.0\n"
     assert not (share / "install.pending").exists()
 
-    assert cli("install").stdout == "result=changed\n"
+    assert cli("install-pinned", token).stdout == "result=changed\n"
     assert target.read_bytes() == new and marker.read_text() == "1.2.1\n"
     assert cli("install").stdout == "result=unchanged\n"
+    assert cli("pinned-update").returncode != 0
+    assert cli("install-pinned", token).stdout == "error=candidate_changed\n"
 print("AWG_INSTALL_TRANSACTION=PASS")

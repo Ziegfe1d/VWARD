@@ -298,7 +298,7 @@ const API_ERRORS = {
   smartdns_server_ambiguous: 'у этого сервера несколько адресов: вставьте точный адрес в поле «Свой сервер DoH» и нажмите «Убрать по адресу»', smartdns_keenetic_full: 'лимит Smart DNS в Keenetic исчерпан (8 из 8 доменов)',
   service_list: 'список сервиса не создан в Keenetic', invalid_arguments: 'неверные параметры запроса', helper_failed: 'действие завершилось без ответа',
   doh_limit: 'в Keenetic нет места для ещё одного сервера DNS-over-HTTPS', doh_remove_failed: 'Keenetic не удалил строку Smart DNS', doh_remove_unsafe: 'строка Smart DNS используется не только VWARD: не удалена',
-  package_install_refused: 'установка пакета отклонена проверкой безопасности или зависимостей', package_recovery_required: 'нужно разобрать незавершённую установку пакета', engine_in_use: 'у движка уже есть настроенные туннели', install_recovery_required: 'нужно разобрать незавершённую установку Xray', unzip_unavailable: 'не найдена программа распаковки ZIP',
+  package_install_refused: 'установка пакета отклонена проверкой безопасности или зависимостей', package_recovery_required: 'нужно разобрать незавершённую установку пакета', engine_in_use: 'у движка уже есть настроенные туннели', install_recovery_required: 'сначала восстановите незавершённую установку движка', candidate_changed: 'кандидат изменился, обновите карточку компонента', candidate_required: 'для установленного движка нужно подтвердить точную сборку', unzip_unavailable: 'не найдена программа распаковки ZIP',
   smartdns_off: 'Smart DNS выключен: включите его на странице «DNS»', settings_busy: 'настройки сохраняются, повторите через секунду',
   smartdns_dead: 'Smart DNS-сервер не отвечает', smartdns_unknown: 'ответ Smart DNS-сервера не подтверждён', list_dns_shared_domain: 'домен используется другим списком: нет права менять его DNS', list_dns_reference_only: 'DNS или список изменены вне операции: запись остановлена', list_dns_conflict: 'для домена уже настроен другой DNS-сервер', list_dns_concurrent: 'настройки изменились во время операции', list_dns_write_failed: 'роутер отклонил запись DNS списка', list_dns_verification_failed: 'результат записи DNS не подтверждён',
   list_dns_active: 'сначала выберите для списка VPN или Провайдер, затем меняйте домены или удаляйте список', operation_still_running: 'операция ещё выполняется, результат появится в журнале', install_busy: 'установка Xray уже выполняется', install_concurrent: 'файлы Xray изменились во время загрузки',
@@ -1622,6 +1622,12 @@ function coreUpdateCandidate() {
   return c && c.installed === installed && version.test(c.candidate || '') &&
     /^(mips|mipsle|arm64)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
 }
+function awgUpdateCandidate() {
+  const c = ((S.componentVersions || {}).awg_update_candidate);
+  const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  return c && c.os === 'linux' && version.test(c.installed || '') && version.test(c.candidate || '') &&
+    /^(mips|mipsle|arm64|arm)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
+}
 function componentDependencyRows(id) {
   const versions = (S.componentVersions || {}).installed_versions || {};
   const awg = S.awg || {};
@@ -1632,6 +1638,8 @@ function componentDependencyRows(id) {
   const core = id === 'routing-core' && coreUpdateCandidate();
   if (core) labels.push(['Закреплённое Go-ядро', core.candidate + ' (' + core.arch + ')']);
   if (xray) labels.push(['Закреплённая сборка Xray', xray.candidate + ' (' + xray.arch + ')']);
+  const awgCandidate = id === 'awg' && awgUpdateCandidate();
+  if (awgCandidate) labels.push(['Закреплённая сборка AmneziaWG', awgCandidate.candidate + ' (Linux, ' + awgCandidate.arch + ')']);
   if (id === 'awg') return [
     ['Версия в локальной записи установки', awgVersion || 'Нет данных'],
     ['В составе сборки', 'amneziawg-go', '', null, '', 'Штатная сборка; версия библиотеки на роутере не считана.'],
@@ -1660,7 +1668,13 @@ function componentDependencyDetails(id) {
     ' data-confirm="update-pinned-core" data-name="' + esc(core.token) + '"') : '';
   const cconf = core && confirm && confirm.name === core.token ? confirmBox('update-pinned-core',
     'Установить Go-ядро ' + core.candidate + ' (' + core.arch + ')? Действующий Shell-режим сохраняется, ядро не запускается.', 'Обновить Go-ядро') : '';
-  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || '') + cask + (cconf || ''), { icon: 'tools', readonly: true });
+  const awg = id === 'awg' && awgUpdateCandidate();
+  const aask = awg && !runningId ? btn('ask', 'save', 'Обновить AmneziaWG', 'primary',
+    ' data-confirm="update-pinned-awg" data-name="' + esc(awg.token) + '"') : '';
+  const aconf = awg && confirm && confirm.name === awg.token ? confirmBox('update-pinned-awg',
+    'Обновить AmneziaWG ' + awg.installed + ' → ' + awg.candidate + ' (Linux, ' + awg.arch +
+    ')? Можно только без настроенных туннелей AmneziaWG.', 'Обновить AmneziaWG') : '';
+  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || '') + aask + (aconf || '') + cask + (cconf || ''), { icon: 'tools', readonly: true });
 }
 
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
@@ -5760,6 +5774,15 @@ const CONFIRMED = {
     return runLong('comp-vless', 'services',
       { op: 'comp', id: 'vless', action: 'update-pinned', confirm: 'UPDATE_PINNED_XRAY', candidate: c.name },
       'control-data', 'Закреплённый Xray обновлён').then(() => Promise.all([
+        load('status', true), load('awg', true), load('componentVersions', true)
+      ])).then(render);
+  },
+  'update-pinned-awg': c => {
+    const candidate = awgUpdateCandidate();
+    if (!candidate || candidate.token !== c.name) { toast('Кандидат AmneziaWG изменился, обновите карточку'); render(); return; }
+    return runLong('comp-awg', 'services',
+      { op: 'comp', id: 'awg', action: 'update-pinned', confirm: 'UPDATE_PINNED_AWG', candidate: c.name },
+      'control-data', 'Закреплённая сборка AmneziaWG обновлена').then(() => Promise.all([
         load('status', true), load('awg', true), load('componentVersions', true)
       ])).then(render);
   },
