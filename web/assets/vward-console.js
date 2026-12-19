@@ -1594,11 +1594,26 @@ function partPill(p) {
     p.kind === 'component' ? ['crit', 'Не работает'] : ['off', 'Не запущен'];
   return ['ok', 'Вкл'];
 }
+function dnsUpdateCandidate() {
+  const versions = S.componentVersions || {}, c = versions.dns_update_candidate;
+  const installed = (versions.installed_versions || {})['vward-dns'];
+  const versionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  if (!c || !versionPattern.test(c.version || '') || !versionPattern.test(installed || '') ||
+      !/^[0-9a-f]{64}$/.test(c.manifest_hash || '') || !c.release) return null;
+  const a = c.version.split('.'), b = installed.split('.');
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (a[i].length === b[i].length ? a[i] > b[i] : a[i].length > b[i].length) return c;
+    return null;
+  }
+  return null;
+}
 function componentDependencyRows(id) {
   const versions = (S.componentVersions || {}).installed_versions || {};
   const awg = S.awg || {};
   const awgVersion = awg.installed && /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/.test(awg.version || '') ? awg.version : null;
-  const labels = [['Последняя версия у автора', 'Нет данных'], ['Проверенный пакет VWARD', 'Нет данных']];
+  const candidate = id === 'vward-dns' && dnsUpdateCandidate();
+  const labels = [['Последняя версия у автора', 'Нет данных'], ['Проверенный пакет VWARD', candidate ? candidate.release + ' (DNS ' + candidate.version + ')' : 'Нет данных']];
   if (id === 'awg') return [
     ['Версия в локальной записи установки', awgVersion || 'Нет данных'],
     ['В составе сборки', 'amneziawg-go', '', null, '', 'Штатная сборка; версия библиотеки на роутере не считана.'],
@@ -1611,7 +1626,13 @@ function componentDependencyRows(id) {
   ];
 }
 function componentDependencyDetails(id) {
-  return panel('Версии и зависимости', kv(componentDependencyRows(id)), { icon: 'tools', readonly: true });
+  const candidate = id === 'vward-dns' && dnsUpdateCandidate();
+  const ask = candidate && !runningId ? btn('ask', 'save', 'Установить обновление VWARD', 'primary',
+    ' data-confirm="update-apply-dns" data-name="' + esc(candidate.manifest_hash) + '"') : '';
+  const conf = candidate && confirm && confirm.name === candidate.manifest_hash ? confirmBox('update-apply-dns',
+    'Установить VWARD ' + candidate.release + ' с DNS ' + candidate.version +
+    '? Обновится весь VWARD; компоненты перезапустятся.', 'Установить VWARD') : '';
+  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || ''), { icon: 'tools', readonly: true });
 }
 
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
@@ -5686,6 +5707,15 @@ const CONFIRMED = {
   'route-reconcile': () => runLong('routes', 'control', { op: 'route-reconcile', confirm: 'ROUTE_RECONCILE' }, 'control-data', 'Маршруты сверены').then(() => load('route', true)).then(render),
   'policy-refresh': () => runLong('routes', 'control', { op: 'policy-refresh', confirm: 'POLICY_REFRESH' }, 'control-data', 'IP-категории обновлены').then(() => load('route', true)).then(render),
   'update-apply': () => updateOp('apply', 'APPLY_UPDATE'),
+  'update-apply-dns': c => {
+    const candidate = dnsUpdateCandidate();
+    if (!candidate || candidate.manifest_hash !== c.name) { toast('Кандидат изменился, обновите карточку'); render(); return; }
+    return runLong('updates', 'update-control',
+      { op: 'apply-dns-candidate', confirm: 'APPLY_DNS_VWARD_UPDATE', candidate: c.name },
+      'update-data', 'Обновление VWARD установлено').then(() => Promise.all([
+        load('update', true), load('status', true), load('componentVersions', true)
+      ])).then(render);
+  },
   'update-retry': () => updateOp('retry', 'RETRY_UPDATE'),
   'update-rollback': () => updateOp('rollback', 'ROLLBACK_UPDATE'),
   'update-recover': () => updateOp('recover', 'RECOVER_UPDATE'),

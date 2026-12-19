@@ -27,6 +27,22 @@ if [ "$(uname -m)" = x86_64 ]; then
     vu_manifest_validate_v2 "$d/valid.json"
     jq 'del(.signed.component_candidates)' "$d/valid.json" > "$d/legacy.json"
     vu_manifest_validate_v2 "$d/legacy.json"
+    # Pending state is written only after native signature/policy validation.
+    pending="$d/valid.json"
+    vu_pending_get() { printf '%s\n' "$expected"; }
+    vu_signed_hash() { sha256sum "$1" | awk '{print $1}'; }
+    vu_dns_arch() { printf '%s\n' amd64; }
+    expected=$(vu_signed_hash "$pending")
+    vu_dns_pending_candidate "$pending" | jq -e --arg h "$expected" '.manifest_hash == $h and .version == "0.1.0"' >/dev/null
+    vu_dns_pending_candidate "$pending" "$expected" >/dev/null
+    if vu_dns_pending_candidate "$pending" "$(printf '%064d' 0)" >/dev/null; then
+        echo 'Accepted a stale confirmation' >&2
+        exit 1
+    fi
+    if vu_dns_pending_candidate "$d/legacy.json" "$expected" >/dev/null; then
+        echo 'Accepted replaced pending manifest' >&2
+        exit 1
+    fi
     for mutation in \
         '.signed.component_candidates |= . + .' \
         '.signed.component_candidates[0].sha256 = ("0" * 64)' \
