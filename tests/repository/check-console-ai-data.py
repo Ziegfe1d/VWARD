@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
                "dns-proxy\n    https upstream https://keen.example/dns-query domain copilot.microsoft.com\n"
                "    route object-group domain-list7 Wireguard0 auto\n    route object-group svc-claude Wireguard0 auto\n!\n")
     ndmc = tmp / "ndmc"
-    ndmc.write_text("#!/bin/sh\n[ \"$2\" = 'show running-config' ] || exit 1\ncat " + str(tmp / "running.cfg") + "\n")
+    ndmc.write_text(f"#!/bin/sh\n[ \"$2\" = 'show running-config' ] || exit 1\necho read >> '{tmp}/calls'\ncat '{tmp}/running.cfg'\n")
     ndmc.chmod(0o755)
     (tmp / "running.cfg").write_text(running)
     yaml = tmp / "agh.yaml"
@@ -42,13 +42,20 @@ with tempfile.TemporaryDirectory() as tmp:
     lib = (ROOT / "components/runtime/lib/vward-device-profile.sh").read_text()
     start = lib.index("vward_agh_smartdns_domains()")
     end = lib.index("# vward_doh_alive URL")
-    (tmp / "profile.sh").write_text("vward_profile_load(){ VWARD_WAN_INTERFACE=GigabitEthernet1; return 0; }\n" + lib[start:end])
+    (tmp / "profile.sh").write_text(f"vward_profile_load(){{ echo load >> '{tmp}/profile.calls'; VWARD_WAN_INTERFACE=GigabitEthernet1; return 0; }}\n" + lib[start:end])
     env = os.environ | {"REQUEST_METHOD": "GET", "QUERY_STRING": "action=ai-data", "JQ": shutil.which("jq"),
                         "VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_ROOT_PREFIX": str(tmp / "root"),
                         "VWARD_NDMC": str(ndmc), "VWARD_CONSOLE_CACHE_TTL": "0", "VWARD_CONSOLE_ETC": str(etc),
                         "VWARD_ADGUARD_CONFIG": str(yaml), "VWARD_DOH_ALIVE": "0",
                         "VWARD_SERVICES_FETCHED": str(tmp / "none.json"),
                         "VWARD_SERVICES_BUNDLED": str(ROOT / "components/console/data/services-catalog.json")}
+    pref = subprocess.run(["sh", str(API)], env=env | {"QUERY_STRING": "action=smartdns-server",
+                          "VWARD_CONSOLE_CONFIG_BIN": str(ndmc)}, text=True, capture_output=True, timeout=5, check=True)
+    assert json.loads(pref.stdout.split("\n\n", 1)[-1]) == {
+        "ok": True, "store": "auto", "enabled": False, "has_server": False, "writable": True
+    }, pref.stdout
+    assert not (tmp / "calls").exists(), "reading the preference must not read Keenetic's running-config"
+    assert not (tmp / "profile.calls").exists(), "reading the preference must not resolve the device profile"
     r = subprocess.run(["sh", str(API)], env=env, text=True, capture_output=True, timeout=120)
     if r.returncode:
         fail("rc=%d %s" % (r.returncode, r.stderr[-400:]))
@@ -56,6 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if "expired-secret" in r.stdout:
         fail("a server token reached the Panel")
     d = json.loads(body)
+    assert (tmp / "calls").read_text().splitlines() == ["read"], "details should use one router snapshot"
     if not d.get("ok"):
         fail("ai-data: " + body[:300])
     sd = d["smartdns"]
