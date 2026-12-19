@@ -259,20 +259,32 @@ int main(int argc, char **argv) {
     assert_restored([])
 
     (fake / "forwarded").unlink(missing_ok=True)
-    with subprocess.Popen(pilot + ["trial"], env=env | {"VWARD_DNS_PILOT_HOLD_SECONDS": "90"},
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+    # BusyBox command descendants can retain inherited descriptors after
+    # the pilot exits. A pipe's EOF is not evidence that rollback finished.
+    # Capture to fixture files and retain the same 12 s bound on the pilot.
+    hold_out, hold_err = fake / "hold.stdout", fake / "hold.stderr"
+    with hold_out.open("wb") as out, hold_err.open("wb") as err, subprocess.Popen(
+            pilot + ["trial"], env=env | {"VWARD_DNS_PILOT_HOLD_SECONDS": "90"},
+            stdout=out, stderr=err, start_new_session=True) as process:
         try:
-            # The binary fixture emits nothing before this pair of shell writes.
-            assert select.select([process.stdout], [], [], 12)[0], "trial never reached the hold"
-            assert process.stdout.readline() == b"result=trial_verified\n"
-            assert process.stdout.readline() == b"result=trial_hold seconds=90\n"
+            deadline = time.monotonic() + 12
+            lines = hold_out.read_bytes().splitlines(keepends=True)
+            while len(lines) < 2 and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+                lines = hold_out.read_bytes().splitlines(keepends=True)
+            assert lines[:2] == [b"result=trial_verified\n", b"result=trial_hold seconds=90\n"], (
+                "trial never reached the hold", lines, hold_err.read_bytes())
             assert len(state.read_text().splitlines()) == 8 and pending.exists()
             process.terminate()
-            output, errors = process.communicate(timeout=12)
-            assert process.returncode == 130 and b"original_dns_configuration_restored" in output, (output, errors)
+            assert process.wait(timeout=12) == 130 and b"original_dns_configuration_restored" in hold_out.read_bytes(), (
+                hold_out.read_bytes(), hold_err.read_bytes())
         finally:
-            if process.poll() is None:
-                process.kill()
+            # This session is dedicated to the synthetic fixture. Do not
+            # leave any timer descendants behind when removing the fixture.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     assert_restored([])
     set_rules(OLD)
 

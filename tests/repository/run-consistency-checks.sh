@@ -278,6 +278,7 @@ python3 tests/repository/check-route-engine-classify.py || fail "Route engine ch
 python3 tests/repository/check-agh-bind.py || fail "List domains are bound to AdGuard Home in Keenetic (routes get the addresses the devices got)"
 python3 tests/repository/check-adaptive-full.py || fail "AdaptiveAuto: no Russian services, quiet for an hour at Keenetic's limit"
 python3 tests/repository/check-write-fail-survives.py || fail "A failed write does not end the route engine or S91 (BusyBox ash)"
+python3 tests/repository/check-emulated-agh-socket.py || fail "Emulator AGH socket and orphan DNS fixture"
 python3 tests/repository/check-route-engine-restore.py || fail "AdaptiveAuto restored at the start in one pass, within Keenetic's 300, no files left"
 python3 tests/repository/check-route-engine-start-reads.py || fail "engine start reads the configuration once (31.10 START_FAILED loop)"
 python3 tests/repository/check-route-engine-start-wait.py || fail "slow healthy engine start is waited for; a passing second core does not restart"
@@ -319,8 +320,10 @@ sh tests/repository/check-update-boot-recovery.sh || fail "Updater boot recovery
 sh tests/repository/check-full-health-profile.sh || fail "Full update health profile"
 python3 tests/repository/check-ads-privacy-settings-registry.py || fail "Ads & Privacy Guard settings registry"
 python3 tests/repository/check-ads-privacy-integration.py || fail "Ads & Privacy Guard integration"
-grep -Fq 'interface $VWARD_WAN_INTERFACE down' components/wan-guard/scripts/vward-wan-guard.sh || fail "WAN down action is not profile-bound"
-grep -Fq 'interface $VWARD_WAN_INTERFACE up' components/wan-guard/scripts/vward-wan-guard.sh || fail "WAN up action is not profile-bound"
+for step in down up; do
+    grep -Fq 'vward_wan_bounce_step "$LOCKDIR" "$WAN_BOUNCE_MARKER" "$NDMC" "$VWARD_WAN_INTERFACE" '"$step" \
+        components/wan-guard/scripts/vward-wan-guard.sh || fail "WAN $step action is not profile-bound"
+done
 grep -Fq '"$CAPTURE_FILTER"' components/route-engine/scripts/vward-route-engine.sh || fail "DNS capture filter is not expanded safely"
 grep -Fq "'src net \$VWARD_LAN_SUBNET" components/route-engine/scripts/vward-route-engine.sh && fail "DNS capture filter remains single-quoted"
 python3 tests/repository/check-policy-sync-safety.py || fail "VPN audit safety"
