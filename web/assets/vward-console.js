@@ -944,13 +944,25 @@ const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запр�
   silent_10min: 'AdGuard Home не отвечал 10 минут', fast: 'AdGuard Home не отвечал 15 с', update: 'плановый перезапуск AdGuard Home', keenetic_busy: 'Keenetic был занят',
   provider_silent: 'DNS провайдера тоже не отвечал', hourly_limit: 'уже выводился в этот час',
   adapter_cycle: 'интерфейс туннеля включился снова', both_probes_failed: 'оба контрольных адреса через туннель без ответа' };
+const VLESS_PROBE_EVENTS = {
+  restart_recovered: ['Xray: HTTP через туннель восстановился', 'ok'],
+  probe_primary_failed: ['Основная HTTP-проба через туннель завершилась сбоем', 'warn'],
+  probe_primary_unverified: ['Результат основной HTTP-пробы не удалось подтвердить', 'warn'],
+  probe_fallback_ok: ['Резервная HTTP-проба через туннель прошла', 'info'],
+  probe_fallback_dns_ok: ['Google DNS ответил через туннель', 'info'],
+  probe_failed: ['Обе проверки через туннель завершились сбоем', 'warn'],
+  probe_unverified: ['Результат резервной HTTP-пробы не удалось подтвердить', 'warn']
+};
 function logField(f) {
   const m = /^([a-z_]+)=(.*)$/i.exec(f), k = m ? m[1] : '', v0 = m ? m[2] : f;
   if ((!k || k === 'reason') && LOG_VALUES[v0]) return (k ? 'причина: ' : '') + LOG_VALUES[v0];
   let v = v0.replace(/\b(\d+)\.(\d{3,})\b/g, (x, a, b) => (Math.round(+(a + '.' + b) * 100) / 100).toString().replace('.', ','));
   // A time field, or a bare fraction with 3+ decimals (curl's time of a probe): seconds.
   if ((/time|took|elapsed|dur|wait/i.test(k) && /^\d+([.,]\d+)?$/.test(v)) || (!k && /^\d+\.\d{3,}$/.test(v0))) v += '\u00a0с';
-  return (k ? k.replace(/_/g, ' ') + ': ' : '') + v;
+  const label = k === 'primary_rc' ? 'код curl основной пробы' : k === 'secondary_rc' ? 'код curl резервной пробы' :
+    k === 'primary_http' ? 'HTTP-статус основной пробы' : k === 'secondary_http' ? 'HTTP-статус резервной пробы' :
+    k === 'secondary_dns' ? 'код прямой DNS-пробы' : k.replace(/_/g, ' ');
+  return (label ? label + ': ' : '') + v;
 }
 function logEntry(raw) {
   let src = '', line = raw.split('\n')[0], more = raw.split('\n').slice(1).map(x => x.trim()).filter(Boolean);
@@ -978,6 +990,13 @@ function logEntry(raw) {
     const event = parts[0] || '';
     const attempted = /^restart_attempted (OpkgTun[0-9])(?: on its adapter)?$/.exec(event);
     const started = /^started (OpkgTun[0-9]) by request$/.exec(event);
+    const probe = /^(\w+) (OpkgTun[0-9])$/.exec(event);
+    if (probe && Object.prototype.hasOwnProperty.call(VLESS_PROBE_EVENTS, probe[1])) {
+      const state = VLESS_PROBE_EVENTS[probe[1]];
+      return { t: t, src: src, code: code, text: state[0],
+        more: ['Туннель ' + probe[2]].concat(parts.slice(1).map(p => p === 'probe=primary' ? 'Основная проба' :
+          p === 'probe=secondary' ? 'Резервная проба' : logField(p)), more), level: state[1] };
+    }
     const country = /^failover (OpkgTun[0-9]): applied server country could not be verified, current server kept$/.exec(event);
     if (country) return { t: t, src: src, code: code,
       text: 'Не удалось определить страну действующего VPN-сервера. Сервер сохранён.',
