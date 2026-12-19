@@ -65,13 +65,13 @@ make_package() {
 }
 
 make_manifest() {
-    label=$1 priority=$2 sequence=$3 version=$4
+    label=$1 priority=$2 sequence=$3 version=$4 product_baseline=${5:-0.1.0-dev}
     sha=$(sha256sum "$PACKAGE" | awk '{print $1}')
     size=$(wc -c < "$PACKAGE" | tr -d ' ')
     MANIFEST=$WORK/manifest-$label.json
     signed=$WORK/signed-$label.json
-    jq -n --arg version "$version" --arg priority "$priority" --arg sha "$sha" --argjson size "$size" --argjson sequence "$sequence" \
-      '{schema:1,update_id:("test-"+($sequence|tostring)+"-"+$priority),sequence:$sequence,version:$version,channel:"dev",priority:$priority,published_at:"2026-09-07T00:00:00Z",min_updater_version:"1.0.0",package:{url:"https://example.invalid/package.tar.gz",sha256:$sha,size:$size},compatibility:{min_vward:"0.1.0-dev",max_vward:"0.1.0-dev"},affected_components:["route-tools","wan-guard"],affected_services:[],health_profile:"default",requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"test-key"}}' > "$signed"
+    jq -n --arg version "$version" --arg product_baseline "$product_baseline" --arg priority "$priority" --arg sha "$sha" --argjson size "$size" --argjson sequence "$sequence" \
+      '{schema:1,update_id:("test-"+($sequence|tostring)+"-"+$priority),sequence:$sequence,version:$version,channel:"dev",priority:$priority,published_at:"2026-09-07T00:00:00Z",min_updater_version:"1.0.0",package:{url:"https://example.invalid/package.tar.gz",sha256:$sha,size:$size},compatibility:{min_vward:$product_baseline,max_vward:$product_baseline},affected_components:["route-tools","wan-guard"],affected_services:[],health_profile:"default",requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"test-key"}}' > "$signed"
     jq -cS . "$signed" > "$signed.canonical"
     openssl pkeyutl -sign -inkey "$WORK/private.pem" -rawin -in "$signed.canonical" -out "$signed.sig"
     signature=$(openssl base64 -A -in "$signed.sig")
@@ -89,6 +89,25 @@ for item in ROUTINE IMPORTANT CRITICAL; do
     make_manifest "priority-$item" "$item" 1 0.1.1-dev
     expect_code "priority $item validates" 0 run_update --dry-run
 done
+
+# Use independently signed fixtures, not a rewrite of signed version strings.
+for legacy in 0.2.0-rc.2.fix.39.31 0.2.0-rc.2.fix.40 0.2.0-rp.2; do
+    new_root "stable-$legacy"; make_package "stable-$legacy"
+    printf '%s\n' "$legacy" > "$ROOT/opt/share/vward/VERSION"
+    printf 'installed_version=%s\ninstalled_update_id=old\nlast_sequence=5\nmanifest_hash=old\nlast_health_check=old\n' "$legacy" > "$ROOT/opt/var/lib/vward/updater/committed.state"
+    make_manifest "stale-$legacy" CRITICAL 4 2.0 "$legacy"
+    expect_code "2.0 rejects a stale sequence over $legacy" 32 run_update --apply
+    make_manifest "stable-$legacy" CRITICAL 6 2.0 "$legacy"
+    expect_code "signed 2.0 installs over $legacy" 0 run_update --apply
+    expect_code "2.0 stays canonical in committed state over $legacy" 0 grep -qx 'installed_version=2.0' "$ROOT/opt/var/lib/vward/updater/committed.state"
+    make_manifest "equivalent-$legacy" CRITICAL 7 2.0.0 2.0.0
+    expect_code '2.0.0 cannot supersede equivalent 2.0' 32 run_update --apply
+done
+
+new_root stable-health; make_package stable-health
+make_manifest stable-health CRITICAL 1 2.0
+expect_code '2.0 health failure rolls back' 41 env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" VWARD_TEST_MANIFEST="$MANIFEST" VWARD_TEST_PACKAGE="$PACKAGE" VWARD_TEST_FORCE_HEALTH_FAIL=1 "$UPDATER/vward-update.sh" --apply
+expect_code '2.0 rollback restores the original program file' 0 grep -qx old "$ROOT/opt/bin/vward-route.sh"
 
 new_root malformed; make_package malformed; make_manifest malformed ROUTINE 1 0.1.1-dev
 jq 'del(.signed.package.sha256)' "$MANIFEST" > "$MANIFEST.bad" && MANIFEST=$MANIFEST.bad

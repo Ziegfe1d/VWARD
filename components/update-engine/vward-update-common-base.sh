@@ -488,6 +488,12 @@ vu_semver_valid() {
     IFS=$old_ifs
 }
 
+# Only the product gains a two-part stable name. Engine versions keep the
+# original grammar. Preserve the signed spelling in manifests and state.
+vu_product_version_valid() {
+    [ "$1" = 2.0 ] || vu_semver_valid "$1"
+}
+
 vu_version_cmp() {
     awk -v left="$1" -v right="$2" '
       function splitver(v, core, pre, p) { p=index(v,"-"); if (p) { core=substr(v,1,p-1); pre=substr(v,p+1) } else { core=v; pre="" } return core SUBSEP pre }
@@ -495,6 +501,7 @@ vu_version_cmp() {
       BEGIN {
         l=splitver(left); split(l,lv,SUBSEP); r=splitver(right); split(r,rv,SUBSEP)
         split(lv[1],lc,"."); split(rv[1],rc,".")
+        # AWK converts an absent patch field in product version 2.0 to zero.
         for(i=1;i<=3;i++){ if((lc[i]+0)<(rc[i]+0)){print -1;exit} if((lc[i]+0)>(rc[i]+0)){print 1;exit} }
         if(lv[2]=="" && rv[2]==""){print 0;exit} if(lv[2]==""){print 1;exit} if(rv[2]==""){print -1;exit}
         ln=split(lv[2],lp,"."); rn=split(rv[2],rp,"."); n=(ln>rn?ln:rn)
@@ -632,11 +639,11 @@ vu_manifest_static_policy() {
     manifest=$1
     version=$(jq -r '.signed.version' "$manifest")
     manifest_channel=$(jq -r '.signed.channel' "$manifest")
-    vu_semver_valid "$version" || return "$VU_COMPAT_ERROR"
+    vu_product_version_valid "$version" || return "$VU_COMPAT_ERROR"
     # A first install (vward-update.sh --install) has no version yet.
     if [ "${VU_FIRST_INSTALL:-0}" != 1 ]; then
         current_version=$(vu_installed_version) || return "$VU_COMPAT_ERROR"
-        vu_semver_valid "$current_version" || return "$VU_COMPAT_ERROR"
+        vu_product_version_valid "$current_version" || return "$VU_COMPAT_ERROR"
     fi
     [ "$manifest_channel" = "$channel" ] || return "$VU_COMPAT_ERROR"
     [ "$(jq -r '.signed.requires_reboot' "$manifest")" = false ] || return "$VU_COMPAT_ERROR"
@@ -646,7 +653,7 @@ vu_manifest_static_policy() {
     vu_version_lt "$minimum_updater_version" "$required_updater" && return "$VU_COMPAT_ERROR"
     min=$(jq -r '.signed.compatibility.min_vward' "$manifest")
     max=$(jq -r '.signed.compatibility.max_vward' "$manifest")
-    vu_semver_valid "$min" && vu_semver_valid "$max" || return "$VU_COMPAT_ERROR"
+    vu_product_version_valid "$min" && vu_product_version_valid "$max" || return "$VU_COMPAT_ERROR"
     return "$VU_OK"
 }
 

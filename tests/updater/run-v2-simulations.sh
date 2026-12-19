@@ -131,6 +131,20 @@ check 'the last run is recorded' grep -qx 'changed_files=1' "$ROOT/opt/var/lib/v
 check 'the version is committed' grep -qx 'installed_version=0.2.0-rc.2' "$ROOT/opt/var/lib/vward/updater/committed.state"
 check 'the engine stays in slot A' [ "$(slot)" = "$SLOTS/slots/A" ]
 
+# The stable product uses 2.0; the updater engine remains independently versioned.
+new_root stable-product
+printf '%s\n' 0.2.0-rp.2 > "$ROOT/opt/share/vward/VERSION"
+make_manifest stable-product 2.0 10 "$CUR_ENGINE"
+run --apply; rc=$?
+check 'signed per-file stable 2.0 applies over RP2' [ "$rc" -eq 0 ]
+check 'stable product spelling remains 2.0' grep -qx 'installed_version=2.0' "$ROOT/opt/var/lib/vward/updater/committed.state"
+make_manifest stable-equivalent 2.0.0 11 "$CUR_ENGINE"
+run --apply; rc=$?
+check 'newer sequence with equivalent stable 2.0.0 is rejected' [ "$rc" -eq 32 ]
+make_manifest stable-next 2.0.1 12 "$CUR_ENGINE"
+run --apply; rc=$?
+check 'stable 2.0 can upgrade to 2.0.1' [ "$rc" -eq 0 ]
+
 # 2. A file that differs from its signed sha256 stops everything.
 new_root tampered
 make_manifest tampered 0.2.0-rc.2 10 "$CUR_ENGINE"
