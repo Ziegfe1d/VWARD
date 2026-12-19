@@ -5930,7 +5930,19 @@ op_module_component() {
     case "$1" in awg|vless) ;; *) die invalid_component 64 ;; esac
     # Install (owner 02.11, «Управление»): the AmneziaWG program, the same download the engine does
     # by itself for the first tunnel (signed sums, checked); tunnels and routes are not touched.
-    case "$1:$2" in awg:install|vless:install)
+    case "$1:$2" in
+      vless:update-pinned)
+        case "${3:-}" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#3}" -eq 64 ] || die invalid_candidate 64
+        [ ! -s "$VLESS_TUNNELS" ] || die engine_in_use 75
+        [ -x "$VLESS_ENGINE" ] || die engine_unavailable
+        command -v unzip >/dev/null 2>&1 || command -v busybox >/dev/null 2>&1 || die unzip_unavailable
+        mi_out=$("$VLESS_ENGINE" install-pinned "$3" 2>/dev/null | tail -n 1)
+        case "$mi_out" in result=changed) done_ok "module-component vless update-pinned" changed ;; esac
+        mi_err=${mi_out#error=}; case "$mi_err" in ''|*[!a-z0-9_]*) mi_err=helper_failed ;; esac
+        die "$mi_err"
+        ;;
+      awg:install|vless:install)
         mi_engine=$AWG_ENGINE
         if [ "$1" = vless ]; then
             mi_engine=$VLESS_ENGINE

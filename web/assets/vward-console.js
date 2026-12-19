@@ -1608,12 +1608,21 @@ function dnsUpdateCandidate() {
   }
   return null;
 }
+function xrayUpdateCandidate() {
+  const versions = S.componentVersions || {}, c = versions.xray_update_candidate;
+  const installed = (versions.installed_versions || {}).vless;
+  const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  return c && c.installed === installed && version.test(c.candidate || '') &&
+    /^(mips|mipsle|arm64|arm)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
+}
 function componentDependencyRows(id) {
   const versions = (S.componentVersions || {}).installed_versions || {};
   const awg = S.awg || {};
   const awgVersion = awg.installed && /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/.test(awg.version || '') ? awg.version : null;
   const candidate = id === 'vward-dns' && dnsUpdateCandidate();
   const labels = [['Последняя версия у автора', 'Нет данных'], ['Проверенный пакет VWARD', candidate ? candidate.release + ' (DNS ' + candidate.version + ')' : 'Нет данных']];
+  const xray = id === 'vless' && xrayUpdateCandidate();
+  if (xray) labels.push(['Закреплённая сборка Xray', xray.candidate + ' (' + xray.arch + ')']);
   if (id === 'awg') return [
     ['Версия в локальной записи установки', awgVersion || 'Нет данных'],
     ['В составе сборки', 'amneziawg-go', '', null, '', 'Штатная сборка; версия библиотеки на роутере не считана.'],
@@ -1632,7 +1641,12 @@ function componentDependencyDetails(id) {
   const conf = candidate && confirm && confirm.name === candidate.manifest_hash ? confirmBox('update-apply-dns',
     'Установить VWARD ' + candidate.release + ' с DNS ' + candidate.version +
     '? Обновится весь VWARD; компоненты перезапустятся.', 'Установить VWARD') : '';
-  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || ''), { icon: 'tools', readonly: true });
+  const xray = id === 'vless' && xrayUpdateCandidate();
+  const xask = xray && !runningId ? btn('ask', 'save', 'Обновить Xray', 'primary',
+    ' data-confirm="update-pinned-xray" data-name="' + esc(xray.token) + '"') : '';
+  const xconf = xray && confirm && confirm.name === xray.token ? confirmBox('update-pinned-xray',
+    'Установить закреплённый Xray ' + xray.candidate + ' (' + xray.arch + ')? Туннели не запускаются.', 'Обновить Xray') : '';
+  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || ''), { icon: 'tools', readonly: true });
 }
 
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
@@ -5714,6 +5728,15 @@ const CONFIRMED = {
       { op: 'apply-dns-candidate', confirm: 'APPLY_DNS_VWARD_UPDATE', candidate: c.name },
       'update-data', 'Обновление VWARD установлено').then(() => Promise.all([
         load('update', true), load('status', true), load('componentVersions', true)
+      ])).then(render);
+  },
+  'update-pinned-xray': c => {
+    const candidate = xrayUpdateCandidate();
+    if (!candidate || candidate.token !== c.name) { toast('Кандидат Xray изменился, обновите карточку'); render(); return; }
+    return runLong('comp-vless', 'services',
+      { op: 'comp', id: 'vless', action: 'update-pinned', confirm: 'UPDATE_PINNED_XRAY', candidate: c.name },
+      'control-data', 'Закреплённый Xray обновлён').then(() => Promise.all([
+        load('status', true), load('awg', true), load('componentVersions', true)
       ])).then(render);
   },
   'update-retry': () => updateOp('retry', 'RETRY_UPDATE'),
