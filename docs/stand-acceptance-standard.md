@@ -67,6 +67,10 @@
       "data": {
         "interfaces": [
           {
+            "id": "L1",
+            "role": "lan"
+          },
+          {
             "id": "W1",
             "role": "wan"
           },
@@ -74,7 +78,8 @@
             "id": "T1",
             "role": "vpn"
           }
-        ]
+        ],
+        "tunnel_count": 1
       }
     },
     "routing": {
