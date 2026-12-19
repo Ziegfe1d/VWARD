@@ -103,6 +103,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "portable-import":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		portableImportCLI(os.Args[2], os.Args[3], os.Args[4])
 	case "list":
 		listCmd(os.Args[2:])
 	default:

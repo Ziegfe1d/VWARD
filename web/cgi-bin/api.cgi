@@ -349,7 +349,7 @@ ACTION="$(qget action)"
 [ -n "$ACTION" ] || ACTION=status
 
 case "$ACTION" in
-    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
+    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server|portable-import) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -411,8 +411,9 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
         echo '{"ok":false,"error":"request_guard_failed"}'
         exit 0
     }
-    case "${CONTENT_TYPE:-}" in
-        application/x-www-form-urlencoded|application/x-www-form-urlencoded\;*) ;;
+    case "$ACTION:${CONTENT_TYPE:-}" in
+        portable-import:application/json|portable-import:application/json\;*) ;;
+        *:application/x-www-form-urlencoded|*:application/x-www-form-urlencoded\;*) ;;
         *)
             echo 'Status: 415 Unsupported Media Type'
             header_json
@@ -421,7 +422,7 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
             ;;
     esac
     case "$ACTION" in
-        settings|control|update-control|config|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|smartdns-server) ;;
+        settings|control|update-control|config|portable-import|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|smartdns-server) ;;
         *)
             echo 'Status: 405 Method Not Allowed'
             header_json
@@ -3393,6 +3394,38 @@ if [ "$ACTION" = list-data ]; then
         if ($r | map(select(.[0] == "F")) | length) == 0 then {ok:false, error:"list_not_found"}
         else {ok:true, name:$name, description:([$r[] | select(.[0] == "D") | .[1]][0] // ""),
               include:[$r[] | select(.[0] == "I") | .[1]], exclude:[$r[] | select(.[0] == "E") | .[1]]} end'
+    exit 0
+fi
+
+if [ "$ACTION" = portable-import ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = POST ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    case "${CONTENT_TYPE:-}" in application/json|application/json\;*) ;; *) echo '{"ok":false,"error":"unsupported_media_type"}'; exit 0 ;; esac
+    ! updater_mutation_busy && console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+    trap console_mutation_leave EXIT
+    read_body 132096
+    [ "${#BODY}" -eq "$CONTENT_LENGTH" ] || { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    # The browser posts compact, bounded ASCII JSON. Canonical roundtrip
+    # excludes repeated fields and ambiguous encodings at this boundary.
+    PI_REQ=$(printf '%s' "$BODY" | "$JQ" -ces '
+        if length == 1 then first else error("invalid request") end |
+        if (keys == ["confirm","source","target"]) and
+           all(.[];type=="string") then . else error("invalid request") end') ||
+        { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    [ "$BODY" = "$PI_REQ" ] || { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    PI_TARGET=$(printf '%s' "$PI_REQ" | "$JQ" -r .target)
+    PI_CONFIRM=$(printf '%s' "$PI_REQ" | "$JQ" -r .confirm)
+    [ -z "$PI_CONFIRM" ] || printf '%s\n' "$PI_CONFIRM" | grep -Eq '^[a-f0-9]{64}$' ||
+        { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    PI_OUT=$(printf '%s' "$PI_REQ" | "$JQ" -rj .source | "$CONFIG_HELPER" portable-import "$PI_TARGET" "$PI_CONFIRM" 2>/dev/null)
+    PI_LAST=$(printf '%s\n' "$PI_OUT" | tail -n 1)
+    case "$PI_LAST" in
+      error=*) PI_ERR=${PI_LAST#error=}; case "$PI_ERR" in ''|*[!a-z0-9_]*) PI_ERR=helper_failed ;; esac
+               "$JQ" -cn --arg e "$PI_ERR" '{ok:false,error:$e}' ;;
+      *) printf '%s\n' "$PI_LAST" | "$JQ" -ce 'select(type=="object" and (.ok|type)=="boolean")' ||
+             echo '{"ok":false,"error":"helper_failed"}' ;;
+    esac
     exit 0
 fi
 
