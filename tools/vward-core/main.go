@@ -75,6 +75,14 @@ func main() {
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
 			os.Exit(1)
 		}
+	case "ru-wan-legacy":
+		if len(os.Args) != 7 {
+			usage()
+		}
+		if err := ruWANLegacyAction(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "ru-wan-status":
 		if len(os.Args) != 2 {
 			usage()

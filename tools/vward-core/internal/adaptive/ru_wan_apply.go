@@ -86,6 +86,10 @@ func CommitRUWAN(r exec.Router, j *journal.Journal, op, wan string, enable bool,
 		}
 		return p, nil
 	}
+	return runRUWANPlan(r, j, op, current, build)
+}
+
+func runRUWANPlan(r exec.Router, j *journal.Journal, op string, current *ndm.Model, build func(*ndm.Model) (*plan.Plan, error)) error {
 	p, err := build(current)
 	if err != nil || len(p.Steps) == 0 {
 		return err
@@ -108,7 +112,7 @@ func CommitRUWAN(r exec.Router, j *journal.Journal, op, wan string, enable bool,
 				if prefix.Apply(step.Cmd) != nil {
 					return nil, nil
 				}
-				if ruWANImagesMatch(after, prefix) {
+				if ruWANImagesMatch(after, prefix, p) {
 					return p.Undo(i + 1), current
 				}
 			}
@@ -124,8 +128,13 @@ func CommitRUWAN(r exec.Router, j *journal.Journal, op, wan string, enable bool,
 	return nil
 }
 
-func ruWANImagesMatch(a, b *ndm.Model) bool {
-	return ServiceRouteImageFor(a, RUWANGroup) == ServiceRouteImageFor(b, RUWANGroup)
+func ruWANImagesMatch(a, b *ndm.Model, p *plan.Plan) bool {
+	for _, step := range p.Steps {
+		if a.Fingerprint(step.Area) != b.Fingerprint(step.Area) {
+			return false
+		}
+	}
+	return true
 }
 
 func ruWANReceipt(j *journal.Journal, m *ndm.Model) (*plan.Plan, error) {
@@ -133,7 +142,10 @@ func ruWANReceipt(j *journal.Journal, m *ndm.Model) (*plan.Plan, error) {
 	if group == nil {
 		return nil, fmt.Errorf("RU WAN: route has no owned group")
 	}
-	id := strings.Trim(group.Description, "\"")
+	id, legacyIdentity, migrated := strings.Cut(strings.Trim(group.Description, "\""), " legacy:")
+	if migrated && (legacyIdentity == "" || legacyIdentity != ruWANLegacyIdentity(m)) {
+		return nil, fmt.Errorf("RU WAN: legacy route or group identity changed")
+	}
 	if !ruWANOperation.MatchString(id) || !j.Saved(id) {
 		return nil, fmt.Errorf("RU WAN: no saved creation receipt")
 	}
@@ -153,9 +165,20 @@ func ruWANReceipt(j *journal.Journal, m *ndm.Model) (*plan.Plan, error) {
 			return nil, err
 		}
 	}
-	if bare.Groups[RUWANGroup] != nil || len(bare.RoutesOf(RUWANGroup)) != 0 ||
-		p.Pre[groupArea] != bare.Fingerprint(groupArea) || p.Pre[routeArea] != bare.Fingerprint(routeArea) {
-		return nil, fmt.Errorf("RU WAN: receipt does not restore pre-install state")
+	for _, step := range undo.Steps {
+		if step.Area == "group:AdaptiveAuto" && migrated && legacyAdditiveRestore(m, bare, p, undo.Steps) {
+			continue
+		}
+		if step.Area == "group:AdaptiveAuto" && !migrated {
+			return nil, fmt.Errorf("RU WAN: missing legacy identity in receipt")
+		}
+		if p.Post[step.Area] != m.Fingerprint(step.Area) ||
+			p.Pre[step.Area] != bare.Fingerprint(step.Area) {
+			return nil, fmt.Errorf("RU WAN: receipt does not restore pre-install state")
+		}
+	}
+	if bare.Groups[RUWANGroup] != nil || len(bare.RoutesOf(RUWANGroup)) != 0 {
+		return nil, fmt.Errorf("RU WAN: receipt left unexpected native rules")
 	}
 	return undo, nil
 }
@@ -182,7 +205,12 @@ func reverseRUWAN(commands, undo []string) (*plan.Plan, error) {
 		back := commands[len(commands)-1-i]
 		a := area(cmd)
 		if a == "" || area(back) != a {
-			return nil, fmt.Errorf("RU WAN: receipt contains foreign changes")
+			prefix := "object-group fqdn AdaptiveAuto exclude "
+			name, ok := strings.CutPrefix(back, prefix)
+			if !ok || normalizeName(name) != name || name == "" || cmd != "no "+back {
+				return nil, fmt.Errorf("RU WAN: receipt contains foreign changes")
+			}
+			a = "group:AdaptiveAuto"
 		}
 		p.Steps = append(p.Steps, plan.Step{Area: a, Cmd: cmd, Undo: back})
 	}

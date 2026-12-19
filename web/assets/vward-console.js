@@ -2366,6 +2366,41 @@ function resetPanel() {
 /* ---------- Управление ----------
    Every switch of VWARD in one place (owner 2026-10-17): the same switches, handlers and
    confirmations as on their own pages, so nothing new runs on the router. */
+const RULegacy = { plan: null, busy: false };
+function ruLegacyPanel(ready) {
+  if (!ready) return '';
+  const pick = RULegacy.plan, disabled = RULegacy.busy ? ' disabled' : '';
+  if (!pick) return '<div class="panel-actions">' +
+    btn('ru-legacy-review', 'list', 'Проверить старые записи автоподбора', '', disabled) + '</div>';
+  return '<p>Происхождение записей неизвестно. Выбери только те домены и поддомены, которые точно можно пустить напрямую. Остальные останутся через VPN.</p>' +
+    pick.eligible.map(h => '<label><input type="checkbox" class="ru-legacy-choice" value="' + esc(h) + '"' + disabled + '> ' + esc(h) + '</label><br>').join('') +
+    '<div class="panel-actions">' + btn('ru-legacy-review', 'refresh', 'Обновить список', '', disabled) +
+    btn('ru-legacy-apply', 'check', 'Подтвердить перенос выбранных', 'primary', disabled) + '</div>';
+}
+async function ruLegacyAction(action) {
+  if (RULegacy.busy) return;
+  const pick = RULegacy.plan;
+  const selected = action === 'apply' ? [...document.querySelectorAll('.ru-legacy-choice:checked')].map(e => e.value) : [];
+  if (action === 'apply' && (!pick || !selected.length)) { toast('Выбери домены для переноса'); return; }
+  if (action === 'apply' && !window.confirm('Направить эти домены и их поддомены через WAN?\n' + selected.join('\n'))) return;
+  RULegacy.busy = true; render();
+  try {
+    const x = await apiPost('ru-wan-legacy', action === 'review' ? { action: action } : {
+      action: action, target: selected.join(':'), confirm: pick.token
+    });
+    if (!x.ok) {
+      RULegacy.plan = null;
+      toast('Не применено: ' + errText(x));
+    } else if (action === 'review' && x.plan && Array.isArray(x.plan.eligible)) {
+      RULegacy.plan = x.plan;
+    } else if (action === 'apply') {
+      RULegacy.plan = null;
+      toast('Выбранные правила сохранены. Фактический выход не измерен.');
+      await load('config', true, true);
+    }
+  } catch (e) { RULegacy.plan = null; toast('Ошибка: ' + e.message); }
+  finally { RULegacy.busy = false; render(); }
+}
 function controlPage() {
   const ok = cfgOk(), a = S.ads || {}, g = a.dns_guard || {}, L = S.lists, x = S.ext || {}, fw = x.firmware || {};
   // A group with nothing to set is left out (fix.38: no empty cards).
@@ -2591,7 +2626,9 @@ const RENDER = {
           r.ip && r.ip.managed_routes ? fmtInt(r.ip.managed_routes) + ' ' + plural(num(r.ip.managed_routes) || 0, 'подсеть', 'подсети', 'подсетей') : ''],
         ['Обновление IP-категорий', ipSyncStamp((r.ip || {}).last_sync), '', 'a-policy']
       ])) +
-      '<details class="block"><summary class="block-head"><h2>Расширенные</h2></summary><div class="panel"><dl class="kv">' + ruSwitch + '</dl></div></details>' +
+      '<details class="block"' + (RULegacy.busy || RULegacy.plan ? ' open' : '') + '><summary class="block-head"><h2>Расширенные</h2></summary><div class="panel"><dl class="kv">' + ruSwitch + '</dl>' +
+        ruLegacyPanel(cfgOk() && ruState === 'off' && ru.ru_wan_legacy_proof_present === true && ru.ru_wan_legacy_auth === true) +
+        (ruState === 'off' && ru.ru_wan_legacy_proof_present === true && ru.ru_wan_legacy_auth !== true ? '<p>Для переноса старых записей войдите в панель.</p>' : '') + '</div></details>' +
       panel('История', kv([['Сверка маршрутов', '', '', 'a-routing']]));
   },
 
@@ -6040,6 +6077,8 @@ document.addEventListener('click', e => {
   else if (a === 'all-check') extOp('check').then(() => updateOp('check'));
   else if (a === 'confirm-no') { confirm = null; render(); }
   else if (a === 'vward-on') { t.disabled = true; vwardPower('on'); }
+  else if (a === 'ru-legacy-review') ruLegacyAction('review');
+  else if (a === 'ru-legacy-apply') ruLegacyAction('apply');
   else if (a === 'confirm-yes') { const c = confirm; confirm = null; const id = c && /^list-merge-/.test(c.id) ? 'list-merge' : c && /^sd-drop:/.test(c.id) ? 'sd-drop' : c && /^svrec-(accept|restore):/.test(c.id) ? c.id.split(':')[0] : c && c.id; if (c && CONFIRMED[id]) CONFIRMED[id](c); else render(); }
   else if (a === 'ads-urule') { t.disabled = true; adsUserRule(t.dataset.op, t.dataset.kind, t.dataset.dom); }
   else if (a === 'ads-chain-block') { t.disabled = true; adsChainBlock(t.dataset.doms.split(' ').filter(d => DOMAIN.test(d))); }

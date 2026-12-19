@@ -450,7 +450,7 @@ routing_operation_check() {
             routing_scope_check group "${ARG1:-}"
             routing_scope_check domain "${ARG3:-}" ;;
         list|domain-category|service|service-category|services-refresh|service-recover|ai|policy-group|ip-category|\
-        smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|ru-wan|adaptive-mode|classifier|\
+        smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|ru-wan|ru-wan-legacy|adaptive-mode|classifier|\
         tunnel|tunnel-delete|tunnel-subnet|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|\
         tunnel-return|tunnel-fallback|backup-restore|reset|cleanup|agh-component|module-component|\
         component|component-recover)
@@ -792,6 +792,29 @@ op_ru_wan() {
         die ru_wan_not_applied 75
     }
     done_ok "ru-wan $1" changed
+}
+
+op_ru_wan_legacy() {
+    case "$1" in
+        review)
+            ru_out="$(sh "$ROUTE_ENGINE_INIT" core-ru-wan-legacy review 2>&1)" || {
+                printf 'reason=%s\n' "$(printf '%s\n' "$ru_out" | tail -n 1)"
+                die ru_wan_not_applied 75
+            }
+            printf 'ru_wan_review=%s\n' "$ru_out"
+            done_ok "ru-wan-legacy review" unchanged ;;
+        apply)
+            case "$2" in ''|*[!0-9a-f]*) die invalid_value 64 ;; esac
+            [ "${#2}" -eq 64 ] || die invalid_value 64
+            case "$3" in ''|*[!a-z0-9.:-]*) die invalid_value 64 ;; esac
+            [ "${#3}" -le 3584 ] || die invalid_value 64
+            ru_out="$(sh "$ROUTE_ENGINE_INIT" core-ru-wan-legacy apply "$2" "$3" 2>&1)" || {
+                printf 'reason=%s\n' "$(printf '%s\n' "$ru_out" | tail -n 1)"
+                die ru_wan_not_applied 75
+            }
+            done_ok "ru-wan-legacy apply" changed ;;
+        *) die invalid_value 64 ;;
+    esac
 }
 
 # adaptive-mode 0|1: the mode marker is independent of the legacy write lock.
@@ -6060,6 +6083,7 @@ case "$OP" in
     agh-component|module-component) [ "$#" -ge 1 ] && [ "$#" -le 3 ] || die usage 64 ;;
     smartdns-keenetic) [ "$#" -eq 2 ] || die usage 64 ;;
     component-recover) [ "$#" -eq 1 ] || die usage 64 ;;
+    ru-wan-legacy) case "$1" in review) [ "$#" -eq 1 ] ;; apply) [ "$#" -eq 3 ] ;; *) false ;; esac || die usage 64 ;;
     service-recover) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
     *) [ "$#" -eq 2 ] || die usage 64 ;;
 esac
@@ -6112,7 +6136,7 @@ esac
 # Check before any file-only/AGH-only dispatch, then again under CHANGE for
 # router mutations, closing the wait-for-lock window.
 case "$OP" in
-    route-domain|force-vpn|adaptive|domain-category|domain-list|domain-list-watch|list-mode|list|list-domain|service|service-category|services-refresh|tunnel|tunnel-delete|tunnel-subnet|policy-group|smartdns-domain|smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|backup-restore|reset|agh-component|module-component|component|component-recover|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|tunnel-return|tunnel-fallback|wan-guard|ru-wan|adaptive-mode|classifier|ip-category|ai)
+    route-domain|force-vpn|adaptive|domain-category|domain-list|domain-list-watch|list-mode|list|list-domain|service|service-category|services-refresh|tunnel|tunnel-delete|tunnel-subnet|policy-group|smartdns-domain|smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|backup-restore|reset|agh-component|module-component|component|component-recover|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|tunnel-return|tunnel-fallback|wan-guard|ru-wan|ru-wan-legacy|adaptive-mode|classifier|ip-category|ai)
         routing_recovery_check ;;
 esac
 case "$OP" in
@@ -6132,6 +6156,7 @@ case "$OP" in
     wan-guard) op_guard_flag wan-guard "$WAN_GUARD_FLAG" "$ARG1" ;;
     component) op_component "$ARG1" "$ARG2" ;;
     ru-wan) op_ru_wan "$ARG1" ;;
+    ru-wan-legacy) op_ru_wan_legacy "$ARG1" "$ARG2" "$ARG3" ;;
     adaptive-mode) op_adaptive_mode "$ARG1" ;;
     adaptive-ads) op_adaptive_ads "$ARG1" ;;
     adaptive-dnsblock) op_adaptive_dnsblock "$ARG1" ;;

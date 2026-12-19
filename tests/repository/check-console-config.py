@@ -130,6 +130,18 @@ with tempfile.TemporaryDirectory() as tmp:
     run("ru-wan", "0", expect="result=changed", rc=0)
     if ru_calls.read_text().splitlines() != ["core-ru-wan 1", "core-ru-wan 0"]:
         fail("RU WAN requested the wrong native operation")
+    for args in [
+        ("ru-wan-legacy", "apply", "bad", "one.example.ru"),
+        ("ru-wan-legacy", "apply", "a" * 64, "*.example.ru"),
+    ]:
+        run(*args, expect="error=invalid_value", rc=64)
+    run("ru-wan-legacy", "review", expect="error=ru_wan_not_applied", rc=75)
+    run("ru-wan-legacy", "apply", "a" * 64, "one.example.ru:two.example.ru", expect="error=ru_wan_not_applied", rc=75)
+    if ru_calls.read_text().splitlines()[-2:] != [
+        "core-ru-wan-legacy review",
+        "core-ru-wan-legacy apply " + "a" * 64 + " one.example.ru:two.example.ru",
+    ]:
+        fail("legacy migration must carry only the exact approval and selected names")
     if (tmp / "running.cfg.log").exists():
         fail("RU WAN must not call native CLI without shared admission")
     for cache in [panel_cache, router_cache]:

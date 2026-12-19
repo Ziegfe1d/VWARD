@@ -34,12 +34,13 @@ type Writer struct {
 
 // Batch result.
 type Batch struct {
-	Added   []string // in the group, proven
-	Would   []string // observation: what would have been added
-	Skipped []string // already in the group, or no room
-	Removed []string // taken out, proven
-	Model   *ndm.Model
-	Why     string // why nothing was written ("" when written)
+	Added            []string // in the group, proven
+	InsertionReceipt string   // native verified insertion batch, only with Added
+	Would            []string // observation: what would have been added
+	Skipped          []string // already in the group, or no room
+	Removed          []string // taken out, proven
+	Model            *ndm.Model
+	Why              string // why nothing was written ("" when written)
 }
 
 var ErrNoGroup = errors.New("adaptive: the group or its VPN route is missing")
@@ -136,6 +137,7 @@ func (w *Writer) AddForTunnel(hosts []string, now time.Time, tunnel string) (*Ba
 	for _, s := range p.Steps {
 		b.Added = append(b.Added, strings.TrimPrefix(s.Cmd, "object-group fqdn "+w.Group+" include "))
 	}
+	b.InsertionReceipt = op
 	w.dirty = w.SaveEvery > 0
 	if w.KeepOps > 0 {
 		w.J.Prune("adaptive-", w.KeepOps)

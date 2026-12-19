@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -106,4 +107,96 @@ func ruWANStatus(input io.Reader) string {
 		return "unknown"
 	}
 	return adaptive.RUWANStatus(&journal.Journal{Dir: defaultJournal}, ndm.ParseRunning(string(b)))
+}
+
+var ruLegacyProtectedName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$`)
+
+func ruLegacyProtected(etc string) ([]string, error) {
+	file := filepath.Join(etc, "force-vpn.conf")
+	st, err := os.Lstat(file)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 || st.Size() > 65536 {
+		return nil, fmt.Errorf("RU WAN: protected VPN names are unreadable")
+	}
+	owner, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("RU WAN: protected VPN names have unknown owner")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil || int64(len(b)) != st.Size() {
+		return nil, fmt.Errorf("RU WAN: protected VPN names changed")
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(line)), "*.")
+		if host == "" {
+			continue
+		}
+		if !ruLegacyProtectedName.MatchString(host) {
+			return nil, fmt.Errorf("RU WAN: unsupported protected name")
+		}
+		out = append(out, host)
+	}
+	return out, nil
+}
+
+func ruWANLegacyAction(action, etc, lock, token, selection string, output io.Writer) error {
+	if action != "review" && action != "apply" {
+		return fmt.Errorf("RU WAN: invalid legacy operation")
+	}
+	owner, err := os.ReadFile(filepath.Join(lock, "pid"))
+	if err != nil || strings.TrimSpace(string(owner)) != strconv.Itoa(os.Getppid()) {
+		return fmt.Errorf("RU WAN: routing admission is missing")
+	}
+	client := rci.New("", false)
+	version := func() ([]byte, error) { return client.Get("show/version") }
+	admit := func(want string) error {
+		wan, err := ruWANCapability(filepath.Join(etc, "ru-wan-accepted"), version)
+		if err != nil {
+			return err
+		}
+		legacy, err := ruWANCapability(filepath.Join(etc, "ru-wan-legacy-accepted"), version)
+		if err != nil || legacy != wan || (want != "" && want != wan) {
+			return fmt.Errorf("RU WAN: отдельная приёмка переноса отсутствует")
+		}
+		return nil
+	}
+	wan, err := ruWANCapability(filepath.Join(etc, "ru-wan-accepted"), version)
+	if err != nil {
+		return err
+	}
+	if err := admit(wan); err != nil {
+		return err
+	}
+	r := router.New(client, false)
+	protected := func() ([]string, error) { return ruLegacyProtected(etc) }
+	if action == "review" {
+		if token != "" || selection != "" {
+			return fmt.Errorf("RU WAN: unexpected review input")
+		}
+		m, _, err := r.Full()
+		if err != nil {
+			return err
+		}
+		veto, err := protected()
+		if err != nil {
+			return err
+		}
+		plan, err := adaptive.ReviewRUWANLegacy(m, wan, veto)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(output).Encode(plan)
+	}
+	if len(token) != 64 || len(selection) > 3584 || selection == "" {
+		return fmt.Errorf("RU WAN: explicit selection required")
+	}
+	var id [12]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	return adaptive.CommitRUWANLegacy(r, &journal.Journal{Dir: defaultJournal}, fmt.Sprintf("ruwan-%x", id[:]), wan, token, strings.Split(selection, ":"), admit, protected)
 }

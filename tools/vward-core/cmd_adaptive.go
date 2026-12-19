@@ -858,7 +858,7 @@ func runAdaptive(args []string) {
 				count("added", len(b.Added))
 				for _, h := range b.Added {
 					log.put("ADDED", h, f.group)
-					name := &adaptive.Name{Added: time.Now(), Why: why[h]}
+					name := &adaptive.Name{Added: time.Now(), Why: why[h], InsertionReceipt: b.InsertionReceipt}
 					if dnsProof[h] {
 						name.DNSVia = f.tunDev
 					}

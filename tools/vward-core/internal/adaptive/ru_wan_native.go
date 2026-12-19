@@ -22,6 +22,12 @@ type RUWANPreview struct {
 // firmware accepts public suffixes, exclusion precedence, or WAN egress.
 // Existing VWARD groups need a separate journal-backed ownership check.
 func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
+	return previewRUWAN(m, wan, nil)
+}
+
+// An explicit owner selection can preserve the unselected legacy entries on
+// VPN. Never infer ownership or silently broaden the WAN scope.
+func previewRUWAN(m *ndm.Model, wan string, retained map[string]bool) RUWANPreview {
 	if m == nil {
 		return RUWANPreview{State: "unknown", Reason: "configuration missing"}
 	}
@@ -63,6 +69,15 @@ func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
 				continue
 			}
 			if strings.EqualFold(group, "AdaptiveAuto") {
+				if retained != nil {
+					switch {
+					case suffixOf(name, g.Exclude) != "":
+						continue
+					case retained[name]:
+						exclusions[name] = true
+						continue
+					}
+				}
 				return RUWANPreview{State: "conflict", Reason: "legacy automatic membership requires migration: " + name}
 			}
 			root := suffixOf(name, roots)
