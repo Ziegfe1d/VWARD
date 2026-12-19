@@ -166,6 +166,9 @@ func reverseRUWAN(commands, undo []string) (*plan.Plan, error) {
 	}
 	area := func(cmd string) string {
 		f := strings.Fields(strings.TrimPrefix(cmd, "no "))
+		if len(f) > 2 && f[0] == "dns-proxy" && f[1] == "no" {
+			f = append(f[:1], f[2:]...)
+		}
 		if len(f) >= 3 && f[0] == "object-group" && f[1] == "fqdn" && f[2] == RUWANGroup {
 			return "group:" + RUWANGroup
 		}
