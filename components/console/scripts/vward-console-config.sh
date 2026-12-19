@@ -652,11 +652,20 @@ route_group_change() {
 portable_list_plan_json() {
     "$JQ" -ces '
       def exact($wanted): type == "object" and (keys == ($wanted | sort));
+      def lower: . >= 97 and . <= 122;
+      def upper: . >= 65 and . <= 90;
+      def digit: . >= 48 and . <= 57;
+      def alnum: lower or digit;
       def name:
-        type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z") and ascii_downcase != "adaptiveauto";
+        type == "string" and length >= 1 and length <= 64 and
+        (explode | (.[0] | alnum or upper) and all(.[]; alnum or upper or . == 45 or . == 46 or . == 95)) and
+        ascii_downcase != "adaptiveauto";
+      def domain_label:
+        length >= 1 and length <= 63 and
+        (explode | (.[0] | alnum) and (.[-1] | alnum) and all(.[]; alnum or . == 45));
       def domain:
-        type == "string" and length <= 253 and (test("\\A[0-9.]+\\z") | not) and
-        (split(".") | length >= 2 and all(.[]; test("\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z")));
+        type == "string" and length <= 253 and (explode | any(.[]; (digit or . == 46) | not)) and
+        (split(".") | length >= 2 and all(.[]; domain_label));
       def rules:
         (.include | type == "array") and (.exclude | type == "array") and
         ((.include | length) + (.exclude | length) <= 1000) and
@@ -667,7 +676,7 @@ portable_list_plan_json() {
       .source as $raw | .target as $dst | ($raw | fromjson) as $src |
       if ($src | exact(["format", "version", "list"]) and .format == "vward-portable-domain-list" and .version == 1
         and (.list | exact(["name", "include", "exclude"]) and (.name | name) and rules))
-        and (($raw | gsub("[ \t\r\n]"; "")) == ($src | tojson))
+        and (($raw | explode | map(select(. != 32 and . != 9 and . != 13 and . != 10)) | implode) == ($src | tojson))
       then . else error("invalid portable list") end |
       if ($dst | exact(["name", "eligible", "route", "include", "exclude"]) and
         (.name | name) and .eligible == true and .route == "" and rules)

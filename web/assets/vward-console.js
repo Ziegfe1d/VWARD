@@ -4872,9 +4872,8 @@ function portableParse(raw) {
   if (raw.replace(/[ \t\r\n]+/g, '') !== JSON.stringify(o)) throw Error('Файл содержит неоднозначные поля.');
   return o;
 }
-function portableFromRouter(expected, reply, count) {
-  if (!reply || !reply.ok || reply.name !== expected ||
-      !Number.isSafeInteger(count) || count < 0 || !Array.isArray(reply.include) || reply.include.length !== count) throw Error('Не удалось прочитать список целиком.');
+function portableFromRouter(expected, reply) {
+  if (!reply || !reply.ok || reply.name !== expected) throw Error('Не удалось прочитать список целиком.');
   // Never serialize the full API answer: it also holds local metadata.
   const data = portableValidate({ format: PORTABLE_KIND, version: 1,
     list: { name: reply.name, include: reply.include, exclude: reply.exclude } });
@@ -4882,13 +4881,32 @@ function portableFromRouter(expected, reply, count) {
   if (result.length > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
   return result;
 }
+function portableExportReason(code, selected) {
+  switch (code) {
+    case 'portable_provenance_unavailable':
+      return 'Не удалось подтвердить происхождение списков. Экспорт недоступен; маршруты не изменены.';
+    case 'portable_provenance_changed':
+    case 'portable_list_not_manual':
+    case 'list_not_found':
+      return 'Список изменился или больше не доступен для экспорта. Нажми «Экспорт списков» и обнови список.';
+    case 'router_config_unavailable':
+      return 'Не удалось прочитать свежий список на роутере. Повтори попытку позже.';
+    case 'portable_list_too_large':
+      return 'Список превышает 1000 правил. Файл не создан.';
+    case 'portable_rule_unsupported':
+      return 'В списке есть правила, которые этот формат не поддерживает. Файл не создан.';
+    default:
+      return selected ? 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' :
+        'Не удалось прочитать список групп.';
+  }
+}
 function portableBackups() {
   const x = portableState || {};
   const options = x.names && x.names.length ?
     '<label>Список <select class="input" data-portable-list aria-label="Список для экспорта"><option value="">Выберите список</option>' +
       x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
-  return '<div class="field"><p class="panel-desc"><b>Перенос настроек (предпросмотр)</b>. JSON содержит только правила включения и исключения одного выбранного вручную списка. Маршрут, VPN и остальные настройки не переносятся.</p>' +
-    '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт настроек', '', x.busy ? ' disabled' : '') + '</div>' +
+  return '<div class="field"><p class="panel-desc"><b>Перенос настроек (предпросмотр)</b>. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
+    '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
     options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
     (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
     (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
@@ -4900,14 +4918,14 @@ async function portableLoadLists() {
   const ticket = ++portableEpoch;
   portableState = { busy: true, info: 'Читаем список групп…' }; render();
   try {
-    const data = await apiGet('lists-data', { view: 'summary' });
+    const data = await apiGet('portable-list');
     if (ticket !== portableEpoch) return;
-    if (!data || !data.ok || data.stale_at != null || !Array.isArray(data.lists)) throw Error('Свежий список групп недоступен.');
-    const counts = new Map(data.lists.filter(l => l && portableName(l.name) && !listOwn(l) &&
-      Number.isSafeInteger(l.count) && l.count >= 0 && l.count <= PORTABLE_RULES).map(l => [l.name, l.count]));
-    const names = [...counts.keys()].sort();
-    portableState = names.length && names.length <= 128 ? { counts, names, info: 'Выбери только собственный ручной список.' } :
-      { info: names.length ? 'Слишком много списков для экспорта из панели.' : 'Нет списков для экспорта.' };
+    if (!data || !data.ok || !Array.isArray(data.names)) {
+      portableState = { info: portableExportReason(data && data.error, false) }; render(); return;
+    }
+    const names = data.names.filter(portableName).sort();
+    portableState = names.length && names.length <= 128 ? { names, info: 'Выбери ручной список.' } :
+      { info: names.length ? 'Слишком много списков для экспорта из панели.' : 'Нет ручных списков с подтверждённым происхождением. Список может быть виден в маршрутах, но недоступен для экспорта.' };
   } catch (e) {
     if (ticket !== portableEpoch) return;
     portableState = { info: 'Не удалось прочитать список групп.' };
@@ -4915,19 +4933,22 @@ async function portableLoadLists() {
   render();
 }
 async function portableExportList(name) {
-  const { names, counts } = portableState || {};
-  if (!names || !counts || !counts.has(name)) return;
+  const { names } = portableState || {};
+  if (!names || !names.includes(name)) return;
   const ticket = ++portableEpoch;
   portableState = { busy: true, info: 'Читаем выбранный список…' }; render();
   try {
-    const reply = await apiGet('list-data', { name });
+    const reply = await apiGet('portable-list', { name });
     if (ticket !== portableEpoch) return;
-    const content = portableFromRouter(name, reply, counts.get(name));
+    if (!reply || !reply.ok) {
+      portableState = { names, info: portableExportReason(reply && reply.error, true) }; render(); return;
+    }
+    const content = portableFromRouter(name, reply);
     download('vward-domain-list-' + today() + '.json', content, 'application/json;charset=utf-8');
-    portableState = { counts, names, info: 'Файл экспорта подготовлен.' };
+    portableState = { names, info: 'Файл экспорта подготовлен.' };
   } catch (e) {
     if (ticket !== portableEpoch) return;
-    portableState = { counts, names, info: 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' };
+    portableState = { names, info: 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' };
   }
   render();
 }

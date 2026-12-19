@@ -44,5 +44,11 @@ reject(dest={**target,"include":["mail.example"]})
 reject(dest={**target,"exclude":["a.example"]})
 reject(dest={**target,"description":"not part of target transcript"})
 reject(raw='{"version":99,'+json.dumps(source)[1:])
+reject({**source, "list":{**source["list"],"include":["é.example"]}})
+reject({**source, "list":{**source["list"],"include":["x-.example"]}})
+reject({**source, "list":{**source["list"],"include":["x..example"]}})
+reject({**source, "list":{**source["list"],"include":["a"*64+".example"]}})
+assert plan(dest={**target, "name":"9Z._-"}).returncode == 0
+assert plan(data={**source, "list":{**source["list"],"include":["a"*63+".example","a-b.example"]}}).returncode == 0
 reject(raw=' ' * (128*1024+1))
 print("PORTABLE_LIST_PLAN=PASS")
