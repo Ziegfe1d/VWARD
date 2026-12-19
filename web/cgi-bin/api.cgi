@@ -349,7 +349,7 @@ ACTION="$(qget action)"
 [ -n "$ACTION" ] || ACTION=status
 
 case "$ACTION" in
-    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
+    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -3393,6 +3393,71 @@ if [ "$ACTION" = list-data ]; then
         if ($r | map(select(.[0] == "F")) | length) == 0 then {ok:false, error:"list_not_found"}
         else {ok:true, name:$name, description:([$r[] | select(.[0] == "D") | .[1]][0] // ""),
               include:[$r[] | select(.[0] == "I") | .[1]], exclude:[$r[] | select(.[0] == "E") | .[1]]} end'
+    exit 0
+fi
+
+# Explicit adoption is required; names, route/watch state, and unknown groups are not proof.
+if [ "$ACTION" = portable-list ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    NAME="$(qget name)"
+    portable_inventory() {
+        p_conf=${VWARD_DOMAIN_LISTS_CONF:-$CONFIG_ETC/route-engine/domain-lists.conf}
+        p_links="$CONFIG_ETC/services/enabled.tsv"
+        p_txn=${VWARD_CONSOLE_BACKUP_DIR:-/opt/var/backups/vward/console-config}/service-transactions
+        for p_pending in "$p_txn"/txn.*/pending; do [ ! -e "$p_pending" ] || return 1; done
+        p_m=$(awk -F= '$1 ~ /^managed\./ {print "M\t" substr($1,9) "\t" $2}' "$p_conf") || return 1
+        p_s=
+        if [ -e "$p_links" ]; then
+            p_s=$(awk -F '\t' 'NF>=3 && $2!="" {print "S\t" $2; next} NF {bad=1} END {exit bad}' "$p_links") || return 1
+        fi
+        printf '%s\n%s\n' "$p_m" "$p_s" | LC_ALL=C awk -F '\t' -v own="$VWARD_POLICY_GROUP" '
+            $1=="M" { m[$2]=$3 } $1=="S" { s[$2]=1 }
+            END {for (g in m) if (m[g]=="1" && !(g in s) && g!=own && tolower(g)!="adaptiveauto" &&
+                length(g)<=64 && g ~ /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/) print g}' | LC_ALL=C sort
+    }
+    [ "$PROFILE_READY" = true ] && [ -n "${VWARD_POLICY_GROUP:-}" ] && PL_OWN="$(portable_inventory)" ||
+        { echo '{"ok":false,"error":"portable_provenance_unavailable"}'; exit 0; }
+    if [ -n "$NAME" ]; then
+        printf '%s\n' "$NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' &&
+        printf '%s\n' "$PL_OWN" | grep -Fqx -- "$NAME" ||
+            { echo '{"ok":false,"error":"portable_list_not_manual"}'; exit 0; }
+    fi
+    # Fresh and uncached, only in response to a picker/export action.
+    if [ -z "${VWARD_NDMC:-}" ] && command -v vward_rci_get >/dev/null 2>&1; then
+        PL_RCI="$(vward_rci_get show/running-config 12)" &&
+            PL_RAW="$(printf '%s\n' "$PL_RCI" | "$JQ" -er '.message |
+               if type=="array" and length>0 and all(.[];type=="string") then .[] else error("invalid configuration") end' 2>/dev/null)" ||
+            PL_RAW=
+    elif command -v timeout >/dev/null 2>&1; then
+        PL_RAW="$(timeout -k 2 12 "${VWARD_NDMC:-ndmc}" -c 'show running-config' 2>/dev/null)" || PL_RAW=
+    else
+        PL_RAW=
+    fi
+    [ -n "$PL_RAW" ] || { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
+    PL_AFTER="$(portable_inventory)" && [ "$PL_AFTER" = "$PL_OWN" ] ||
+        { echo '{"ok":false,"error":"portable_provenance_changed"}'; exit 0; }
+    PL_ROWS=$(printf '%s\n' "$PL_RAW" | tr -d '\r' | LC_ALL=C awk -v names="$PL_OWN" -v wanted="$NAME" '
+        BEGIN {n=split(names,a,"\n"); for(i=1;i<=n;i++) manual[a[i]]=1}
+        /^[[:space:]]*(Command::|[Ee][Rr][Rr][Oo][Rr][: ]|[Ff]ailed[: ])/ {bad=1}
+        /^object-group fqdn / {if (g!="") bad=1; g=$3; seen=1; next}
+        /^(dns-proxy$|interface |ip |system$)/ {seen=1}
+        /^!/ {if (g!="" && (g in manual) && (g==wanted || (wanted=="" && ++listed<=129))) print "G\t" g; g=""; next}
+        g!="" && g==wanted && ($1=="include" || $1=="exclude") {
+            if (NF!=2) {if (!unsupported++) print "U\t" g; next}
+            if (++rules<=1001) print ($1=="include"?"I":"E") "\t" tolower($2)
+        }
+        END {exit bad || !seen || g!=""}') ||
+        { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
+    PL_JSON=$(printf '%s\n' "$PL_ROWS" | "$JQ" -Rnc --arg name "$NAME" '
+      [inputs | split("\t") | select(length==2)] as $r |
+      if $name=="" then {ok:true,names:[$r[] | select(.[0]=="G") | .[1]]}
+      elif ($r | map(select(.[0]=="G")) | length)!=1 then {ok:false,error:"list_not_found"}
+      elif any($r[]; .[0]=="U") then {ok:false,error:"portable_rule_unsupported"}
+      elif ($r | length)>1001 then {ok:false,error:"portable_list_too_large"}
+      else {ok:true,name:$name,include:[$r[] | select(.[0]=="I") | .[1]],exclude:[$r[] | select(.[0]=="E") | .[1]]}
+      end') && [ -n "$PL_JSON" ] || PL_JSON='{"ok":false,"error":"router_config_unavailable"}'
+    printf '%s\n' "$PL_JSON"
     exit 0
 fi
 

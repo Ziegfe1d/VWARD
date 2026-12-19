@@ -265,6 +265,7 @@ python3 tests/repository/check-ads-agh-smartdns.py || fail "AdGuard Home Smart D
 python3 tests/repository/check-ads-agh-restore-safety.py || fail "AdGuard Home rollback never overwrites newer user changes"
 python3 tests/repository/check-ads-default-config.py || fail "Ads default settings"
 python3 tests/repository/check-console-backups.py || fail "Settings backups"
+python3 tests/repository/check-console-portable-list.py || fail "Panel settings: portable list export and preview"
 python3 tests/repository/check-console-cleanup.py || fail "Cleanup and settings reset"
 python3 tests/repository/check-console-list-edit.py || fail "Clearing and deleting lists"
 python3 tests/repository/check-console-ai.py || fail "AI services and Smart DNS without AdGuard Home"

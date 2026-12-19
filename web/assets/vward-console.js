@@ -4839,6 +4839,134 @@ async function vlessSelect(name, n) {
 const BACKUP_PERIODS = [['off', 'Выкл'], ['auto', 'Авто'], ['6', '6 ч'], ['12', '12 ч'], ['24', '24 ч']];
 const BACKUP_PERIOD_TEXT = { off: 'по расписанию не создаются; копия делается сама перед восстановлением, сбросом и первым за сутки изменением списков',
   auto: 'каждый час, если настройки изменились', 6: 'раз в 6 часов, если настройки изменились', 12: 'раз в 12 часов, если настройки изменились', 24: 'раз в сутки, если настройки изменились' };
+// Portable settings v1 preview: only explicitly selected domain-list rules.
+const PORTABLE_LIMIT = 128 * 1024;
+const PORTABLE_RULES = 1000;
+const PORTABLE_KIND = 'vward-portable-domain-list';
+let portableState = null, portableEpoch = 0;
+const portableKeys = (o, keys) => !!o && typeof o === 'object' && !Array.isArray(o) &&
+  Object.keys(o).length === keys.length && keys.every(k => Object.prototype.hasOwnProperty.call(o, k));
+const portableName = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) &&
+  name.toLowerCase() !== 'adaptiveauto';
+const portableDomain = domain => typeof domain === 'string' && domain.length <= 253 &&
+  domain.split('.').length >= 2 && !/^[0-9.]+$/.test(domain) &&
+  domain.split('.').every(p => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p));
+function portableValidate(o) {
+  if (!portableKeys(o, ['format', 'version', 'list']) || o.format !== PORTABLE_KIND || o.version !== 1)
+    throw Error('Неподдерживаемый формат или версия файла.');
+  const l = o.list;
+  if (!portableKeys(l, ['name', 'include', 'exclude']) || !portableName(l.name) ||
+      !Array.isArray(l.include) || !Array.isArray(l.exclude) || l.include.length + l.exclude.length > PORTABLE_RULES ||
+      !l.include.every(portableDomain) || !l.exclude.every(portableDomain) ||
+      new Set(l.include).size !== l.include.length || new Set(l.exclude).size !== l.exclude.length)
+    throw Error('Список содержит неподдерживаемые правила, повторения или превышает ограничение.');
+  return o;
+}
+function portableParse(raw) {
+  if (typeof raw !== 'string' || raw.length > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
+  let o;
+  try { o = JSON.parse(raw); } catch (e) { throw Error('Не удалось прочитать JSON. Архив резервной копии не поддерживается.'); }
+  portableValidate(o);
+  // Only ASCII allowlisted data is accepted. Reject duplicate keys, escaped
+  // hidden values and other ambiguous input, even when JSON.parse ignored them.
+  if (raw.replace(/[ \t\r\n]+/g, '') !== JSON.stringify(o)) throw Error('Файл содержит неоднозначные поля.');
+  return o;
+}
+function portableFromRouter(expected, reply) {
+  if (!reply || !reply.ok || reply.name !== expected) throw Error('Не удалось прочитать список целиком.');
+  // Never serialize the full API answer: it also holds local metadata.
+  const data = portableValidate({ format: PORTABLE_KIND, version: 1,
+    list: { name: reply.name, include: reply.include, exclude: reply.exclude } });
+  const result = JSON.stringify(data, null, 2) + '\n';
+  if (result.length > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
+  return result;
+}
+function portableExportReason(code, selected) {
+  switch (code) {
+    case 'portable_provenance_unavailable':
+      return 'Не удалось подтвердить происхождение списков. Экспорт недоступен; маршруты не изменены.';
+    case 'portable_provenance_changed':
+    case 'portable_list_not_manual':
+    case 'list_not_found':
+      return 'Список изменился или больше не доступен для экспорта. Нажми «Экспорт списков» и обнови список.';
+    case 'router_config_unavailable':
+      return 'Не удалось прочитать свежий список на роутере. Повтори попытку позже.';
+    case 'portable_list_too_large':
+      return 'Список превышает 1000 правил. Файл не создан.';
+    case 'portable_rule_unsupported':
+      return 'В списке есть правила, которые этот формат не поддерживает. Файл не создан.';
+    default:
+      return selected ? 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' :
+        'Не удалось прочитать список групп.';
+  }
+}
+function portableBackups() {
+  const x = portableState || {};
+  const options = x.names && x.names.length ?
+    '<label>Список <select class="input" data-portable-list aria-label="Список для экспорта"><option value="">Выберите список</option>' +
+      x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
+  return '<div class="field"><p class="panel-desc"><b>Перенос настроек (предпросмотр)</b>. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
+    '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
+    options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
+    (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
+    (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
+      ' · доменов: ' + x.preview.list.include.length + ' · исключений: ' + x.preview.list.exclude.length +
+      '. Список и маршрут не изменены.</p><button class="btn" type="button" disabled>Применить</button>' : '') +
+    '</div>';
+}
+async function portableLoadLists() {
+  const ticket = ++portableEpoch;
+  portableState = { busy: true, info: 'Читаем список групп…' }; render();
+  try {
+    const data = await apiGet('portable-list');
+    if (ticket !== portableEpoch) return;
+    if (!data || !data.ok || !Array.isArray(data.names)) {
+      portableState = { info: portableExportReason(data && data.error, false) }; render(); return;
+    }
+    const names = data.names.filter(portableName).sort();
+    portableState = names.length && names.length <= 128 ? { names, info: 'Выбери ручной список.' } :
+      { info: names.length ? 'Слишком много списков для экспорта из панели.' : 'Нет ручных списков с подтверждённым происхождением. Список может быть виден в маршрутах, но недоступен для экспорта.' };
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { info: 'Не удалось прочитать список групп.' };
+  }
+  render();
+}
+async function portableExportList(name) {
+  const { names } = portableState || {};
+  if (!names || !names.includes(name)) return;
+  const ticket = ++portableEpoch;
+  portableState = { busy: true, info: 'Читаем выбранный список…' }; render();
+  try {
+    const reply = await apiGet('portable-list', { name });
+    if (ticket !== portableEpoch) return;
+    if (!reply || !reply.ok) {
+      portableState = { names, info: portableExportReason(reply && reply.error, true) }; render(); return;
+    }
+    const content = portableFromRouter(name, reply);
+    download('vward-domain-list-' + today() + '.json', content, 'application/json;charset=utf-8');
+    portableState = { names, info: 'Файл экспорта подготовлен.' };
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { names, info: 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' };
+  }
+  render();
+}
+async function portablePreviewFile(file) {
+  const ticket = ++portableEpoch;
+  portableState = null;
+  if (!file) { render(); return; }
+  try {
+    if (file.size > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
+    const preview = portableParse(await file.text());
+    if (ticket !== portableEpoch) return;
+    portableState = { preview, info: 'Файл проверен. Применение в этой версии недоступно.' };
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { info: e.message || 'Не удалось прочитать файл.' };
+  }
+  render();
+}
 function backupPanel() {
   const b = S.backups, list = (b && b.backups) || [], kinds = { manual: 'вручную', auto: 'по расписанию', prerestore: 'перед восстановлением', prelist: 'перед изменением списков', prereset: 'перед сбросом' };
   const period = (b && b.period) || 'off', can = cfgOk() ? '' : ' disabled';
@@ -4855,7 +4983,7 @@ function backupPanel() {
       (list.length ? '<ul class="rows">' + rows + '</ul>' : empty('Копий пока нет'))) +
     '<div class="panel-actions">' + btn('backup-create', 'archive', 'Создать копию сейчас', '', can) +
       (list.length ? btn('backup-delete-all', 'trash', 'Удалить все', 'danger', can) : '') + '</div>' +
-    ask('backup-delete-all', '', 'Удалить все ' + list.length + ' ' + plural(list.length, 'копию', 'копии', 'копий') + ' настроек? Вернуть их будет нельзя.', 'Удалить все') + resultBox('backup'),
+    ask('backup-delete-all', '', 'Удалить все ' + list.length + ' ' + plural(list.length, 'копию', 'копии', 'копий') + ' настроек? Вернуть их будет нельзя.', 'Удалить все') + portableBackups() + resultBox('backup'),
     { desc: 'Хранятся 7 последних копий.' });
 }
 // AdGuard Home's own ad settings, changed through its API (the rest stays in its web UI).
@@ -5907,8 +6035,8 @@ async function adsSetting(key, value) {
   const x = await runAction('ads', 'ads-settings', fields, 'Сохранено');
   await load('ads', true); render(); return x;
 }
-function download(name, text) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+function download(name, text, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -6063,6 +6191,7 @@ document.addEventListener('click', e => {
     apiGet('tunnel-probe', { name: n }).then(r => r, e => ({ ok: false, error: e.message }))
       .then(r => { S.tprobe[n] = Object.assign(r, { at: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }); render(); });
   }
+  else if (a === 'portable-list-load') portableLoadLists();
   else if (a === 'backup-delete-all') { confirm = { id: 'backup-delete-all', name: '' }; render(); }
   else if (a === 'backup-create') { actionResult = { id: 'backup', text: 'Создаём копию…' }; render(); apiPost('backup-control', { op: 'create' }).then(x => { toast(x.ok ? 'Копия создана' : 'Не выполнено: ' + errText(x)); actionResult = null; return load('backups', true); }, e => { toast('Ошибка: ' + e.message); actionResult = null; }).then(render); }
   else if (a === 'upd-reload') location.reload();
@@ -6147,6 +6276,8 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.hasAttribute('data-portable-list')) { portableExportList(t.value); return; }
+  if (t.hasAttribute('data-portable-file')) { portablePreviewFile(t.files && t.files[0]); return; }
   if (t.dataset.tabpick) {
     const id = t.dataset.tabpick;
     if (t.checked) { if (tabIds.length >= TAB_MAX) { t.checked = false; toast('На панели помещается не больше ' + TAB_MAX + ' разделов'); return; } tabIds.push(id); }
