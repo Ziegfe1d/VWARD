@@ -746,7 +746,9 @@ bc32eaef8618adbe61c61322bdbf4bf0b95ee3febbbf76c8a798f542f9282cf4  tools/vward-dn
 19aa023cb8cea26f1b21b8e0f06556ea13b3dbea43e8b5bacfb03a5bbd38914f  tools/vward-dns/cmd/vward-dns-filter/doh_test.go
 1e6cfa9fdf2d10377df0583e6759f7267082edaffad93d4a6bd436899baabd1f  tools/vward-dns/cmd/vward-dns-filter/doh.go
 d3e0bcbc147d127aa6cc38a5272b8c095d370c0136642f3cf8f873bb94eb0bc4  tools/vward-dns/cmd/vward-dns-filter/main_test.go
-0ec530db8c908264a589e5f5f68406237901ba2cdd5803c86735a9b077ba5f3d  tools/vward-dns/cmd/vward-dns-filter/main.go
+7b4db324c98f753ad28cb43aa3c96ac8634fd30f3eacb62615c761b313744529  tools/vward-dns/cmd/vward-dns-filter/main.go
+f3850b0fe4744289b8318b58412cab54c482278ca0eceae5217c2cb9e5ee737c  tools/vward-dns/cmd/vward-dns-filter/migrate_managed.go
+46c9beeffe88bc5cd7b44bdc229ffba10ad95687f5bbcf3d163ee1aa089bbfb3  tools/vward-dns/cmd/vward-dns-filter/migrate_managed_test.go
 d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b  tools/vward-dns/dist/vward-dns-linux-amd64
 b6b20717909952a6de63d395f687f3be5b9e8f970971b04bdafd14832c51c93f  tools/vward-dns/dist/vward-dns-linux-arm64
 41fe202efd31508677bdb41e6072c5bc01255e54f177925e695624305b42705e  tools/vward-dns/dist/vward-dns-linux-mips
