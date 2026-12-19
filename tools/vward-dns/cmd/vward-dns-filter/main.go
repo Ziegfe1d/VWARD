@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -219,18 +220,38 @@ func newFilterProxy(port int, p *policy, servers []upstream.Upstream) (*proxy.Pr
 	})
 }
 
+func upstreamFor(raw, bootstrap string, listenPort int) (upstream.Upstream, error) {
+	if strings.HasPrefix(raw, "https://") {
+		endpoint, ip, err := parseDoHEndpoint(raw, bootstrap)
+		if err != nil {
+			return nil, err
+		}
+		return &dohUpstream{endpoint: endpoint, client: newDoHClient(endpoint, ip, &tls.Config{MinVersion: tls.VersionTLS12})}, nil
+	}
+	addr, err := netip.ParseAddrPort(raw)
+	if bootstrap != "" || err != nil || addr.Addr() != loopback || addr.Port() < 1024 || int(addr.Port()) == listenPort {
+		return nil, errors.New("use a distinct high loopback upstream port or explicit DoH with static bootstrap")
+	}
+	return loopUpstream{endpoint: addr.String()}, nil
+}
+
 func run(args []string) error {
 	fs := flag.NewFlagSet("vward-dns-filter", flag.ContinueOnError)
 	port := fs.Int("port", 0, "explicit high loopback listen port")
-	next := fs.String("upstream", "", "explicit 127.0.0.1:PORT resolver; must not forward back here")
+	next := fs.String("upstream", "", "independent 127.0.0.1:HIGH_PORT or HTTPS /dns-query")
+	bootstrap := fs.String("bootstrap", "", "static IP for HTTPS upstream; no DNS bootstrap")
 	rules := fs.String("rules", "", "local three-column rules: allow|block exact|suffix domain")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	u, err := netip.ParseAddrPort(*next)
-	if fs.NArg() != 0 || *port < 1024 || *port > 65535 || err != nil || u.Addr() != loopback || u.Port() == 0 || int(u.Port()) == *port || *rules == "" {
-		return errors.New("requires -port, a different loopback -upstream and -rules")
+	if fs.NArg() != 0 || *port < 1024 || *port > 65535 || *rules == "" {
+		return errors.New("requires an explicit high -port and -rules")
 	}
+	nextServer, err := upstreamFor(*next, *bootstrap, *port)
+	if err != nil {
+		return err
+	}
+	defer nextServer.Close()
 	f, err := os.Open(*rules)
 	if err != nil {
 		return err
@@ -240,7 +261,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	server, err := newFilterProxy(*port, p, []upstream.Upstream{loopUpstream{endpoint: u.String()}})
+	server, err := newFilterProxy(*port, p, []upstream.Upstream{nextServer})
 	if err != nil {
 		return err
 	}

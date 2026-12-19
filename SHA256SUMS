@@ -737,8 +737,10 @@ afbd4f94df0ddc8773aca48a3fc2da66407af25acce97410a34b8e662d996138  tools/vward-co
 d6e19fb6c9ae271b1a71b103d58c2fcee2031d19bc80f80dbc286f869e141ad0  tools/vward-core/maintlog_test.go
 377637b4f350037614d4c4110aecd6e641e14f039ad2b81b79c312a24e48c355  tools/vward-dns/README.md
 d3f41254a7a15eb849720a0ee51dcc427a1a6d06bdcd1d56e8091fd624c8f114  tools/vward-dns/build.sh
-4c13d1927e040d5071c5551b1bbc2146a547c65da439ac2207557bbf2bc69fae  tools/vward-dns/cmd/vward-dns-filter/main.go
+19aa023cb8cea26f1b21b8e0f06556ea13b3dbea43e8b5bacfb03a5bbd38914f  tools/vward-dns/cmd/vward-dns-filter/doh_test.go
+1e6cfa9fdf2d10377df0583e6759f7267082edaffad93d4a6bd436899baabd1f  tools/vward-dns/cmd/vward-dns-filter/doh.go
 d3e0bcbc147d127aa6cc38a5272b8c095d370c0136642f3cf8f873bb94eb0bc4  tools/vward-dns/cmd/vward-dns-filter/main_test.go
+11d1a1f309d5eacfee29bde0083151f6a905fba626af6da24ac72aaa0a01956a  tools/vward-dns/cmd/vward-dns-filter/main.go
 d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b  tools/vward-dns/dist/vward-dns-linux-amd64
 b6b20717909952a6de63d395f687f3be5b9e8f970971b04bdafd14832c51c93f  tools/vward-dns/dist/vward-dns-linux-arm64
 41fe202efd31508677bdb41e6072c5bc01255e54f177925e695624305b42705e  tools/vward-dns/dist/vward-dns-linux-mips
