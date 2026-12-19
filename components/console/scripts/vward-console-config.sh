@@ -643,6 +643,57 @@ route_group_change() {
     return 0
 }
 
+# Portable-list v1 server-side planning. Not a public action or a writer.
+# Stdin contains one internal JSON envelope: raw source JSON and a freshly
+# read target transcript. The future caller, not the import file, must obtain
+# target.eligible by checking ownership, exclusions and pending recovery.
+# A plan does not authorize applying it. A writer must reread the target under
+# its lock, compare the precondition and use durable rollback before saving.
+portable_list_plan_json() {
+    "$JQ" -ces '
+      def exact($wanted): type == "object" and (keys == ($wanted | sort));
+      def lower: . >= 97 and . <= 122;
+      def upper: . >= 65 and . <= 90;
+      def digit: . >= 48 and . <= 57;
+      def alnum: lower or digit;
+      def name:
+        type == "string" and length >= 1 and length <= 64 and
+        (explode | (.[0] | alnum or upper) and all(.[]; alnum or upper or . == 45 or . == 46 or . == 95)) and
+        ascii_downcase != "adaptiveauto";
+      def domain_label:
+        length >= 1 and length <= 63 and
+        (explode | (.[0] | alnum) and (.[-1] | alnum) and all(.[]; alnum or . == 45));
+      def domain:
+        type == "string" and length <= 253 and (explode | any(.[]; (digit or . == 46) | not)) and
+        (split(".") | length >= 2 and all(.[]; domain_label));
+      def rules:
+        (.include | type == "array") and (.exclude | type == "array") and
+        ((.include | length) + (.exclude | length) <= 1000) and
+        ([.include[], .exclude[]] | all(.[]; domain) and length == (unique | length));
+      if length != 1 then error("missing or repeated request") else first end |
+      if exact(["source", "target"]) and (.source | type == "string" and utf8bytelength <= 131072) then .
+      else error("invalid request") end |
+      .source as $raw | .target as $dst | ($raw | fromjson) as $src |
+      if ($src | exact(["format", "version", "list"]) and .format == "vward-portable-domain-list" and .version == 1
+        and (.list | exact(["name", "include", "exclude"]) and (.name | name) and rules))
+        and (($raw | explode | map(select(. != 32 and . != 9 and . != 13 and . != 10)) | implode) == ($src | tojson))
+      then . else error("invalid portable list") end |
+      if ($dst | exact(["name", "eligible", "route", "include", "exclude"]) and
+        (.name | name) and .eligible == true and .route == "" and rules)
+      then . else error("target not eligible or routed") end |
+      ($src.list.include - $dst.include | sort) as $inc |
+      ($src.list.exclude - $dst.exclude | sort) as $exc |
+      if ((($inc - $dst.exclude) | length) != ($inc | length)) or
+         ((($exc - $dst.include) | length) != ($exc | length))
+      then error("conflicting include and exclude") else . end |
+      if (($dst.include | length) + ($dst.exclude | length) + ($inc | length) + ($exc | length)) > 1000
+      then error("too many destination rules") else . end |
+      {version: 1, target: $dst.name,
+       before: {include: ($dst.include | sort), exclude: ($dst.exclude | sort)},
+       add: {include: $inc, exclude: $exc}}
+    ' 2>/dev/null
+}
+
 # ---------- Operations ----------
 
 # op_list_domain add|remove|exclude|unexclude GROUP DOMAIN: edit a Keenetic
