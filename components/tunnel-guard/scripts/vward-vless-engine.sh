@@ -75,7 +75,13 @@ log() { mkdir -p "${ENGINE_LOG%/*}" 2>/dev/null; printf '%s|VLESS_ENGINE|%s|by=%
 
 TMPD=
 XI_LOCKED=0
+XL_LOCKED=0
 cleanup() {
+    if [ "$XL_LOCKED" = 1 ]; then
+        rm -f "$ENGINE_RUN/.xray-lifecycle.lock/pid"
+        rmdir "$ENGINE_RUN/.xray-lifecycle.lock" 2>/dev/null || :
+        XL_LOCKED=0
+    fi
     if [ "$XI_LOCKED" = 1 ]; then
         xi_owner=
         read -r xi_owner < "$ENGINE_SHARE/.install.lock/pid" 2>/dev/null || :
@@ -120,7 +126,87 @@ unzip_one() {
     command -v opkg >/dev/null 2>&1 && opkg install unzip >/dev/null 2>&1 && unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ]
 }
 
+# Serializes tunnel creation with explicitly updating the dormant binary.
+xray_lifecycle_lock() {
+    mkdir -p "$ENGINE_RUN" || die write_failed
+    xl_dir="$ENGINE_RUN/.xray-lifecycle.lock"
+    if ! mkdir "$xl_dir" 2>/dev/null; then
+        xl_owner=
+        read -r xl_owner < "$xl_dir/pid" 2>/dev/null || :
+        case "$xl_owner" in ''|*[!0-9]*) die engine_in_use 75 ;; esac
+        if kill -0 "$xl_owner" 2>/dev/null || [ -d "/proc/$xl_owner" ]; then die engine_in_use 75; fi
+        # A dead owner cannot advance the operation. Serialize reap and re-read
+        # the same PID before touching its lock; never recurse into unfamiliar files.
+        mkdir "$xl_dir/reap" 2>/dev/null || die engine_in_use 75
+        if [ "$(cat "$xl_dir/pid" 2>/dev/null)" != "$xl_owner" ] ||
+           kill -0 "$xl_owner" 2>/dev/null || [ -d "/proc/$xl_owner" ]; then
+            rmdir "$xl_dir/reap" 2>/dev/null || :
+            die engine_in_use 75
+        fi
+        rm -f "$xl_dir/pid"
+        rmdir "$xl_dir/reap" && rmdir "$xl_dir" && mkdir "$xl_dir" 2>/dev/null || die engine_in_use 75
+    fi
+    XL_LOCKED=1
+    printf '%s\n' "$$" > "$ENGINE_RUN/.xray-lifecycle.lock/pid" || die write_failed
+}
+
+xray_dormant() {
+    [ ! -s "$TUNNELS" ] && [ ! -L "$TUNNELS" ] || return 1
+    for xd_path in "$ENGINE_ETC"/v[0-9].json "$ENGINE_RUN"/v[0-9].pid; do
+        [ ! -e "$xd_path" ] && [ ! -L "$xd_path" ] || return 1
+    done
+    # Also refuse an orphan process of this installed inode.
+    for xd_exe in "${VWARD_PROC:-/proc}"/[0-9]*/exe; do
+        [ ! "$BIN" -ef "$xd_exe" ] || return 1
+    done
+}
+
+xray_exact_version() (
+    [ -x "$1" ] && [ ! -L "$1" ] || exit 1
+    umask 077
+    xv_file=$(mktemp "${TMPDIR:-/tmp}/vward-xray-version.XXXXXX") || exit 1
+    trap 'rm -f "$xv_file"' EXIT
+    ( ulimit -f 1 && exec "$1" version ) >"$xv_file" 2>/dev/null &
+    xv_pid=$!
+    ( sleep 2; kill -KILL "$xv_pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    xv_timer=$!
+    trap 'kill -KILL "$xv_pid" 2>/dev/null; kill "$xv_timer" 2>/dev/null; exit 1' HUP INT TERM
+    wait "$xv_pid" 2>/dev/null
+    xv_rc=$?
+    kill "$xv_timer" 2>/dev/null || :
+    [ "$xv_rc" = 0 ] || exit 1
+    LC_ALL=C awk 'NR == 1 && $1 == "Xray" && length($2) <= 23 &&
+      $2 ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {print $2; found=1}
+      END {if (!found) exit 1}' "$xv_file"
+)
+
+xray_pinned_candidate() (
+    xray_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || exit 1
+    [ -f "$ENGINE_SHARE/version" ] && [ ! -L "$ENGINE_SHARE/version" ] || exit 1
+    xp_old=$(xray_exact_version "$BIN") || exit 1
+    [ "$(cat "$ENGINE_SHARE/version")" = "$xp_old" ] || exit 1
+    awk -v old="$xp_old" -v new="$XRAY_VERSION" 'BEGIN {
+        split(old,o,"."); split(new,n,".");
+        for (i=1;i<=3;i++) {
+            if (o[i]+0 < n[i]+0) exit 0;
+            if (o[i]+0 > n[i]+0) exit 1;
+        }
+        exit 1;
+    }' || exit 1
+    xp_arch=$(engine_arch) || exit 1
+    xp_zip=$(xray_zip "$xp_arch") || exit 1
+    xp_token=$(printf '%s\n' "$xp_old" "$XRAY_VERSION" "$xp_arch" "$xp_zip" | sha256sum | cut -d' ' -f1) || exit 1
+    [ "${#xp_token}" -eq 64 ] || exit 1
+    printf 'installed=%s\ncandidate=%s\narch=%s\ntoken=%s\n' "$xp_old" "$XRAY_VERSION" "$xp_arch" "$xp_token"
+)
+
 op_install() {
+    xi_pin=${1:-}
+    if [ -n "$xi_pin" ]; then
+        case "$xi_pin" in *[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#xi_pin}" -eq 64 ] || die invalid_candidate 64
+        [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
+    fi
     mkdir -p "$ENGINE_SHARE" || die write_failed
     read -r XI_PID _ < /proc/self/stat 2>/dev/null || XI_PID=$$
     if ! mkdir "$ENGINE_SHARE/.install.lock" 2>/dev/null; then
@@ -138,6 +224,7 @@ op_install() {
     [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required
     [ ! -L "$BIN" ] && [ ! -L "$ENGINE_SHARE/version" ] || die unsafe_install_target
     [ ! -e "$ENGINE_SHARE/version" ] || [ -f "$ENGINE_SHARE/version" ] || die unsafe_install_target
+    [ -z "$xi_pin" ] || [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
     xi_version_before=-
     [ ! -f "$ENGINE_SHARE/version" ] || xi_version_before=$(sha256_of "$ENGINE_SHARE/version")
     [ ! -x "$BIN" ] || [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" != "$XRAY_VERSION" ] || { echo "result=unchanged"; return 0; }
@@ -146,13 +233,20 @@ op_install() {
     [ "$#" -eq 3 ] || die arch_unsupported
     mkdir -p "$ENGINE_SHARE" || die write_failed
     TMPD=$(mktemp -d "$ENGINE_SHARE/.install.XXXXXX" 2>/dev/null) || die write_failed
+    xi_url=$XRAY_URL
+    [ -z "$xi_pin" ] || xi_url=https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION
     get -fsSL --connect-timeout 15 --max-time 600 --max-filesize 67108864 \
-        -o "$TMPD/x.zip" "$XRAY_URL/$1" 2>/dev/null || die download_failed
+        -o "$TMPD/x.zip" "$xi_url/$1" 2>/dev/null || die download_failed
     [ "$(sha256_of "$TMPD/x.zip")" = "$2" ] || die checksum_mismatch
     unzip_one "$TMPD/x.zip" "$3" "$TMPD/xray" || die package_damaged
     rm -f "$TMPD/x.zip"
     chmod 0755 "$TMPD/xray" || die write_failed
-    "$TMPD/xray" version >/dev/null 2>&1 || die binary_not_runnable
+    if [ -n "$xi_pin" ]; then
+        [ "$(xray_exact_version "$TMPD/xray")" = "$XRAY_VERSION" ] || die binary_version_mismatch
+        [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
+    else
+        "$TMPD/xray" version >/dev/null 2>&1 || die binary_not_runnable
+    fi
     [ ! -L "$BIN" ] && [ ! -L "$ENGINE_SHARE/version" ] || die unsafe_install_target
     [ ! -e "$ENGINE_SHARE/version" ] || [ -f "$ENGINE_SHARE/version" ] || die unsafe_install_target
     xi_version_now=-
@@ -666,7 +760,7 @@ op_add() {
     [ -n "$desc" ] || desc=VLESS
     case "$desc" in *'"'*|*"$(printf '\134')"*) die invalid_description 64 ;; esac
     [ -x "$BIN" ] && [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" = "$XRAY_VERSION" ] ||
-        { step download; ( TMPD=; trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
+        { step download; ( TMPD=; XL_LOCKED=0; trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
     mkdir -p "$ENGINE_ETC" && chmod 0700 "$ENGINE_ETC" || die write_failed
     n=$(free_slot) || die engine_full
     k=$(free_opkgtun) || die no_free_tunnel
@@ -1271,8 +1365,15 @@ sentinel_reload() { [ ! -x /opt/bin/vward-sentinel.sh ] || /opt/bin/vward-sentin
 
 case "${1:-}" in
     install) op_install ;;
+    pinned-update) [ "$#" -eq 1 ] || die usage 64; xray_pinned_candidate || die candidate_unavailable 75 ;;
+    install-pinned)
+        [ "$#" -eq 2 ] || die usage 64
+        case "$2" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#2}" -eq 64 ] || die invalid_candidate 64
+        xray_lifecycle_lock
+        op_install "$2" ;;
     servers) [ "$#" -eq 2 ] || die usage 64; op_servers "$2" ;;
-    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
+    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; xray_lifecycle_lock; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
     remove) [ "$#" -eq 2 ] || die usage 64; op_remove "$2"; sentinel_reload ;;
     restart) [ "$#" -eq 2 ] || die usage 64; op_restart "$2" ;;
     kick) [ "$#" -eq 2 ] || die usage 64; op_kick "$2" ;;

@@ -815,12 +815,20 @@ if [ "$ACTION" = component-versions ]; then
     if [ -x "$part_updater" ] && [ -n "$part_dns_ver" ]; then
         part_candidate=$("$part_updater" --status-dns-candidate 2>/dev/null) || part_candidate=null
     fi
-    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" --arg xray "$part_xray_ver" --argjson candidate "$part_candidate" '
+    part_xray_candidate=null
+    part_xray_engine=${VWARD_VLESS_ENGINE_BIN:-/opt/bin/vward-vless-engine.sh}
+    if [ -x "$part_xray_engine" ] && [ -n "$part_xray_ver" ]; then
+        part_xray_candidate=$("$part_xray_engine" pinned-update 2>/dev/null | "$JQ" -Rn '
+          reduce inputs as $l ({}; ($l | split("=")) as $p |
+            if ($p | length) == 2 and ($p[0] | IN("installed","candidate","arch","token")) then .[$p[0]] = $p[1] else . end) |
+          if keys == ["arch","candidate","installed","token"] then . else null end') || part_xray_candidate=null
+    fi
+    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" --arg xray "$part_xray_ver" --argjson candidate "$part_candidate" --argjson xray_candidate "$part_xray_candidate" '
         {ok: true, installed_versions: {
             "routing-core": ($core | if . == "" then null else . end),
             "vward-dns": ($dns | if . == "" then null else . end),
             vless: ($xray | if . == "" then null else . end)
-        }, dns_update_candidate: $candidate}'
+        }, dns_update_candidate: $candidate, xray_update_candidate: $xray_candidate}'
     exit 0
 fi
 
@@ -3215,6 +3223,13 @@ if [ "$ACTION" = services ]; then
         # file for the helper, never argv; the helper removes it.
         comp) CACT="$(form_value action)"
             case "$SID:$CACT" in
+                vless:update-pinned)
+                    form_only op id action confirm candidate || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+                    [ "$(form_value confirm)" = UPDATE_PINNED_XRAY ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                    STO="$(form_value candidate)"
+                    case "$STO" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"invalid_candidate"}'; exit 0 ;; esac
+                    [ "${#STO}" -eq 64 ] || { echo '{"ok":false,"error":"invalid_candidate"}'; exit 0; }
+                    ;;
                 agh:install|agh:enable) ;;
                 agh:disable|agh:remove|agh:reset|agh:reinstall|awg:disable|vless:disable)
                     [ "$(form_value confirm)" = COMPONENT_OP ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;;

@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as td:
     r = subprocess.run(["sh", str(ROOT/"web/cgi-bin/api.cgi")],
                        text=True, capture_output=True, check=True, timeout=6, env=e)
     result = json.loads(r.stdout.split("\n\n", 1)[1])
-    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}, "dns_update_candidate": None}, result
+    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}, "dns_update_candidate": None, "xray_update_candidate": None}, result
 
     # Status does not execute either version probe: keep the test tied to the
     # actual action guard and make arbitrary metadata keys unavailable to POST.
