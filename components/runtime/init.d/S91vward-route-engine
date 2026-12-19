@@ -492,9 +492,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 21e82a7c9ae152bf484a5cce00632af5053f39187c656a01d8314dc0f555920d ;;
-        mips) echo 92ccd7248565c09fabc09de7daf0c5cf05931a564ebdd1491cbcafaf1944328d ;;
-        arm64) echo 5520d0a500db513fe689a25010028f1b72f7807b6fba4f786c635e823dceff9c ;;
+        mipsle) echo 03457894f22162b2a1a2dca0cd62fbcee2d7cb8b179f4d82428e302e3c1e55eb ;;
+        mips) echo 059d8641a0ff7389dd0075acc81e61bff53ab1bf5fc1985eae536db82bc6113c ;;
+        arm64) echo 78e1ae62dba61a37b51798b1164f9fd2bf736a9a9383d48f3a4988f6e83db095 ;;
         *) return 1 ;;
     esac
 }
@@ -683,6 +683,16 @@ core_service_operation()
         [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] || exit 75
     case "$1" in
         plan) "$CORE_BIN" service-route-plan-fresh /opt/share/vward/console/services-catalog.json ;;
+        ru-wan-legacy)
+            vward_routing_legacy_recovery_gate || exit 75
+            vward_routing_scope_gate all routing-state || exit 75
+            "$CORE_BIN" ru-wan-legacy "$2" "$CORE_ETC" "$CSP_LOCK" "$3" "$4"
+            ;;
+        ru-wan)
+            vward_routing_legacy_recovery_gate || exit 75
+            vward_routing_scope_gate all routing-state || exit 75
+            "$CORE_BIN" ru-wan-apply "$2" "$CORE_ETC" "$CSP_LOCK"
+            ;;
         apply)
             vward_routing_legacy_recovery_gate || exit 75
             "$CORE_BIN" service-route-apply /opt/share/vward/console/services-catalog.json "$CORE_ETC" "$CSP_LOCK"
@@ -708,6 +718,18 @@ case "$1" in
 
     core-service-apply)
         core_service_operation apply
+        ;;
+    core-ru-wan-legacy)
+        case "${2:-}" in
+            review) [ "$#" -eq 2 ] || exit 64 ;;
+            apply) [ "$#" -eq 4 ] || exit 64 ;;
+            *) exit 64 ;;
+        esac
+        core_service_operation ru-wan-legacy "$2" "${3:-}" "${4:-}"
+        ;;
+    core-ru-wan)
+        case "${2:-}" in 0|1) ;; *) exit 64 ;; esac
+        core_service_operation ru-wan "$2"
         ;;
 
     core-check)
@@ -761,7 +783,7 @@ case "$1" in
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|core-install|core-check|core-service-plan|core-service-apply}"
+        echo "Usage: $0 {start|stop|restart|status|core-install|core-check|core-service-plan|core-service-apply|core-ru-wan|core-ru-wan-legacy}"
         exit 1
         ;;
 esac

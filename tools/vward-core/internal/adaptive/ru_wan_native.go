@@ -22,6 +22,12 @@ type RUWANPreview struct {
 // firmware accepts public suffixes, exclusion precedence, or WAN egress.
 // Existing VWARD groups need a separate journal-backed ownership check.
 func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
+	return previewRUWAN(m, wan, nil)
+}
+
+// An explicit owner selection can preserve the unselected legacy entries on
+// VPN. Never infer ownership or silently broaden the WAN scope.
+func previewRUWAN(m *ndm.Model, wan string, retained map[string]bool) RUWANPreview {
 	if m == nil {
 		return RUWANPreview{State: "unknown", Reason: "configuration missing"}
 	}
@@ -32,7 +38,7 @@ func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
 	}
 	// The requested WAN must be an exact existing interface from trusted
 	// device context. Tunnels and arbitrary CLI text are not allowed.
-	if !slices.Contains(m.Interfaces, wan) || !validRUWANInterface(wan) {
+	if !slices.Contains(m.Interfaces, wan) || !ValidRUWANInterface(wan) {
 		return RUWANPreview{State: "unknown", Reason: "WAN interface not established"}
 	}
 	if m.Groups[RUWANGroup] != nil || len(m.RoutesOf(RUWANGroup)) != 0 {
@@ -63,6 +69,15 @@ func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
 				continue
 			}
 			if strings.EqualFold(group, "AdaptiveAuto") {
+				if retained != nil {
+					switch {
+					case suffixOf(name, g.Exclude) != "":
+						continue
+					case retained[name]:
+						exclusions[name] = true
+						continue
+					}
+				}
 				return RUWANPreview{State: "conflict", Reason: "legacy automatic membership requires migration: " + name}
 			}
 			root := suffixOf(name, roots)
@@ -102,7 +117,8 @@ func PreviewRUWAN(m *ndm.Model, wan string) RUWANPreview {
 	return RUWANPreview{State: "candidate", Excluded: exclude, Steps: result.Steps}
 }
 
-func validRUWANInterface(wan string) bool {
+// ValidRUWANInterface restricts the target to a supported interface name shape.
+func ValidRUWANInterface(wan string) bool {
 	// Limit to recognized physical or provider link types. A LAN bridge,
 	// VPN or policy name may be present in running-config but is not a WAN.
 	for _, prefix := range []string{"PPPoE", "IPoE", "GigabitEthernet", "FastEthernet", "UsbLte", "UsbModem"} {

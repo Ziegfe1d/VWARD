@@ -349,7 +349,7 @@ ACTION="$(qget action)"
 [ -n "$ACTION" ] || ACTION=status
 
 case "$ACTION" in
-    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
+    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|ru-wan-legacy|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -421,7 +421,7 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
             ;;
     esac
     case "$ACTION" in
-        settings|control|update-control|config|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|smartdns-server) ;;
+        settings|control|update-control|config|ru-wan-legacy|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|smartdns-server) ;;
         *)
             echo 'Status: 405 Method Not Allowed'
             header_json
@@ -866,6 +866,25 @@ if [ "$ACTION" = config-data ]; then
     WG_ON=true; [ -e "$CONFIG_ETC/wan-guard.disabled" ] && WG_ON=false
     AD_ON=true; [ -e "$CONFIG_ETC/route-engine/adaptive.disabled" ] && AD_ON=false
     AD_PER_DOMAIN=false; [ ! -e "$CONFIG_ETC/route-engine/adaptive-per-domain.on" ] || AD_PER_DOMAIN=true
+    RU_WAN_STATE=unknown; RU_WAN_PROOF=false; RU_WAN_LEGACY_PROOF=false; RU_WAN_LEGACY_AUTH=false
+    RU_WAN_RECORD="$CONFIG_ETC/route-engine/ru-wan-accepted"
+    RU_WAN_CORE=${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}
+    # No extra RCI request and no Go process on the ordinary, disabled path.
+    if [ "$ROUTER" = true ]; then
+        case "$RUNNING" in
+            *VwardRUWAN*) if [ -x "$RU_WAN_CORE" ]; then
+                RU_WAN_STATE="$(printf '%s\n' "$RUNNING" | "$RU_WAN_CORE" ru-wan-status 2>/dev/null)"
+            fi ;;
+            *) RU_WAN_STATE=off ;;
+        esac
+    fi
+    case "$RU_WAN_STATE" in off|configured|conflict) ;; *) RU_WAN_STATE=unknown ;; esac
+    [ ! -f "$RU_WAN_RECORD" ] || [ -L "$RU_WAN_RECORD" ] || RU_WAN_PROOF=true
+    RU_WAN_LEGACY_RECORD="$CONFIG_ETC/route-engine/ru-wan-legacy-accepted"
+    if [ "$RU_WAN_PROOF" = true ] && [ -f "$RU_WAN_LEGACY_RECORD" ] && [ ! -L "$RU_WAN_LEGACY_RECORD" ]; then
+        RU_WAN_LEGACY_PROOF=true
+        ! auth_session_valid || RU_WAN_LEGACY_AUTH=true
+    fi
     # «Реклама и счётчики» of Autopodbor (fix.39): off | sandbox.
     AD_ADS=off; [ ! -e "$CONFIG_ETC/route-engine/ads.sandbox" ] || AD_ADS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/ads.on" ] || AD_ADS=on
     AD_DNS=sandbox; [ ! -e "$CONFIG_ETC/route-engine/dnsblock.off" ] || AD_DNS=off
@@ -909,6 +928,7 @@ if [ "$ACTION" = config-data ]; then
       --arg group "${VWARD_POLICY_GROUP:-}" --argjson groups "${TGROUPS:-[]}" --argjson router "$ROUTER" \
       --argjson route_domains "${ROUTE_DOMAINS:-[]}" --argjson force "${FORCE:-[]}" --argjson adaptive "${ADAPT:-[]}" \
       --argjson categories "${CATS:-[]}" --argjson tunnel_guard "$TG" --argjson wan_guard "$WG_ON" --argjson components "$COMPONENTS" \
+      --arg ru_wan_state "$RU_WAN_STATE" --argjson ru_wan_proof "$RU_WAN_PROOF" --argjson ru_wan_legacy_proof "$RU_WAN_LEGACY_PROOF" --argjson ru_wan_legacy_auth "$RU_WAN_LEGACY_AUTH" \
       --argjson adaptive_on "$AD_ON" --argjson adaptive_per_domain "$AD_PER_DOMAIN" --arg adaptive_ads "$AD_ADS" --arg adaptive_dnsblock "$AD_DNS" --argjson adaptive_dns_auto "$AD_DNS_AUTO" --argjson classifier_on "$CL_ON" --argjson ip_excluded "${IPX:-[]}" \
       --argjson w_en "$W_EN" --argjson w_ctl "$W_CTL" \
       --argjson wan_params "$WAN_PARAMS" --argjson agents_mode "$AGENTS_MODE" --argjson proposed "$PROPOSED" \
@@ -918,11 +938,49 @@ if [ "$ACTION" = config-data ]; then
       --arg u_feed "$(printf '%s\n' "$U_URL" | sed -n -E 's#^https://raw[.]githubusercontent[.]com/[^/]+/[^/]+/(main|beta|dev)/updates/[a-z0-9-]+/update-manifest[.]json$#\1#p')" \
       --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
       '{ok:true,writable:$writable,
-        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_per_domain:$adaptive_per_domain,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
+        route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_per_domain:$adaptive_per_domain,ru_wan_state:$ru_wan_state,ru_wan_proof_present:$ru_wan_proof,ru_wan_legacy_proof_present:$ru_wan_legacy_proof,ru_wan_legacy_auth:$ru_wan_legacy_auth,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
         agents:{mode:$agents_mode,proposed:$proposed},
         tunnel_guard:{enabled:$tunnel_guard},wan_guard:{enabled:$wan_guard,params:$wan_params},components:$components,
         wifi:{ENABLED:($w_en==1),CONTROL_ENABLED:($w_ctl==1),WINDOW_SEC:($w_window|(tonumber? // null)),BAND_SWITCH_WARN:($w_switch|(tonumber? // null)),WEAK_5G_SAMPLE_WARN:($w_weak|(tonumber? // null)),WEAK_5G_RSSI:($w_rssi|(tonumber? // null))},
         update:{safe_window_start:$u_start,safe_window_end:$u_end,check_interval_seconds:($u_interval|(tonumber? // null)),apply_window:(if $u_window == "any" then "any" else "window" end),update_method:(if $u_method == "files" then "files" else "full" end),feed:(if $u_feed == "" then "custom" else $u_feed end)}}'
+    exit 0
+fi
+
+if [ "$ACTION" = ru-wan-legacy ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = POST ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    auth_session_valid || { echo '{"ok":false,"error":"auth_required"}'; exit 0; }
+    ! updater_mutation_busy || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+    console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+    trap console_mutation_leave EXIT
+    read_body 8192
+    form_only action target confirm || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+    RUL_ACTION="$(form_value action)"; RUL_SELECTION="$(form_value target | sed 's/%3[Aa]/:/g')"; RUL_TOKEN="$(form_value confirm)"
+    case "$RUL_ACTION" in
+        review)
+            [ -z "$RUL_SELECTION$RUL_TOKEN" ] || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+            set -- ru-wan-legacy review ;;
+        apply)
+            case "$RUL_TOKEN" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"confirmation_required"}'; exit 0 ;; esac
+            case "$RUL_SELECTION" in ''|*[!a-z0-9.:-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
+            [ "${#RUL_TOKEN}" -eq 64 ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+            [ "${#RUL_SELECTION}" -le 3584 ] || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+            set -- ru-wan-legacy apply "$RUL_TOKEN" "$RUL_SELECTION" ;;
+        *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0 ;;
+    esac
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    RUL_OUT="$("$CONFIG_HELPER" "$@" 2>/dev/null)"
+    RUL_LAST="$(printf '%s\n' "$RUL_OUT" | tail -n 1)"
+    case "$RUL_LAST:$RUL_ACTION" in
+        result=unchanged:review)
+            RUL_PLAN="$(printf '%s\n' "$RUL_OUT" | sed -n 's/^ru_wan_review=//p')"
+            RUL_REPLY="$(printf '%s\n' "$RUL_PLAN" | "$JQ" -ce 'select(.token|type=="string") | select(.eligible|type=="array") | {ok:true,plan:.}')" &&
+                [ -n "$RUL_REPLY" ] && { printf '%s\n' "$RUL_REPLY"; exit 0; } ;;
+        result=changed:apply)
+            echo '{"ok":true,"result":"changed"}'; exit 0 ;;
+    esac
+    RUL_REASON="$(printf '%s\n' "$RUL_OUT" | sed -n 's/^reason=//p' | tail -n 1 | cut -c1-240)"
+    "$JQ" -cn --arg reason "$RUL_REASON" '{ok:false,error:"ru_wan_not_applied",reason:$reason}'
     exit 0
 fi
 
@@ -948,7 +1006,7 @@ if [ "$ACTION" = config ]; then
         tunnel-guard) set -- "$OP" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=TUNNEL_GUARD_DISABLE ;;
         wan-guard) set -- "$OP" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=WAN_GUARD_DISABLE ;;
         component) set -- "$OP" "$TARGET" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=COMPONENT_DISABLE ;;
-        adaptive-mode|adaptive-ads|adaptive-dnsblock|adaptive-dns-auto|classifier|smartdns-guard|tunnel-fallback|tunnel-return) set -- "$OP" "$VALUE" ;;
+        ru-wan|adaptive-mode|adaptive-ads|adaptive-dnsblock|adaptive-dns-auto|classifier|smartdns-guard|tunnel-fallback|tunnel-return) set -- "$OP" "$VALUE" ;;
         # «Smart DNS» on/off (owner 08.11); off takes VWARD's own rows away: confirmed.
         smartdns-feature) set -- "$OP" "$VALUE"; [ "$VALUE" != 0 ] || REQUIRED=SMARTDNS_OFF ;;
         extra) set -- "$OP" "$TARGET" "$VALUE" ;;

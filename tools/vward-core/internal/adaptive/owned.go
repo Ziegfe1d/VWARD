@@ -24,11 +24,15 @@ type Owned struct {
 const RefuseFor = 30 * 24 * time.Hour
 
 type Name struct {
-	DNSVia  string    `json:"dns_via,omitempty"` // independently confirmed DNS through the tunnel, identifies the tunnel
-	Added   time.Time `json:"added"`
-	Streak  int       `json:"streak"`            // direct checks in a row that opened
-	LastOK  time.Time `json:"last_ok,omitempty"` // the last of them
-	Checked time.Time `json:"checked,omitempty"` // the last check of any result
+	DNSVia string    `json:"dns_via,omitempty"` // independently confirmed DNS through the tunnel, identifies the tunnel
+	Added  time.Time `json:"added"`
+	// InsertionReceipt names a verified native write by this engine. Import,
+	// adoption and legacy state never set it. It is not by itself permission
+	// to remove a name; a retained matching journal image is still required.
+	InsertionReceipt string    `json:"insertion_receipt,omitempty"`
+	Streak           int       `json:"streak"`            // direct checks in a row that opened
+	LastOK           time.Time `json:"last_ok,omitempty"` // the last of them
+	Checked          time.Time `json:"checked,omitempty"` // the last check of any result
 	// Why the name did not open directly, the last time it was seen («connect: timeout»,
 	// «tls: reset», «http 451»): kept for the Panel and for the VPN's failover (ROADMAP 0a).
 	Why string `json:"why,omitempty"`

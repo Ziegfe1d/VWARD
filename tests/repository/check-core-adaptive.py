@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -225,9 +226,18 @@ with tempfile.TemporaryDirectory() as t:
         run(tmp, "core_stop")
     finally:
         subprocess.run(["pkill", "-f", f"{tmp}/share/vward-core"], capture_output=True)
-for word in ("    core-check)\n        core_check_running", "|core-install|core-check|core-service-plan|core-service-apply}"):
-    if word not in S91:
-        fail(f"S91 core-check: {word!r} missing")
+if "    core-check)\n        core_check_running" not in S91:
+    fail("S91 core-check handler missing")
+usage_lists = re.findall(r'^\s*echo "Usage: \$0 \{([^{}\n]+)\}"\s*$', S91, re.MULTILINE)
+if len(usage_lists) != 1:
+    fail("S91 command usage missing or ambiguous")
+usage_commands = usage_lists[0].split("|")
+required_usage_commands = {
+    "core-install", "core-check", "core-service-plan", "core-service-apply",
+    "core-ru-wan", "core-ru-wan-legacy",
+}
+if len(set(usage_commands)) != len(usage_commands) or required_usage_commands - set(usage_commands):
+    fail("S91 usage has duplicate commands or omits a required core command")
 
 # The components agent asks it: on its first round with the core running, then once an hour; in
 # the background, never on its own hot path.

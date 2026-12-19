@@ -120,6 +120,35 @@ with tempfile.TemporaryDirectory() as tmp:
     if (tmp / "running.cfg.log").exists():
         fail("a journal setting must not call Keenetic")
 
+    # The panel may ask only on/off; native locking and capability admission stay in S91.
+    ru_init = tmp / "ru-init"
+    ru_calls = tmp / "ru-init.log"
+    ru_init.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + str(ru_calls) + "\n[ \"$1 $2\" = 'core-ru-wan 0' ]\n")
+    env["VWARD_ROUTE_ENGINE_INIT"] = str(ru_init)
+    run("ru-wan", "extra", expect="error=invalid_value", rc=64)
+    run("ru-wan", "1", expect="error=ru_wan_not_applied", rc=75)
+    run("ru-wan", "0", expect="result=changed", rc=0)
+    if ru_calls.read_text().splitlines() != ["core-ru-wan 1", "core-ru-wan 0"]:
+        fail("RU WAN requested the wrong native operation")
+    for args in [
+        ("ru-wan-legacy", "apply", "bad", "one.example.ru"),
+        ("ru-wan-legacy", "apply", "a" * 64, "*.example.ru"),
+    ]:
+        run(*args, expect="error=invalid_value", rc=64)
+    run("ru-wan-legacy", "review", expect="error=ru_wan_not_applied", rc=75)
+    run("ru-wan-legacy", "apply", "a" * 64, "one.example.ru:two.example.ru", expect="error=ru_wan_not_applied", rc=75)
+    if ru_calls.read_text().splitlines()[-2:] != [
+        "core-ru-wan-legacy review",
+        "core-ru-wan-legacy apply " + "a" * 64 + " one.example.ru:two.example.ru",
+    ]:
+        fail("legacy migration must carry only the exact approval and selected names")
+    if (tmp / "running.cfg.log").exists():
+        fail("RU WAN must not call native CLI without shared admission")
+    for cache in [panel_cache, router_cache]:
+        cache.mkdir(exist_ok=True)
+    (panel_cache / "fqdn-counts").write_text("cached")
+    (router_cache / "running-config").write_text(RUNNING)
+
     # Route domains: add, idempotent add, remove, invalid input never reaches ndmc.
     run("route-domain", "add", "New.Example", expect="result=changed", rc=0)
     if (panel_cache / "fqdn-counts").exists() or (router_cache / "running-config").exists():

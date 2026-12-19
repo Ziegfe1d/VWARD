@@ -77,6 +77,9 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
     if call("action=status")[1].get("ok") is not True:
         fail("API must stay open while login is off")
 
+    if call("action=ru-wan-legacy", form(action="review"))[1].get("error") != "auth_required":
+        fail("legacy migration requires an authenticated owner even when general login is off")
+
     # Enabling needs working router credentials, so a typo cannot lock anyone out.
     if call("action=auth", form(op="enable", login=LOGIN, password="wrong"))[1].get("error") != "wrong_credentials":
         fail("wrong password must be refused")
@@ -103,6 +106,30 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
     for bad in ("vward_session=" + "0" * 64, "vward_session=../../etc", "vward_session=" + cookie.split("=")[1].upper()):
         if call("action=status", cookie=bad)[1].get("error") != "auth_required":
             fail(f"forged session accepted: {bad}")
+
+    legacy_helper = tmp / "legacy-helper"
+    legacy_calls = tmp / "legacy-calls"
+    legacy_token = "b" * 64
+    legacy_helper.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "' + str(legacy_calls) + '"\n'
+        'case "$2" in review) echo \'ru_wan_review={"token":"' + legacy_token
+        + '","eligible":["one.example.ru","two.example.ru"]}\'; echo result=unchanged ;; apply) echo result=changed ;; esac\n'
+    )
+    legacy_helper.chmod(0o755)
+    old_helper = env0["VWARD_CONSOLE_CONFIG_BIN"]
+    env0["VWARD_CONSOLE_CONFIG_BIN"] = str(legacy_helper)
+    if call("action=ru-wan-legacy", form(action="review"), cookie)[1] != {
+        "ok": True, "plan": {"token": legacy_token, "eligible": ["one.example.ru", "two.example.ru"]},
+    }:
+        fail("legacy review did not return selected native scope")
+    if call("action=ru-wan-legacy", form(action="apply", target="one.example.ru", confirm="bad"), cookie)[1].get("error") != "confirmation_required":
+        fail("legacy migration accepted invalid snapshot token")
+    selection = "one.example.ru:two.example.ru"
+    if call("action=ru-wan-legacy", form(action="apply", target=selection, confirm=legacy_token), cookie)[1] != {"ok": True, "result": "changed"}:
+        fail("authenticated legacy selection was not dispatched")
+    if legacy_calls.read_text().splitlines() != ["ru-wan-legacy review", f"ru-wan-legacy apply {legacy_token} {selection}"]:
+        fail("legacy dispatch included an unreviewed name or unauthorized request")
+    env0["VWARD_CONSOLE_CONFIG_BIN"] = old_helper
 
     # Nothing secret on disk or in process arguments.
     stored = "".join(p.read_text(errors="ignore") for p in (tmp / "sessions").glob("*") if p.is_file())
