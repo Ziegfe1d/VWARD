@@ -1075,26 +1075,77 @@ vward_map_filter()
     '
 }
 
-vward_device_map()
+_vward_device_map_cached()
 {
-    # Owned by us (a shell test: this runs every minute).
-    if [ -f "$VWARD_DEVICE_MAP_CACHE" ] && [ ! -L "$VWARD_DEVICE_MAP_CACHE" ] && [ -O "$VWARD_DEVICE_MAP_CACHE" ]; then
-        _vp_now=${VWARD_NOW:-}
-        case "$_vp_now" in ''|*[!0-9]*) _vp_now=$(date +%s) ;; esac
-        _vp_age=$(( _vp_now - $(date -r "$VWARD_DEVICE_MAP_CACHE" +%s 2>/dev/null || echo 0) ))
-        if [ "$_vp_age" -ge 0 ] && [ "$_vp_age" -lt "$VWARD_DEVICE_MAP_TTL" ]; then
-            vward_map_filter < "$VWARD_DEVICE_MAP_CACHE"
-            return 0
-        fi
+    [ -f "$VWARD_DEVICE_MAP_CACHE" ] && [ -s "$VWARD_DEVICE_MAP_CACHE" ] &&
+        [ ! -L "$VWARD_DEVICE_MAP_CACHE" ] && [ -O "$VWARD_DEVICE_MAP_CACHE" ] || return 1
+    _vdm_now=${1:-}
+    case "$_vdm_now" in ''|*[!0-9]*) _vdm_now=$(date +%s) || return 1 ;; esac
+    _vdm_at=$(date -r "$VWARD_DEVICE_MAP_CACHE" +%s 2>/dev/null) || return 1
+    _vdm_age=$((_vdm_now - _vdm_at))
+    [ "$_vdm_age" -ge 0 ] && [ "$_vdm_age" -lt "$VWARD_DEVICE_MAP_TTL" ] || return 1
+    { vward_map_filter < "$VWARD_DEVICE_MAP_CACHE"; } 2>/dev/null
+}
+
+# Cancel publication before dropping the shared answer. The builder opens
+# its file before reading Keenetic and cannot recreate it after this unlink.
+vward_device_map_invalidate()
+{
+    _vdm_dir=$VWARD_DEVICE_MAP_CACHE.refresh
+    if [ -d "$_vdm_dir" ] && [ ! -L "$_vdm_dir" ] && [ -O "$_vdm_dir" ]; then
+        rm -f "$_vdm_dir/map.new" "$VWARD_DEVICE_MAP_CACHE"
+    else
+        rm -f "$VWARD_DEVICE_MAP_CACHE"
+    fi
+}
+
+_vward_device_map_build()
+{
+    {
+        _vdm_map=$(vward_build_device_map | vward_map_filter)
+        printf '%s\n' "$_vdm_map" | grep -q '^I' || return 1
+        printf '%s\n' "$_vdm_map"
+    } > "$1" || return 1
+    mv -f "$1" "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null || return 1
+    printf '%s\n' "$_vdm_map"
+}
+
+_vward_device_map_refresh()
+(
+    umask 077
+    _vdm_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+    if ! command -v vward_lock_take >/dev/null 2>&1 && [ -r "$_vdm_lib" ]; then
+        . "$_vdm_lib"
+    fi
+    if ! command -v vward_lock_take >/dev/null 2>&1; then
+        # install.sh downloads just this library and uses a private cache.
+        _vdm_tmp=$(mktemp "$VWARD_DEVICE_MAP_CACHE.XXXXXX") || return 1
+        trap 'rm -f "$_vdm_tmp"' EXIT
+        _vward_device_map_build "$_vdm_tmp"
+        return
     fi
 
-    _vp_map=$(vward_build_device_map | vward_map_filter)
-    printf '%s\n' "$_vp_map" | grep -q '^I' || return 1
-    _vp_tmp="$VWARD_DEVICE_MAP_CACHE.$$"
-    if (umask 077; printf '%s\n' "$_vp_map" > "$_vp_tmp") 2>/dev/null; then
-        mv -f "$_vp_tmp" "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null || rm -f "$_vp_tmp"
-    fi
-    printf '%s\n' "$_vp_map"
+    _vdm_lock=$VWARD_DEVICE_MAP_CACHE.refresh
+    case "$_vdm_lock" in /*) ;; *) _vdm_lock=$PWD/$_vdm_lock ;; esac
+    _vdm_wait=0
+    while :; do
+        # A caller's VWARD_NOW can predate the other reader's completed map.
+        _vward_device_map_cached && return 0
+        if { [ ! -d "$_vdm_lock" ] || vward_lock_stale "$_vdm_lock"; } && vward_lock_take "$_vdm_lock"; then
+            trap 'vward_lock_release "$_vdm_lock" >/dev/null 2>&1' EXIT
+            trap 'exit 130' HUP INT TERM
+            _vward_device_map_cached || _vward_device_map_build "$_vdm_lock/map.new"
+            return
+        fi
+        [ "$_vdm_wait" -lt 12 ] || return 1
+        sleep 1
+        _vdm_wait=$((_vdm_wait + 1))
+    done
+)
+
+vward_device_map()
+{
+    _vward_device_map_cached "${VWARD_NOW:-}" || _vward_device_map_refresh
 }
 
 vward_map_ndm_for_kernel()

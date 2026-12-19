@@ -20,11 +20,11 @@ with LiveFixture() as f:
     shared=f.prefix/'tmp/vward-device-map.tsv';shared.unlink()
     f.install_rci();(f.p/'rci-pause').touch()
     profile=f.prefix/'opt/lib/vward/vward-device-profile.sh'
-    source=function_source(profile,'vward_device_map')
-    point='    printf \'%s\\n\' "$_vp_map"\n'
+    source=function_source(profile,'_vward_device_map_build')
+    point='    mv -f "$1" "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null || return 1\n'
     assert source.count(point)==1,'actual discovery completion boundary moved'
     actual=profile.read_text();assert actual.count(source)==1
-    profile.write_text(actual.replace(source,source.replace(point,'    printf done > "$DISCOVERY_DONE"\n'+point)))
+    profile.write_text(actual.replace(source,source.replace(point,point+'    printf done > "$DISCOVERY_DONE"\n')))
     done=f.p/'discovery-done'
     env=f.env|{'DISCOVERY_DONE':str(done),'VWARD_DEVICE_CONFIG_OWNER_UID':str(os.getuid()),
                'VWARD_CONSOLE_EDIT_LOCK':str(f.prefix/'tmp/vward-console-edit.lock'),
