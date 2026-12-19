@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,7 +58,40 @@ with tempfile.TemporaryDirectory() as td:
     r = subprocess.run(["sh", str(ROOT/"web/cgi-bin/api.cgi")],
                        text=True, capture_output=True, check=True, timeout=6, env=e)
     result = json.loads(r.stdout.split("\n\n", 1)[1])
-    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}, "dns_update_candidate": None, "xray_update_candidate": None}, result
+    assert result == {"ok": True, "installed_versions": {"routing-core": "1.2.3", "vward-dns": "2.3.4", "vless": "26.12.18"}, "dns_update_candidate": None, "xray_update_candidate": None, "core_update_candidate": None}, result
+
+    init = Path(td)/"S91"
+    init.write_text("#!/bin/sh\n[ \"$1\" = core-pinned-update ] || exit 64\n"
+                    "printf '%s\\n' installed=1.2.3 candidate=1.3.0 arch=mipsle token=" + ("a"*64) + "\n")
+    init.chmod(0o700)
+    shown = subprocess.run(["sh", str(ROOT/"web/cgi-bin/api.cgi")],
+                           text=True, capture_output=True, check=True, timeout=6,
+                           env=e | {"VWARD_ROUTE_ENGINE_INIT": str(init)})
+    result = json.loads(shown.stdout.split("\n\n", 1)[1])
+    assert result["core_update_candidate"] == dict(installed="1.2.3", candidate="1.3.0", arch="mipsle", token="a"*64)
+    assert 'form_only op id action confirm candidate' in api
+    assert 'ARGS="core-update-pinned $STO"' in api
+
+    log = Path(td)/"called"
+    init.write_text("#!/bin/sh\n[ -n \"$2\" ] || exit 64\nprintf '%s\\n' \"$1\" \"$2\" > " + str(log) + "\n")
+    ep = e | {"VWARD_ROUTE_ENGINE_INIT": str(init), "VWARD_CONSOLE_CONFIG_BIN": str(init),
+              "VWARD_CONSOLE_CONTROL_RUN": str(Path(td)/"lock"), "REQUEST_METHOD": "POST",
+              "QUERY_STRING": "action=services", "HTTP_X_VWARD_REQUEST": "console",
+              "VWARD_CONSOLE_CACHE_DIR": str(Path(td)/"cache"), "CONTENT_TYPE": "application/x-www-form-urlencoded"}
+    def post(extra):
+        body = "op=comp&id=routing-core&action=update-pinned" + extra
+        q = subprocess.run(["sh", str(ROOT/"web/cgi-bin/api.cgi")],
+                           input=body, text=True, capture_output=True, check=True, timeout=6,
+                           env=ep | {"CONTENT_LENGTH": str(len(body))})
+        return json.loads(q.stdout.split("\n\n", 1)[1])
+    assert post("")["error"] == "confirmation_required"
+    assert post("&confirm=UPDATE_PINNED_CORE&candidate=bad")["error"] == "invalid_candidate"
+    assert not log.exists()
+    assert post("&confirm=UPDATE_PINNED_CORE&candidate=" + "a"*64)["started"]
+    for _ in range(50):
+        if log.exists(): break
+        time.sleep(0.02)
+    assert log.read_text().splitlines() == ["core-update-pinned", "a"*64]
 
     # Status does not execute either version probe: keep the test tied to the
     # actual action guard and make arbitrary metadata keys unavailable to POST.
@@ -107,6 +141,12 @@ candidate_test = """const S = { componentVersions: { installed_versions: { 'vwar
 const manifest_hash = 'a'.repeat(64);
 """ + ui[i:j] + """
 if (dnsUpdateCandidate() !== null) throw Error('unverified update shown');
+S.componentVersions.installed_versions['routing-core'] = '0.0.9';
+S.componentVersions.core_update_candidate = { installed: '0.0.9', candidate: '0.1.0', token: manifest_hash, arch: 'mipsle' };
+if (!coreUpdateCandidate()) throw Error('eligible pinned core hidden');
+S.componentVersions.core_update_candidate.installed = '0.0.8';
+if (coreUpdateCandidate()) throw Error('stale installed version accepted');
+
 S.componentVersions.dns_update_candidate = { version: '0.10.0', manifest_hash, release: '0.2.0' };
 if (dnsUpdateCandidate().version !== '0.10.0') throw Error('new signed candidate omitted');
 S.componentVersions.dns_update_candidate.version = '0.9.9';
