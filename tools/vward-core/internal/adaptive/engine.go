@@ -258,7 +258,7 @@ func (e *Engine) Check(ctx context.Context, raw string) Result {
 	}
 
 	d1 := e.p.Probe(ctx, h, e.cfg.WanDev)
-	if d1.Verdict != Open {
+	if d1.Verdict != Open || serverError(d1) {
 		d1.Verdict = d1.verifiedVerdict()
 	}
 	switch d1.Verdict {
@@ -335,7 +335,7 @@ func (e *Engine) checkHinted(ctx context.Context, h string) Result {
 	vpn := make(chan ProbeResult, 1)
 	go func() { vpn <- e.p.Probe(ctx, h, e.cfg.TunnelDev) }()
 	d := e.p.Probe(ctx, h, e.cfg.WanDev)
-	if d.Verdict != Open {
+	if d.Verdict != Open || serverError(d) {
 		d.Verdict = d.verifiedVerdict()
 	}
 	switch d.Verdict {
@@ -386,7 +386,7 @@ func (e *Engine) dnsBlocked(ctx context.Context, r Result, d ProbeResult) Result
 		return r
 	}
 	v := tr.ProbeAt(ctx, r.Host, e.cfg.TunnelDev, ips)
-	if v.Verdict != Open || HTTPCode(v.Why) == "" || WrongCert(v) {
+	if v.verifiedVerdict() != Open || HTTPCode(v.Why) == "" {
 		return r
 	}
 	r.DNSBlock = strings.TrimPrefix(r.Host, "www.") + "|the router's DNS has no address; through the tunnel " + ips[0].String() + "; vpn: " + v.Why

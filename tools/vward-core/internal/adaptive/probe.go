@@ -321,7 +321,7 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []n
 	}
 	// Also report certificates for another name and answers that froze after their first kilobytes.
 	stall := ""
-	if !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
+	if !strings.HasPrefix(f[1], "5") && !strings.HasPrefix(f[1], "3") && froze(raw, br, q, 2*p.timeout) {
 		stall = " stall"
 	}
 	return ProbeResult{Open, "http " + f[1] + wrongCert + stall}
@@ -377,10 +377,15 @@ func HTTPCode(why string) string {
 // WrongCert: the answer came with a certificate for another name.
 func WrongCert(r ProbeResult) bool { return hasMark(r.Why, "wrong-cert") }
 
-// verifiedVerdict converts a known TLS name mismatch to unknown evidence. The
+func serverError(r ProbeResult) bool {
+	code := HTTPCode(r.Why)
+	return len(code) == 3 && code[0] == '5'
+}
+
+// verifiedVerdict rejects TLS name mismatches and HTTP server errors. The
 // raw result stays available for explaining a refusal corroborated by the VPN.
 func (r ProbeResult) verifiedVerdict() Verdict {
-	if WrongCert(r) {
+	if WrongCert(r) || serverError(r) {
 		return Unknown
 	}
 	return r.Verdict
@@ -403,7 +408,7 @@ func hasMark(why, mark string) bool {
 // another name. Only these are compared with the VPN; any other answer is «opens directly»
 // at once, as before (no extra check on the common path).
 func Suspect(r ProbeResult) bool {
-	return r.Verdict == Open && (HTTPCode(r.Why) == "403" || WrongCert(r) || Stalled(r))
+	return r.Verdict == Open && !serverError(r) && (HTTPCode(r.Why) == "403" || WrongCert(r) || Stalled(r))
 }
 
 // RefusedHere: the site refuses this path and answers the VPN (fix.39.2, owner 16.11.2026):
@@ -411,7 +416,7 @@ func Suspect(r ProbeResult) bool {
 // not allowed» directly, without a word of the country); or a certificate for another name
 // directly and the right one through the VPN (a stub of the provider, a spoofed DNS answer).
 func RefusedHere(direct, vpn ProbeResult) bool {
-	if direct.Verdict != Open || vpn.Verdict != Open || HTTPCode(vpn.Why) == "" {
+	if direct.Verdict != Open || serverError(direct) || vpn.verifiedVerdict() != Open || HTTPCode(vpn.Why) == "" {
 		return false
 	}
 	clean := !WrongCert(vpn) && !Stalled(vpn)
