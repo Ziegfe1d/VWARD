@@ -349,7 +349,7 @@ ACTION="$(qget action)"
 [ -n "$ACTION" ] || ACTION=status
 
 case "$ACTION" in
-    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
+    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -762,6 +762,58 @@ if [ "$ACTION" = auth ]; then
             ;;
         *) header_json; echo '{"ok":false,"error":"invalid_operation"}' ;;
     esac
+    exit 0
+fi
+
+part_binary_version() (
+    [ -x "$1" ] || exit 1
+    umask 077
+    pbv_tmp=$(mktemp "${TMPDIR:-/tmp}/vward-part-version.XXXXXX") || exit 1
+    trap 'rm -f "$pbv_tmp"' EXIT
+    ( ulimit -f 1 && exec "$1" version ) >"$pbv_tmp" 2>/dev/null &
+    pbv_pid=$!
+    ( sleep 1; kill -KILL "$pbv_pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    pbv_timer=$!
+    trap 'kill -KILL "$pbv_pid" 2>/dev/null; kill "$pbv_timer" 2>/dev/null; exit 1' HUP INT TERM
+    wait "$pbv_pid" 2>/dev/null
+    pbv_rc=$?
+    kill "$pbv_timer" 2>/dev/null || :
+    [ "$pbv_rc" = 0 ] || exit 1
+    LC_ALL=C awk -v component="$2" '
+        NR == 1 && $1 == component && length($2) <= 64 &&
+          ($2 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/ ||
+            (component == "vward-core" && $2 == "proto-5")) { ver=$2 }
+        END {if (NR == 1 && ver != "") print ver; else exit 1}
+    ' "$pbv_tmp"
+)
+part_dns_binary() {
+    if [ -n "${VWARD_DNS_BIN:-}" ]; then printf '%s\n' "$VWARD_DNS_BIN"; return; fi
+    case "$(uname -m)" in
+        aarch64|arm64) pda=arm64 ;;
+        x86_64|amd64) pda=amd64 ;;
+        mips*)
+            if [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" = "$(printf '\002')" ]; then pda=mips
+            else pda=mipsle; fi ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "${VWARD_ROOT_PREFIX:-}/opt/share/vward/dns-media/vward-dns-linux-$pda"
+}
+# Independent versions are requested only when the Components page is open.
+# General status and routing do not execute either installed binary.
+PART_CORE_BINARY=${VWARD_CORE_BIN:-${VWARD_ROOT_PREFIX:-}/opt/share/vward/core/vward-core}
+if [ "$ACTION" = component-versions ] || [ "$ACTION" = status ]; then
+    PART_DNS_BINARY=$(part_dns_binary) || PART_DNS_BINARY=
+fi
+if [ "$ACTION" = component-versions ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    part_core_ver=$(part_binary_version "$PART_CORE_BINARY" vward-core) || part_core_ver=
+    part_dns_ver=$(part_binary_version "$PART_DNS_BINARY" vward-dns) || part_dns_ver=
+    "$JQ" -n --arg core "$part_core_ver" --arg dns "$part_dns_ver" '
+        {ok: true, installed_versions: {
+            "routing-core": ($core | if . == "" then null else . end),
+            "vward-dns": ($dns | if . == "" then null else . end)
+        }}'
     exit 0
 fi
 
@@ -4228,7 +4280,8 @@ rc_ok() { case "$1" in '') echo "" ;; 0) echo 1 ;; *) echo 0 ;; esac; }
 pkg_of() { printf '%s\n' "$COMPONENTS_TSV" | awk -F '\t' -v p="$1" '$1 == p {print $3; exit}'; }
 PARTS_FACTS=$(
     PF_RE=0; { [ "$CORE_RUN" = 1 ] || [ "${LIVE_COUNT:-0}" -gt 0 ] 2>/dev/null; } && PF_RE=1
-    PF_CORE_INST=0; [ ! -x "${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}" ] || PF_CORE_INST=1
+    PF_CORE_INST=0; [ ! -x "$PART_CORE_BINARY" ] || PF_CORE_INST=1
+    PF_DNS_INST=0; [ -z "$PART_DNS_BINARY" ] || [ ! -x "$PART_DNS_BINARY" ] || PF_DNS_INST=1
     PF_CORE_ON=1; [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}/engine.shell" ] || PF_CORE_ON=0
     PF_XRAY=0; [ ! -x "${VWARD_XRAY_BIN:-/opt/share/vward/vless-engine/xray}" ] || PF_XRAY=1
     PF_AWG=0; [ ! -x "${VWARD_AWG_BIN:-/opt/share/vward/awg-engine/vward-awg}" ] || PF_AWG=1
@@ -4244,6 +4297,7 @@ PARTS_FACTS=$(
     printf 'update-engine\t1\t1\t%s\t\n' "$CROND"
     printf 'platform-core\t1\t1\t\t\n'
     printf 'routing-core\t%s\t%s\t%s\t%s\n' "$PF_CORE_INST" "$PF_CORE_ON" "$CORE_RUN" "$([ "$PF_CORE_INST" = 1 ] || echo 'скачивается само; пока работает прежний автоподбор')"
+    printf 'vward-dns\t%s\t\t\t\n' "$PF_DNS_INST"
     printf 'vless\t%s\t%s\t%s\t\n' "$PF_XRAY" "$(part_on module-vless.disabled)" "$XRAY_RUN"
     printf 'awg\t%s\t%s\t%s\t\n' "$PF_AWG" "$(part_on module-awg.disabled)" "$AWG_RUN"
     s=$(pkg_of sing-box-go); printf 'singbox\t%s\t1\t%s\t\n' "$(case $s in not-installed|'') echo 0 ;; *) echo 1 ;; esac)" "$(case $s in running*) echo 1 ;; installed-off) echo 0 ;; esac)"
@@ -4257,7 +4311,7 @@ PARTS_FACTS=$(
         printf '%s\t1\t%s\t\t\n' "$x" "$(extra_on "$x")"
     done)
 PARTS_JSON=$(printf '%s\n' "$PARTS_FACTS" | "$JQ" -Rn --slurpfile reg "$PARTS_REG" '
-    [inputs | split("\t") | select(length >= 4) | {(.[0]): {installed: (.[1] == "1"), enabled: (.[2] == "1"),
+    [inputs | split("\t") | select(length >= 4) | {(.[0]): {installed: (.[1] == "1"), enabled: (if .[0] == "vward-dns" then null else (.[2] == "1") end),
       running: (if .[3] == "1" then true elif .[3] == "0" then false else null end), why: (.[4] // "")}}] | add as $f |
     $reg[0] | if (.parts | type) == "array" then
       {groups: .parts_groups, agents: .parts_agents, hidden: (.parts_hidden // []), all_extras: '"$([ "$EXTRAS_ALL" = 1 ] && echo true || echo false)"',

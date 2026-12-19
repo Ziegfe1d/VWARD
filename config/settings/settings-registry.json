@@ -803,6 +803,15 @@
       "agent": "components"
     },
     {
+      "id": "vward-dns",
+      "kind": "service",
+      "title": "VWARD DNS",
+      "group": "Маршрутизация",
+      "desc": "резолвер для выбранных доменов через VPN",
+      "switch": null,
+      "agent": null
+    },
+    {
       "id": "route-reconciler",
       "kind": "component",
       "title": "Сверка маршрутов",

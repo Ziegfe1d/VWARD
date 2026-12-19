@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -508,14 +509,20 @@ func printFaults(address string) error {
 	return nil
 }
 
+const componentVersion = "0.1.0"
+
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "version" {
+		fmt.Printf("vward-dns %s %s/%s\n", componentVersion, runtime.GOOS, runtime.GOARCH)
+		return nil
+	}
 	if len(args) == 1 && args[0] == "domains" {
 		fmt.Println(strings.Join(domains, "\n"))
 
 		return nil
 	}
 	if len(args) == 0 || (args[0] != "serve" && args[0] != "probe" && args[0] != "health" && args[0] != "faults") {
-		return errors.New("usage: vward-dns domains | serve -tunnel DEVICE | probe | health | faults [-address IPv4] [-port PORT]")
+		return errors.New("usage: vward-dns version | domains | serve -tunnel DEVICE | probe | health | faults [-address IPv4] [-port PORT]")
 	}
 	cmd := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	port := cmd.Int("port", defaultPort, "DNS port")
