@@ -198,6 +198,7 @@ python3 tests/repository/check-console-diag-ui.py || fail "Panel diagnostics but
 python3 tests/repository/check-console-log-feed.py || fail "journals as cards with words, one time format, autopick folded"
 python3 tests/repository/check-policy-shrink-guard.py || fail "IP categories shrink guard"
 python3 tests/repository/check-dns-rules-boot.py || fail "DNS rules of the tunnel after a boot"
+python3 tests/repository/check-static-route-recovery.py || fail "Active static VPN route recovery"
 python3 tests/repository/check-observation-defaults.py || fail "Observation by default (owner 08.11)"
 python3 tests/repository/check-panel-stale-config.py || fail "Panel pages open from the shared copy at once (owner 08.11)"
 python3 tests/repository/check-console-doh-retry.py || fail "Smart DNS line removal retried"

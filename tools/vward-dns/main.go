@@ -25,11 +25,13 @@ import (
 )
 
 const (
-	defaultPort   = 65153
-	probeDeadline = 7 * time.Second
-	healthName    = "health.vward-dns.invalid."
-	faultsName    = "faults.vward-dns.invalid."
-	maxDNSQueries = 16
+	defaultPort     = 65153
+	upstreamTimeout = 2500 * time.Millisecond
+	probeDeadline   = 7 * time.Second
+	healthName      = "health.vward-dns.invalid."
+	forwardingName  = "forwarding.vward-dns.invalid."
+	faultsName      = "faults.vward-dns.invalid."
+	maxDNSQueries   = 16
 )
 
 //go:embed domains.txt
@@ -99,8 +101,9 @@ func parseScope(raw string) ([]string, string, error) {
 type dialContext func(context.Context, string, string) (net.Conn, error)
 
 type pilotStats struct {
-	first  atomic.Uint64
-	second atomic.Uint64
+	first    atomic.Uint64
+	second   atomic.Uint64
+	failures atomic.Uint64
 }
 
 // DNS faults live in RAM and are visible only through the same local-only
@@ -220,7 +223,8 @@ func (f *dnsFaults) answer(query *dns.Msg) *dns.Msg {
 }
 
 func (s *pilotStats) count(response *dns.Msg, probeName string) {
-	if response == nil || response.Rcode != dns.RcodeSuccess || len(response.Question) != 1 {
+	if response == nil || len(response.Question) != 1 ||
+		response.Question[0].Qtype != dns.TypeA || !hasPublicIPv4(response) {
 		return
 	}
 	name := strings.ToLower(response.Question[0].Name)
@@ -235,6 +239,37 @@ func (s *pilotStats) count(response *dns.Msg, probeName string) {
 		s.first.Add(1)
 	case "www.instagram.com.":
 		s.second.Add(1)
+	}
+}
+
+func hasPublicIPv4(response *dns.Msg) bool {
+	if !response.Response || response.Truncated || response.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	for _, answer := range response.Answer {
+		if a, ok := answer.(*dns.A); ok && a.A.IsGlobalUnicast() && !a.A.IsPrivate() {
+			return true
+		}
+	}
+	return false
+}
+
+func retryableDNSIO(err error) bool {
+	var netErr net.Error
+	return (errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.Is(err, syscall.ENETDOWN) || errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENODEV) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -263,28 +298,32 @@ func (u *tunnelUpstream) Exchange(request *dns.Msg) (*dns.Msg, error) {
 		return nil, errors.New("tunnel DNS upstream busy")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), upstreamTimeout)
 	defer cancel()
 
 	query := request.Copy()
 	query.Id = dns.Id()
-	for _, transport := range []string{"udp", "tcp"} {
-		response, err := u.exchange(ctx, transport, query)
-		if err != nil {
-			return nil, err
-		}
-		if response.Truncated && transport == "udp" {
-			continue
-		}
-		if response.Truncated || (response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError) {
-			return nil, upstreamReplyError{rcode: response.Rcode, truncated: response.Truncated}
-		}
-		response.Id = request.Id
-
-		return response, nil
+	// Give a lost UDP request one more chance without extending the time
+	// available to this resolver or changing the TCP truncation fallback.
+	first, finishFirst := context.WithTimeout(ctx, upstreamTimeout/2)
+	response, err := u.exchange(first, "udp", query)
+	finishFirst()
+	if (retryableDNSIO(err) || (err == nil && !response.Truncated && response.Rcode == dns.RcodeServerFailure)) &&
+		waitRetry(ctx, 100*time.Millisecond) {
+		query.Id = dns.Id()
+		response, err = u.exchange(ctx, "udp", query)
 	}
-
-	return nil, errors.New("no complete DNS response")
+	if err == nil && response.Truncated {
+		response, err = u.exchange(ctx, "tcp", query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if response.Truncated || (response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError) {
+		return nil, upstreamReplyError{rcode: response.Rcode, truncated: response.Truncated}
+	}
+	response.Id = request.Id
+	return response, nil
 }
 
 func (u *tunnelUpstream) exchange(ctx context.Context, transport string, query *dns.Msg) (*dns.Msg, error) {
@@ -294,7 +333,7 @@ func (u *tunnelUpstream) exchange(ctx context.Context, transport string, query *
 	}
 	defer conn.Close()
 
-	client := &dns.Client{Net: transport, Timeout: 2500 * time.Millisecond}
+	client := &dns.Client{Net: transport, Timeout: upstreamTimeout}
 	response, _, err := client.ExchangeWithConnContext(ctx, query, &dns.Conn{Conn: conn})
 	if err != nil {
 		return nil, err
@@ -302,14 +341,17 @@ func (u *tunnelUpstream) exchange(ctx context.Context, transport string, query *
 	if transport == "udp" && response.Response && response.Truncated {
 		return response, nil
 	}
-	if !response.Response || len(response.Question) != 1 ||
-		!strings.EqualFold(response.Question[0].Name, query.Question[0].Name) ||
-		response.Question[0].Qtype != query.Question[0].Qtype ||
-		response.Question[0].Qclass != query.Question[0].Qclass {
+	if !matchesQuestion(response, query.Question[0]) {
 		return nil, errors.New("upstream response does not match the query")
 	}
 
 	return response, nil
+}
+
+func matchesQuestion(response *dns.Msg, question dns.Question) bool {
+	return response.Response && len(response.Question) == 1 &&
+		strings.EqualFold(response.Question[0].Name, question.Name) &&
+		response.Question[0].Qtype == question.Qtype && response.Question[0].Qclass == question.Qclass
 }
 
 func tunnelDialer(device string) (dialContext, error) {
@@ -357,11 +399,16 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones [
 
 				return nil
 			}
-			if strings.EqualFold(questions[0].Name, healthName) && questions[0].Qtype == dns.TypeTXT {
+			name := strings.ToLower(questions[0].Name)
+			if (name == healthName || name == forwardingName) && questions[0].Qtype == dns.TypeTXT {
+				counters := fmt.Sprintf("%d %d", stats.first.Load(), stats.second.Load())
+				if name == forwardingName {
+					counters += " " + strconv.FormatUint(stats.failures.Load(), 10)
+				}
 				request.Res = new(dns.Msg).SetReply(request.Req)
 				request.Res.Answer = []dns.RR{&dns.TXT{
-					Hdr: dns.RR_Header{Name: healthName, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
-					Txt: []string{fmt.Sprintf("%d %d", stats.first.Load(), stats.second.Load())},
+					Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
+					Txt: []string{counters},
 				}}
 
 				return nil
@@ -378,7 +425,9 @@ func newProxy(address netip.Addr, port int, servers []upstream.Upstream, zones [
 			}
 			start := time.Now()
 			err := p.Resolve(request)
-			if err == nil {
+			if err != nil {
+				stats.failures.Add(1)
+			} else {
 				stats.count(request.Res, probeName)
 			}
 			if request.Res != nil {
@@ -431,28 +480,11 @@ func probe(address, probeName string) error {
 		hosts = []string{probeName}
 	}
 	for _, host := range hosts {
-		query := new(dns.Msg).SetQuestion(host, dns.TypeA)
-		client := &dns.Client{Timeout: probeDeadline}
-		response, _, err := client.Exchange(query, address)
+		ctx, cancel := context.WithTimeout(context.Background(), probeDeadline)
+		err := probeHost(ctx, address, host)
+		cancel()
 		if err != nil {
 			return fmt.Errorf("%s: %w", host, err)
-		}
-		if response.Truncated {
-			client.Net = "tcp"
-			response, _, err = client.Exchange(query, address)
-			if err != nil {
-				return fmt.Errorf("%s over TCP: %w", host, err)
-			}
-		}
-		ok := false
-		for _, answer := range response.Answer {
-			if a, isA := answer.(*dns.A); isA && a.A.IsGlobalUnicast() && !a.A.IsPrivate() {
-				ok = true
-				break
-			}
-		}
-		if response.Rcode != dns.RcodeSuccess || !ok {
-			return fmt.Errorf("%s: no public IPv4 answer (DNS status %d)", host, response.Rcode)
 		}
 		fmt.Printf("dns-ok %s\n", host)
 	}
@@ -460,22 +492,63 @@ func probe(address, probeName string) error {
 	return nil
 }
 
-func health(address string) error {
-	query := new(dns.Msg).SetQuestion(healthName, dns.TypeTXT)
+func probeHost(ctx context.Context, address, host string) error {
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		query := new(dns.Msg).SetQuestion(host, dns.TypeA)
+		// Both tunnel upstreams can consume their full exchange budgets.
+		client := &dns.Client{Timeout: 2 * upstreamTimeout}
+		response, _, exchangeErr := client.ExchangeContext(ctx, query, address)
+		if exchangeErr == nil && response.Response && response.Truncated {
+			client.Net = "tcp"
+			response, _, exchangeErr = client.ExchangeContext(ctx, query, address)
+		}
+		if exchangeErr != nil {
+			err = exchangeErr
+			if !retryableDNSIO(err) {
+				return err
+			}
+		} else {
+			if !matchesQuestion(response, query.Question[0]) || response.Truncated {
+				return errors.New("DNS probe response does not match the query or is truncated")
+			}
+			if hasPublicIPv4(response) {
+				return nil
+			}
+			err = fmt.Errorf("no public IPv4 answer (DNS status %d)", response.Rcode)
+			if response.Rcode != dns.RcodeServerFailure && response.Rcode != dns.RcodeRefused {
+				return err
+			}
+		}
+		if attempt == 3 || !waitRetry(ctx, 250*time.Millisecond) {
+			break
+		}
+	}
+
+	return err
+}
+
+func health(address string, forwarding bool) error {
+	name, size := healthName, 2
+	if forwarding {
+		name, size = forwardingName, 3
+	}
+	query := new(dns.Msg).SetQuestion(name, dns.TypeTXT)
 	client := &dns.Client{Timeout: time.Second}
 	response, _, err := client.Exchange(query, address)
 	if err != nil {
 		return err
 	}
-	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 1 {
+	if !matchesQuestion(response, query.Question[0]) || response.Truncated ||
+		response.Rcode != dns.RcodeSuccess || len(response.Answer) != 1 {
 		return errors.New("vward-dns health record missing")
 	}
 	record, ok := response.Answer[0].(*dns.TXT)
-	if !ok || !strings.EqualFold(record.Hdr.Name, healthName) || len(record.Txt) != 1 {
+	if !ok || !strings.EqualFold(record.Hdr.Name, name) || len(record.Txt) != 1 {
 		return errors.New("invalid vward-dns health record")
 	}
 	fields := strings.Fields(record.Txt[0])
-	if len(fields) != 2 {
+	if len(fields) != size {
 		return errors.New("invalid vward-dns counters")
 	}
 	for _, field := range fields {
@@ -522,6 +595,10 @@ func run(args []string) error {
 	host := cmd.String("address", routerLoopback.String(), "local DNS IPv4 address")
 	device := cmd.String("tunnel", "", "Linux tunnel interface")
 	scopePath := cmd.String("scope", "", "validated DNS scope file")
+	var forwarding bool
+	if args[0] == "health" {
+		cmd.BoolVar(&forwarding, "forwarding", false, "include upstream forwarding failures")
+	}
 	if err := cmd.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -548,7 +625,7 @@ func run(args []string) error {
 		return probe(endpoint, probeName)
 	}
 	if args[0] == "health" {
-		return health(endpoint)
+		return health(endpoint, forwarding)
 	}
 	if args[0] == "faults" {
 		return printFaults(endpoint)

@@ -1,0 +1,147 @@
+clear
+(
+  umask 077
+  export LC_ALL=C
+  PFX=vward-honor-path
+  MAXB=30000
+  ls -1t /tmp/"$PFX"-*.txt 2>/dev/null | tail -n +5 |
+    while IFS= read -r F; do rm -f "$F"; done
+  OUT=/tmp/$PFX-$(date +%Y%m%d-%H%M%S).txt
+  : >"$OUT" || exit 1
+  ln -sfn "$OUT" /tmp/last_result.txt
+  ln -sfn "$OUT" "/tmp/last_$PFX.txt"
+  TMP=$(mktemp -d /tmp/vward-honor-path.XXXXXX) || exit 1
+  trap 'rm -rf "$TMP"' EXIT
+  send_out() {
+    ESC=$(printf '\033')
+    sed "s/${ESC}\\[[0-9;?]*[a-zA-Z]//g" "$OUT" |
+      tail -c "$MAXB" | base64 | tr -d '\r\n' |
+      { IFS= read -r B; printf '\033]52;c;%s\a' "$B"; }
+  }
+  on_abort() {
+    trap '' INT TERM HUP
+    send_out
+    echo '[ ABORTED / DISCONNECTED ]: PARTIAL RESULT SAVED TO /tmp/last_result.txt'
+    exit 130
+  }
+  trap on_abort INT TERM HUP
+  tmo() (
+    _ts=$1; shift
+    "$@" & _tp=$!
+    (
+      sleep "$_ts" & _tsleep=$!
+      trap 'kill "$_tsleep" 2>/dev/null; exit 0' TERM
+      wait "$_tsleep" && kill "$_tp" 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 & _tw=$!
+    wait "$_tp"; _tr=$?
+    kill "$_tw" 2>/dev/null
+    wait "$_tw" 2>/dev/null
+    return "$_tr"
+  )
+  stop_caps() {
+    for CAP_PID in $CAP_PIDS; do kill -TERM "$CAP_PID" 2>/dev/null || :; done
+    for CAP_PID in $CAP_PIDS; do wait "$CAP_PID" 2>/dev/null || :; done
+    CAP_PIDS=
+  }
+  start_cap() {
+    tcpdump -p -n -l -tt -S -s "$3" -i "$2" -c "$4" "$5"       >"$TMP/$1.out" 2>"$TMP/$1.err" </dev/null &
+    CAP_PIDS="$CAP_PIDS $!"
+  }
+  diag() {
+    echo 'Viva HONOR: single 15-second DNS and path sample'
+    date '+%Y-%m-%d %H:%M:%S %z'
+    if command -v ndmc >/dev/null 2>&1; then
+      tmo 4 ndmc -c 'show version' 2>/dev/null | grep -E '^ *release:' | head -n 1
+    fi
+    [ ! -r /opt/share/vward/VERSION ] ||
+      awk 'NR==1 {print "[ OK ] installed_vward=" $0; exit}' /opt/share/vward/VERSION
+    [ ! -r /opt/bin/vward-dns-media.sh ] || sha256sum /opt/bin/vward-dns-media.sh
+    MEM=$(awk '/^(MemFree|Buffers|Cached):/ {s+=$2}
+      /^MemAvailable:/ {a=$2; have=1} END {print have ? a : s}' /proc/meminfo)
+    if [ "$MEM" -lt 20480 ]; then echo '[ SKIPPED ] memory below 20 MB'; return; fi
+    command -v tcpdump >/dev/null 2>&1 || { echo '[ NOT_FOUND ] tcpdump'; return; }
+    PROFILE=/opt/lib/vward/vward-device-profile.sh
+    [ -r "$PROFILE" ] || { echo '[ NOT_FOUND ] VWARD device profile'; return; }
+    . "$PROFILE"
+    vward_profile_load || { echo '[ FAIL ] VWARD device profile'; return; }
+    LAN=$VWARD_LAN_DEVICE
+    VPN=$VWARD_TUNNEL_DEVICE
+    WAN=$VWARD_WAN_DEVICE
+    for IFACE in "$LAN" "$VPN" "$WAN"; do
+      case "$IFACE" in ''|*[!a-zA-Z0-9_.-]*)
+        echo '[ FAIL ] invalid interface in profile'; return ;; esac
+      [ -d "/sys/class/net/$IFACE" ] ||
+        { echo "[ FAIL ] interface unavailable: $IFACE"; return; }
+    done
+    [ "$LAN" != "$VPN" ] && [ "$LAN" != "$WAN" ] && [ "$VPN" != "$WAN" ] ||
+      { echo '[ FAIL ] ambiguous capture interfaces'; return; }
+    echo "[ OK ] lan=$LAN vpn=$VPN wan=$WAN"
+    echo 'Enter HONOR Wi-Fi IP (IPv4 or IPv6), then press Enter:'
+    IFS= read -r CLIENT </dev/tty || return
+    case "$CLIENT" in ''|*[!a-fA-F0-9.:]*)
+      echo '[ FAIL ] invalid client address'; return ;; esac
+    MAC=$(tmo 3 ip neigh show dev "$LAN" 2>/dev/null | awk -v ip="$CLIENT" '
+      $1==ip {for(i=1;i<NF;i++) if($i=="lladdr") {print $(i+1); exit}}')
+    [ -n "$MAC" ] || MAC=$(awk -v ip="$CLIENT" -v lan="$LAN" '
+      $1==ip && $6==lan && $4!="00:00:00:00:00:00" {print $4; exit}' /proc/net/arp)
+    if printf '%s\n' "$MAC" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' &&
+       [ "$MAC" != '00:00:00:00:00:00' ]; then
+      CLIENT_FILTER="ether host $MAC"
+      echo '[ OK ] LAN filter follows the phone across IPv4 and IPv6'
+    else
+      CLIENT_FILTER="host $CLIENT"
+      echo '[ WARNING ] LAN capture limited to entered IP; no verified client MAC'
+    fi
+    CAP_PIDS=
+    trap 'stop_caps; exit 130' INT TERM HUP
+    start_cap lan "$LAN" 768 400 "$CLIENT_FILTER and (port 53 or dst port 443)"
+    start_cap vpn "$VPN" 128 900 'dst port 443'
+    start_cap wan "$WAN" 128 900 'dst port 443'
+    sleep 1
+    for SIDE in lan vpn wan; do
+      if ! grep -q 'listening on' "$TMP/$SIDE.err"; then
+        echo "[ FAIL ] capture not confirmed: $SIDE"
+        head -n 2 "$TMP/$SIDE.err"
+        stop_caps
+        return
+      fi
+    done
+    echo '[ OK ] CAPTURE NOW: reproduce the same stalled action on HONOR'
+    date '+start=%Y-%m-%d %H:%M:%S %z'
+    sleep 15
+    stop_caps
+    date '+end=%Y-%m-%d %H:%M:%S %z'
+    awk '$4==">" && ($3~/\.53$/ || $5~/\.53:$/)' "$TMP/lan.out" >"$TMP/dns"
+    if [ -s "$TMP/dns" ]; then
+      echo '[ OK ] CLIENT DNS PORT 53'
+      head -n 35 "$TMP/dns"
+    else
+      echo '[ WARNING ] no client DNS port 53 observed in this window'
+    fi
+    awk '$4==">" && $5~/\.443:$/' "$TMP/lan.out" >"$TMP/l443"
+    echo '[ OK ] LAN OUTBOUND PORT 443'
+    head -n 35 "$TMP/l443"
+    for SIDE in vpn wan; do
+      echo "[ OK ] EGRESS CANDIDATES: $SIDE, same destination as LAN"
+      awk '
+        FILENAME==ARGV[1] {dst[$5]=1; next}
+        $4==">" && $5 in dst {print}
+      ' "$TMP/l443" "$TMP/$SIDE.out" | head -n 35
+      tail -n 3 "$TMP/$SIDE.err"
+    done
+    tail -n 3 "$TMP/lan.err"
+    echo '[ OK ] bytes/time alone are not path proof; compare a TCP sequence or a UDP burst'
+    echo '[ OK ] endpoint matches alone are candidates; report an ambiguous path as unknown'
+  }
+  { diag; } 2>&1 | tee "$OUT"
+  P=$(grep -c '^\[ PASS \]' "$OUT")
+  O=$(grep -c '^\[ OK \]' "$OUT")
+  W=$(grep -cE '^\[ (WARNING|SKIPPED|NOT_FOUND) \]' "$OUT")
+  F=$(grep -c '^\[ FAIL \]' "$OUT")
+  printf 'SUMMARY: pass=%s ok=%s warn=%s fail=%s\n' "$P" "$O" "$W" "$F" | tee -a "$OUT"
+  N=$(wc -c <"$OUT")
+  [ "$N" -le "$MAXB" ] || echo "[ WARNING ] size=$N sent=$MAXB"
+  send_out
+  echo 'RESULT SENT (OSC52)'
+  echo 'RAW: /tmp/last_result.txt'
+)
