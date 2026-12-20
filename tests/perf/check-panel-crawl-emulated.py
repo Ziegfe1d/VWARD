@@ -34,8 +34,8 @@ chaos = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chaos)
 
 API_LOG = []
-# --api fail|empty|garbage: every API answer replaced, to see the Panel survive a router
-# that is busy, half-broken or answers nonsense.
+# --api fail|empty|garbage: break page-data responses after a real access decision.
+# The separate blocked-boot test injects the same failures into the access gate.
 API_MODE = "real"
 
 
@@ -74,7 +74,11 @@ def server(root):
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n) if n else b""
             status, headers, rest, err = cgi(root, method, u.query, body, self.headers.get("Cookie"))
-            if API_MODE != "real" and "action=ping" not in u.query:
+            params = urllib.parse.parse_qs(u.query)
+            is_ping = method == "GET" and params.get("action") == ["ping"]
+            is_boot_gate = (method == "GET" and params.get("action") == ["auth"]
+                            and params.get("view") == ["gate"])
+            if API_MODE != "real" and not is_ping and not is_boot_gate:
                 headers = {"Content-Type": "application/json"}
                 status, err = 200, b""
                 rest = {"fail": b'{"ok":false,"error":"busy"}', "empty": b"{}", "garbage": b"<html>oops"}[API_MODE]
@@ -124,7 +128,7 @@ def server(root):
 CRAWL = r"""const { chromium } = require('playwright');
 const fs = require('fs');
 (async () => {
-  const [base, exe, limit] = [process.argv[2], process.argv[3], +process.argv[4]];
+  const [base, exe, limit, apiMode] = [process.argv[2], process.argv[3], +process.argv[4], process.argv[5]];
   const b = await chromium.launch(fs.existsSync(exe) ? { executablePath: exe } : {});
   const out = { pages: {}, errors: [] };
   for (const width of [390, 320]) {
@@ -133,6 +137,29 @@ const fs = require('fs');
     let cur = 'start';
     p.on('pageerror', e => out.errors.push({ width, page: cur, kind: 'pageerror', text: String(e.stack || e).slice(0, 500) }));
     p.on('console', m => { if (m.type() === 'error') out.errors.push({ width, page: cur, kind: 'console', text: m.text().slice(0, 300) }); });
+    if (apiMode && apiMode !== 'real') {
+      // The gate must fail closed even when the broken reply is HTTP 200.
+      // Keep this separate from assertions about tabs after an admitted boot.
+      const badBodies = { fail: '{"ok":false,"error":"busy"}', empty: '{}', garbage: '<html>oops' };
+      const apiPattern = '**/cgi-bin/api.cgi?**';
+      const tested = [];
+      const failGate = route => {
+        const q = new URL(route.request().url()).searchParams;
+        const action = q.get('action');
+        tested.push(action);
+        return action === 'auth' && q.get('view') === 'gate'
+          ? route.fulfill({ status: 200, contentType: 'application/json', body: badBodies[apiMode] })
+          : route.continue();
+      };
+      await p.route(apiPattern, failGate);
+      await p.goto(base + '/', { waitUntil: 'networkidle' });
+      const gateError = await p.locator('#panelAccess [role="alert"]').isVisible();
+      const appHidden = !(await p.locator('#panelApp').isVisible());
+      if (!gateError || !appHidden || tested.length !== 1 || tested[0] !== 'auth') {
+        out.errors.push({ width, page: 'access', kind: 'gate', text: 'failed access did not keep panel/data locked' });
+      }
+      await p.unroute(apiPattern, failGate);
+    }
     await p.goto(base + '/', { waitUntil: 'networkidle' });
     const navKeepsFocus = await p.evaluate(() => {
       const tab = document.querySelector('#tabbar [data-tab="overview"]');
@@ -220,7 +247,7 @@ def main():
         js = tmp / "crawl.js"
         js.write_text(CRAWL)
         r = subprocess.run(["node", str(js), f"http://127.0.0.1:{srv.server_address[1]}", os.environ.get("VWARD_CHROMIUM", "/opt/pw-browsers/chromium"),
-                            str(args.limit)], text=True, capture_output=True, timeout=3600,
+                            str(args.limit), API_MODE], text=True, capture_output=True, timeout=3600,
                            env=os.environ | {"NODE_PATH": groot})
         if r.returncode:
             print(r.stderr[-2000:])

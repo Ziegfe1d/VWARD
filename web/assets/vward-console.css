@@ -657,3 +657,12 @@ details.missing-comps>summary::-webkit-details-marker{display:none}
 /* The tunnel's server name at the top of its page, beside the state (owner 16.11.2026). */
 .block-head .head-left{flex:1 1 auto;min-width:0}
 .block-head .head-left span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* A standalone page; no dashboard or navigation behind the login form. */
+#panelApp[hidden],#panelAccess[hidden]{display:none}
+.login-page{display:grid;place-items:center;min-height:100vh;min-height:100dvh;padding:24px;background:radial-gradient(ellipse at 16% 24%,var(--accent-soft),transparent 49%),radial-gradient(ellipse at 86% 77%,var(--accent-soft),transparent 46%),var(--bg)}
+.login-card{width:min(100%,400px);background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:24px}
+.login-card h1{font-size:var(--fs-lg);margin:0 0 12px}
+.login-card form{display:grid;grid-template-columns:1fr;gap:12px}
+.login-card label{display:grid;gap:6px}
+.login-card .btn{width:100%}

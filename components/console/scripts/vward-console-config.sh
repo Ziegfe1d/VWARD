@@ -320,6 +320,45 @@ set_kv() {
     [ "$(awk -F= -v k="$2" '$1==k{print substr($0,index($0,"=")+1);exit}' "$1")" = "$3" ] || die verification_failed
 }
 
+# Panel alias only: no Keenetic DNS, firewall or proxy commands.
+panel_setting() { awk -F= -v k="$1" '$1==k {value=substr($0,index($0,"=")+1)} END {print value}' "$AUTH_CONF" 2>/dev/null; }
+op_console_keendns() {
+    pk_name=$1; pk_proxy=$2
+    if [ "$pk_name" = off ]; then
+        [ -z "$pk_proxy" ] || die usage 64
+        pk_name=; pk_proxy=
+    else
+        valid_domain "$pk_name" || die invalid_domain 64
+        case "$pk_name" in
+            *.*.keenetic.pro|*.*.keenetic.link|*.*.keenetic.name|*.*.keenetic.io|*.*.netcraze.pro|*.*.netcraze.link|*.*.netcraze.io) ;;
+            *) die invalid_domain 64 ;;
+        esac
+        case "$pk_proxy" in tls) pk_proxy= ;; loopback) ;; *) die invalid_value 64 ;; esac
+        [ "$(panel_setting AUTH_ENABLED)" = 1 ] || die local_auth_required
+    fi
+    if [ "$(panel_setting KEENDNS_HOST)" = "$pk_name" ] && [ "$(panel_setting KEENDNS_PROXY)" = "$pk_proxy" ]; then
+        done_ok console-keendns unchanged
+    fi
+    [ ! -L "$AUTH_CONF" ] || die write_failed
+    pk_epoch=$(panel_setting KEENDNS_EPOCH)
+    case "$pk_epoch" in ''|*[!0-9]*|0[0-9]*) pk_epoch=0 ;; esac
+    [ "${#pk_epoch}" -le 9 ] || die verification_failed
+    pk_epoch=$((pk_epoch + 1))
+    backup_file "$AUTH_CONF" && new_tmp "$AUTH_CONF" || die write_failed
+    {
+        if [ -f "$AUTH_CONF" ]; then
+            awk -F= '$1!="KEENDNS_HOST" && $1!="KEENDNS_PROXY" && $1!="KEENDNS_EPOCH"' "$AUTH_CONF" || die write_failed
+        fi
+        printf 'KEENDNS_HOST=%s\nKEENDNS_PROXY=%s\nKEENDNS_EPOCH=%s\n' "$pk_name" "$pk_proxy" "$pk_epoch"
+    } > "$TMPFILE" || die write_failed
+    chmod 0600 "$TMPFILE" && mv -f "$TMPFILE" "$AUTH_CONF" || die write_failed
+    TMPFILE=
+    [ "$(panel_setting KEENDNS_HOST)" = "$pk_name" ] &&
+        [ "$(panel_setting KEENDNS_PROXY)" = "$pk_proxy" ] &&
+        [ "$(panel_setting KEENDNS_EPOCH)" = "$pk_epoch" ] || die verification_failed
+    done_ok console-keendns changed
+}
+
 # ---------- Router configuration ----------
 
 # Same shared election as runtime take/sweep. No dead-owner observation is
@@ -6038,6 +6077,7 @@ OP=$1; shift
 case "$OP" in
     tunnel-guard|tunnel-fallback|tunnel-return|wan-guard|update-feed|adaptive-mode|adaptive-ads|adaptive-dnsblock|adaptive-dns-auto|classifier|console-auth|console-devices|smartdns-guard|backup-create|backup-restore|backup-delete|backup-period|ext-check|ext-daily|ext-agh-official|policy-group|services-refresh|cleanup|reset|smartdns-server|smartdns-store|smartdns-feature|routing-root) [ "$#" -eq 1 ] || die usage 64 ;;
     tunnel) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
+    console-keendns) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
     tunnel-conf) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
     tunnel-subnet|list-domain) [ "$#" -eq 3 ] || die usage 64 ;;
     tunnel-delete) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
@@ -6093,7 +6133,7 @@ case "$OP" in
         edit_lock ;;
     # Settings no routing step reads (owner 08.11: a switch does not wait for a long routing change):
     # their own short lock, not the routing edit lock.
-    wan-guard|console-auth|console-devices|update-feed|ext-auto|journal|agents-mode|adaptive-ads|adaptive-dnsblock)
+    wan-guard|console-auth|console-devices|console-keendns|update-feed|ext-auto|journal|agents-mode|adaptive-ads|adaptive-dnsblock)
         dir_lock "$SETTINGS_LOCK" || die settings_busy 75
         SETTINGS_LOCKED=1 ;;
 esac
@@ -6128,7 +6168,9 @@ case "$OP" in
         set_kv "$CLASSIFIER_FILE" CLASSIFIER_ENABLED "$ARG1" 0600 || done_ok "classifier enabled=$ARG1" unchanged
         done_ok "classifier enabled=$ARG1" changed ;;
     ip-category) op_ip_category "$ARG1" "$ARG2" ;;
+    console-keendns) op_console_keendns "$ARG1" "$ARG2" ;;
     console-auth) case "$ARG1" in 0|1) ;; *) die invalid_value 64 ;; esac
+        [ "$ARG1" != 0 ] || [ -z "$(panel_setting KEENDNS_HOST)" ] || die disable_keendns_first
         set_kv "$AUTH_CONF" AUTH_ENABLED "$ARG1" 0600 || done_ok "console-auth enabled=$ARG1" unchanged
         done_ok "console-auth enabled=$ARG1" changed ;;
     # Only devices registered in Keenetic may open VWARD.  Recovery over SSH:
