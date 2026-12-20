@@ -65,14 +65,17 @@ def exchange(packet, endpoint):
 
 
 def dns_server(role, state):
+    # The second address models one DNS endpoint advertised to the client.
+    # It sends traffic to the same test resolver without using router :53.
+    address = {"router": "192.0.2.1", "vward-front": "192.0.2.10"}.get(role, "0.0.0.0")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
-        listener.bind(("0.0.0.0", 53))
+        listener.bind((address, 53))
         print("ready", flush=True)
         while True:
             packet, peer = listener.recvfrom(4096)
             name, pos = read_name(packet, 12)
             kind = struct.unpack_from("!H", packet, pos)[0]
-            if role == "router":
+            if role in ("router", "vward-front"):
                 upstream = ("127.0.0.1", 65154) if name.endswith(".vpn.example") else ("198.18.0.2", 53)
                 try:
                     reply = exchange(packet, upstream)
@@ -118,8 +121,8 @@ def dns_query(name, kind, endpoint):
     return flags & 15, records
 
 
-def client_address(name, kind):
-    status, records = dns_query(name, kind, ("192.0.2.1", 53))
+def client_address(name, kind, dns_address="192.0.2.1"):
+    status, records = dns_query(name, kind, (dns_address, 53))
     if status:
         print(f"rcode={status}")
         return
@@ -138,6 +141,37 @@ def tcp_server(role):
             conn, _ = listener.accept()
             with conn:
                 conn.sendall(role.encode("ascii"))
+
+
+def udp_server(role):
+    with ExitStack() as cleanup:
+        sockets = []
+        for name in NAMES:
+            for family, address in zip((socket.AF_INET, socket.AF_INET6), addresses(name), strict=True):
+                listener = cleanup.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                if family == socket.AF_INET6:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                listener.bind((address, TCP_PORT))
+                sockets.append(listener)
+        print("ready", flush=True)
+        while True:
+            readable, _, _ = select.select(sockets, [], [])
+            for listener in readable:
+                packet, peer = listener.recvfrom(64)
+                if packet == b"path":
+                    listener.sendto(role.encode("ascii"), peer)
+
+
+def udp_connect(address):
+    ip = ipaddress.ip_address(address)
+    try:
+        with socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_DGRAM) as conn:
+            conn.settimeout(1)
+            conn.connect((address, TCP_PORT))
+            conn.send(b"path")
+            print(conn.recv(16).decode("ascii"))
+    except OSError:
+        print("blocked")
 
 
 def tcp_connect(address):
@@ -214,6 +248,7 @@ def test_path(helper):
         state = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="vward-netlab-")))
         lab = Network(cleanup)
         lab.link("client", "lan0", "192.0.2.1", "192.0.2.2", 1)
+        lab.ip("router", "addr", "add", "192.0.2.10/32", "dev", "lan0")
         lab.link("wan", "wan0", "198.18.0.1", "198.18.0.2", 2)
         lab.link("vpn", "opkgtun7", "198.18.1.1", "198.18.1.2", 3)
         for forwarding in ("net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"):
@@ -242,21 +277,24 @@ def test_path(helper):
         fault = state / "upstream-failed"
         for node in ("router", "vpn", "wan"):
             lab.actor(node, "dns", node, str(fault))
+        lab.actor("router", "dns", "vward-front", str(fault))
         for node in ("vpn", "wan"):
             lab.actor(node, "tcp", node)
+            lab.actor(node, "udp", node)
         lab.start(lab.prefix("router") + [str(helper), "-test.run=^TestNetworkLabResolver$"], "vward-dns",
                   env=dict(os.environ, VWARD_NETWORK_LAB_UPSTREAM="198.18.1.2:53"))
 
-        def answer(name, family):
-            return lab.run("client", sys.executable, str(SCRIPT), "query", name, "28" if family == "-6" else "1")
+        def answer(name, family, dns_address=None):
+            args = [] if dns_address is None else [dns_address]
+            return lab.run("client", sys.executable, str(SCRIPT), "query", name, "28" if family == "-6" else "1", *args)
 
-        def flow(address):
-            return lab.run("client", sys.executable, str(SCRIPT), "connect", address)
+        def flow(address, protocol="tcp"):
+            return lab.run("client", sys.executable, str(SCRIPT), "connect" if protocol == "tcp" else "connect-udp", address)
 
-        def assert_path(name, family, expected):
-            address = answer(name, family)
+        def assert_path(name, family, expected, dns_address=None, protocol="tcp"):
+            address = answer(name, family, dns_address)
             assert address == addresses(name)[family == "-6"], (name, family, address)
-            result = flow(address)
+            result = flow(address, protocol)
             client_ip = "fd00:1::2" if family == "-6" else "192.0.2.2"
             chosen = json.loads(lab.ip("router", "-j", family, "route", "get", address, "from", client_ip, "iif", "lan0"))[0]
             expected_device = {"wan": "wan0", "vpn": "opkgtun7"}[expected]
@@ -268,6 +306,31 @@ def test_path(helper):
         for family in ("-4", "-6"):
             for name in (CATALOG, LEARNED, PROTECTED, DIRECT):
                 cached[family, name] = assert_path(name, family, "wan" if name == DIRECT else "vpn")
+
+        # These are routing-policy fixtures, not a claim that the firmware
+        # installs these routes. The observed paths are real Linux packets.
+        # CATALOG and LEARNED are two domains of the same synthetic service.
+        def assert_service_mode(expected_catalog, expected_learned):
+            for family in ("-4", "-6"):
+                for protocol in ("tcp", "udp"):
+                    for name, expected in ((CATALOG, expected_catalog),
+                                           (LEARNED, expected_learned), (DIRECT, "wan")):
+                        assert_path(name, family, expected, "192.0.2.10", protocol)
+
+        assert_service_mode("vpn", "vpn")
+        for family in ("-4", "-6"):
+            route("del", LEARNED, family)
+        assert_service_mode("vpn", "wan")
+        for family in ("-4", "-6"):
+            route("del", CATALOG, family)
+        assert_service_mode("wan", "wan")
+        for family in ("-4", "-6"):
+            route("add", LEARNED, family)
+        assert_service_mode("wan", "vpn")
+        for family in ("-4", "-6"):
+            route("add", CATALOG, family)
+        assert_service_mode("vpn", "vpn")
+        print("VWARD_SERVICE_DOMAIN_PATH=PASS 60 flows; independent client DNS; TCP/UDP; IPv4/IPv6", flush=True)
 
         fault.touch()
         health = lab.run("router", sys.executable, str(SCRIPT), "health")
@@ -341,8 +404,12 @@ if __name__ == "__main__":
             dns_server(role, Path(fault))
         case ["tcp", role]:
             tcp_server(role)
-        case ["query", name, kind]:
-            client_address(name, int(kind))
+        case ["udp", role]:
+            udp_server(role)
+        case ["query", name, kind, *endpoint] if len(endpoint) <= 1:
+            client_address(name, int(kind), *endpoint)
+        case ["connect-udp", address]:
+            udp_connect(address)
         case ["connect", address]:
             tcp_connect(address)
         case ["health"]:
