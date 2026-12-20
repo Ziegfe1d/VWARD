@@ -74,6 +74,7 @@ python3 tests/repository/check-console-logs-all.py || fail "Panel journals: «В
 python3 tests/repository/check-console-logs-refresh.py || fail "fix.35.3 journals: a failed refresh keeps the last entries, no pile-up of requests"
 python3 tests/repository/check-console-tunnel-page.py || fail "Panel tunnel page: buttons on one row, subnets on their own page"
 python3 tests/repository/check-console-icon-system.py || fail "Panel icon and typography system"
+python3 tests/repository/check-console-dns-panel.py || fail "DNS service cards and route sources"
 python3 tests/repository/check-console-security.py || fail "Panel security"
 python3 tests/repository/check-console-config.py || fail "Panel configuration writer"
 python3 tests/repository/check-console-domain-lists.py || fail "Panel domain lists"

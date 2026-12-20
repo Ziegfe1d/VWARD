@@ -28,6 +28,10 @@ const DOMAIN = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,6
 
 /* ---------- Иконки: одна сетка 24×24, одна толщина линии ---------- */
 const ICON_PATHS = {
+  aiCanva: '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="9.5" r="1"/><path d="m5 16 4-4 3 3 3.5-4 4.5 5"/>',
+  aiChat: '<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l.9-2.5a7.5 7.5 0 1 1 13.1-5zM9 10h7m-7 3.5h5"/>',
+  aiClaude: '<path d="M12 3.5v4m0 9v4M3.5 12h4m9 0h4M6 6l2.8 2.8m6.4 6.4L18 18M6 18l2.8-2.8m6.4-6.4L18 6"/><circle cx="12" cy="12" r="2"/>',
+  aiCopilot: '<rect x="4" y="5" width="11" height="9.5" rx="3"/><path d="M10 14.5V16a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3v-4a3 3 0 0 0-3-3h-2"/>',
   tools: '<path d="M14.7 6.3a4 4 0 0 0-5.3 5.3L4 17v3h3l5.4-5.4a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.6-.4-.4-2.6z"/>',
   home: '<path d="M4 10.5 12 4l8 6.5"/><path d="M6 9v11h4.5v-5.5h3V20H18V9"/>',
   platform: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
@@ -2108,6 +2112,30 @@ async function svRecover(id, mode) {
     !j.done ? 'Ещё выполняется, проверьте позже' : 'Не завершено: ' + errText(j.x) + (j.why ? ' (' + svrWhy(j.why) + ')' : '') };
   await Promise.all([load('ai', true), load('services', true)]); render();
 }
+// Only these curated destinations are links. The downloaded catalog cannot supply clickable URLs.
+const AI_SITES = {
+  'canva.com': ['https://www.canva.com/', 'aiCanva'],
+  'chatgpt.com': ['https://chatgpt.com/', 'aiChat'],
+  'claude.ai': ['https://claude.ai/', 'aiClaude'],
+  copilot: ['https://copilot.com/', 'aiCopilot']
+};
+function aiServiceTitle(s) {
+  const title = esc(s.title);
+  if (!Object.prototype.hasOwnProperty.call(AI_SITES, s.id)) return '<b>' + title + '</b>';
+  const [url, icon] = AI_SITES[s.id];
+  return '<a class="ai-service-link" href="' + url + '" target="_blank" rel="noopener noreferrer" aria-label="Открыть ' + title + ' в новой вкладке">' +
+    ico(icon, 'ai-service-icon') + '<span>' + title + '</span>' + ico('external', 'ai-service-external') + '</a>';
+}
+function aiRouteSources(paths) {
+  const rows = Array.isArray(paths) ? paths.filter(p => p && (p.title || p.group)) : [];
+  if (!rows.length) return '';
+  const pickName = p => p.group === 'AdaptiveAuto' && (!p.title || p.title === p.group) ? 'Автоподбор доменов' : p.title || p.group;
+  const pickRoute = p => p.route === 'ISP' ? 'Провайдер' : p.route ? tunLabel(p.route) : 'Не задан';
+  return '<details class="ai-route-sources"><summary class="ai-route-toggle"><span class="ai-route-title">Источники маршрута</span>' +
+    '<span class="ai-route-count">' + fmtInt(rows.length) + '</span>' + ico('chevron', 'chev') + '</summary>' +
+    kv(rows.map(p => [pickName(p), pickRoute(p)])) +
+    '<p class="panel-desc">Показаны настройки. Путь устройства не проверен.</p></details>';
+}
 function aiPage() {
   const a = S.ai, svc = (a && a.services) || [], sd = (a && a.smartdns) || {}, tuns = ((st().wg && st().wg.interfaces) || []).filter(t => !tunOff(t));
   const allVia = svc.length && svc.every(s => s.via === svc[0].via) ? svc[0].via : '';
@@ -2152,10 +2180,10 @@ function aiPage() {
     return '<details class="ai-detail"><summary>Подробнее</summary>' + c.results.map(r => esc(('direct' === r.via ? 'напрямую' : tunLabel(r.via)) + ': ' + (SVC_VERDICT[r.verdict] || r.verdict) + (r.code && !/\d{3}/.test(SVC_VERDICT[r.verdict] || '') ? ' (HTTP ' + r.code + ')' : ''))).join('<br>') +
       (c.ip ? '<br>' + esc(siteSrc(c)) : '') + '<br>' + esc('Проверяется одна страница ' + (c.domain || '') + ' с роутера; это не подтверждает путь трафика устройств и работу всего сервиса.') + '</details>'; };
   const busyBtn = s => AICHK[s.id] && AICHK[s.id].busy;
-  const row = s => '<div class="ai-row"><div class="ai-head"><div class="row-main"><b>' + esc(s.title) + '</b></div>' +
+  const row = s => '<div class="ai-row"><div class="ai-head"><div class="row-main">' + aiServiceTitle(s) + '</div>' +
       btn('ai-check', 'refresh', 'Проверить', 'small' + (busyBtn(s) ? ' spinning' : ''), ' data-ai="' + esc(s.id) + '" data-dom="' + esc(s.domain) + '"' + (busyBtn(s) ? ' disabled' : '')) +
       '<small class="ai-status">' + status(s) + '</small></div>' +
-      aiSlider(s.id, s.selected === null ? '' : s.via, s.title, false, sdDown, sdReason) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + ((s.paths || []).length > 1 ? '<details class="ai-detail"><summary>Источники маршрута</summary>' + s.paths.map(p => esc((p.title || p.group) + ' (' + p.group + '): ' + (p.route === 'ISP' ? 'провайдер' : tunLabel(p.route)))).join('<br>') + '</details>' : '') + detail(s) + routingOutcomeNote(s.routing_outcome) +
+      aiSlider(s.id, s.selected === null ? '' : s.via, s.title, false, sdDown, sdReason) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + aiRouteSources(s.paths) + detail(s) + routingOutcomeNote(s.routing_outcome) +
       (s.tunnel && tuns.length > 1 ? '<dl class="kv">' + ctrlRow('Туннель', sel('data-ai-tunnel="' + esc(s.id) + '"', 'Туннель для ' + s.title, tuns.map(t => [t.name, tunLabel(t.name)]), s.tunnel || prof().tunnel_interface)) + '</dl>' : '') + '</div>';
   // Smart DNS first: the services «через Smart DNS» open only while it works (owner 2026-10-17).
   // The server does not answer (01.11.2026: the subscription ended): its domains do not resolve.
