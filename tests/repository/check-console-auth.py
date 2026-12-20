@@ -79,6 +79,13 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
     if call("action=status")[1].get("ok") is not True:
         fail("API must stay open while login is off")
 
+    args = (tmp / "curl-args").read_text() if (tmp / "curl-args").exists() else ""
+    gate = call("action=auth&view=gate", REMOTE_ADDR="192.168.10.8")[1]
+    if not gate.get("ok") or gate.get("enabled") is not False or gate.get("device", {}).get("state") != "unknown":
+        fail("startup needs only local access state when the device restriction is off")
+    if (tmp / "curl-args").read_text() != args:
+        fail("startup must not ask Keenetic for the device list unless it enforces it")
+
     # Enabling needs working router credentials, so a typo cannot lock anyone out.
     if call("action=auth", form(op="enable", login=LOGIN, password="wrong"))[1].get("error") != "wrong_credentials":
         fail("wrong password must be refused")

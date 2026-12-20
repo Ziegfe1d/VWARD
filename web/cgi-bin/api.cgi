@@ -736,8 +736,13 @@ if [ "$ACTION" = auth ]; then
     if [ "${REQUEST_METHOD:-GET}" = GET ]; then
         header_json
         LOGGED=false; auth_session_valid && LOGGED=true
+        # The login gate only needs the host list when it must enforce it.
+        auth_device=unknown
+        if [ "$DEVICES_ONLY" = 1 ] || [ "$(qget view)" != gate ]; then
+            auth_device=$(device_state)
+        fi
         "$JQ" -cn --argjson enabled "$([ "$AUTH_ENABLED" = 1 ] && echo true || echo false)" --argjson logged "$LOGGED" --arg login "$AUTH_LOGIN" --argjson hours "$AUTH_HOURS" \
-            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --argjson https "$PANEL_HTTPS" --argjson named "$PANEL_NAME_ACTIVE" --arg ip "$CLIENT_IP" --arg state "$(device_state)" \
+            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --argjson https "$PANEL_HTTPS" --argjson named "$PANEL_NAME_ACTIVE" --arg ip "$CLIENT_IP" --arg state "$auth_device" \
             '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}} + (if $https==1 then {https_required:true} else {} end) + (if $named==1 then {keendns_enabled:true} else {} end)'
         exit 0
     fi

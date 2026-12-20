@@ -6567,7 +6567,7 @@ function startPanel() {
 }
 async function bootPanel() {
   try {
-    const access = await apiGet('auth');
+    const access = await apiGet('auth', { view: 'gate' });
     if (!access.ok || typeof access.enabled !== 'boolean' || typeof access.logged_in !== 'boolean') {
       showAccessError(access.error ? errText(access) : 'Не удалось проверить доступ к панели.');
       return;
