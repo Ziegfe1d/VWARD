@@ -104,10 +104,10 @@ async function apiFetch(url, options) {
   try { r = await fetch(url, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, options || {}, { signal: controller.signal })); }
   catch (e) { clearTimeout(timer); throw new Error(e.name === 'AbortError' ? 'роутер не ответил за 20 секунд' : 'нет связи с роутером'); }
   r.vwardDone = () => clearTimeout(timer);
-  if (r.status === 401) { showLogin(); throw new Error('нужно войти'); }
+  if (r.status === 401) { if (r.vwardDone) r.vwardDone(); showLogin(); throw new Error('нужно войти'); }
   if (r.status === 403 && r.headers.get('Content-Type') && r.headers.get('Content-Type').includes('json')) {
     const x = await r.clone().json().catch(() => ({}));
-    if (x.error === 'device_not_registered') { showDeviceBlocked(); throw new Error('устройство не зарегистрировано'); }
+    if (x.error === 'device_not_registered') { if (r.vwardDone) r.vwardDone(); showDeviceBlocked(); throw new Error('устройство не зарегистрировано'); }
   }
   return r;
 }
@@ -262,7 +262,7 @@ const API_ERRORS = {
   not_upgradable: 'обновление уже не нужно - проверьте ещё раз', ext_update_busy: 'уже идёт проверка или установка',
   notes_unavailable: 'описание версии не найдено', invalid_version: 'неверная версия',
   smartdns_agh_failed: 'AdGuard Home не принял изменение строк Smart DNS', smartdns_agh_unavailable: 'модуль AdGuard Home не установлен', upstream_file_unsupported: 'upstream AdGuard Home заданы файлом - строки Smart DNS меняйте в нём вручную',
-  this_device_not_registered: 'это устройство не зарегистрировано в Keenetic - вы потеряли бы доступ', devices_unavailable: 'список устройств Keenetic сейчас недоступен', device_not_registered: 'устройство не зарегистрировано в Keenetic', host_not_allowed: 'VWARD открыт по чужому имени - откройте его по IP-адресу роутера или добавьте имя в ALLOWED_HOSTS файла /opt/etc/vward/console/auth.conf',
+  this_device_not_registered: 'это устройство не зарегистрировано в Keenetic - вы потеряли бы доступ', devices_unavailable: 'список устройств Keenetic сейчас недоступен', device_not_registered: 'устройство не зарегистрировано в Keenetic', host_not_allowed: 'Адрес панели не разрешён. Открой локальный адрес или проверь имя KeenDNS',
   file_closed: 'файл закрыт: в нём ключи или пароли', not_found: 'не найдено', invalid_path: 'недопустимый путь', folder_missing: 'папки нет на роутере',
   not_a_file: 'это не файл', not_a_folder: 'это не папка', invalid_root: 'неизвестная папка',
   updater_busy: 'идёт обновление, повторите позже', confirmation_required: 'требуется подтверждение',
@@ -289,7 +289,7 @@ const API_ERRORS = {
   profile_verification_failed: 'профиль устройства не принял новый туннель, изменения отменены',
   rollback_incomplete: 'откат не завершён: проверьте маршруты групп в веб-интерфейсе Keenetic',
   temporary_file_unavailable: 'нет места для временного файла', component_disabled: 'компонент выключен: включите его в «Система → Компоненты»',
-  core_component: 'базовый компонент нельзя выключить', wrong_credentials: 'неверный логин или пароль', invalid_mac: 'неверный MAC-адрес', invalid_backup: 'неверное имя копии', unknown_backup: 'копия не найдена', backup_damaged: 'копия повреждена', backup_failed: 'не удалось создать копию', restore_failed: 'не удалось восстановить', adguard_rejected: 'AdGuard Home не принял изменение', unknown_filter: 'такого списка нет в AdGuard Home', invalid_service: 'неизвестный сервис', invalid_setting: 'неизвестная настройка', invalid_name: 'недопустимое название', invalid_password: 'пароль: только латиница, цифры и обычные знаки, до 128 символов', too_many_attempts: 'слишком много попыток - подождите 5 минут',
+  core_component: 'базовый компонент нельзя выключить', wrong_credentials: 'неверный логин или пароль', invalid_mac: 'неверный MAC-адрес', invalid_backup: 'неверное имя копии', unknown_backup: 'копия не найдена', backup_damaged: 'копия повреждена', backup_failed: 'не удалось создать копию', restore_failed: 'не удалось восстановить', adguard_rejected: 'AdGuard Home не принял изменение', unknown_filter: 'такого списка нет в AdGuard Home', invalid_service: 'неизвестный сервис', https_required: 'Для этого имени панели нужен защищённый адрес HTTPS', local_access_settings_only: 'Настройки доступа меняются только по локальному адресу панели', disable_keendns_first: 'Сначала отключи доступ к панели через KeenDNS', invalid_setting: 'неизвестная настройка', invalid_name: 'недопустимое название', invalid_password: 'пароль: только латиница, цифры и обычные знаки, до 128 символов', too_many_attempts: 'слишком много попыток - подождите 5 минут',
   router_auth_unavailable: 'роутер не ответил на проверку пароля', invalid_login: 'недопустимый логин', auth_required: 'нужно войти', invalid_url: 'неверный адрес: нужен https без пробелов и логина', invalid_format: 'неизвестный формат списка',
   adguard_unavailable: 'AdGuard Home не ответил', adguard_not_configured: 'AdGuard Home не подключён: нет адреса в профиле роутера', adguard_auth_required: 'AdGuard Home требует логин и пароль — подключение не настроено', invalid_search: 'в поиске допустимы буквы, цифры, точки и дефисы', invalid_category: 'нет такой категории', invalid_component: 'нет такого компонента', retired_part: 'эта часть заморожена и не включается', registry_unavailable: 'реестр компонентов недоступен',
   // fix.31: the codes the Panel showed as they are.
@@ -1214,7 +1214,7 @@ let cardOrder = store.get('vward-card-order', CARD_IDS).filter(id => CARD_IDS.in
 CARD_IDS.forEach((id, i) => { if (!cardOrder.includes(id)) cardOrder.splice(Math.min(i, cardOrder.length), 0, id); });
 let hiddenCards = store.get('vward-card-hidden', []).filter(id => CARD_IDS.includes(id));
 let cardView = store.get('vward-card-view', 'grid'); if (!['grid', 'list'].includes(cardView)) cardView = 'grid';
-let authForm = false, loginOpen = false;
+let authForm = false, loginOpen = false, panelLocked = true;
 let current = 'overview', editing = false, confirm = null, logTab = 'all', logWrap = true, actionResult = null;
 // «Все»: newest first unless the viewer chose otherwise (kept in this browser); each source's state.
 let logNewest = store.get('vward-log-order') !== 'oldest';
@@ -2999,12 +2999,12 @@ const RENDER = {
       panel('Оформление', '<p class="panel-desc" data-key="Тема">Тема' + (theme === 'time' ? ': светлая с 07:00 до 20:00, тёмная ночью' : '') + '</p>' + themeSlider() +
         '<div class="panel-actions">' + btn('view-reset', 'reset', 'Вид Панели по умолчанию') + '</div>',
         { desc: 'Тема, меню и порядок карточек хранятся в этом браузере.' }) +
-      panel('Вход в Панель', '<dl class="kv">' + ctrlRow('Вход по учётной записи Keenetic', sw('data-auth', !!(au.enabled || authForm), 'Вход по учётной записи Keenetic', !S.auth),
+      panel('Вход в Панель', '<dl class="kv">' + ctrlRow('Вход по учётной записи Keenetic', sw('data-auth', !!(au.enabled || authForm), 'Вход по учётной записи Keenetic', !S.auth || !!au.keendns_enabled),
           au.enabled ? (au.logged_in ? 'вы вошли как ' + au.login + ' · сессия ' + au.session_hours + ' ч' : 'нужен вход') : 'выключен: Панель открыта всем в домашней сети') +
-        (S.auth && au.devices_only != null ? ctrlRow('Только зарегистрированные устройства', sw('data-auth-devices', !!au.devices_only, 'Только зарегистрированные устройства', !au.devices_only && (au.device || {}).state !== 'registered'), devicesHint(au)) : '') + '</dl>' +
+        (S.auth && au.devices_only != null ? ctrlRow('Только зарегистрированные устройства', sw('data-auth-devices', !!au.devices_only, 'Только зарегистрированные устройства', !!au.https_required || !au.devices_only && (au.device || {}).state !== 'registered'), devicesHint(au)) : '') + '</dl>' +
         (authForm && !au.enabled ? '<form class="inline-form multi" data-form="auth-enable">' + formLabel('Логин и пароль от Keenetic') + '<input class="input" name="login" placeholder="логин Keenetic" aria-label="Логин" autocomplete="username"><input class="input" name="password" type="password" placeholder="пароль" aria-label="Пароль" autocomplete="current-password"><button class="btn primary" type="submit">' + ico('check') + 'Включить вход</button></form><p class="panel-desc">Введите логин и пароль от веб-интерфейса роутера: вход включится, только если роутер их примет.</p>' : '') +
         confirmBox('auth-off', 'Выключить вход? Панель снова будет открыта любому устройству в домашней сети.', 'Выключить', true) +
-        kv([['Адрес Панели', (l.address || location.hostname) + ':' + (l.port || location.port || '80')]]) +
+        kv([['Адрес панели', location.origin], au.https_required && l.address ? ['Локальный адрес', 'http://' + l.address + ':' + (l.port || '8088')] : null]) +
         (au.enabled && au.logged_in ? '<div class="panel-actions">' + btn('logout', 'logout', 'Выйти') + '</div>' : ''),
       { desc: au.enabled ? 'Сессия действует ' + (au.session_hours || 12) + ' ч. После 5 неверных попыток вход блокируется на 5 минут.' + (au.devices_only ? ' Устройства вне списка Keenetic входят логином и паролем Keenetic. Если доступ потерян: по SSH выполните /opt/bin/vward-console-config.sh console-devices 0.' : '') : '' }) +
       panel('Меню', '<div class="tabbar preview" data-key="Разделы на панели">' + tabsHtml() + '</div><dl class="kv">' + PAGES.map(p => {
@@ -5173,6 +5173,7 @@ function fitTitle(el) {
   for (let fs = parseFloat(getComputedStyle(el).fontSize) || 18; el.scrollWidth > el.clientWidth + 1 && fs > 13; fs -= 1) el.style.fontSize = (fs - 1) + 'px';
 }
 function render(background = false) {
+  if (panelLocked) return;
   pendingPageDraw = null;
   const p = page(current);
   PAGEQ = null;
@@ -5206,6 +5207,7 @@ const histDepth = () => (history.state && history.state.d) || 0;
 // fix.38: pages merged into another; an old link, a bookmark or a notification lands there.
 const MOVED = { 'd-components': 'utils' };
 function go(id, key, mode) {
+  if (panelLocked) return;
   if (MOVED[id]) id = MOVED[id];
   if (!page(id)) id = 'overview';
   if (mode !== 'pop') {
@@ -5413,7 +5415,7 @@ function logStamp(tab) {
 /* ---------- Всплывающие панели ---------- */
 function closeLayer(fromHistory) {
   const open = !!$('layer').innerHTML;
-  loginOpen = false; $('layer').innerHTML = '';
+  $('layer').innerHTML = '';
   if (open && !fromHistory && history.state && history.state.sheet) history.back();
   ['searchBtn', 'bellBtn'].forEach(b => $(b).setAttribute('aria-expanded', 'false'));
 }
@@ -5427,7 +5429,7 @@ function openSheet(title, body, cls, btnId) {
 }
 // Only registered devices may open VWARD, and this one is not.
 function showDeviceBlocked() {
-  cacheDrop();
+  lockPanel();
   if (document.getElementById('deviceBlocked')) return;
   document.body.insertAdjacentHTML('beforeend', '<div id="deviceBlocked" class="blocked-screen" role="alertdialog" aria-label="Устройство не зарегистрировано"><div class="blocked-card">' + ico('lock') +
     '<h2>Устройство не зарегистрировано</h2><p>VWARD открывается с устройств, зарегистрированных в Keenetic. Телефон или компьютер, подключённый к роутеру по его VPN, получает адрес из пула VPN, и Keenetic не узнаёт его в списке.</p>' +
@@ -5435,11 +5437,33 @@ function showDeviceBlocked() {
     '<p>Или зарегистрируйте устройство в веб-интерфейсе роутера: «Список устройств» → устройство → «Зарегистрировать», затем обновите страницу.</p>' +
     '<div class="panel-actions"><a class="btn" href="http://' + esc(location.hostname) + '/" target="_blank" rel="noopener">' + ico('external') + 'Открыть Keenetic</a><button class="btn primary" type="button" data-act="page-reload">' + ico('refresh') + 'Обновить</button></div></div></div>');
 }
-function showLogin() {
+function lockPanel() {
+  panelLocked = true;
+  if (timer) { clearInterval(timer); timer = null; }
   cacheDrop();
+  $('panelApp').hidden = true;
+  $('panelAccess').hidden = false;
+  $('content').replaceChildren();
+  $('tabbar').replaceChildren();
+  $('layer').replaceChildren();
+}
+function showAccessError(message) {
+  lockPanel();
+  loginOpen = false;
+  $('panelAccess').innerHTML = '<section class="login-card"><h1>Панель VWARD</h1><p role="alert">' + esc(message) +
+    '</p><button class="btn" type="button" data-act="page-reload">Повторить</button></section>';
+}
+function showLogin() {
   if (loginOpen) return;
-  openSheet('Вход в Панель VWARD', '<div class="sheet-body"><form class="inline-form multi" data-form="login">' + formLabel('Логин и пароль от Keenetic') + '<input class="input" name="login" placeholder="логин Keenetic" aria-label="Логин" autocomplete="username"><input class="input" name="password" type="password" placeholder="пароль" aria-label="Пароль" autocomplete="current-password"><button class="btn primary" type="submit">Войти</button></form><p class="panel-desc">Логин и пароль от веб-интерфейса роутера.</p></div>');
+  lockPanel();
   loginOpen = true;
+  history.replaceState({ login: true, target: current }, '', '/login');
+  $('panelAccess').innerHTML = '<section class="login-card"><h1>Вход в панель VWARD</h1>' +
+    '<p>Используй учётную запись Keenetic.</p><form method="post" data-form="login">' +
+    '<label>Логин<input class="input" name="login" autocomplete="username" required></label>' +
+    '<label>Пароль<input class="input" name="password" type="password" autocomplete="current-password" required></label>' +
+    '<button class="btn primary" type="submit">Войти</button></form></section>';
+  $('panelAccess').querySelector('[name=login]').focus();
 }
 const noteWhen = at => { const d = new Date(at * 1000), now = new Date(); return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : fmtTime(at * 1000); };
 // «{t}» in a note the router's agents wrote: the tunnel's name as the Panel shows it.
@@ -6092,7 +6116,10 @@ document.addEventListener('click', e => {
   else if (a === 'tunnel-health') runAction('tunnel-health', 'control', { op: 'tunnel-health' }, 'Проверка туннеля выполнена').then(() => load('status', true)).then(render);
   else if (a === 'page-reload') location.reload();
   else if (a === 'probe-report' && PROBE) openSheet('Проверка ' + PROBE.domain, '<div class="sheet-body"><pre class="logbox">' + esc(PROBE.out || '') + '</pre></div>', 'wide');
-  else if (a === 'logout') apiPost('auth', { op: 'logout' }).then(() => { toast('Вы вышли'); S.auth = null; showLogin(); });
+  else if (a === 'logout') apiPost('auth', { op: 'logout' }).then(x => {
+    if (!x.ok) { toast(errText(x)); return; }
+    S.auth = null; showLogin();
+  }, e => toast(e.message));
   else if (a === 'housekeeping') runLong('storage', 'control', { op: 'housekeeping' }, 'control-data', 'Журналы проверены').then(() => load('status', true)).then(render);
   else if (a === 'refresh-hints') runLong('routes', 'control', { op: 'refresh-hints' }, 'control-data', 'Подсказки обновлены').then(() => load('route', true)).then(render);
   else if (a === 'update-op') updateOp(t.dataset.op);
@@ -6423,8 +6450,9 @@ async function onSubmit(e, f) {
     catch (err) { fieldErr(e.target, 'Ошибка: ' + err.message); return; }
     e.target.querySelector('[name=password]').value = '';
     if (!x.ok) { fieldErr(e.target, errText(x)); return; }
+    if (f === 'login') { location.replace(pathOf(current)); return; }
     loginOpen = false; authForm = false; closeLayer();
-    toast(f === 'login' ? 'Вы вошли' : 'Вход включён');
+    toast('Вход включён');
     await Promise.all(['auth', 'security', 'status'].map(k => load(k, true)));
     refreshPage();
   }
@@ -6473,7 +6501,7 @@ function setTheme(v) { theme = THEMES[v] ? v : 'system'; store.set('vward-theme'
 let timer = null;
 // A hidden tab does not poll the router; it catches up as soon as it is shown.
 function tick() {
-  if (document.hidden) return;
+  if (panelLocked || document.hidden) return;
   const ph = plat().phase;
   if (UPD_BUSY.includes(ph)) updOverlayShow({ op: ph === 'ROLLING_BACK' ? 'rollback' : 'apply', phase: ph, done: false });
   else if (updOverlay && !updOverlay.done && !updOverlay.manual && ph === 'IDLE' && updOverlay.seenBusy) updOverlayShow({ done: true, ok: true, version: plat().version });
@@ -6499,6 +6527,10 @@ document.addEventListener('visibilitychange', () => {
 $('backBtn').innerHTML = ico('back');
 $('backBtn').addEventListener('click', () => { if (histDepth() > 0) history.back(); else go(parentOf(current) || 'overview', null, 'replace'); });
 window.addEventListener('popstate', e => {
+  if (panelLocked) {
+    if (loginOpen && location.pathname !== '/login') history.replaceState({ login: true, target: current }, '', '/login');
+    return;
+  }
   // No state: the address was typed or a link changed it.
   const s = e.state || { p: idOf(location.pathname) || 'overview', d: 0 };
   if (!e.state) history.replaceState({ p: page(s.p) ? s.p : 'overview', d: histDepth() }, '', pathOf(page(s.p) ? s.p : 'overview'));
@@ -6511,15 +6543,44 @@ $('searchBtn').addEventListener('click', openSearch);
 $('bellBtn').addEventListener('click', openNotes);
 $('themeBtn').addEventListener('click', () => { setTheme(({ system: 'time', time: 'light', light: 'dark', dark: 'system' })[theme] || 'system'); });
 applyTheme();
-{ const h = decodeURIComponent(location.hash.slice(1)), id = h && page(h) ? h : idOf(location.pathname); if (id && page(id)) current = id; }
-cacheRead();
-history.replaceState({ p: current, d: 0 }, '', pathOf(current));
-busyStart(current, DATA_FOR(current));
-render();
-const initialPage = current;
-refreshPage(true);
-for (const key of ['status', 'security', 'update']) {
-  load(key).then(() => schedulePageDraw(initialPage));
+{
+  let h = '';
+  try { h = decodeURIComponent(location.hash.slice(1)); } catch (_) { /* malformed bookmark */ }
+  const saved = location.pathname === '/login' && history.state && history.state.target;
+  const id = saved && page(saved) ? saved : h && page(h) ? h : idOf(location.pathname);
+  if (id && page(id)) current = id;
 }
-restartTimer();
+function startPanel() {
+  panelLocked = false;
+  $('panelAccess').hidden = true;
+  $('panelApp').hidden = false;
+  cacheRead();
+  history.replaceState({ p: current, d: 0 }, '', pathOf(current));
+  busyStart(current, DATA_FOR(current));
+  render();
+  const initialPage = current;
+  refreshPage(true);
+  for (const key of ['status', 'security', 'update']) {
+    load(key).then(() => schedulePageDraw(initialPage));
+  }
+  restartTimer();
+}
+async function bootPanel() {
+  try {
+    const access = await apiGet('auth');
+    if (!access.ok || typeof access.enabled !== 'boolean' || typeof access.logged_in !== 'boolean') {
+      showAccessError(access.error ? errText(access) : 'Не удалось проверить доступ к панели.');
+      return;
+    }
+    S.auth = access;
+    if (access.enabled && !access.logged_in) { showLogin(); return; }
+    if (access.devices_only && !access.logged_in && access.device && access.device.state === 'unregistered') {
+      showDeviceBlocked(); return;
+    }
+    startPanel();
+  } catch (e) {
+    showAccessError(e.message);
+  }
+}
+bootPanel();
 })();

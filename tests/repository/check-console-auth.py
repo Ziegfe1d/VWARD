@@ -48,6 +48,8 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
     env0 = os.environ | {
         "JQ": shutil.which("jq"), "CURL": str(curl), "VWARD_PROFILE_LIB": "/nonexistent",
         "VWARD_CONSOLE_AUTH_CONF": str(etc / "console/auth.conf"), "VWARD_CONSOLE_SESSIONS": str(tmp / "sessions"),
+        "VWARD_CONSOLE_HTTPS_SESSIONS": str(tmp / "private-state" / "https-sessions"),
+        "VWARD_CONSOLE_HTTPS_RATE_DIR": str(tmp / "https-rate"),
         "VWARD_KEENETIC_AUTH_URL": "http://router.test/auth", "VWARD_CONSOLE_ETC": str(etc),
         "VWARD_CONSOLE_CONFIG_BIN": str(ROOT / "components/console/scripts/vward-console-config.sh"),
         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
@@ -55,10 +57,10 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
         "VWARD_CONSOLE_BACKUP_DIR": str(tmp / "backup"),
     }
 
-    def call(query, body=None, cookie=""):
+    def call(query, body=None, cookie="", **request):
         env = env0 | {"REQUEST_METHOD": "POST" if body is not None else "GET", "QUERY_STRING": query,
                       "CONTENT_TYPE": "application/x-www-form-urlencoded", "CONTENT_LENGTH": str(len((body or "").encode())),
-                      "HTTP_X_VWARD_REQUEST": "console", "HTTP_COOKIE": cookie}
+                      "HTTP_X_VWARD_REQUEST": "console", "HTTP_COOKIE": cookie} | request
         r = subprocess.run(["sh", str(API)], input=body or "", env=env, capture_output=True, text=True)
         head, _, payload = r.stdout.partition("\n\n")
         return head, json.loads(payload)
@@ -67,7 +69,7 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
         return urllib.parse.urlencode(kw)
 
     def cookie_of(head):
-        line = next((l for l in head.splitlines() if l.startswith("Set-Cookie: vward_session=")), "")
+        line = next((l for l in head.splitlines() if l.startswith(("Set-Cookie: vward_session=", "Set-Cookie: __Host-vward_session="))), "")
         return line.split(": ", 1)[1].split(";", 1)[0] if line else ""
 
     # Off by default: everything open, nothing stored.
@@ -144,6 +146,87 @@ if grep -q '"login":"{LOGIN}","password":"{expected}"' "$data"; then printf 200;
         fail("confirmed disable")
     if call("action=status")[1].get("ok") is not True:
         fail("API must open again after login is switched off")
+
+    # The administrator can set, rename, and roll back just the Panel name.
+    def configure(*args):
+        r = subprocess.run(["sh", env0["VWARD_CONSOLE_CONFIG_BIN"], *args],
+                           env=env0, capture_output=True, text=True)
+        return r.stdout
+    authfile = etc / "console/auth.conf"
+    alias = "vward.home.keenetic.pro"
+    assert "error=local_auth_required" in configure("console-keendns", alias, "tls")
+    assert configure("console-auth", "1").startswith("result=")
+    assert "error=invalid_domain" in configure("console-keendns", "unrelated.example", "tls")
+    assert "error=invalid_value" in configure("console-keendns", alias, "any-peer")
+    assert "result=changed" in configure("console-keendns", alias, "tls")
+    before = authfile.read_text()
+    assert "KEENDNS_HOST=" + alias in before and "KEENDNS_EPOCH=1" in before
+    assert "result=unchanged" in configure("console-keendns", alias, "tls") and authfile.read_text() == before
+    assert "error=disable_keendns_first" in configure("console-auth", "0")
+    assert "result=changed" in configure("console-keendns", "new.home.keenetic.pro", "loopback")
+    assert "KEENDNS_PROXY=loopback" in authfile.read_text() and "KEENDNS_EPOCH=2" in authfile.read_text()
+    assert "result=changed" in configure("console-keendns", "off")
+    assert configure("console-auth", "0").startswith("result=")
+
+    # KeenDNS is a separate origin, opt-in and HTTPS-only, even if local login is off.
+    authfile = etc / "console/auth.conf"
+    alias = "vward.home.keenetic.pro"
+    if call("action=status", HTTP_HOST=alias, HTTPS="on")[1].get("error") != "host_not_allowed":
+        fail("unconfigured KeenDNS origin must be closed")
+    authfile.write_text("AUTH_ENABLED=0\nKEENDNS_HOST=" + alias + "\n")
+    for metadata in ({}, {"REMOTE_ADDR": "192.168.10.12", "HTTP_X_FORWARDED_PROTO": "https"},
+                     {"REMOTE_ADDR": "127.0.0.1", "HTTP_X_FORWARDED_PROTO": "https"}):
+        if call("action=auth", HTTP_HOST=alias, **metadata)[1].get("error") != "https_required":
+            fail("scheme must be proven before named login")
+    if call("action=status", HTTP_HOST="192.168.10.1:8088")[1].get("error") != "auth_required":
+        fail("an overridden proxy host must not expose an open local API")
+    local_header, local_result = call("action=auth", form(op="login", login=LOGIN, password=PASSWORD),
+                                      HTTP_HOST="192.168.10.1:8088")
+    if not local_result.get("ok") or call("action=status", HTTP_HOST="192.168.10.1:8088", cookie=cookie_of(local_header))[1].get("ok") is not True:
+        fail("KeenDNS opt-in must preserve local IP login")
+    if call("action=auth", form(op="disable", confirm="CONSOLE_AUTH_DISABLE"), cookie=cookie_of(local_header))[1].get("error") != "disable_keendns_first":
+        fail("local protection cannot be disabled while the named mode is configured")
+    secure = {"HTTP_HOST": alias, "HTTPS": "on"}
+    if call("action=status", **secure)[1].get("error") != "auth_required":
+        fail("KeenDNS must always require login")
+    if call("action=auth", **secure)[1].get("https_required") is not True:
+        fail("panel must distinguish mandatory HTTPS login from local settings")
+    if call("action=auth", form(op="disable", confirm="CONSOLE_AUTH_DISABLE"), **secure)[1].get("error") != "local_access_settings_only":
+        fail("named origin cannot change the local access controls")
+    # Use the established Keenetic authentication fixture, not a bypass.
+    head, result = call("action=auth", form(op="login", login=LOGIN, password=PASSWORD), **secure)
+    if not result.get("ok") or not cookie_of(head) or "; Secure" not in head:
+        fail("HTTPS login must mint a secure cookie")
+    secure_cookie = cookie_of(head)
+    if call("action=status", cookie=secure_cookie, **secure)[1].get("ok") is not True:
+        fail("HTTPS session must authorize same origin")
+    shutil.rmtree(tmp / "sessions", ignore_errors=True)
+    if call("action=status", cookie=secure_cookie, **secure)[1].get("ok") is not True:
+        fail("HTTPS session must survive clearing volatile state")
+    authfile.write_text("AUTH_ENABLED=1\nKEENDNS_HOST=" + alias + "\n")
+    if call("action=status", cookie=secure_cookie, HTTP_HOST="192.168.10.1:8088")[1].get("error") != "auth_required":
+        fail("named HTTPS session must not grant access over local HTTP")
+    if call("action=status", HTTP_HOST="other.home.keenetic.pro", HTTPS="on", cookie=secure_cookie)[1].get("error") != "host_not_allowed":
+        fail("wrong named origin must be refused")
+    authfile.write_text("AUTH_ENABLED=1\nKEENDNS_HOST=" + alias + "\nKEENDNS_PROXY=loopback\n")
+    proxy = {"HTTP_HOST": alias, "REMOTE_ADDR": "127.0.0.1", "HTTP_X_FORWARDED_PROTO": "https"}
+    if call("action=status", cookie=secure_cookie, **proxy)[1].get("ok") is not True:
+        fail("an explicitly admitted local TLS proxy may forward HTTPS")
+    for peer, proto in (("192.168.10.12", "https"), ("127.0.0.1", "http"),
+                        ("127.0.0.1", "https, http")):
+        if call("action=status", HTTP_HOST=alias, REMOTE_ADDR=peer, HTTP_X_FORWARDED_PROTO=proto)[1].get("error") != "https_required":
+            fail("unproven proxy transport accepted")
+    head, result = call("action=auth", form(op="logout"), cookie=secure_cookie, **secure)
+    if not result.get("ok") or "; Secure" not in head or call("action=status", cookie=secure_cookie, **secure)[1].get("error") != "auth_required":
+        fail("secure logout must retire the session and cookie")
+    head, result = call("action=auth", form(op="login", login=LOGIN, password=PASSWORD), **secure)
+    assert result.get("ok"), result
+    authfile.write_text("AUTH_ENABLED=1\nKEENDNS_HOST=" + alias + "\nKEENDNS_EPOCH=10\n")
+    if call("action=status", cookie=cookie_of(head), **secure)[1].get("error") != "auth_required":
+        fail("renaming and restoring the same name must not replay an old session")
+    authfile.write_text("AUTH_ENABLED=0\n")
+    (tmp / "sessions").mkdir(exist_ok=True)
+    (tmp / "sessions/.failures").write_text("")
 
     # Router /auth unreachable: clear error, no lockout counted.
     env0["CURL"] = "/bin/false"

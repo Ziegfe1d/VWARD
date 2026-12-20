@@ -55,11 +55,11 @@ with tempfile.TemporaryDirectory() as tmp:
         return x.get("ok") is True
 
     for h in (None, "", "192.168.1.1", "192.168.1.1:8088", "[fe80::1]:8088", "[::1]", "localhost:8088", "keenetic",
-              "Keenetic-4521", "router.lan", "vward.local", "nas.home.arpa", "my.keenetic.net", "abc.keenetic.pro:443",
+              "Keenetic-4521", "router.lan", "vward.local", "nas.home.arpa", "my.keenetic.net",
               "ROUTER.LAN", "router.lan."):
         if not allowed(h):
             fail(f"{h!r} must reach the API")
-    for h in ("evil.example.com", "Evil.Example.COM:8088", "1.2.3.4.nip.io", "192.168.1.1.attacker.net",
+    for h in ("abc.keenetic.pro:443", "evil.example.com", "Evil.Example.COM:8088", "1.2.3.4.nip.io", "192.168.1.1.attacker.net",
               "localhost.attacker.net", "a b", "x\"y"):
         if allowed(h):
             fail(f"{h!r} must be refused")

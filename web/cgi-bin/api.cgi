@@ -361,11 +361,63 @@ esac
 # every request.
 AUTH_CONF=${VWARD_CONSOLE_AUTH_CONF:-/opt/etc/vward/console/auth.conf}
 kv_file "$AUTH_CONF" AUTH_ENABLED=AUTH_ENABLED SESSION_HOURS=AUTH_HOURS DEVICES_ONLY=DEVICES_ONLY \
-    ALLOWED_HOSTS=ALLOWED_HOSTS HOST_CHECK=HOST_CHECK
+    ALLOWED_HOSTS=ALLOWED_HOSTS HOST_CHECK=HOST_CHECK KEENDNS_HOST=KEENDNS_HOST KEENDNS_PROXY=KEENDNS_PROXY KEENDNS_EPOCH=KEENDNS_EPOCH
 [ "$AUTH_ENABLED" = 1 ] || AUTH_ENABLED=0
 [ "$DEVICES_ONLY" = 1 ] || DEVICES_ONLY=0
 case "$AUTH_HOURS" in ''|*[!0-9]*) AUTH_HOURS=12 ;; esac
 [ "$AUTH_HOURS" -ge 1 ] && [ "$AUTH_HOURS" -le 168 ] || AUTH_HOURS=12
+
+# A KeenDNS name is an additional origin, not a rewrite of the LAN address.
+# Proxy trust is explicit and confined to a terminating proxy on this router.
+# No forwarded host, client address, or protocol from a network peer is trusted.
+PANEL_HTTPS=0
+PANEL_COOKIE=vward_session
+PANEL_COOKIE_ATTR=
+PANEL_NAME_ACTIVE=0
+case "$KEENDNS_HOST" in
+    *.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io)
+        PANEL_NAME_ACTIVE=1
+        # A proxy sending an unexpected Host must never expose an open local API.
+        AUTH_ENABLED=1
+        ;;
+esac
+panel_host=$(printf '%s' "${HTTP_HOST:-}" | tr '[:upper:]' '[:lower:]')
+panel_host_name=${panel_host%%:*}
+panel_host_name=${panel_host_name%.}
+case "$panel_host_name" in
+    *.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io)
+        if [ -z "$KEENDNS_HOST" ] || [ "$panel_host_name" != "$KEENDNS_HOST" ] ||
+           { [ "$panel_host" != "$KEENDNS_HOST" ] && [ "$panel_host" != "$KEENDNS_HOST:443" ]; }; then
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"host_not_allowed"}'
+            exit 0
+        fi
+        if [ "${HTTPS:-}" != on ]; then
+            case "${KEENDNS_PROXY}:${REMOTE_ADDR:-}:${HTTP_X_FORWARDED_PROTO:-}" in
+                loopback:127.0.0.1:https|loopback:::1:https) ;;
+                *)
+                    echo 'Status: 403 Forbidden'
+                    header_json
+                    echo '{"ok":false,"error":"https_required"}'
+                    exit 0
+                    ;;
+            esac
+        fi
+        if [ "${REQUEST_METHOD:-GET}" = POST ] && [ -n "${HTTP_ORIGIN:-}" ] &&
+           [ "$HTTP_ORIGIN" != "https://$KEENDNS_HOST" ]; then
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"request_guard_failed"}'
+            exit 0
+        fi
+        PANEL_HTTPS=1
+        AUTH_ENABLED=1
+        [ "$AUTH_HOURS" -le 12 ] || AUTH_HOURS=12
+        PANEL_COOKIE=__Host-vward_session
+        PANEL_COOKIE_ATTR='; Secure'
+        ;;
+esac
 
 # ---------- Only the names the router answers to ----------
 # DNS rebinding: a web page on a foreign name that the attacker points at the
@@ -385,7 +437,8 @@ host_allowed()
     case "$ha_host" in
         *[!a-z0-9.-]*) return 1 ;;
         localhost|*.localhost|*.local|*.lan|*.home|*.home.arpa|*.internal|*.localdomain) return 0 ;;
-        my.keenetic.net|*.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io) return 0 ;;
+        my.keenetic.net) return 0 ;;
+        *.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io) [ "$PANEL_HTTPS" = 1 ]; return ;;
         *.*) ;;
         *) return 0 ;;
     esac
@@ -494,10 +547,17 @@ CONFIG_HELPER=${VWARD_CONSOLE_CONFIG_BIN:-/opt/bin/vward-console-config.sh}
 # Off by default.  The router checks the password (challenge-response on its
 # own /auth); VWARD keeps only a hash of the session token with an expiry.
 AUTH_SESSIONS=${VWARD_CONSOLE_SESSIONS:-/tmp/vward-console-sessions}
+if [ "$PANEL_HTTPS" = 1 ]; then
+    AUTH_SESSIONS=${VWARD_CONSOLE_HTTPS_SESSIONS:-/opt/var/lib/vward/console-https-sessions}
+fi
+auth_https_store_safe(){
+    [ -d "$AUTH_SESSIONS" ] && [ ! -L "$AUTH_SESSIONS" ] && [ -O "$AUTH_SESSIONS" ] &&
+        [ "$(ls -ldn "$AUTH_SESSIONS" | awk 'NR==1 {print $1}')" = drwx------ ]
+}
 AUTH_URL=${VWARD_KEENETIC_AUTH_URL:-http://${VWARD_LAN_ADDRESS:-127.0.0.1}/auth}
 AUTH_LOGIN=""
 
-auth_cookie_token(){ printf '%s\n' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= '$1=="vward_session"{print $2; exit}'; }
+auth_cookie_token(){ printf '%s\n' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= -v key="$PANEL_COOKIE" '$1==key{print $2; exit}'; }
 auth_token_id(){ printf '%s' "$1" | sha256sum | cut -c1-64; }
 auth_session_valid(){
     at="$(auth_cookie_token)"
@@ -505,9 +565,20 @@ auth_session_valid(){
     [ "${#at}" -eq 64 ] || return 1
     af="$AUTH_SESSIONS/$(auth_token_id "$at")"
     [ -f "$af" ] && [ ! -L "$af" ] || return 1
+    anow="$(date +%s)"
     aexp="$(awk -F= '$1=="expires"{print $2; exit}' "$af")"
     case "$aexp" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$(date +%s)" -lt "$aexp" ] || { rm -f "$af"; return 1; }
+    if [ "$PANEL_HTTPS" = 1 ]; then
+        auth_https_store_safe && [ -O "$af" ] &&
+            [ "$(ls -ldn "$af" | awk 'NR==1 {print $1}')" = -rw------- ] || return 1
+        [ "$(awk -F= '$1=="host"{print $2; exit}' "$af")" = "$KEENDNS_HOST" ] &&
+            [ "$(awk -F= '$1=="epoch"{print $2; exit}' "$af")" = "${KEENDNS_EPOCH:-0}" ] || return 1
+        aissued="$(awk -F= '$1=="issued"{print $2; exit}' "$af")"
+        case "$aissued" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$anow" -ge "$aissued" ] && [ "$aexp" -gt "$aissued" ] &&
+            [ "$((aexp - aissued))" -le 43200 ] || return 1
+    fi
+    [ "$anow" -lt "$aexp" ] || { rm -f "$af"; return 1; }
     AUTH_LOGIN="$(awk -F= '$1=="login"{print $2; exit}' "$af")"
 }
 
@@ -666,18 +737,44 @@ if [ "$ACTION" = auth ]; then
         header_json
         LOGGED=false; auth_session_valid && LOGGED=true
         "$JQ" -cn --argjson enabled "$([ "$AUTH_ENABLED" = 1 ] && echo true || echo false)" --argjson logged "$LOGGED" --arg login "$AUTH_LOGIN" --argjson hours "$AUTH_HOURS" \
-            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --arg ip "$CLIENT_IP" --arg state "$(device_state)" \
-            '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}}'
+            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --argjson https "$PANEL_HTTPS" --argjson named "$PANEL_NAME_ACTIVE" --arg ip "$CLIENT_IP" --arg state "$(device_state)" \
+            '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}} + (if $https==1 then {https_required:true} else {} end) + (if $named==1 then {keendns_enabled:true} else {} end)'
         exit 0
     fi
     read_body 1024 header
     AOP="$(form_value op)"
+    if [ "$PANEL_HTTPS" = 1 ]; then
+        case "$AOP" in login|logout) ;; *)
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"local_access_settings_only"}'
+            exit 0
+            ;;
+        esac
+    fi
     if [ "$UNREG_AUTH" = 1 ]; then
         case "$AOP" in login|logout) ;; *) echo 'Status: 403 Forbidden'; header_json; echo '{"ok":false,"error":"device_not_registered","login":true}'; exit 0 ;; esac
     fi
     umask 077
-    mkdir -p "$AUTH_SESSIONS" 2>/dev/null; chmod 0700 "$AUTH_SESSIONS" 2>/dev/null
-    FAILS="$AUTH_SESSIONS/.failures"
+    if [ "$PANEL_HTTPS" = 1 ]; then
+        if [ ! -e "$AUTH_SESSIONS" ] && [ ! -L "$AUTH_SESSIONS" ]; then
+            mkdir -p -m 0700 "$AUTH_SESSIONS" 2>/dev/null
+        fi
+        auth_https_store_safe || { header_json; echo '{"ok":false,"error":"session_failed"}'; exit 0; }
+        # Keep login attempts in a separate private, volatile directory.
+        AUTH_RATE_DIR=${VWARD_CONSOLE_HTTPS_RATE_DIR:-/tmp/vward-console-https-rate}
+        if [ ! -e "$AUTH_RATE_DIR" ] && [ ! -L "$AUTH_RATE_DIR" ]; then
+            mkdir -m 0700 "$AUTH_RATE_DIR" 2>/dev/null
+        fi
+        [ -d "$AUTH_RATE_DIR" ] && [ ! -L "$AUTH_RATE_DIR" ] && [ -O "$AUTH_RATE_DIR" ] &&
+            [ "$(ls -ldn "$AUTH_RATE_DIR" | awk 'NR==1 {print $1}')" = drwx------ ] || {
+                header_json; echo '{"ok":false,"error":"session_failed"}'; exit 0;
+            }
+        FAILS="$AUTH_RATE_DIR/.failures"
+    else
+        mkdir -p "$AUTH_SESSIONS" 2>/dev/null; chmod 0700 "$AUTH_SESSIONS" 2>/dev/null
+        FAILS="$AUTH_SESSIONS/.failures"
+    fi
 
 
     # Challenge-response against the router: never sends or stores the password.
@@ -702,8 +799,17 @@ if [ "$ACTION" = auth ]; then
         find "$AUTH_SESSIONS" -type f ! -name '.*' -mmin +$((AUTH_HOURS * 60)) -exec rm -f {} + 2>/dev/null
         an_token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
         [ "${#an_token}" -eq 64 ] || return 1
-        printf 'login=%s\nexpires=%s\n' "$1" $(( $(date +%s) + AUTH_HOURS * 3600 )) > "$AUTH_SESSIONS/$(auth_token_id "$an_token")" || return 1
-        AUTH_COOKIE="vward_session=$an_token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$((AUTH_HOURS * 3600))"
+        an_issued=$(date +%s)
+        if [ "$PANEL_HTTPS" = 1 ]; then
+            # A router without a synchronized clock must not mint a durable session.
+            [ "$an_issued" -ge 1704067200 ] 2>/dev/null || return 1
+        fi
+        an_file=$(mktemp "$AUTH_SESSIONS/.new.XXXXXX") || return 1
+        { printf 'login=%s\nexpires=%s\n' "$1" $((an_issued + AUTH_HOURS * 3600))
+          if [ "$PANEL_HTTPS" = 1 ]; then printf 'issued=%s\nhost=%s\nepoch=%s\n' "$an_issued" "$KEENDNS_HOST" "${KEENDNS_EPOCH:-0}"; fi
+        } > "$an_file" && mv -f "$an_file" "$AUTH_SESSIONS/$(auth_token_id "$an_token")" ||
+            { rm -f "$an_file"; return 1; }
+        AUTH_COOKIE="$PANEL_COOKIE=$an_token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$((AUTH_HOURS * 3600))$PANEL_COOKIE_ATTR"
     }
 
     auth_login_checked(){
@@ -737,11 +843,12 @@ if [ "$ACTION" = auth ]; then
             ;;
         logout)
             at="$(auth_cookie_token)"; case "$at" in ''|*[!0-9a-f]*) ;; *) rm -f "$AUTH_SESSIONS/$(auth_token_id "$at")" ;; esac
-            echo 'Set-Cookie: vward_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'; header_json; echo '{"ok":true}'
+            echo "Set-Cookie: $PANEL_COOKIE=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0$PANEL_COOKIE_ATTR"; header_json; echo '{"ok":true}'
             ;;
         disable)
             header_json
             [ "$AUTH_ENABLED" = 0 ] || auth_session_valid || { echo '{"ok":false,"error":"auth_required"}'; exit 0; }
+            [ "$PANEL_NAME_ACTIVE" = 0 ] || { echo '{"ok":false,"error":"disable_keendns_first"}'; exit 0; }
             [ "$(form_value confirm)" = CONSOLE_AUTH_DISABLE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
             [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
             AOUT="$("$CONFIG_HELPER" console-auth 0 2>/dev/null | tail -n 1)"

@@ -309,6 +309,7 @@ python3 tests/repository/check-component-graph.py || fail "Component dependency 
 python3 tests/repository/check-component-resilience.py || fail "Component disable resilience"
 python3 tests/repository/check-ads-console.py || fail "Ads Panel functions"
 python3 tests/repository/check-console-auth.py || fail "Panel login"
+python3 tests/repository/check-console-login-page.py || fail "Standalone Panel login page"
 python3 tests/repository/check-device-profile.py || fail "Device profile"
 python3 tests/repository/check-settings-registry.py || fail "Settings registry"
 python3 tests/repository/check-update-schema-registry.py || fail "Updater schema registry"
