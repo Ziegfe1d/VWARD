@@ -89,6 +89,8 @@ if cmd in ('show running-config', 'show startup-config', 'more flash:startup-con
         failed_read.unlink()
         sys.exit(1)
     print('interface OpkgTun0\n!')
+    if os.environ.get('PILOT_RUNNING_TIMEOUT') == '1':
+        sys.exit(28)
     print('object-group fqdn AutoFixture\n include auto.example.edu')
     extra_auto_names = d / 'extra-auto-names'
     if extra_auto_names.exists():
@@ -442,6 +444,45 @@ int main(int argc, char **argv) {
         assert (fake / "forwarded").read_text() != forwarded
         assert (fake / "mutations").read_text() == before and pidfile.read_text() == listener
 
+        # A working cache is fine for a timed check of unchanged proof;
+        # after a failed check the production cleanup must drop that proof.
+        answer_checked = fake / "tmp/vward-dns-media/answer-checked"
+        proof_file = fake / "tmp/vward-dns-media/interface"
+        before = (fake / "mutations").read_text()
+        answer_checked.write_text(f"{int(time.time()) - 301}\n")
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1", PILOT_CACHE_ONLY="1")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout, r
+        assert int(answer_checked.read_text()) > int(time.time()) - 60
+
+        # A listener can answer health TXT while both public DNS servers
+        # fail. After a denial, a cached answer alone cannot certify recovery.
+        answer_checked.write_text(f"{int(time.time()) - 301}\n")
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1", PILOT_BAD_LOCAL_PROBE="1", PILOT_BAD_PROBE="1")
+        assert r.returncode and "error=local_dns_probe_failed" in r.stderr, r
+        assert call("media-status").stdout.strip() == "state=local_dns_probe_failed"
+        assert not proof_file.exists(), "an unsuccessful check kept stale proof"
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1", PILOT_BAD_PROBE="1")
+        assert r.returncode and "error=keenetic_probe_failed" in r.stderr, r
+        assert call("media-status").stdout.strip() == "state=keenetic_probe_failed"
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1", PILOT_CACHE_ONLY="1")
+        assert r.returncode and "queries_not_seen_by_vward_dns" in r.stderr, r
+        r = call("media-reconcile", PILOT_RECORDED_FAILURES="1")
+        assert r.returncode == 0 and "result=media_dns_ready" in r.stdout and proof_file.exists(), r
+        assert (fake / "mutations").read_text() == before
+
+        # A signed update replaces the binary atomically. The old listener
+        # can still answer until its process exits, so TXT alone is stale.
+        old_pid = int(pidfile.read_text().split()[0])
+        replacement = packaged.with_suffix(".new")
+        shutil.copy2(packaged, replacement)
+        replacement.replace(packaged)
+        assert os.readlink(f"/proc/{old_pid}/exe").endswith(" (deleted)")
+        r = call("media-reconcile")
+        assert r.returncode == 0 and "result=media_dns_recovered" in r.stdout, r
+        new_pid = int(pidfile.read_text().split()[0])
+        assert new_pid != old_pid and Path(f"/proc/{new_pid}/exe").samefile(packaged)
+        assert (fake / "mutations").read_text() == before
+
         # Losing the tunnel alone changes no DNS rule. On link return, require
         # fresh forwarding proof even if the listener and rules never moved.
         (net / "flags").write_text("0x10\n")
@@ -633,6 +674,12 @@ int main(int argc, char **argv) {
         # A filter assigned later may only be observable in running-config.
         route_checked = fake / "tmp/vward-dns-auto/route-checked"
         route_checked.write_text(f"{int(time.time()) - 301}\n")
+        before_timeout = (state.read_bytes(), live.read_bytes(), (fake / "mutations").read_bytes())
+        auto_enabled = auto_owned.with_name("media-enabled")
+        r = call("auto-sync", PILOT_RUNNING_TIMEOUT="1")
+        assert r.returncode and "error=media_dns_snapshot_unverified" in r.stderr, r
+        assert auto_owned.exists() and auto_enabled.exists(), "timed-out read withdrew the DNS profile"
+        assert before_timeout == (state.read_bytes(), live.read_bytes(), (fake / "mutations").read_bytes())
         (net / "flags").write_text("0x10\n")
         r = call("auto-sync", PILOT_LEGACY_FILTER="1")
         assert r.returncode == 0 and "result=original_dns_configuration_restored" in r.stdout, r

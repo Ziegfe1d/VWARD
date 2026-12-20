@@ -81,6 +81,15 @@ const out = {};
 for (const id of ['wan', 'vpn', 'lists', 'routes', 'wifi', 'ads', 'storage']) { const c = cardData(id); out[id] = [c.title, c.value, c.sub]; }
 S.listsOverview = { ok: true, stale_at: 1791770000, ...S.lists }; S.lists = null;
 out.stale = ['lists', 'routes'].map(id => cardData(id).pill);
+const wg = STATUS.wg;
+const routesState = () => ['lists', 'routes'].map(id => [cardData(id).sub, cardData(id).pill[1]]);
+out.unknownRoutes = [
+  { interfaces: [], interfaces_unknown: true },
+  { interfaces: [T('OpkgTun2', false, 'down')], interfaces_cached: true }
+].map(v => { STATUS.wg = v; return routesState(); });
+STATUS.wg = { interfaces: [T('OpkgTun2', false, 'down')] };
+out.directRoutes = routesState();
+STATUS.wg = wg;
 const wan = () => { const c = cardData('wan'); return [c.value, c.sub, c.pill[0]]; };
 delete STATUS.wan; out.cold = wan();
 inflight.status = {};
@@ -130,6 +139,10 @@ if o.pop("low") != [False, True, True, False]:
     fail("«Мало места» by a share alone: a big drive with gigabytes free warns")
 if o.pop("stale") != [["warn", "Данные на T1791770000"]] * 2:
     fail("the cards show the age of a stale routing snapshot")
+if o.pop("unknownRoutes") != [[["Нет данных", "Нет данных"]] * 2] * 2:
+    fail("an unsuccessful current interface read must report unknown routing")
+if [v[0] for v in o.pop("directRoutes")] != ["сейчас напрямую"] * 2:
+    fail("a fresh down interface still reports direct routing")
 want = {
     "wan": ["Интернет", "В сети", "порт 1 Гбит/с"],
     "vpn": ["VPN", "1 из 1", "ещё 1 выключен вами"],

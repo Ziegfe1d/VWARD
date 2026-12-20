@@ -29,7 +29,7 @@ func TestNetworkLabResolver(t *testing.T) {
 		}
 		return bindErr
 	}}
-	resolver := &tunnelUpstream{address: address, dial: dialer.DialContext}
+	resolver := newTunnelUpstream(address, dialer.DialContext)
 	p, err := newProxy(netip.MustParseAddr("127.0.0.1"), 65154, []upstream.Upstream{resolver},
 		[]string{"catalog.vpn.example", "learned.vpn.example", "protected.vpn.example"}, "catalog.vpn.example.")
 	if err != nil {

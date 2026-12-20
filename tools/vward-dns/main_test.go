@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,10 +68,10 @@ func TestPilotExchange(t *testing.T) {
 
 	var networks []string
 	dialer := &net.Dialer{}
-	bound := &tunnelUpstream{address: packet.LocalAddr().String(), dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	bound := newTunnelUpstream(packet.LocalAddr().String(), func(ctx context.Context, network, addr string) (net.Conn, error) {
 		networks = append(networks, network)
 		return dialer.DialContext(ctx, network, addr)
-	}}
+	})
 	request := new(dns.Msg).SetQuestion("www.youtube.com.", dns.TypeA)
 	response, err := bound.Exchange(request)
 	if err != nil || len(response.Answer) != 1 || response.Id != request.Id {
@@ -163,10 +164,10 @@ func testTunnelUDPRetry(t *testing.T, drop bool) {
 	})
 	dialer := &net.Dialer{}
 	var networks []string
-	u := &tunnelUpstream{address: address, dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	u := newTunnelUpstream(address, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		networks = append(networks, network)
 		return dialer.DialContext(ctx, network, addr)
-	}}
+	})
 	req := new(dns.Msg).SetQuestion("www.youtube.com.", dns.TypeA)
 	res, err := u.Exchange(req)
 	if err != nil || len(res.Answer) != 1 || res.Id != req.Id {
@@ -193,6 +194,47 @@ func TestForwardingProofRequiresPublicIPv4Answer(t *testing.T) {
 	stats.count(res, "")
 	if got := stats.first.Load(); got != 1 {
 		t.Fatalf("public A answer did not increment the proof counter: %d", got)
+	}
+}
+
+func TestTunnelDNSFailureFitsForwarderDeadline(t *testing.T) {
+	var servers []upstream.Upstream
+	for range 2 {
+		// Keep the sockets open without sending answers. Each real upstream
+		// exchange waits for its deadline instead of getting an immediate ICMP error.
+		sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+		dialer := &net.Dialer{}
+		servers = append(servers, newTunnelUpstream(sink.LocalAddr().String(), dialer.DialContext))
+	}
+
+	p, err := newProxy(routerLoopback, 0, servers, []string{"example.org"}, "www.example.org.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := p.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Shutdown(ctx) })
+	client := &dns.Client{Timeout: 4 * time.Second}
+	query := new(dns.Msg).SetQuestion("www.example.org.", dns.TypeA)
+	started := time.Now()
+	reply, _, err := client.Exchange(query, p.Addr(proxy.ProtoUDP).String())
+	if err != nil {
+		t.Fatalf("no DNS response before the forwarder's deadline (%s): %v", time.Since(started), err)
+	}
+	if reply.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("both VPN resolvers timed out: want SERVFAIL, got %v", reply)
+	}
+	t.Logf("SERVFAIL took %s", time.Since(started))
+	client.Net = "tcp"
+	status, _, err := client.Exchange(new(dns.Msg).SetQuestion(faultsName, dns.TypeTXT), p.Addr(proxy.ProtoTCP).String())
+	if err != nil || len(status.Answer) != 1 || strings.Count(status.Answer[0].(*dns.TXT).Txt[0], "=timeout") != 2 {
+		t.Fatalf("expected both upstream timeouts in fault history: %v, %v", status, err)
 	}
 }
 
@@ -261,6 +303,9 @@ func TestPilotListener(t *testing.T) {
 	if res := query(otherTCP, tcp.String(), forwardingName, dns.TypeTXT); res.Rcode != dns.RcodeRefused {
 		t.Fatalf("TCP forwarding counters exposed to a client other than the router: %v", res)
 	}
+	if res := query(otherTCP, tcp.String(), faultsName, dns.TypeTXT); res.Rcode != dns.RcodeRefused || len(res.Answer) != 0 {
+		t.Fatalf("fault history escaped the router: %v", res)
+	}
 	if res := query(client, udp.String(), "example.org.", dns.TypeA); res.Rcode != dns.RcodeRefused {
 		t.Fatalf("unrelated DNS query was allowed: %v", res)
 	}
@@ -288,6 +333,36 @@ func TestPilotListener(t *testing.T) {
 	res = query(client, tcp.String(), forwardingName, dns.TypeTXT)
 	if len(res.Answer) != 1 || res.Answer[0].(*dns.TXT).Txt[0] != "1 1 1" {
 		t.Fatalf("forwarding failure was not recorded: %v", res)
+	}
+	for range 20 {
+		query(client, tcp.String(), "www.youtube.com.", dns.TypeA)
+	}
+	res = query(client, tcp.String(), faultsName, dns.TypeTXT)
+	if len(res.Answer) != 19 {
+		t.Fatalf("expected 16 faults and three reply outcomes: got %d", len(res.Answer))
+	}
+	for _, rr := range res.Answer[:16] {
+		line := rr.(*dns.TXT).Txt[0]
+		if !strings.Contains(line, "name=www.youtube.com type=1") || !strings.Contains(line, "rcode=2") ||
+			strings.Count(line, "test resolver=exchange_failed") != 2 {
+			t.Fatalf("missing query or upstream outcome: %q", line)
+		}
+	}
+	var emptyReplies int
+	for _, rr := range res.Answer[16:] {
+		line := rr.(*dns.TXT).Txt[0]
+		if !strings.Contains(line, "reason=answered") || !strings.Contains(line, "addresses=") {
+			t.Fatalf("missing retained DNS reply: %q", line)
+		}
+		if strings.HasSuffix(line, "addresses=-") {
+			emptyReplies++
+			if !strings.Contains(line, "type=28") {
+				t.Fatalf("an empty reply must be the AAAA request: %q", line)
+			}
+		}
+	}
+	if emptyReplies != 1 {
+		t.Fatalf("expected the empty AAAA response to stay visible: %d", emptyReplies)
 	}
 }
 

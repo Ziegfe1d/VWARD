@@ -391,6 +391,12 @@ media_pid() {
     vward_pid_start_var "$MEDIA_PID" && [ "$VA_PS" = "$media_start_time" ]
 }
 
+media_current_pid() {
+    # media_pid also identifies the old process after an atomic update, so
+    # media_stop can retire it. Only the executable on disk may be reused.
+    media_pid && [ "/proc/$MEDIA_PID/exe" -ef "$MEDIA_EXE" ]
+}
+
 media_stop() {
     if media_pid; then
         kill -TERM "$MEDIA_PID" 2>/dev/null || return 1
@@ -413,7 +419,7 @@ media_probe() {
 }
 
 media_listener() {
-    if media_pid && media_health >/dev/null 2>&1; then return 0; fi
+    if media_current_pid && media_health >/dev/null 2>&1; then return 0; fi
     [ -x "$BIN" ] || return 1
     [ -n "$MEDIA_SCOPE" ] || [ "$("$BIN" domains)" = "$DOMAINS" ] || return 1
     private_dir "$MEDIA_RUN" && media_stop || return 1
@@ -433,7 +439,7 @@ media_listener() {
     fi
     for media_wait in 1 2 3; do
         sleep 1
-        media_pid || return 1
+        media_current_pid || return 1
         if media_health >/dev/null 2>&1; then return 0; fi
     done
     return 1
@@ -469,7 +475,7 @@ media_disable() {
     restore keep-record || fail dns_restore_unverified
     media_stop || fail resolver_stop_unverified
     rm -f "$RECOVERY" || fail cannot_clear_recovery_record
-    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked"
+    rm -f "$MEDIA_RUN/interface" "$MEDIA_RUN/route-checked" "$MEDIA_RUN/answer-checked"
     echo "result=original_dns_configuration_restored"
 }
 
@@ -484,15 +490,24 @@ media_interface() {
 }
 
 media_ready() {
-    media_pid && media_interface 2>/dev/null || fail media_interface_unverified
+    media_current_pid && media_interface 2>/dev/null || fail media_interface_unverified
     media_proof_identity="$MEDIA_INTERFACE $MEDIA_PID $media_start_time"
     media_prove_forwarded
-    media_pid && media_interface 2>/dev/null &&
+    media_current_pid && media_interface 2>/dev/null &&
         [ "$media_proof_identity" = "$MEDIA_INTERFACE $MEDIA_PID $media_start_time" ] ||
         fail media_interface_unverified
     printf '%s %s %s\n' "$media_proof_identity" "${counts_after##* }" "$DEVICE" >"$MEDIA_RUN/interface" ||
         fail media_interface_unverified
+    date +%s >"$MEDIA_RUN/answer-checked" || fail media_answer_time_unverified
     MEDIA_STATUS=ready
+}
+
+media_answer_fresh() {
+    [ -r "$MEDIA_RUN/answer-checked" ] && read -r media_checked < "$MEDIA_RUN/answer-checked" || return 1
+    case "$media_checked" in ''|*[!0-9]*) return 1 ;; esac
+    media_now=$(date +%s) || return 1
+    [ "$media_checked" -gt 0 ] && [ "$media_checked" -le "$media_now" ] &&
+        [ "$((media_now-media_checked))" -lt 300 ]
 }
 
 media_reconcile() {
@@ -515,11 +530,19 @@ media_reconcile() {
         return 0
     fi
     # Reuse proof for the same listener and tunnel until forwarding fails.
-    if media_pid && media_counts=$(media_health 2>/dev/null) &&
+    if media_current_pid && media_counts=$(media_health 2>/dev/null) &&
        read_live_rules && cmp -s "$WORK/live" "$WORK/pilot"; then
         if [ "$(cat "$MEDIA_RUN/interface" 2>/dev/null)" != \
              "$MEDIA_INTERFACE $MEDIA_PID $media_start_time ${media_counts##* } $DEVICE" ]; then
+            media_probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_dns_probe_failed
             media_ready
+        elif ! media_answer_fresh; then
+            # A timed renewal does not reattach bindings. A process, tunnel
+            # or forwarding-failure change instead requires new active proof.
+            media_probe -port "$PORT" -address "$PILOT_ADDRESS" || fail local_dns_probe_failed
+            media_probe -port 53 || fail keenetic_probe_failed
+            media_current_pid || fail media_interface_unverified
+            date +%s >"$MEDIA_RUN/answer-checked" || fail media_answer_time_unverified
         fi
         MEDIA_STATUS=ready
         echo "result=media_dns_ready"
@@ -761,7 +784,7 @@ case "$1" in
         exit 0
         ;;
     media-enable|media-reconcile|media-disable) RECOVERY=$MEDIA_OWNED ;;
-    serve|probe|plan|trial|restore) ;;
+    serve|probe|plan|trial|restore|faults) ;;
     *) fail usage ;;
 esac
 case "$1" in media-reconcile|media-disable)
@@ -773,7 +796,7 @@ if [ "$1" = trial ]; then
     case "$HOLD_SECONDS" in *[!0-9]*) fail invalid_hold_seconds ;; esac
     [ "$HOLD_SECONDS" -le 180 ] 2>/dev/null || fail invalid_hold_seconds
 fi
-case "$1" in media-enable|media-reconcile|media-disable) media_select_binary ;; esac
+case "$1" in media-enable|media-reconcile|media-disable|faults) media_select_binary ;; esac
 case "$1" in
     media-disable|media-reconcile|restore) ;;
     *) [ -x "$BIN" ] || fail binary_missing ;;
@@ -812,6 +835,7 @@ case "$PILOT_ADDRESS" in
     0.*) fail invalid_pilot_address ;;
     127.*) [ "$LEGACY_RECORD" = 1 ] || fail invalid_pilot_address ;;
 esac
+[ "$1" != faults ] || exec "$BIN" faults -port "$PORT" -address "$PILOT_ADDRESS"
 [ "$1" != probe ] || exec "$BIN" probe -port "$PORT" -address "$PILOT_ADDRESS"
 TUNNEL=${VWARD_TUNNEL_INTERFACE:-}
 DEVICE=${VWARD_TUNNEL_DEVICE:-}
