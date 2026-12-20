@@ -576,6 +576,23 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .btn.spinning .icon{animation:spin .9s linear infinite}
 .ai-detail{margin:0 16px 4px;color:var(--muted);font-size:var(--fs-xs)}
 .ai-detail summary{cursor:pointer}
+/* One row and one native disclosure, using the Panel chevron rather than the browser marker. */
+.ai-route-sources{margin:0 16px 4px;border-top:1px solid var(--line);font-size:var(--fs-sm)}
+.ai-route-toggle{display:flex;align-items:center;gap:8px;min-height:44px;padding-block:6px;cursor:pointer;list-style:none}
+.ai-route-toggle::-webkit-details-marker{display:none}
+.ai-route-title{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
+.ai-route-count{color:var(--muted);font-variant-numeric:tabular-nums}
+.ai-route-toggle .chev{width:18px;height:18px;color:var(--faint)}
+.ai-route-sources[open] .ai-route-toggle .chev{transform:rotate(90deg)}
+.ai-route-sources>.kv,.ai-route-sources>.panel-desc{padding-inline:0}
+.ai-route-sources .kv-row>dt{min-width:0;overflow-wrap:anywhere}
+.ai-service-link{display:inline-flex;align-items:center;gap:6px;min-height:44px;max-width:100%;color:var(--text);font-size:var(--fs-sm);font-weight:600;text-decoration:none}
+.ai-service-link>span{min-width:0;overflow-wrap:anywhere}
+.ai-service-link .ai-service-icon{color:var(--accent)}
+.ai-service-link .ai-service-external{width:13px;height:13px;color:var(--faint)}
+.ai-service-link:hover,.ai-service-link:focus-visible{color:var(--accent)}
+.ai-service-link:hover .ai-service-external,.ai-service-link:focus-visible .ai-service-external{color:var(--accent)}
+
 .seg-note{margin:2px 16px 0;color:var(--warn);font-size:var(--fs-xs)}
 /* Compact cards; the segments that cannot be chosen stay readable. */
 .seg-slider.off button{color:var(--muted)}
