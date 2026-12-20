@@ -5459,7 +5459,7 @@ function showLogin() {
   loginOpen = true;
   history.replaceState({ login: true, target: current }, '', '/login');
   $('panelAccess').innerHTML = '<section class="login-card"><h1>Вход в панель VWARD</h1>' +
-    '<p>Используй учётную запись Keenetic.</p><form method="post" data-form="login">' +
+    '<p>Для входа нужна учётная запись Keenetic.</p><form method="post" data-form="login">' +
     '<label>Логин<input class="input" name="login" autocomplete="username" required></label>' +
     '<label>Пароль<input class="input" name="password" type="password" autocomplete="current-password" required></label>' +
     '<button class="btn primary" type="submit">Войти</button></form></section>';
