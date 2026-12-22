@@ -25,6 +25,7 @@ import (
 	"github.com/AdguardTeam/dnsproxy/upstream"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/dnsfilter"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtercmd"
+	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtermeter"
 	"github.com/miekg/dns"
 )
 
@@ -440,7 +441,12 @@ func newProxyWithFilter(address netip.Addr, port int, servers []upstream.Upstrea
 }
 
 func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, rules *dnsfilter.Policy, plan *filtercmd.ServicePlan) (*proxy.Proxy, error) {
+	return newProxyWithPolicySource(address, port, servers, zones, probeName, func() *dnsfilter.Policy { return rules }, plan, "")
+}
+func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, policy func() *dnsfilter.Policy, plan *filtercmd.ServicePlan, receipt string) (*proxy.Proxy, error) {
 	stats := &pilotStats{}
+	// This listener sees the forwarder only. Never attribute it to a LAN client.
+	meter := filtermeter.New(0)
 	faults := &dnsFaults{}
 	return proxy.New(&proxy.Config{
 		UDPListenAddr:  []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
@@ -464,6 +470,11 @@ func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Up
 				return nil
 			}
 			name := strings.ToLower(questions[0].Name)
+			rules := policy()
+			if (name == filterStatsName || (receipt != "" && name == receipt+"."+filterStatsName)) && questions[0].Qtype == dns.TypeTXT {
+				request.Res = filterStatsAnswer(request.Req, meter, rules != nil)
+				return nil
+			}
 			if (name == healthName || name == forwardingName) && questions[0].Qtype == dns.TypeTXT {
 				counters := fmt.Sprintf("%d %d", stats.first.Load(), stats.second.Load())
 				if name == forwardingName {
@@ -489,7 +500,12 @@ func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Up
 			}
 			// A block is a policy response, not an upstream fault. Preserve the
 			// scoped listener's existing peer, health and domain admission.
+			blocked := false
+			if rules != nil {
+				defer func() { meter.Record(0, blocked) }()
+			}
 			if rules.BlocksQuery(name) {
+				blocked = true
 				request.Res = filteredNameError(request.Req)
 				return nil
 			}
@@ -499,6 +515,7 @@ func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Up
 			request.CustomUpstreamConfig = plan.Select(name)
 			err := p.Resolve(request)
 			if err == nil && rules.BlocksAnswer(name, request.Res) {
+				blocked = true
 				request.Res = filteredNameError(request.Req)
 				return nil
 			}
@@ -520,7 +537,7 @@ func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Up
 	})
 }
 
-func serve(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, planPath, catalogPath string) error {
+func serve(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, planPath, catalogPath, packDir, statsDir string) error {
 	dial, err := tunnelDialer(device)
 	if err != nil {
 		return err
@@ -538,7 +555,29 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 		}
 		defer plan.Close()
 	}
-	server, err := newProxyWithServicePlan(address, port, servers, zones, probeName, rules, plan)
+	var live filterRuntime
+	live.now.Store(rules)
+	var reload chan os.Signal
+	if packDir != "" {
+		b, e := localFilterBudget(packDir, 0)
+		if e != nil {
+			return e
+		}
+		if e = live.reload(packDir, b, rules); e != nil {
+			return e
+		}
+		reload = make(chan os.Signal, 1)
+		signal.Notify(reload, syscall.SIGHUP)
+		defer signal.Stop(reload)
+	}
+	token := ""
+	if statsDir != "" {
+		token, err = newReceiptToken()
+		if err != nil {
+			return err
+		}
+	}
+	server, err := newProxyWithPolicySource(address, port, servers, zones, probeName, live.policy, plan, token)
 	if err != nil {
 		return err
 	}
@@ -547,8 +586,30 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 	if err = server.Start(ctx); err != nil {
 		return err
 	}
+	if statsDir != "" {
+		release, e := publishReceipt(statsDir, server.Addr(proxy.ProtoUDP).String(), token)
+		if e != nil {
+			_ = server.Shutdown(ctx)
+			return e
+		}
+		defer release()
+	}
 	fmt.Printf("vward-dns listening on %s:%d, tunnel=%s\n", address, port, device)
-	<-ctx.Done()
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case <-reload:
+			b, e := localFilterBudget(packDir, 0)
+			if e == nil {
+				e = live.reload(packDir, b, rules)
+			}
+			if e != nil {
+				fmt.Fprintln(os.Stderr, "filter reload rejected; previous policy retained")
+			}
+		}
+	}
 
 	shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -678,6 +739,31 @@ func run(args []string) error {
 	if len(args) != 0 && args[0] == "doh-plan-check" {
 		return checkScopedDoH(args[1:])
 	}
+	if len(args) == 3 && args[0] == "filter-report" && args[1] == "-stats-dir" {
+		r, e := readReport(args[2])
+		if e != nil {
+			return e
+		}
+		return printReport(r)
+	}
+	if len(args) > 0 && args[0] == "filter-source-offer" {
+		return sourceOfferCommand(args[1:])
+	}
+	if len(args) > 0 && args[0] == "filter-sources-update" {
+		return sourceUpdateCommand(args[1:])
+	}
+	if len(args) > 0 && args[0] == "filter-generation-prepare" {
+		return prepareGeneration(args[1:])
+	}
+	if len(args) > 0 && args[0] == "filter-inventory-plan" {
+		return reviewFilterInventory(args[1:], os.Stdin, os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "filter-profile-plan" {
+		return reviewFilterPlan(args[1:], os.Stdin, os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "filter-profile-review" {
+		return reviewFilterProfile(args[1:], os.Stdin, os.Stdout)
+	}
 	if len(args) == 1 && args[0] == "filter-capability" {
 		fmt.Println(productFilterCapability)
 		return nil
@@ -703,6 +789,8 @@ func run(args []string) error {
 	device := cmd.String("tunnel", "", "Linux tunnel interface")
 	scopePath := cmd.String("scope", "", "validated DNS scope file")
 	filterRules := cmd.String("filter-rules", "", "explicit private VWARD rules for this scoped listener only")
+	statsDir := cmd.String("filter-stats-dir", "", "explicit private tmpfs directory for live scoped metrics")
+	packDir := cmd.String("filter-store", "", "explicit private compiled filter directory")
 	planPath, catalogPath := scopedDoHFlags(cmd)
 	var forwarding bool
 	if args[0] == "health" {
@@ -716,6 +804,16 @@ func run(args []string) error {
 	}
 	if err := validateScopedDoHFlags(cmd, *planPath, *catalogPath, args[0] == "serve"); err != nil {
 		return err
+	}
+	statsFlag := false
+	cmd.Visit(func(f *flag.Flag) { statsFlag = statsFlag || f.Name == "filter-stats-dir" })
+	if statsFlag && (args[0] != "serve" || *statsDir == "") {
+		return errors.New("metrics receipt is explicit and only for serve")
+	}
+	storeFlag := false
+	cmd.Visit(func(f *flag.Flag) { storeFlag = storeFlag || f.Name == "filter-store" })
+	if storeFlag && (args[0] != "serve" || *packDir == "") {
+		return errors.New("filter store is explicit and only for serve")
 	}
 	filterRequested := false
 	cmd.Visit(func(f *flag.Flag) { filterRequested = filterRequested || f.Name == "filter-rules" })
@@ -763,7 +861,7 @@ func run(args []string) error {
 			return err
 		}
 	}
-	return serve(*device, address, *port, zones, probeName, rules, *planPath, *catalogPath)
+	return serve(*device, address, *port, zones, probeName, rules, *planPath, *catalogPath, *packDir, *statsDir)
 }
 
 func main() {

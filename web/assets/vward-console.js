@@ -652,6 +652,7 @@ const LOADERS = {
   status: () => apiGet('status'), route: () => apiGet('route-data'), update: () => apiGet('update-data'), lists: () => apiGet('lists-data'),
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
+  filterProfiles: () => apiGet('ads-data', { view: 'filter-profiles' }),
   adsOverview: () => apiGet('ads-data', { view: 'summary' }),
   ads: () => apiGet('ads-data'), https: () => apiGet('ads-https-data'), config: () => apiGet('config-data'),
   adsstats: () => apiGet('ads-view', { view: 'stats' }), agh: () => apiGet('ads-view', { view: 'agh' }), backups: () => apiGet('backup-data'), ext: () => apiGet('ext-update-data'),
@@ -1545,6 +1546,30 @@ const BTN_ICONS = [[/^Удалить/, 'trash'], [/^Очистить/, 'broom'],
 const btnIcon = (label, icon) => { const m = BTN_ICONS.find(x => x[0].test(label || '')); return m ? m[1] : icon; };
 const btn = (act, icon, label, cls, extra) => { const i = btnIcon(label, icon); return '<button class="btn' + (cls ? ' ' + cls : '') + '" type="button" data-act="' + act + '"' + (extra || '') + '>' + (i ? ico(i) : '') + esc(label) + '</button>'; };
 const empty = t => '<div class="empty">' + esc(t) + '</div>';
+const FILTER_TITLES = { 'peter-lowe':'Peter Lowe','hagezi-light':'HaGeZi Light','hagezi-normal':'HaGeZi Normal','hagezi-pro':'HaGeZi Pro','hagezi-pro-mini':'HaGeZi Pro Mini','hagezi-pro-plusplus':'HaGeZi Pro++','oisd-small':'OISD Small','oisd-big':'OISD Big','disabled':'Выключен','native.oppo-realme':'OPPO / realme','native.xiaomi':'Xiaomi','native.huawei':'Huawei','native.samsung':'Samsung','native.apple':'Apple','native.microsoft':'Microsoft','native.amazon':'Amazon','native.webos':'LG webOS','native.roku':'Roku','native.vivo':'vivo' };
+function filterSourceLink(raw,label) {
+  try { const u=new URL(raw); if(u.protocol!=='https:' || u.username || u.password || u.port || !['github.com','raw.githubusercontent.com','cdn.jsdelivr.net','pgl.yoyo.org'].includes(u.hostname)) return '';
+    return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+label+'</a>'; } catch (_) {return '';}
+}
+function filterSourcePanel() {
+  const x = S.filterProfiles, p=x && x.plan, offer=x && x.offer;
+  const rows=[]; const offered=offer && /^[0-9a-f]{64}$/.test(offer.approval) && Array.isArray(offer.sources) && offer.sources.length>0;
+  if (p && p.identity==='unverified') {
+    const model=S.status && S.status.model;
+    if (model) rows.push(['Роутер',String(model)]);
+    if (Number.isInteger(p.ram_mib) && p.ram_mib>0) rows.push(['Память',p.ram_mib+' МиБ']);
+    if (Object.hasOwn(FILTER_TITLES,p.base)) rows.push([p.base_mode==='manual'?'Выбран вручную':'Базовый фильтр',FILTER_TITLES[p.base]]);
+    if (p.inventory_available && Number.isInteger(p.online_devices)) rows.push(['Устройств в сети',String(p.online_devices)]);
+    const rs=(p.recommendations||[]).filter(r=>r.evidence==='owner_annotation' && r.activation==='requires_client_proof' && String(r.source).startsWith('native.') && Object.hasOwn(FILTER_TITLES,r.source));
+    rs.forEach(r=>rows.push(['Кандидат для проверки',FILTER_TITLES[r.source], '',null,'','Не включён. '+(r.coverage==='additional_rules_verified'?'Есть дополнительные правила.':'Покрытие базовым фильтром не проверено.')]));
+  }
+  const sources=offered?'<ul class="rows">'+offer.sources.map(z=>'<li class="row"><div class="row-main"><b>'+esc(Object.hasOwn(FILTER_TITLES,z.id)?FILTER_TITLES[z.id]:z.id)+'</b><small>'+esc(z.snapshot_date)+' · '+esc(fmtInt(z.bytes))+' Б</small><small>'+filterSourceLink(z.url,'Источник')+' · '+filterSourceLink(z.license,'Лицензия')+'</small></div></li>').join('')+'</ul>':'';
+  return panel('Профиль VWARD DNS',(rows.length?kv(rows):'')+
+     (x && !p?'<p class="seg-note muted">Данные для подбора недоступны.</p>':'')+sources+
+     '<div class="panel-actions">'+btn('filter-profile-read','search',x?'Обновить подбор':'Подобрать фильтры')+
+     (offered?btn('filter-profile-queue','download','Подготовить обновление','primary'):'')+'</div>'+
+     confirmBox('filter-profile-queue','Загрузить и проверить указанный снимок? Действующие настройки DNS не изменятся.','В очередь')+resultBox('filter-profile-queue'));
+}
 function confirmBox(id, text, yesLabel, danger) {
   if (!confirm || confirm.id !== id) return '';
   return '<div class="confirm' + (danger ? ' danger' : '') + '"><span>' + esc(text) + '</span><button class="btn small ' + (danger ? 'danger' : 'primary') + '" type="button" data-act="confirm-yes">' + ico(btnIcon(yesLabel, 'check')) + esc(yesLabel) + '</button><button class="btn small" type="button" data-act="confirm-no">' + ico('close') + 'Отмена</button></div>';
@@ -3104,10 +3129,13 @@ const RENDER = {
     const off = adsOff();
     // ads-ui (owner 2026-11-01): switched on, waiting, recently checked, paused, failed and no data
     // are different things; green only for a check that finished recently, never for the wait.
-    const now = legacy ? adsNow(a, s, j, sc, off, runMode) :
-      ['', off ? 'Компонент выключен' : (legacyAdsDNS() === 'absent' ? 'Фильтр не подключён' : 'Работа фильтра не подтверждена')];
     const where = !pub.ok ? '—' : pub.mode === 'staged' ? 'не отправляются' : isTrue(s.AUTO_PUBLISH) ? 'автоматически' : 'после подтверждения';
-    const recent = a.recent || [];
+    const recent = a.recent || [], fm = a.filter_metrics;
+    const observed = fm && fm.enabled === true && fm.scope === 'scoped_listener' && fm.identity === 'unverified' &&
+      Number.isSafeInteger(fm.total) && Number.isSafeInteger(fm.blocked) && fm.total >= fm.blocked && fm.blocked >= 0 &&
+      fm.unknown_total === fm.total && fm.unknown_blocked === fm.blocked;
+    const now = legacy ? adsNow(a, s, j, sc, off, runMode) :
+      ['', off ? 'Компонент выключен' : observed ? 'VWARD DNS отвечает' : 'Работа фильтра не подтверждена'];
     // Order (owner 2026-11-01): VWARD's own check first, then lists and rules, then the blocking
     // check, AdGuard Home - an external program - last.
     return loadError(['ads']) + chainNotice() +
@@ -3116,7 +3144,9 @@ const RENDER = {
         kv([['Состояние', now[1], now[0], now[2]],
           ['Последняя проверка', sc.last_run ? fmtStamp(String(sc.last_run).replace(' ', 'T')) : 'ещё не было', '', 'a-ads', '',
             sc.last_run && sc.unique_allowed != null ? fmtInt(sc.unique_allowed) + ' ' + plural(num(sc.unique_allowed) || 0, 'домен', 'домена', 'доменов') + ' из ' + fmtInt(sc.allowed_records) + ' ' + plural(num(sc.allowed_records) || 0, 'запроса', 'запросов', 'запросов') + ', новых ' + fmtInt(sc.candidates) : ''],
-          ['Заблокировано', fmtInt(c.blocked), '', 'd-blocked', '', 'признаны рекламой или трекерами'],
+          ['Домены в списке блокировки', fmtInt(c.blocked), '', 'd-blocked', '', 'признаны рекламой или трекерами'],
+          observed ? ['Устройство не определено', fmtInt(fm.blocked) + ' из ' + fmtInt(fm.total) + blockedShare(fm.blocked, fm.total), '', null, '', 'DNS-запросы, заблокированные этим VWARD DNS с момента его запуска'] : null,
+          !observed && !legacy && !off ? ['Статистика по устройствам', 'Источник запроса не подтверждён'] : null,
           ['На проверке', fmtInt(c.review), num(c.review) ? 'warn' : '', 'd-review', '', 'спорные: решение за вами'],
           ['Разрешено', fmtInt(c.allow), '', 'd-allowed', '', 'признаны безопасными'],
           legacy ? ['Правила в AdGuard Home', where, pending ? 'warn' : '', 'd-adspub', '', pending ? 'не опубликовано: ' + pending : ''] : null]) +
@@ -3782,7 +3812,7 @@ const RENDER = {
   },
   'd-sources'() {
     const src = (S.ads && S.ads.sources) || [];
-    return panel('Источники списков', src.length ? '<ul class="rows">' + src.map(x => '<li class="row"><div class="row-main"><b>' + esc(x.name || x.id) + '</b><small>' + esc(catText(x.purpose)) + (x.cached ? ' · загружен' : ' · ещё не загружен') + '</small></div>' + segSel('data-ads-source="' + esc(x.id) + '"', 'Режим ' + (x.name || x.id), [['off', 'Выкл'], ['check', 'Песочница'], ['active', 'Вкл']], x.mode) + (x.custom ? '<button class="icon-btn" type="button" data-ads-srcdel="' + esc(x.id) + '" aria-label="Удалить источник" title="Удалить источник">' + ico('close') + '</button>' : '') + '</li>').join('') + '</ul>' : empty('Источники не найдены'), { desc: '«Активен» блокирует, «Проверка» только подсказывает.' }) +
+    return filterSourcePanel() + panel('Источники списков', src.length ? '<ul class="rows">' + src.map(x => '<li class="row"><div class="row-main"><b>' + esc(x.name || x.id) + '</b><small>' + esc(catText(x.purpose)) + (x.cached ? ' · загружен' : ' · ещё не загружен') + '</small></div>' + segSel('data-ads-source="' + esc(x.id) + '"', 'Режим ' + (x.name || x.id), [['off', 'Выкл'], ['check', 'Песочница'], ['active', 'Вкл']], x.mode) + (x.custom ? '<button class="icon-btn" type="button" data-ads-srcdel="' + esc(x.id) + '" aria-label="Удалить источник" title="Удалить источник">' + ico('close') + '</button>' : '') + '</li>').join('') + '</ul>' : empty('Источники не найдены'), { desc: '«Активен» блокирует, «Проверка» только подсказывает.' }) +
       panel('Добавить свой источник', '<form class="inline-form multi" data-form="ads-srcadd">' + formLabel('Адрес списка и его формат') + '<input class="input" name="url" placeholder="https://example.org/list.txt" aria-label="Адрес списка" autocomplete="off" inputmode="url"><select class="input compact" name="format" aria-label="Формат"><option value="adblock">Adblock</option><option value="hosts">hosts</option><option value="domains">Список доменов</option></select><button class="btn primary" type="submit">' + ico('plus') + 'Добавить</button></form>' + resultBox('ads-src'),
         { desc: 'Список по https, до 10 своих источников.' });
   },
@@ -6445,6 +6475,8 @@ async function runAction(resultId, action, fields, okMsg) {
   finally { render(); }
 }
 const CONFIRMED = {
+  'filter-profile-queue': c => { const x=S.filterProfiles && S.filterProfiles.offer; if(!x || x.approval!==c.approval) {render();return;}
+    adsControl({op:'enqueue',job:'filter-sources-update',approval:c.approval,confirm:'FILTER_SOURCES_PREPARE'},'Снимок в очереди на проверку','filter-profile-queue'); },
   'ai-bulk': c => aiJob('all', c.mode === 'vpn' ? 'auto' : c.mode,
     'Все ИИ-сервисы: ' + AI_VIA.find(o => o[0] === c.mode)[1]),
   'sd-drop': c => smartdnsServer('clear', '', c.id.slice(8)),
@@ -7008,6 +7040,8 @@ document.addEventListener('click', e => {
   else if (a === 'diag-run') diagRun();
   else if (a === 'diag-save-local') saveLocalReport();
   else if (a === 'agh-clients') aghClientsOp('sync');
+  else if (a === 'filter-profile-read') { t.disabled=true; load('filterProfiles',true).then(render); }
+  else if (a === 'filter-profile-queue') { const x=S.filterProfiles && S.filterProfiles.offer; if (x && /^[0-9a-f]{64}$/.test(x.approval)) {confirm={id:'filter-profile-queue',approval:x.approval};render();} }
   else if (a === 'ads-job') adsControl({ op: 'enqueue', job: t.dataset.job }, 'Задание поставлено в очередь', 'ads-job');
   else if (a === 'ads-job-run') { t.disabled = true; adsControl({ op: 'job-run' }, 'Очередь запущена', 'ads-job-run'); }
   else if (a === 'ads-job-cancel') { t.disabled = true; adsControl({ op: 'job-cancel', id: t.dataset.id }, 'Задание отменено', 'ads-job-run'); }

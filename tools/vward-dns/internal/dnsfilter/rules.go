@@ -20,9 +20,22 @@ const (
 	block
 )
 
+type External interface{ Blocks(string) bool }
+
+// WithExternal attaches a read-only staged generation without mutating any manual rules.
+func (p *Policy) WithExternal(index External) *Policy {
+	if p == nil {
+		return &Policy{external: index}
+	}
+	copy := *p
+	copy.external = index
+	return &copy
+}
+
 type Policy struct {
-	exact  map[string]int
-	suffix map[string]int
+	external External
+	exact    map[string]int
+	suffix   map[string]int
 }
 
 func NormalizeName(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
@@ -116,6 +129,9 @@ func (p *Policy) decision(q string) int {
 			break
 		}
 		tail = next
+	}
+	if result == noRule && p.external != nil && p.external.Blocks(name) {
+		return block
 	}
 	return result
 }

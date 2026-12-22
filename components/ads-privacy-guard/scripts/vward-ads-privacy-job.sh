@@ -95,11 +95,39 @@ spool_new()
     printf '%s\n' "$sn_id"
 )
 
+# Explicit owner-staged offers only. The binary repeats private mode, digest,
+# current generation and compiler checks before the first network read.
+filter_source_job_gate()
+{
+    fsj_pin="${1:-}"
+    case "$fsj_pin" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#fsj_pin}" -eq 64 ] || return 1
+    fsj_dir="$ADS_ETC/filter-approvals"
+    fsj_store="$ADS_STATE/filter-generations"
+    [ -d "$fsj_dir" ] && [ ! -L "$fsj_dir" ] && [ -d "$fsj_store" ] && [ ! -L "$fsj_store" ] || return 1
+    [ -f "$fsj_dir/PENDING" ] && [ ! -L "$fsj_dir/PENDING" ] && [ -f "$fsj_dir/approval-$fsj_pin.json" ] && [ ! -L "$fsj_dir/approval-$fsj_pin.json" ] || return 1
+    [ "$(head -c 66 "$fsj_dir/PENDING" | wc -c)" -eq 65 ] || return 1
+    [ "$(head -c 66 "$fsj_dir/PENDING")" = "$fsj_pin" ] || return 1
+}
+filter_source_job_binary()
+{
+    if [ -n "${VWARD_DNS_BIN:-}" ]; then printf '%s\n' "$VWARD_DNS_BIN"; return; fi
+    case "$(uname -m)" in
+        aarch64|arm64) fsj_arch=arm64 ;;
+        x86_64|amd64) fsj_arch=amd64 ;;
+        mips*)
+            if [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" = "$(printf '\002')" ]; then fsj_arch=mips; else fsj_arch=mipsle; fi ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "${VWARD_ROOT_PREFIX:-}/opt/share/vward/dns-media/vward-dns-linux-$fsj_arch"
+}
+
 enqueue()
 {
     je_type="$1"; je_arg="${2:-}"
     case "$je_type" in
         scan|sources-update|publish|rules-rebuild) [ -z "$je_arg" ] || ads_die "unexpected job argument" ;;
+        filter-sources-update) filter_source_job_gate "$je_arg" || ads_die "filter source offer not approved" ;;
         probe) je_arg="$(job_valid_domain "$je_arg")" || ads_die "invalid probe domain" ;;
         *) ads_die "unsupported job type: $je_type" ;;
     esac
@@ -154,6 +182,15 @@ run_one()
     case "$jw_type" in
         scan) jw_cmd="${VWARD_ADS_SCANNER:-/opt/bin/vward-ads-privacy-guard.sh}"; [ -x "$jw_cmd" ] || jw_cmd="$SELF_DIR/vward-ads-privacy-guard.sh"; "$jw_cmd" scan > "$jw_out" 2>&1 || jw_rc=$? ;;
         sources-update) jw_cmd="${VWARD_ADS_SOURCES_UPDATER:-/opt/bin/vward-ads-privacy-sources-update.sh}"; [ -x "$jw_cmd" ] || jw_cmd="$SELF_DIR/vward-ads-privacy-sources-update.sh"; "$jw_cmd" > "$jw_out" 2>&1 || jw_rc=$? ;;
+        filter-sources-update)
+            if filter_source_job_gate "$jw_arg" &&
+                jw_cmd="$(filter_source_job_binary)" &&
+                [ -f "$jw_cmd" ] && [ -x "$jw_cmd" ] && [ -O "$jw_cmd" ] && [ ! -L "$jw_cmd" ] &&
+                LC_ALL=C ls -ld "$jw_cmd" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}'; then
+                "$jw_cmd" filter-sources-update -dir "$fsj_dir" -approval "$jw_arg" -store "$fsj_store" > "$jw_out" 2>&1 || jw_rc=$?
+            else
+                jw_rc=2; printf 'filter source offer unavailable\n' > "$jw_out"
+            fi ;;
         publish) jw_cmd="${VWARD_ADS_PUBLISHER:-/opt/bin/vward-ads-privacy-publish.sh}"; [ -x "$jw_cmd" ] || jw_cmd="$SELF_DIR/vward-ads-privacy-publish.sh"; "$jw_cmd" apply --confirm > "$jw_out" 2>&1 || jw_rc=$? ;;
         rules-rebuild) jw_cmd="${VWARD_ADS_RULES_REBUILD:-/opt/bin/vward-ads-privacy-rules-rebuild.sh}"; [ -x "$jw_cmd" ] || jw_cmd="$SELF_DIR/vward-ads-privacy-rules-rebuild.sh"; "$jw_cmd" > "$jw_out" 2>&1 || jw_rc=$? ;;
         probe) jw_cmd="${VWARD_ADS_PROBE:-/opt/bin/vward-ads-privacy-probe.sh}"; [ -x "$jw_cmd" ] || jw_cmd="$SELF_DIR/vward-ads-privacy-probe.sh"; "$jw_cmd" "$jw_arg" > "$jw_out" 2>&1 || jw_rc=$? ;;

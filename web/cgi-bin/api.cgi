@@ -1488,8 +1488,71 @@ if [ "$ACTION" = ads-view ]; then
   exit 0
 fi
 
+# No discovery, no network configuration, no fallback to another DNS process. Only
+# the explicitly registered local VWARD listener can answer its private challenge.
+ads_filter_metrics() (
+  fm_dir=${VWARD_FILTER_STATS_DIR:-/tmp/vward-filter-metrics}
+  [ -f "$fm_dir/filter-receipt" ] && [ ! -L "$fm_dir/filter-receipt" ] || { echo null; return; }
+  fm_bin=$(part_dns_binary) || { echo null; return; }
+  [ -f "$fm_bin" ] && [ -x "$fm_bin" ] && [ -O "$fm_bin" ] && [ ! -L "$fm_bin" ] &&
+    LC_ALL=C ls -ld "$fm_bin" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' || { echo null; return; }
+  command -v timeout >/dev/null 2>&1 || { echo null; return; }
+  fm_tmp=$(mktemp "${TMPDIR:-/tmp}/vward-filter-report.XXXXXX") || { echo null; return; }
+  trap 'rm -f "$fm_tmp"' EXIT
+  (ulimit -f 2 && exec timeout -s KILL 2 "$fm_bin" filter-report -stats-dir "$fm_dir") > "$fm_tmp" 2>/dev/null || { echo null; return; }
+  [ "$(wc -c < "$fm_tmp")" -le 1024 ] || { echo null; return; }
+  value=$("$JQ" -sce '
+    def count: type=="number" and .>=0 and .<=9007199254740991 and floor==.;
+    select(length==1) | .[0] | select(.scope=="scoped_listener" and .identity=="unverified" and (.enabled|type)=="boolean"
+      and (.total|count) and (.blocked|count) and .blocked<=.total and .total==.unknown_total and .blocked==.unknown_blocked)
+    | {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked}' "$fm_tmp" 2>/dev/null) || { echo null; return; }
+  printf '%s\n' "$value"
+)
+
+# On demand on the existing sources screen only. Bounded ephemeral input.
+ads_profile_bin() {
+  fp_bin=$(part_dns_binary) && [ -f "$fp_bin" ] && [ -x "$fp_bin" ] &&
+    [ -O "$fp_bin" ] && [ ! -L "$fp_bin" ] && command -v timeout >/dev/null 2>&1 &&
+    LC_ALL=C ls -ld "$fp_bin" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' || return 1
+  printf '%s\n' "$fp_bin"
+}
+ads_profile_dir() {
+  printf '%s\n' "${VWARD_FILTER_PROFILE_ETC:-/opt/etc/vward/ads-privacy-guard}"
+}
+ads_profile_offer() (
+  dir="$(ads_profile_dir)/filter-approvals"; [ -f "$dir/PENDING" ] && [ ! -L "$dir/PENDING" ] || { echo null; return; }
+  bin="$(ads_profile_bin)" || { echo null; return; }
+  p=$(mktemp "${TMPDIR:-/tmp}/vward-filter-offer.XXXXXX") || { echo null; return; }; trap 'rm -f "$p"' EXIT
+  if (ulimit -f 24 && exec timeout -s KILL 2 "$bin" filter-source-offer -dir "$dir") </dev/null >"$p" 2>/dev/null &&
+    [ "$(wc -c <"$p")" -le 16384 ]; then
+    "$JQ" -cse 'select(length==1) | .[0] | select((.approval|type=="string" and test("^[0-9a-f]{64}$")) and (.sources|type=="array" and length>=1 and length<=16))
+      | {approval,sources:[.sources[] | {id,snapshot_date,bytes,url,license}]}' "$p" 2>/dev/null && exit 0
+  fi
+  echo null
+)
+ads_profile_plan() (
+  umask 077; bin="$(ads_profile_bin)" || { echo null; return; }
+  d=$(mktemp -d "${TMPDIR:-/tmp}/vward-filter-plan.XXXXXX") || { echo null; return; }
+  trap 'rm -rf "${d:?}"' EXIT
+  if ! (ulimit -f 512 && exec "$CURL" --fail --silent --connect-timeout 1 --max-time 2 --max-filesize 262144 "$VWARD_RCI_BASE/show/ip/hotspot") >"$d/in" 2>/dev/null ||
+      [ "$(wc -c <"$d/in")" -gt 262144 ]; then printf '{}\n' >"$d/in"; fi
+  set -- filter-inventory-plan
+  ann="$(ads_profile_dir)/filter-owners.json"; if [ -e "$ann" ] || [ -L "$ann" ]; then set -- "$@" -annotations "$ann"; fi
+  if (ulimit -f 32 && exec timeout -s KILL 2 "$bin" "$@") <"$d/in" >"$d/out" 2>/dev/null &&
+    [ "$(wc -c <"$d/out")" -le 16384 ]; then
+    "$JQ" -cse 'select(length==1) | .[0] | select(.identity=="unverified" and (.inventory_available|type=="boolean") and (.recommendations|type=="array" and length<=16))
+      | {identity,inventory_available,ram_mib,base,base_mode,online_devices,unknown_devices,recommendations:[.recommendations[]|{source,manufacturer,devices,coverage,evidence,activation}]}' "$d/out" 2>/dev/null && exit 0
+  fi
+  echo null
+)
 if [ "$ACTION" = ads-data ]; then
   header_json; [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+  if [ "$(qget view)" = filter-profiles ]; then
+    printf '{"ok":true,"plan":%s,"offer":%s}\n' "$(ads_profile_plan)" "$(ads_profile_offer)"; exit 0
+  fi
+  if [ "$(qget view)" = filter-metrics ]; then
+    printf '{"ok":true,"filter_metrics":%s}\n' "$(ads_filter_metrics)"; exit 0
+  fi
   if [ "$(qget view)" = resolver ]; then
     # Capability only, requested explicitly. No DNS probe, port, listener,
     # legacy service, configuration update, or user-supplied executable.
@@ -1572,7 +1635,7 @@ EOF_COUNTS
   # The last scan and the newest domains it judged (the built-in trusted ones are left out).
   SCAN="$([ -r "$AST/last-run.status" ] && awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' "$AST/last-run.status" | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null)"; [ -n "$SCAN" ] || SCAN='{}'
   RECENT="$(printf '%s\n' "$VPASS" | sed '$d' | sort -r | "$JQ" -Rn '[inputs|split("\t")|{first_seen:.[0],domain:.[1],verdict:.[2],action:.[3],reason:.[4]}]' 2>/dev/null)"; [ -n "$RECENT" ] || RECENT='[]'
-  "$JQ" -n --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$ADS_PAUSED" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$ADS_ENABLED" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
+  "$JQ" -n --argjson filter_metrics "$(ads_filter_metrics)" --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$ADS_PAUSED" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$ADS_ENABLED" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,filter_metrics:$filter_metrics,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
   exit 0
 fi
 
@@ -2049,7 +2112,12 @@ if [ "$ACTION" = ads-control ]; then
           case "$DGV" in *[!0-9a-f:,-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac ;;
         *) echo '{"ok":false,"error":"invalid_setting"}'; exit 0 ;;
       esac ;;
-    enqueue) JOB="$(val job)"; case "$JOB" in scan|sources-update|rules-rebuild) ;; publish) [ "$(val confirm)" = ADS_PUBLISH ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;; probe) ads_valid_domain "$DOMAIN" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; } ;; *) echo '{"ok":false,"error":"invalid_job"}'; exit 0 ;; esac ;;
+    enqueue) JOB="$(val job)"; case "$JOB" in scan|sources-update|rules-rebuild) ;; filter-sources-update)
+      form_only op job approval confirm && printf '%s\n' "$BODY" | awk -F'&' '{if(NF!=4)exit 1;for(i=1;i<=NF;i++){split($i,k,"=");if(++seen[k[1]]!=1)exit 1}}' || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+      [ "$(val confirm)" = FILTER_SOURCES_PREPARE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+      APPROVAL="$(val approval)"; case "$APPROVAL" in *[!0-9a-f]*|'') echo '{"ok":false,"error":"invalid_approval"}'; exit 0;; esac
+      [ "${#APPROVAL}" -eq 64 ] && [ "$APPROVAL" = "$(ads_profile_offer | "$JQ" -r '.approval // empty')" ] || { echo '{"ok":false,"error":"offer_changed"}'; exit 0; } ;;
+      publish) [ "$(val confirm)" = ADS_PUBLISH ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;; probe) ads_valid_domain "$DOMAIN" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; } ;; *) echo '{"ok":false,"error":"invalid_job"}'; exit 0 ;; esac ;;
   esac
   RC=0; OUT="$(ads_console_tmp ads-control)" || { echo '{"ok":false,"error":"temporary_file_failed"}'; exit 0; }
   case "$OP" in
@@ -2061,7 +2129,7 @@ if [ "$ACTION" = ads-control ]; then
     source-category) /opt/bin/vward-ads-privacy-source-control.sh category "$SPUR" "$SST" >"$OUT" 2>&1||RC=$? ;;
     # The queue is worked at once, in the background (owner 08.11: by the event, not by the
     # scheduler's next round, which runs every 5 minutes now).
-    enqueue) [ "$JOB" = probe ] || DOMAIN=""; /opt/bin/vward-ads-privacy-job.sh enqueue "$JOB" "$DOMAIN" >"$OUT" 2>&1||RC=$?
+    enqueue) case "$JOB" in filter-sources-update) DOMAIN=$APPROVAL;; probe) :;; *) DOMAIN="";; esac; "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" enqueue "$JOB" "$DOMAIN" >"$OUT" 2>&1||RC=$?
         [ "$RC" != 0 ] || ( "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" drain </dev/null >/dev/null 2>&1 & ) ;;
     # «Выполнить очередь»: the queue now, detached (a scan takes minutes); the page follows it.
     job-run) ( "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" drain </dev/null >/dev/null 2>&1 & ) ; echo "JOB=DRAIN_STARTED" > "$OUT" ;;
