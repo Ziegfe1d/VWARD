@@ -34,8 +34,8 @@ if "const head = same && !extra ? ''" not in panel:
 if "$('pageTitle').innerHTML = '<span class=\"page-title-text\">' + esc(p.title) + '</span>';" not in JS or "qBtn(PAGEQ" in JS:
     fail("RED: no «?» in the top bar on any page (owner 02.11)")
 renderer = re.search(r"^function render\([^\r\n)]*\) \{\n(.*?)^\}", JS, re.MULTILINE | re.DOTALL)
-if not renderer or "PAGEQ = null;" not in renderer[1][:200]:
-    fail("PAGEQ must be reset on every render")
+if not renderer or not re.search(r"^  PAGEQ = null;\n[\s\S]*?^  const html = ", renderer[1], re.MULTILINE):
+    fail("PAGEQ must be reset before rendering page content")
 if "again.focus()" not in JS:
     fail("the «?» must keep the keyboard focus after it opens or closes")
 qb = JS[JS.index("const qBtn = "):JS.index("\n", JS.index("const qBtn = "))]

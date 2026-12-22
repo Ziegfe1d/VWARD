@@ -14,7 +14,9 @@ scheduler round, route reconciler, Wi-Fi scheduler). Faults are flags the fake r
   ndmc-slow      every Keenetic command takes 8 s
   agh            AdGuard Home does not answer (agh-down: its port closed too; agh-loop: a new
                  process every minute); agh-blip: silent for two minutes only; agh-silent 4
-                 minutes (fix.34, observation: the journal only), agh-silent-long 11 (out, back)
+                 minutes (fix.34, observation: the journal only), agh-silent-long 11 (out,
+                 hold while TCP ownership differs, back after ownership matches),
+                 agh-native-leftover (healthy legacy listener, native DNS stays selected)
   kill           a job killed with SIGKILL in the middle, every round
   twice          every job started twice at the same time
 
@@ -45,6 +47,7 @@ import collections
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -85,6 +88,7 @@ SCENARIOS = [
     ("twice", 3, 3, ["twice"]),
     ("agh-silent", 4, 4, ["agh"]),
     ("agh-silent-long", 11, 5, ["agh"]),
+    ("agh-native-leftover", 0, 4, []),
     ("agh-blip", 2, 4, ["agh"]),
     ("agh-loop", 6, 8, ["agh-loop"]),
     ("agh-down", 5, 5, ["agh", "agh-down"]),
@@ -108,6 +112,10 @@ SHELL_ERRORS = re.compile(r"syntax error|unexpected|not found|bad number|integer
 SHELL_OK = re.compile(r"curl: \(28\)|no servers could be reached|/emu/|Command::Base error")
 JOB_TIMEOUT = 60
 LOOP_LIMIT = 6
+AGH_ENDPOINT = "192.0.2.1:65053"
+AGH_LINE = "ip name-server " + AGH_ENDPOINT
+AGH_REMOVE = "no " + AGH_LINE
+AGH_RESTORE_HOLD = "DNS_CHAIN_RESTORE_HOLD|reason=legacy_ownership_unverified"
 
 
 def sh(root, command, timeout=JOB_TIMEOUT, background=False):
@@ -140,10 +148,18 @@ def build(tmp):
     agh = root / "opt/etc/AdGuardHome"; agh.mkdir(parents=True, exist_ok=True)
     (agh / "AdGuardHome.yaml").write_text("dns:\n  bind_hosts:\n    - 192.0.2.1\n  port: 65053\n  upstream_dns:\n    - 9.9.9.10\n")
     rc = root / "emu/running-config"
-    rc.write_text("ip name-server 192.0.2.1:65053\n" + rc.read_text())
-    (root / "emu/agh-pid").write_text("4321\n")
+    rc.write_text(AGH_LINE + "\n" + rc.read_text())
+    # Read-only panel emulators need inventory claims, not ownership.
+    # The scenarios that verify restoration replace both with a true PID.
+    for marker in ("agh-pid", "agh-good-pid"):
+        (root / "emu" / marker).write_text("4321\n")
     for name, body in (
-        ("netstat", '#!/bin/sh\n[ -e /emu/fault-agh-down ] || echo "udp 0 0 192.0.2.1:65053 0.0.0.0:* 4321/AdGuardHome"\n'
+        ("netstat", '#!/bin/sh\npid=$(cat /emu/agh-pid)\n'
+                    'if [ ! -e /emu/fault-agh-down ] && [ -n "$pid" ]; then\n'
+                    '  owner=$pid; [ ! -e /emu/fault-agh-unverified-owner ] || owner=1\n'
+                    '  echo "udp 0 0 192.0.2.1:65053 0.0.0.0:* $pid/AdGuardHome"\n'
+                    '  echo "tcp 0 0 192.0.2.1:65053 0.0.0.0:* LISTEN $owner/fixture"\n'
+                    'fi\n'
                     'echo "udp 0 0 0.0.0.0:53 0.0.0.0:* 1/ndnproxy"\n'),
         ("pidof", '#!/bin/sh\n[ "$1" = AdGuardHome ] && { [ -s /emu/agh-pid ] && cat /emu/agh-pid && exit 0; exit 1; }\nexec /bin/busybox pidof "$@"\n'),
     ):
@@ -152,7 +168,7 @@ def build(tmp):
     ns.write_text(ns.read_text().replace("#!/bin/sh\n", '#!/bin/sh\ncase "$2" in *:65053) [ ! -e /emu/fault-agh ] || { echo ";; connection timed out; no servers could be reached"; exit 1; } ;; esac\n'
                                          '[ ! -e /emu/fault-wan ] || { echo ";; connection timed out; no servers could be reached"; exit 1; }\n', 1))
     nd = root / "bin/ndmc"
-    nd.write_text(nd.read_text().replace("    show*) : ;;", "    'show ip name-server') printf '  address: 192.0.2.1\\n     port: 65053\\n  address: 198.51.100.53\\n' ;;\n"
+    nd.write_text(nd.read_text().replace("    show*) : ;;", "    'show ip name-server') if grep -Fqx 'ip name-server 192.0.2.1:65053' /emu/running-config; then printf '  address: 192.0.2.1\\n     port: 65053\\n'; fi; printf '  address: 198.51.100.53\\n' ;;\n"
                   "    show*) : ;;\n"
                   "    'no ip name-server '*) printf '%s\\n' \"$cmd\" >> /emu/ndmc-changes.log; grep -vx \"ip name-server ${cmd#no ip name-server }\" /emu/running-config > /emu/rc.n; cat /emu/rc.n > /emu/running-config ;;\n"
                   "    'ip name-server '*) printf '%s\\n' \"$cmd\" >> /emu/ndmc-changes.log; { echo \"$cmd\"; cat /emu/running-config; } > /emu/rc.n; cat /emu/rc.n > /emu/running-config ;;", 1))
@@ -163,23 +179,79 @@ def build(tmp):
     for path, body in (
         ("opt/bin/jq", '#!/bin/sh\n[ ! -e /emu/fault-jq-crash ] || { echo jq >> /emu/crash.log; kill -SEGV $$; }\nexec /opt/bin/jq.real "$@"\n'),
         ("opt/bin/busybox", '#!/bin/sh\n[ "$1" != wget ] || [ ! -e /emu/fault-wget-crash ] || { echo wget >> /emu/crash.log; kill -SEGV $$; }\nexec /bin/busybox "$@"\n'),
-        ("opt/bin/AdGuardHome", '#!/bin/sh\n[ ! -e /emu/fault-agh-broken ] || { echo AdGuardHome >> /emu/crash.log; kill -ILL $$; }\necho "AdGuard Home, version v0.107.0"\n'),
         ("opt/etc/init.d/S99adguardhome", '#!/bin/sh\necho "$1" >> /emu/agh-starts.log\n'),
     ):
         f = root / path; f.write_text(body); f.chmod(0o755)
+    subprocess.run(["cc", "-O2", "-static", "-o", str(root / "opt/bin/AdGuardHome"),
+                    str(REPO / "tests/perf/emulator/fakes/adguardhome.c")], check=True)
     subprocess.run(["mount", "-t", "proc", "proc", str(root / "proc")], check=True)
     subprocess.run(["mount", "--bind", str(root / "opt"), str(root / "opt")], check=True)
     return root
 
 
+def start_agh_fixture(root):
+    proc = subprocess.Popen(["chroot", str(root), "/opt/bin/AdGuardHome", "--fixture-idle"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        if not select.select([proc.stdout], [], [], 5)[0] or proc.stdout.readline().strip() != "ready":
+            raise RuntimeError("legacy fixture process did not start")
+        rc, path, _ = sh(root, f"readlink -f /proc/{proc.pid}/exe", timeout=5)
+        if rc != 0 or path.strip() != "/opt/bin/AdGuardHome":
+            raise RuntimeError("legacy fixture has no exact executable identity")
+        for marker in ("agh-pid", "agh-good-pid"):
+            (root / "emu" / marker).write_text(f"{proc.pid}\n")
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+    return proc
+
+
+def stop_agh_fixture(proc):
+    if proc is not None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def select_legacy_fixture(root):
+    (root / "opt/etc/vward/dns-mode.conf").write_text("mode=agh\n")
+
+
+def setup_agh_scenario(root, name):
+    rc = root / "emu/running-config"
+    chain = root / "tmp/vward-dns-chain"
+    mode = root / "opt/etc/vward/dns-mode.conf"
+    shutil.rmtree(chain, ignore_errors=True)
+    mode.unlink(missing_ok=True)
+    rows = [line for line in rc.read_text().splitlines() if line != AGH_LINE]
+    if name == "agh-native-leftover":
+        mode.write_text("mode=native\n")
+        # A stale receipt cannot restore legacy DNS when native was selected.
+        chain.mkdir(mode=0o700)
+        prior = chain / "restore.endpoint"
+        prior.write_text(AGH_ENDPOINT + "\n")
+        prior.chmod(0o600)
+    else:
+        rows.insert(0, AGH_LINE)
+        if name == "agh-silent-long":
+            select_legacy_fixture(root)
+    rc.write_text("\n".join(rows) + "\n")
+
+
 def set_faults(root, flags, minute):
     emu = root / "emu"
-    for f in ("wan", "tunnel", "dns", "ndmc-refuse", "ndmc-slow", "agh", "agh-down", *BROKEN):
+    for f in ("wan", "tunnel", "dns", "ndmc-refuse", "ndmc-slow", "agh", "agh-down", "agh-unverified-owner", *BROKEN):
         (emu / f"fault-{f}").unlink(missing_ok=True)
     on = set(flags)
     if "wan-flap" in on and minute % 2 == 0:
         on.add("wan")
-    for f in on & ({"wan", "tunnel", "dns", "ndmc-refuse", "agh", "agh-down"} | BROKEN):
+    for f in on & ({"wan", "tunnel", "dns", "ndmc-refuse", "agh", "agh-down", "agh-unverified-owner"} | BROKEN):
         (emu / f"fault-{f}").write_text("1\n")
     # No curl at all (fix.15: a boot without curl): Keenetic's RCI through BusyBox wget.
     curl, hidden = root / "opt/bin/curl", root / "opt/bin/.curl.hidden"
@@ -187,14 +259,19 @@ def set_faults(root, flags, minute):
         curl.rename(hidden)
     elif "wget-crash" not in on and hidden.exists():
         hidden.rename(curl)
-    # AdGuard Home not running: no process for pidof.
+    # An explicit injected loop or dead process ends with the original fixture
+    # identity. Keep manually injected restarts in the automation scenarios
+    # while those scenarios still control their own PID.
+    pid, simulated = emu / "agh-pid", emu / "agh-fault-pid"
     if "agh-broken" in on:
-        (emu / "agh-pid").write_text("")
-    elif not (emu / "agh-pid").read_text().strip():
-        (emu / "agh-pid").write_text("4321\n")
-    # AdGuard Home restarting in a loop: a new process every minute.
-    if "agh-loop" in on:
-        (emu / "agh-pid").write_text(f"{5000 + minute}\n")
+        pid.write_text("")
+        simulated.touch()
+    elif "agh-loop" in on:
+        pid.write_text(f"{5000 + minute}\n")
+        simulated.touch()
+    elif simulated.exists() or not pid.read_text().strip():
+        pid.write_text((emu / "agh-good-pid").read_text())
+        simulated.unlink(missing_ok=True)
     if "ndmc-slow" in on:
         (emu / "fault-ndmc-slow").write_text("8\n")
     internet = "wan" not in on
@@ -293,7 +370,9 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="vward-chaos."))
     root = build(tmp)
     findings, summary = [], []
+    agh_proc = None
     try:
+        agh_proc = start_agh_fixture(root)
         sh(root, "/opt/etc/init.d/S91vward-route-engine start")
         # The lock of a job killed with SIGKILL (a process that is gone): the next run takes it over.
         gone = subprocess.Popen(["true"]); gone.wait()
@@ -307,14 +386,15 @@ def main():
         for name, bad, after, flags in SCENARIOS:
             if args.scenario and name not in args.scenario:
                 continue
-            # Each scenario starts with AdGuard Home in the chain and a fresh chain state.
+            setup_agh_scenario(root, name)
             rc = root / "emu/running-config"
-            if "ip name-server 192.0.2.1:65053" not in rc.read_text().splitlines():
-                rc.write_text("ip name-server 192.0.2.1:65053\n" + rc.read_text())
-            shutil.rmtree(root / "tmp/vward-dns-chain", ignore_errors=True)
+            other_dns = sorted(line for line in rc.read_text().splitlines()
+                               if line.startswith("ip name-server ") and line != AGH_LINE)
             before = len(ndmc_changes(root))
             ads_log = root / "opt/var/log/vward-ads-privacy-guard.log"
-            would_before = ads_log.read_text().count("WOULD_TAKE_OUT|") if ads_log.exists() else 0
+            log_before = ads_log.read_text() if ads_log.exists() else ""
+            would_before = log_before.count("WOULD_TAKE_OUT|")
+            holds_before = log_before.count(AGH_RESTORE_HOLD)
             refused_f = root / "emu/ndmc-refused.log"
             refused_before = len(refused_f.read_text().splitlines()) if refused_f.exists() else 0
             for log in ("crash.log", "agh-starts.log"):
@@ -326,12 +406,20 @@ def main():
                 minute += 1
                 advance(root)
                 active = flags if i < bad else []
+                # DNS answers alone cannot put back the selected legacy resolver,
+                # even after three successes. First report the wrong TCP owner.
+                uncertain_owner = name == "agh-silent-long" and 0 <= i - bad < 3
+                if uncertain_owner:
+                    active = active + ["agh-unverified-owner"]
                 set_faults(root, active, minute)
                 extra = BROKEN_JOBS if broken and i in (0, bad - 1) else ()
                 # The real-time watcher: DNS did not answer, AdGuard Home is not running.
                 if "agh-broken" in active:
                     extra = tuple(extra) + (("sentinel dns-fail", "/opt/bin/vward-sentinel-act.sh dns-fail; sleep 2"),)
                 run_round(root, minute, active, findings, name, extra)
+                if uncertain_owner and (AGH_LINE in rc.read_text().splitlines() or
+                                        AGH_LINE in ndmc_changes(root)[before:]):
+                    findings.append((name, minute, "-", "unsafe restore", "legacy DNS restored with unverified TCP owner"))
                 # A job killed with SIGKILL leaves its lock (no trap runs); the next round must
                 # take it over: a lock of a gone process still there a round later is a finding.
                 # Only after a round the jobs ran to their end: a job killed again before it gets
@@ -349,16 +437,30 @@ def main():
             for cmd, n in counts.items():
                 if n > LOOP_LIMIT:
                     findings.append((name, minute, "-", f"loop: {n} times", cmd[:160]))
-            chain_in = "ip name-server 192.0.2.1:65053" in (root / "emu/running-config").read_text().splitlines()
-            if not chain_in:
+            running_lines = rc.read_text().splitlines()
+            chain_in = AGH_LINE in running_lines
+            if name in ("agh-silent-long", "agh-native-leftover"):
+                if sorted(line for line in running_lines if line.startswith("ip name-server ") and line != AGH_LINE) != other_dns:
+                    findings.append((name, minute, "-", "unexpected DNS change", "other configured name-servers changed"))
+            holds = (ads_log.read_text().count(AGH_RESTORE_HOLD) if ads_log.exists() else 0) - holds_before
+            if name == "agh-native-leftover":
+                if chain_in or AGH_LINE in changes or AGH_REMOVE in changes:
+                    findings.append((name, minute, "-", "unexpected legacy write", "native DNS was selected"))
+                if holds == 0:
+                    findings.append((name, minute, "-", "not reached", "native mode was not checked at legacy restoration gate"))
+            elif not chain_in:
                 findings.append((name, minute, "-", "not recovered", "AdGuard Home not back in the DNS chain"))
             # fix.34, observation: only 10 minutes of silence in a row take AdGuard Home out; a
             # shorter silence, restarts, a closed port or a slow Keenetic write WOULD_TAKE_OUT only.
-            took_out = any(c.startswith("no ip name-server 192.0.2.1:65053") for c in changes)
+            took_out = AGH_REMOVE in changes
             if name in ("agh-blip", "wan", "wan-flap", "ndmc-slow", "rci-slow", "agh-silent", "agh-loop", "agh-down", "agh-broken") and took_out:
                 findings.append((name, minute, "-", "too eager", "AdGuard Home taken out though it was not 10 minutes silent (a short pause, restarts, the whole internet down, a slow Keenetic)"))
-            if name == "agh-silent-long" and not took_out:
-                findings.append((name, minute, "-", "no fail-open", "AdGuard Home silent 11 minutes but still in the DNS chain"))
+            if name == "agh-silent-long":
+                chain_writes = [c for c in changes if c in (AGH_REMOVE, AGH_LINE)]
+                if chain_writes != [AGH_REMOVE, AGH_LINE]:
+                    findings.append((name, minute, "-", "wrong legacy recovery sequence", str(chain_writes)))
+                if holds == 0:
+                    findings.append((name, minute, "-", "not reached", "unverified TCP owner did not reach restoration gate"))
             ads_log = root / "opt/var/log/vward-ads-privacy-guard.log"
             would = ads_log.read_text().count("WOULD_TAKE_OUT|") if ads_log.exists() else 0
             if name in ("agh-silent", "agh-down") and would <= would_before:
@@ -392,8 +494,10 @@ def main():
                 findings.append((name, minute, "-", "not recovered", "route engine not running after the fault"))
             summary.append({"scenario": name, "minutes": bad + after, "seconds": round(time.time() - t0, 1),
                             "changes": len(changes), "refused": len(refused), "top": counts.most_common(3),
-                            "guard": gs.get("LAST_ACTION", ""), "crashes": dict(crashes)})
+                            "guard": gs.get("LAST_ACTION", ""), "crashes": dict(crashes),
+                            "legacy_holds": holds})
     finally:
+        stop_agh_fixture(agh_proc)
         sh(root, "/opt/etc/init.d/S91vward-route-engine stop", timeout=30)
         sh(root, "/opt/etc/init.d/S92vward-runtime stop", timeout=30)
         subprocess.run(["umount", "-l", str(root / "opt")], check=False)

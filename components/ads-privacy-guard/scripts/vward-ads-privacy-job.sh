@@ -23,6 +23,7 @@ LEGACY_QUEUE="$JOBS/queue"
 CURRENT="$JOBS/current.status"
 LAST="$JOBS/last.status"
 LOCK="$JOBS/worker.lock"
+ORDER="$JOBS/enqueue-order"
 mkdir -p "$QUEUED" "$RUNNING" || ads_die "cannot create jobs directories"
 chmod 0700 "$JOBS" "$QUEUED" "$RUNNING" 2>/dev/null || true
 
@@ -49,8 +50,50 @@ EOJ
     js_tmp="$ADS_STATE/work/job-spool.$$.$js_n"
     printf '%s\n' "$js_line" > "$js_tmp" || return 1
     chmod 0600 "$js_tmp" 2>/dev/null || true
-    mv "$js_tmp" "$js_dest"
+    if [ "${2:-}" = ordered ]; then
+        vward_lock_gate_exec mv "$js_tmp" "$js_dest"
+    else
+        mv "$js_tmp" "$js_dest"
+    fi
 }
+
+# FIFO is the order in which the enqueue transaction publishes its job.
+# Neither RTC corrections nor PID allocation represent that order. Keep old
+# timestamp jobs ahead of new 9-NNNNNNNNN rows; their ids stay cancelable.
+spool_new()
+(
+    vward_lock_gate_enter "$ORDER" || return 75
+    sn_tmp=
+    trap '[ -z "$sn_tmp" ] || rm -f "$sn_tmp"; vward_lock_gate_leave "$ORDER" || :' EXIT
+    trap 'exit 1' HUP INT TERM
+    sn_seq=0
+    if [ -e "$ORDER" ] || [ -L "$ORDER" ]; then
+        [ -f "$ORDER" ] && [ ! -L "$ORDER" ] && [ -O "$ORDER" ] || return 75
+        vward_lock_gate_decimal_var "$ORDER" || return 75
+        case $vlg_dec in 0[0-9]*) return 75 ;; esac
+        [ "${#vlg_dec}" -le 9 ] || return 75
+        sn_seq=$vlg_dec
+    fi
+    sn_next=$((sn_seq + 1))
+    [ "$sn_next" -le 999999999 ] || return 75
+    sn_id=$(printf '9-%09d' "$sn_next")
+    # If a restore put the watermark behind pending work, do not overwrite
+    # or reorder it. The ordinals are decimal, including their leading zeroes.
+    for sn_f in "$QUEUED"/9-*.job "$RUNNING"/9-*.job; do
+        [ -e "$sn_f" ] || [ -L "$sn_f" ] || continue
+        sn_old=${sn_f##*/9-}; sn_old=${sn_old%.job}
+        case $sn_old in ''|*[!0-9]*) return 75 ;; esac
+        [ "${#sn_old}" -eq 9 ] && [ "1$sn_old" -lt "1${sn_id#9-}" ] || return 75
+    done
+    [ ! -e "$JOBS/$sn_id.out" ] && [ ! -L "$JOBS/$sn_id.out" ] || return 75
+    sn_tmp=$(mktemp "$JOBS/.enqueue-order.XXXXXX") || return 1
+    printf '%s\n' "$sn_next" > "$sn_tmp" || return 1
+    # A crash after reserving the ordinal leaves a harmless gap, not a reuse.
+    vward_lock_gate_exec mv "$sn_tmp" "$ORDER" || return 1
+    sn_tmp=
+    spool_line "$sn_id|$1|$2|$(ads_epoch)" ordered || return 1
+    printf '%s\n' "$sn_id"
+)
 
 enqueue()
 {
@@ -60,8 +103,7 @@ enqueue()
         probe) je_arg="$(job_valid_domain "$je_arg")" || ads_die "invalid probe domain" ;;
         *) ads_die "unsupported job type: $je_type" ;;
     esac
-    je_id="$(date '+%Y%m%d%H%M%S')-$$"
-    spool_line "$je_id|$je_type|$je_arg|$(ads_epoch)" || ads_die "cannot persist queued job"
+    je_id="$(spool_new "$je_type" "$je_arg")" || ads_die "cannot safely persist queued job"
     ads_log "JOB_ENQUEUE|id=$je_id|type=$je_type|arg=$je_arg"
     echo "JOB=QUEUED"; echo "JOB_ID=$je_id"; echo "JOB_TYPE=$je_type"
     [ -n "$je_arg" ] && echo "JOB_ARG=$je_arg"
@@ -102,7 +144,7 @@ run_one()
     trap 'ads_lock_release "$LOCK"' EXIT
     trap 'exit 1' HUP INT TERM
     recover_jobs || ads_die "cannot recover job spool"
-    jw_job="$(find "$QUEUED" -type f -name '*.job' 2>/dev/null | sort | sed -n '1p')"
+    jw_job="$(find "$QUEUED" -type f -name '*.job' 2>/dev/null | LC_ALL=C sort | sed -n '1p')"
     [ -n "$jw_job" ] || { echo "JOB_WORKER=IDLE"; return 0; }
     jw_base="$(basename "$jw_job")"; jw_running="$RUNNING/$jw_base"
     mv "$jw_job" "$jw_running" || ads_die "cannot claim queued job"
@@ -165,7 +207,7 @@ case "${1:-status}" in
         echo "JOB_QUEUE=$(find "$QUEUED" -type f -name '*.job' 2>/dev/null | wc -l | tr -d ' ')"
         # The queue itself, oldest first: id|type|arg|queued epoch (at most 20).
         jq_i=0
-        for jq_f in $(find "$QUEUED" -type f -name '*.job' 2>/dev/null | sort | head -n 20); do
+        for jq_f in $(find "$QUEUED" -type f -name '*.job' 2>/dev/null | LC_ALL=C sort | head -n 20); do
             jq_i=$((jq_i + 1)); IFS= read -r jq_l < "$jq_f" || continue
             printf 'QUEUED_%02d=%s\n' "$jq_i" "$jq_l"
         done

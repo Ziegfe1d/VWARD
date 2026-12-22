@@ -74,6 +74,8 @@ class Router:
         self.hangs = []
         self._seen = 0
         self.patch(spare)
+        chaos.select_legacy_fixture(self.root)
+        self.agh_proc = chaos.start_agh_fixture(self.root)
 
     def sh(self, cmd, timeout=60):
         return chaos.sh(self.root, cmd, timeout=timeout)
@@ -211,6 +213,8 @@ class Router:
         return NS in (self.root / "emu/running-config").read_text().splitlines()
 
     def close(self):
+        chaos.stop_agh_fixture(self.agh_proc)
+        self.agh_proc = None
         self.sh("/opt/etc/init.d/S91vward-route-engine stop", timeout=30)
         self.sh("/opt/etc/init.d/S92vward-runtime stop", timeout=30)
         for m in ("opt", "proc"):
@@ -326,6 +330,9 @@ def s_agh_update(r, out):
         (r.root / "emu/agh-pid").write_text(f"{pid}\n")
         r.run(1)
     expect(not r.chain_in(), "its restarts during the update change nothing", out)
+    # The planned synthetic restart is over. Expose the real identity again
+    # before checking restoration; the stand-in's two socket owners now match.
+    (r.root / "emu/agh-pid").write_text((r.root / "emu/agh-good-pid").read_text())
     r.sh(f"{g} planned-done")
     expect(r.chain_in(), "the update is over and it answers: back at once (no 3-minute wait)", out)
     done_at = r.minute
@@ -468,6 +475,7 @@ def s_reboot_failopen(r, out):
         (r.root / f"sys/class/net/nwg1/{f}").write_text(v + "\n")
     subprocess.run(["mount", "-t", "proc", "proc", str(r.root / "proc")], check=True)
     subprocess.run(["mount", "--bind", str(r.root / "opt"), str(r.root / "opt")], check=True)
+    r.agh_proc = chaos.start_agh_fixture(r.root)
     r.run(6, ["tunnel", "link"])
     expect(r.guard().get("FAILOPEN_ACTIVE") == "1" and "Wireguard1" in (r.root / "emu/iface-down").read_text().split(),
            "after the reboot, still dead: taken out again (the guard remembered)", out)
@@ -518,6 +526,7 @@ def s_vward_off(r, out, nodns=False):
         shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
     subprocess.run(["mount", "-t", "proc", "proc", str(r.root / "proc")], check=True)
     subprocess.run(["mount", "--bind", str(r.root / "opt"), str(r.root / "opt")], check=True)
+    r.agh_proc = chaos.start_agh_fixture(r.root)
     m0 = r.minute
     r.run(3)
     expect(not [c for m, c in r.log if m > m0] and not [l for l in rc.read_text().splitlines() if "Wireguard1" in l and "route" in l],

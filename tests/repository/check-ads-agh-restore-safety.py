@@ -71,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
     patched.write_text(lib.replace('case "$ads_auth_meta" in "0 -rw-------"', f'case "$ads_auth_meta" in "{os.getuid()} -rw-------"'))
     env = os.environ | {
         "VWARD_ADS_LIB": str(patched), "VWARD_ADS_ETC": str(etc), "VWARD_ADS_STATE": str(tmp / "state"), "VWARD_ADS_LOG_DIR": str(tmp / "log"),
+        "VWARD_ADS_BACKUP_ROOT": str(tmp / "backups"),
         "VWARD_ADS_JQ": shutil.which("jq"), "VWARD_ADS_CURL": str(curl), "VWARD_ADS_AGH_AUTH_FILE": str(auth),
         "AGH_API_BASE": "http://192.0.2.1:3001/control", "VWARD_ROOT_PREFIX": str(tmp / "root"),
         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"), "TMPDIR": str(tmp),

@@ -444,7 +444,8 @@ function sitePanel() {
 const hasDom = (l, x) => (l || []).some(d => (typeof d === 'string' ? d : d.domain) === x);
 const underAny = (d, l) => (l || []).some(x => d === x || d.endsWith('.' + x));
 function siteState(r) {
-  const x = (r && r.x) || {}, d = x.value || '', c = cfgRoute(), L = S.lists || {}, b = r && r.b && r.b.ok ? r.b : null;
+  const x = (r && r.x) || {}, d = x.value || '', c = cfgRoute(), L = S.lists || {};
+  const b = legacyAdsDNS() === 'legacy' && r && r.b && r.b.ok ? r.b : null;
   const tuns = ((st().wg && st().wg.interfaces) || []).map(t => t.name).concat(prof().tunnel_interface || []);
   const vpnRoutes = (x.routes || []).filter(t => tuns.includes(t.interface));
   const sd = L.smartdns_domains || [];
@@ -469,15 +470,16 @@ function siteDoText(r) {
   if (s.agh && s.userBlock) acts.push('<div class="panel-actions">' + btn('site-do', 'close', 'Снять блокировку', '', ' data-how="unblock" data-dom="' + esc(s.d) + '"' + (r.doing ? ' disabled' : '')) + '</div>');
   const steps = r.did ? '<ul class="fix-steps">' + r.did.map(f => '<li class="' + (f.ok === false ? 'crit' : f.ok ? 'ok' : '') + '">' + esc(f.text) + '</li>').join('') + '</ul>' : '';
   return '<p class="form-label site-head">Как открывать</p>' +
-    (confirmBox('site-block', 'Заблокировать ' + s.d + ' в AdGuard Home? Домен и его поддомены станут недоступны для всех устройств сети.', 'Заблокировать', true) ||
+    ((s.agh && confirmBox('site-block', 'Заблокировать ' + s.d + ' в AdGuard Home? Домен и его поддомены станут недоступны для всех устройств сети.', 'Заблокировать', true)) ||
      acts.join('')) + steps +
-    (s.blocked && !s.userBlock ? '<p class="result-note">Домен блокируется списком фильтрации AdGuard Home. Исключение добавляется в «Реклама → Проверка адреса».</p>' : '');
+    (s.blocked && !s.userBlock ? '<p class="result-note">Домен блокируется списком фильтрации AdGuard Home. Исключение добавляется в «Реклама → Проверка блокировки».</p>' : '');
 }
 // One choice as the steps it takes; the check runs again at the end.
 async function siteDo(how, d) {
   const r = RPROBE;
   if (!r || !r.x || r.x.value !== d) return;
   const s = siteState(r), did = [];
+  if ((how === 'block' || how === 'unblock') && !s.agh) return;
   r.doing = true; r.did = did; render();
   const step = async (fields, text, api) => {
     let x;
@@ -545,13 +547,14 @@ function siteTestText(r) {
   return '<p class="form-label site-head">Доступность</p>' + rows + fix + mv + (acts.length ? '<div class="panel-actions">' + acts.join('') + '</div>' : '');
 }
 async function siteCheck(v) {
-  const ip = IPV4.test(v);
-  RPROBE = { value: v, busy: true }; render();
+  const ip = IPV4.test(v), check = { value: v, busy: true };
+  RPROBE = check; render();
   const [x, t, b] = await Promise.all([
     apiGet('route-probe', { type: ip ? 'ip' : 'domain', value: v }).catch(e => ({ ok: false, error: e.message })),
     ip ? Promise.resolve(null) : apiGet('site-test', { domain: v }).catch(e => ({ ok: false, error: e.message })),
-    ip ? Promise.resolve(null) : apiGet('ads-view', { view: 'check', search: v }).catch(() => null)]);
-  RPROBE = { value: v, x: x, t: t, b: b }; render();
+    !ip && legacyAdsDNS() === 'legacy' ? apiGet('ads-view', { view: 'check', search: v }).catch(() => null) : Promise.resolve(null)]);
+  if (RPROBE !== check) return;
+  RPROBE = { value: v, x: x, t: t, b: legacyAdsDNS() === 'legacy' ? b : null }; render();
 }
 // «Диагностика и восстановление»: each step in the result, then one line of what was done.
 async function siteFix(d) {
@@ -1442,8 +1445,13 @@ const sentinelFacts = (se, known) => ({ known, installed: !!se.installed, enable
 const dnscapFacts = (cp, known) => ({ known, installed: !!cp.installed, enabled: true, selected: !!cp.installed, running: !!cp.running,
   works: !cp.running ? false : cp.fresh === true ? true : null });
 const dohFacts = (d, known) => ({ known, installed: !!d.installed, enabled: true, selected: !!d.running, running: !!d.running, works: null });
-// The active DNS handler chosen by the owner (dns-mode): AdGuard Home unless set otherwise.
-const dnsMode = () => { const c = (((st().services || {}).components) || []).find(x => x.id === 'dns-mode'); return c ? c.state : 'agh'; };
+// DNS selection must come from the current status report, not a legacy default.
+const dnsMode = () => {
+  if (!S.status || S.cached.status || S.errors.status) return 'unknown';
+  const parts = (st().services || {}).components;
+  const c = Array.isArray(parts) && parts.find(x => x && x.id === 'dns-mode');
+  return c && ['agh', 'native', 'dnsmasq'].includes(c.state) ? c.state : 'unknown';
+};
 const pkgFacts = id => {
   const c = (((st().services || {}).components) || []).find(x => x.id === id), known = !!S.status && !S.cached.status;
   if (!c || c.state === 'unknown') return { known: false };
@@ -1460,16 +1468,18 @@ const pkgFacts = id => {
 // 2026-10-21: «Не установлен» from a copy older than the installation, the router slow).
 function aghState() {
   const v = aghVerdict();
-  if (S.cached.status && v[0] !== 'ok') return ['', 'Нет данных', 'роутер ещё не ответил, последние данные от ' + new Date(S.cached.status).toTimeString().slice(0, 5)];
+  if (S.cached.status) return ['', 'Нет данных', 'роутер ещё не ответил, последние данные от ' + new Date(S.cached.status).toTimeString().slice(0, 5)];
   return v;
 }
 function aghVerdict() {
   const a = S.ads || {}, g = S.agh, sv = st().services || {}, ag = (S.security && S.security.external_services && S.security.external_services.adguard) || {}, e = (S.ext && S.ext.agh) || {};
   if (!S.ads || !S.status) return ['', '—', ''];
   const installed = !!sv.adguard || !(sv.adguard_installed === false || (sv.adguard_installed == null && !ag.port && !e.installed && !(e.official || {}).installed));
-  const running = sv.adguard === true, selected = dnsMode() === 'agh', down = running && a.agh_connected && aghDown(a, g);
+  const mode = dnsMode(), enabled = !sv.adguard_disabled && !(g && g.ok && g.protection === false);
+  if (installed && enabled && mode === 'unknown') return ['', 'Нет данных', 'Активный DNS не подтверждён'];
+  const running = sv.adguard === true, selected = mode === 'agh', down = running && a.agh_connected && aghDown(a, g);
   // The common model (compStatus); the owner's own «фильтрация выключена» stays «Выключен».
-  const f = { known: true, installed, enabled: !sv.adguard_disabled && !(g && g.ok && g.protection === false), selected, running,
+  const f = { known: true, installed, enabled, selected, running,
     works: !running || sv.adguard_broken ? false : !a.agh_connected ? null : down ? false : true };
   const why = !installed ? 'программа не найдена на роутере' : sv.adguard_disabled ? 'выключен в Панели' : g && g.ok && g.protection === false ? 'фильтрация выключена' :
     !selected ? (running ? 'запущен, но не в DNS-цепочке' : 'не выбран активным DNS') : sv.adguard_broken ? 'программа не запускается на этом роутере' :

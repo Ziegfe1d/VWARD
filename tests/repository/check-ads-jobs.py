@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,17 +33,48 @@ with tempfile.TemporaryDirectory() as tmp:
     env = os.environ | {"VWARD_ADS_LIB": str(ROOT / "components/ads-privacy-guard/lib/vward-ads-privacy-common.sh"),
                         "VWARD_ADS_ETC": str(tmp / "etc"), "VWARD_ADS_STATE": str(tmp / "state"), "VWARD_ADS_LOG_DIR": str(tmp / "log"),
                         "VWARD_ROOT_PREFIX": str(tmp / "root"), "TMPDIR": str(tmp),
+                        "VWARD_ADS_BACKUP_ROOT": str(tmp / "backup"), "VWARD_COMPONENT_STATE": str(tmp / "components"),
                         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
                         "VWARD_ADS_SCANNER": str(scanner), "VWARD_ADS_RULES_REBUILD": str(rebuild)}
 
+    bb = os.environ.get("VWARD_TEST_JOB_BUSYBOX")
+    shell = [bb, "ash"] if bb else ["sh"]
+
     def job(*args):
-        r = subprocess.run(["sh", str(JOB), *args], env=env, text=True, capture_output=True, timeout=60)
+        r = subprocess.run([*shell, str(JOB), *args], env=env, text=True, capture_output=True, timeout=60)
         return r.stdout + r.stderr
 
-    ids = []
-    for t in ("scan", "rules-rebuild", "scan"):
-        out = job("enqueue", t)
-        ids.append(next(l.split("=", 1)[1] for l in out.splitlines() if l.startswith("JOB_ID=")))
+    def queued_id(out):
+        rows = [line.split("=", 1)[1] for line in out.splitlines() if line.startswith("JOB_ID=")]
+        if len(rows) != 1:
+            fail(f"no unique job acknowledgement: {out}")
+        return rows[0]
+
+    # Real queue entry points: allocate the older PID first but enqueue it last.
+    # Both jobs must share a second to expose the old PID-as-order bug.
+    for _ in range(5):
+        with subprocess.Popen(["sh", "-c", 'read -r go; exec "$@" enqueue scan', "fixture", *shell, str(JOB)],
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as earlier_pid:
+            first = queued_id(job("enqueue", "rules-rebuild"))
+            once, err = earlier_pid.communicate("go\n", timeout=10)
+            second = queued_id(once + err)
+        rows = [line.split("=", 1)[1].split("|") for line in job("status").splitlines() if line.startswith("QUEUED_")]
+        if len(rows) != 2 or first == second:
+            fail(f"wrong same-second queue state: {rows}")
+        if len({r[3] for r in rows}) == 1:
+            if [r[0] for r in rows] != [first, second]:
+                fail(f"same-second FIFO: accepted {first} then {second}; listed {rows}")
+            if "JOB_DRAINED=2" not in job("drain") or ran.read_text() != "rebuild\nscan\n":
+                fail("worker did not drain in acceptance order")
+            ran.unlink()
+            break
+        job("cancel", first)
+        job("cancel", second)
+    else:
+        fail("could not exercise same-second FIFO within five tries")
+
+    ids = [queued_id(job("enqueue", t)) for t in ("scan", "rules-rebuild", "scan")]
     st = job("status")
     queued = [l for l in st.splitlines() if l.startswith("QUEUED_")]
     if "JOB_QUEUE=3" not in st or len(queued) != 3 or not queued[0].startswith(f"QUEUED_01={ids[0]}|scan|"):
@@ -64,6 +96,37 @@ with tempfile.TemporaryDirectory() as tmp:
     st = job("status")
     if "JOB_QUEUE=0" not in st or "LAST_state=DONE" not in st:
         fail(f"after drain: {st}")
+
+    # Many producers are accepted without a lost acknowledgement or a lost row.
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        many = list(pool.map(lambda _: queued_id(job("enqueue", "scan")), range(12)))
+    if len(set(many)) != 12 or "JOB_QUEUE=12" not in job("status"):
+        fail("concurrent producers lost or duplicated a queued job")
+    state = tmp / "state/jobs"
+    queued_dir = state / "queued"
+    running_dir = state / "running"
+    oldest = min(many)
+    (queued_dir / (oldest + ".job")).rename(running_dir / (oldest + ".job"))
+    # Simulate both a previous-version job and a crashed current worker.
+    legacy = "20261101070000-314"
+    (queued_dir / (legacy + ".job")).write_text(f"{legacy}|scan||1\n")
+    if queued_id(job("worker")) != legacy or queued_id(job("worker")) != oldest:
+        fail("a restart skipped an older legacy job or the oldest recovered job")
+    for i in set(many) - {oldest}:
+        if "JOB=CANCELLED" not in job("cancel", i):
+            fail("an accepted id could not be canceled after restart")
+    recent = queued_id(job("enqueue", "scan"))
+    if recent <= max(many):
+        fail("new processes reused an old ordinal")
+    pending = {p.name: p.read_bytes() for p in queued_dir.glob("*.job")}
+    order = state / "enqueue-order"
+    original_order = order.read_text()
+    order.write_text("1\n")
+    if "JOB_ID=" in job("enqueue", "scan") or {p.name: p.read_bytes() for p in queued_dir.glob("*.job")} != pending:
+        fail("a stale watermark reordered or overwrote pending work")
+    order.write_text(original_order)
+    if queued_id(job("worker")) != recent or "JOB_QUEUE=0" not in job("status"):
+        fail("the refusal damaged the intact queued job")
 
     # «Разрешено»: the domains VWARD judged safe, searchable, like «Заблокировано».
     (tmp / "state/verdicts.tsv").write_text("ok.example|ALLOW|ALLOW|10|1|2026-09-29 10:00:00|x|clean\nads.example|BLOCK|BLOCK|90|1|2026-09-29 10:00:00|x|source\n"

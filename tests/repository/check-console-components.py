@@ -28,7 +28,7 @@ REG = json.loads((ROOT / "config/settings/settings-registry.json").read_text(enc
 parts = {p["id"]: p for p in REG["parts"]}
 # Owner 13.11.2026: the agents one line here (their page has them all), VWARD's base one line (details on
 # «Система»), each part in the group of its work.
-for need in ("const groups = (P.groups || []).map(g => {", "P.list.filter(p => p.group === g)", "panel('Агенты', kv([['Все агенты'].concat(agentsRow().slice(1))])) + groups",
+for need in ("const groups = (P.groups || []).map(g => {", "panel('Агенты', kv([['Все агенты'].concat(agentsRow().slice(1))])) + groups",
              "if (g === 'Платформа') {", "kv([['Основа VWARD', bad ? bad[1] : 'Работает', bad ? bad[0] : 'ok', 'system', '',"):
     if need not in page:
         fail(f"the page is not drawn from the registry: {need!r}")
@@ -66,10 +66,19 @@ def stmt(start):
 
 
 code = "".join([grab("const CS = {", ";\n"), grab("function compStatus(f) {"), stmt("const sentinelFacts = "),
-                stmt("const dnscapFacts = "), stmt("const dohFacts = "), stmt("const dnsMode = "), grab("const pkgFacts = ", "\n};\n")])
+                stmt("const dnscapFacts = "), stmt("const dohFacts = "), grab("const dnsMode = ", "\nconst pkgFacts").split("\nconst pkgFacts", 1)[0] + "\n",
+                grab("const pkgFacts = ", "\n};\n"), grab("function legacyAdsPresent()"), grab("function aghState()"), grab("function aghVerdict()"),
+                stmt("const PART_PAGE = "), stmt("const partPage = "),
+                "const RENDER = {"+page.split("\n  },", 1)[0]+"\n  }\n};\n"])
+# Keep the real renderer and group composition; substitute only leaf layout helpers.
 harness = """
-let STATUS = {}; const S = { status: {}, cached: {} }; const st = () => STATUS;
+let STATUS = {}; const S = { status: {}, cached: {}, errors: {} }; const st = () => STATUS;
+const loadError = () => '', panel = (h,body) => '<'+h+'>'+body+'</'+h+'>', empty = x => x, ico = () => '',
+      kv = value => JSON.stringify(value), partPill = () => ['', 'state'], agentsRow = () => ['name','state'],
+      partRow = p => 'row:'+p.id+':'+partPage(p), comp = () => null, aghDown = () => false;
 """ + code + """
+const registry = """ + json.dumps(REG, ensure_ascii=False) + """;
+
 const out = {}, cs = f => compStatus(f).join('|');
 // The model on its own: every state, unknown first.
 out.model = {
@@ -94,7 +103,7 @@ out.dnscap = [cs(dnscapFacts({ installed: true, running: true, fresh: true }, k)
   cs(dnscapFacts({ installed: true, running: false }, k)), cs(dnscapFacts({ installed: false }, k))];
 out.doh = [cs(dohFacts({ installed: true, running: true }, k)), cs(dohFacts({ installed: true, running: false }, k))];
 // Entware packages from the router's component report (TSV through the API).
-const comp = (id, state) => ({ id, source: 'entware', state, version: state === 'not-installed' ? '-' : '1.0', label: '' });
+const fixtureComponent = (id, state) => ({ id, source: 'entware', state, version: state === 'not-installed' ? '-' : '1.0', label: '' });
 const pkg = (states, mode, who, sel) => {
   STATUS = { services: { components: states.concat(mode ? [{ id: 'dns-mode', state: mode }] : []) } };
   const f = Object.assign(pkgFacts(who), { selected: sel(dnsMode()) });
@@ -103,23 +112,38 @@ const pkg = (states, mode, who, sel) => {
 };
 const dm = m => m === 'dnsmasq';
 out.dnsmasq = {
-  absent: pkg([comp('dnsmasq-full', 'not-installed')], 'agh', 'dnsmasq-full', dm),
-  fresh: pkg([comp('dnsmasq-full', 'installed-off')], 'agh', 'dnsmasq-full', dm),
-  noMode: pkg([comp('dnsmasq-full', 'installed-off')], '', 'dnsmasq-full', dm),
-  runningAside: pkg([comp('dnsmasq-full', 'running-unverified')], 'agh', 'dnsmasq-full', dm),
-  selectedDown: pkg([comp('dnsmasq-full', 'installed-off')], 'dnsmasq', 'dnsmasq-full', dm),
-  selectedUp: pkg([comp('dnsmasq-full', 'running-unverified')], 'dnsmasq', 'dnsmasq-full', dm),
-  unknown: pkg([comp('dnsmasq-full', 'unknown')], 'agh', 'dnsmasq-full', dm),
+  absent: pkg([fixtureComponent('dnsmasq-full', 'not-installed')], 'agh', 'dnsmasq-full', dm),
+  fresh: pkg([fixtureComponent('dnsmasq-full', 'installed-off')], 'agh', 'dnsmasq-full', dm),
+  noMode: pkg([fixtureComponent('dnsmasq-full', 'installed-off')], '', 'dnsmasq-full', dm),
+  runningAside: pkg([fixtureComponent('dnsmasq-full', 'running-unverified')], 'agh', 'dnsmasq-full', dm),
+  selectedDown: pkg([fixtureComponent('dnsmasq-full', 'installed-off')], 'dnsmasq', 'dnsmasq-full', dm),
+  selectedUp: pkg([fixtureComponent('dnsmasq-full', 'running-unverified')], 'dnsmasq', 'dnsmasq-full', dm),
+  unknown: pkg([fixtureComponent('dnsmasq-full', 'unknown')], 'agh', 'dnsmasq-full', dm),
   noReport: pkg([], 'agh', 'dnsmasq-full', dm)
 };
-out.singbox = [pkg([comp('sing-box-go', 'installed-off')], 'agh', 'sing-box-go', () => false),
-  pkg([comp('sing-box-go', 'running-unverified')], 'agh', 'sing-box-go', () => false)];
+out.singbox = [pkg([fixtureComponent('sing-box-go', 'installed-off')], 'agh', 'sing-box-go', () => false),
+  pkg([fixtureComponent('sing-box-go', 'running-unverified')], 'agh', 'sing-box-go', () => false)];
 // The browser's copy, the router not answering yet / any more: no verdict.
 S.cached = { status: Date.now() };
-out.cached = pkg([comp('dnsmasq-full', 'running-unverified')], 'dnsmasq', 'dnsmasq-full', dm);
+out.cached = pkg([fixtureComponent('dnsmasq-full', 'running-unverified')], 'dnsmasq', 'dnsmasq-full', dm);
 S.cached = {}; S.status = null;
-out.lost = pkg([comp('dnsmasq-full', 'running-unverified')], 'dnsmasq', 'dnsmasq-full', dm);
-out.defaultMode = (STATUS = {}, dnsMode());
+out.lost = pkg([fixtureComponent('dnsmasq-full', 'running-unverified')], 'dnsmasq', 'dnsmasq-full', dm);
+S.status = {}; out.defaultMode = (STATUS = {}, dnsMode());
+const renderSnapshot = (installed, stale, mode) => {
+  STATUS = S.status = {services:{adguard:installed, adguard_installed:installed,
+      components:mode ? [{id:'dns-mode',state:mode}] : []},
+      parts:{groups:registry.parts_groups, list:registry.parts.map(p=>p.id === 'agh' ? {...p,installed} : p)}};
+  S.cached.status = stale ? Date.now() : false;
+  const html = RENDER.utils();
+  return {legacy:html.includes('row:agh:d-agh'), ordinary:html.includes('row:dnsmasq:d-dnsmasq') && html.includes('row:awg:d-awg') &&
+    html.includes('Основа VWARD')};
+};
+out.components = [renderSnapshot(false, false, 'native'), renderSnapshot(true, true, 'agh'), renderSnapshot(true, false, 'agh')];
+S.ads={agh_connected:true}; S.agh={ok:true,protection:true};
+renderSnapshot(true, false, ''); const noMode = aghState().slice(0,2).join('|');
+renderSnapshot(true, false, 'agh'); const activeLegacy = aghState().slice(0,2).join('|');
+renderSnapshot(true, true, 'agh'); const cachedLegacy = aghState().slice(0,2).join('|');
+out.aghMode = [noMode, activeLegacy, cachedLegacy];
 console.log(JSON.stringify(out));
 """
 r = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
@@ -137,7 +161,9 @@ want = {
                 "runningAside": "off|Не используется", "selectedDown": "crit|Не работает", "selectedUp": "|Нет данных",
                 "unknown": "|Нет данных", "noReport": "|Нет данных"},
     "singbox": ["off|Установлен", "off|Не используется"],
-    "cached": "|Нет данных", "lost": "|Нет данных", "defaultMode": "agh",
+    "cached": "|Нет данных", "lost": "|Нет данных", "defaultMode": "unknown",
+    "components": [{"legacy": False, "ordinary": True}, {"legacy": False, "ordinary": True}, {"legacy": True, "ordinary": True}],
+    "aghMode": ["|Нет данных", "ok|Работает", "|Нет данных"],
 }
 for key, value in want.items():
     if got.get(key) != value:
