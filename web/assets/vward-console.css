@@ -125,6 +125,12 @@ body::after{content:"";position:fixed;z-index:19;left:0;right:0;bottom:0;height:
 .panel-actions:empty{display:none}
 /* fix.38.1: a button as wide as its words at least; two that do not fit go one under another (a long label spilled its icon out of the button). */
 .panel-actions.even>.btn{flex:1 1 0;min-width:max-content;padding-inline:10px}
+/* Checks stay in the tunnel card; the controls fit a single-column mobile panel. */
+@media (max-width:359px){.panel-actions.even.tunnel-actions>.btn{padding-inline:8px;gap:4px}}
+.tprobe-controls{display:grid;gap:8px;margin:0 0 10px}
+.tprobe-timeout{display:grid;grid-template-columns:max-content minmax(0,1fr) 3.2em;align-items:center;gap:8px;font-size:.88rem}
+.tprobe-timeout input[type=range]{width:100%;min-width:0;margin:0;accent-color:var(--accent)}
+.tprobe-timeout output{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
 /* One size of buttons on a phone: a single one takes the row (owner 2026-10-17). */
 @media (max-width:600px){.panel-actions>.btn:only-child{flex:1 1 auto}}
 .block-head .switch{margin-left:4px}
@@ -576,6 +582,23 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .btn.spinning .icon{animation:spin .9s linear infinite}
 .ai-detail{margin:0 16px 4px;color:var(--muted);font-size:var(--fs-xs)}
 .ai-detail summary{cursor:pointer}
+/* One row and one native disclosure, using the Panel chevron rather than the browser marker. */
+.ai-route-sources{margin:0 16px 4px;border-top:1px solid var(--line);font-size:var(--fs-sm)}
+.ai-route-toggle{display:flex;align-items:center;gap:8px;min-height:44px;padding-block:6px;cursor:pointer;list-style:none}
+.ai-route-toggle::-webkit-details-marker{display:none}
+.ai-route-title{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
+.ai-route-count{color:var(--muted);font-variant-numeric:tabular-nums}
+.ai-route-toggle .chev{width:18px;height:18px;color:var(--faint)}
+.ai-route-sources[open] .ai-route-toggle .chev{transform:rotate(90deg)}
+.ai-route-sources>.kv,.ai-route-sources>.panel-desc{padding-inline:0}
+.ai-route-sources .kv-row>dt{min-width:0;overflow-wrap:anywhere}
+.ai-service-link{display:inline-flex;align-items:center;gap:6px;min-height:44px;max-width:100%;color:var(--text);font-size:var(--fs-sm);font-weight:600;text-decoration:none}
+.ai-service-link>span{min-width:0;overflow-wrap:anywhere}
+.ai-service-link .ai-service-icon{color:var(--accent)}
+.ai-service-link .ai-service-external{width:13px;height:13px;color:var(--faint)}
+.ai-service-link:hover,.ai-service-link:focus-visible{color:var(--accent)}
+.ai-service-link:hover .ai-service-external,.ai-service-link:focus-visible .ai-service-external{color:var(--accent)}
+
 .seg-note{margin:2px 16px 0;color:var(--warn);font-size:var(--fs-xs)}
 /* Compact cards; the segments that cannot be chosen stay readable. */
 .seg-slider.off button{color:var(--muted)}
@@ -657,3 +680,13 @@ details.missing-comps>summary::-webkit-details-marker{display:none}
 /* The tunnel's server name at the top of its page, beside the state (owner 16.11.2026). */
 .block-head .head-left{flex:1 1 auto;min-width:0}
 .block-head .head-left span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* A standalone page; no dashboard or navigation behind the login form. */
+#panelApp[hidden],#panelAccess[hidden]{display:none}
+.login-page{display:grid;place-items:center;min-height:100vh;min-height:100dvh;padding:24px;position:relative;isolation:isolate;overflow:hidden;background:var(--bg)}
+.login-page::before{content:"";position:absolute;inset:-36px;z-index:-1;pointer-events:none;background:radial-gradient(ellipse at 16% 24%,var(--accent-soft),transparent 49%),radial-gradient(ellipse at 86% 77%,var(--accent-soft),transparent 46%);filter:blur(16px)}
+.login-card{width:min(100%,400px);background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:24px}
+.login-card h1{font-size:var(--fs-lg);margin:0 0 12px}
+.login-card form{display:grid;grid-template-columns:1fr;gap:12px}
+.login-card label{display:grid;gap:6px}
+.login-card .btn{width:100%}

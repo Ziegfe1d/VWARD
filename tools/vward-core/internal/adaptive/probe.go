@@ -250,10 +250,11 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []n
 	defer hcancel()
 	conn := tls.Client(raw, &tls.Config{ServerName: host, InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
 	if err := conn.HandshakeContext(hctx); err != nil {
-		// The server itself answered the handshake and refused only the protocol offered (alert
-		// 120; tunnel.googlezip.net in the owner's journal 12.11.2026): it is reached - it opens.
+		// An alert establishes only that something answered TCP/TLS. We received
+		// neither name evidence nor an HTTP response. Do not count this as an
+		// open site, a working route, or a confirmed failure of the site.
 		if m := err.Error(); strings.Contains(m, "remote error") && strings.Contains(m, "no application protocol") {
-			return ProbeResult{Open, "tls: no application protocol"}
+			return ProbeResult{Unknown, "tls: no application protocol"}
 		}
 		return classify(err, "tls")
 	}

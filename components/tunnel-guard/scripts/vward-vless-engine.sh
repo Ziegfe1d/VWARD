@@ -44,8 +44,15 @@ OPKGTUN_MAX=9
 # Through HTTP: whether pages pass needs no TLS, and Entware's OpenSSL 3.5.5 crashes on some
 # routers («Illegal instruction», a Viva, 2026-10-11): every check through it said «dead».
 CHECK_URL=${VWARD_VLESS_CHECK_URL:-http://1.1.1.1/cdn-cgi/trace}
-SECONDARY_CHECK_URL=http://1.0.0.1/cdn-cgi/trace
-[ "$CHECK_URL" != "$SECONDARY_CHECK_URL" ] || SECONDARY_CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+primary_check_path=${CHECK_URL#*://}
+PRIMARY_CHECK_HOST=${primary_check_path%%[/:?#]*}
+SECONDARY_CHECK_URL=http://connectivitycheck.gstatic.com/generate_204
+SECONDARY_CHECK_HTTP=204
+case "$PRIMARY_CHECK_HOST" in
+    8.8.8.8|8.8.4.4|dns.google|google.com|*.google.com|gstatic.com|*.gstatic.com)
+        SECONDARY_CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+        SECONDARY_CHECK_HTTP=200 ;;
+esac
 
 XRAY_VERSION=26.9.9
 XRAY_URL=${VWARD_XRAY_URL:-https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION}
@@ -75,7 +82,13 @@ log() { mkdir -p "${ENGINE_LOG%/*}" 2>/dev/null; printf '%s|VLESS_ENGINE|%s|by=%
 
 TMPD=
 XI_LOCKED=0
+XL_LOCKED=0
 cleanup() {
+    if [ "$XL_LOCKED" = 1 ]; then
+        rm -f "$ENGINE_RUN/.xray-lifecycle.lock/pid"
+        rmdir "$ENGINE_RUN/.xray-lifecycle.lock" 2>/dev/null || :
+        XL_LOCKED=0
+    fi
     if [ "$XI_LOCKED" = 1 ]; then
         xi_owner=
         read -r xi_owner < "$ENGINE_SHARE/.install.lock/pid" 2>/dev/null || :
@@ -117,10 +130,94 @@ sha256_of() {
 unzip_one() {
     if command -v unzip >/dev/null 2>&1; then unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ] && return 0; fi
     if command -v busybox >/dev/null 2>&1; then busybox unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ] && return 0; fi
+    # An explicit pinned component update does not install other software.
+    [ "${4:-}" != pinned ] || return 1
     command -v opkg >/dev/null 2>&1 && opkg install unzip >/dev/null 2>&1 && unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ]
 }
 
+# Serializes tunnel creation with explicitly updating the dormant binary.
+xray_lifecycle_lock() {
+    mkdir -p "$ENGINE_RUN" || die write_failed
+    xl_dir="$ENGINE_RUN/.xray-lifecycle.lock"
+    if ! mkdir "$xl_dir" 2>/dev/null; then
+        xl_owner=
+        read -r xl_owner < "$xl_dir/pid" 2>/dev/null || :
+        case "$xl_owner" in ''|*[!0-9]*) die engine_in_use 75 ;; esac
+        if kill -0 "$xl_owner" 2>/dev/null || [ -d "/proc/$xl_owner" ]; then die engine_in_use 75; fi
+        # A dead owner cannot advance the operation. Serialize reap and re-read
+        # the same PID before touching its lock; never recurse into unfamiliar files.
+        mkdir "$xl_dir/reap" 2>/dev/null || die engine_in_use 75
+        if [ "$(cat "$xl_dir/pid" 2>/dev/null)" != "$xl_owner" ] ||
+           kill -0 "$xl_owner" 2>/dev/null || [ -d "/proc/$xl_owner" ]; then
+            rmdir "$xl_dir/reap" 2>/dev/null || :
+            die engine_in_use 75
+        fi
+        rm -f "$xl_dir/pid"
+        rmdir "$xl_dir/reap" && rmdir "$xl_dir" && mkdir "$xl_dir" 2>/dev/null || die engine_in_use 75
+    fi
+    XL_LOCKED=1
+    printf '%s\n' "$$" > "$ENGINE_RUN/.xray-lifecycle.lock/pid" || die write_failed
+}
+
+xray_dormant() {
+    [ ! -s "$TUNNELS" ] && [ ! -L "$TUNNELS" ] || return 1
+    for xd_path in "$ENGINE_ETC"/v[0-9].json "$ENGINE_RUN"/v[0-9].pid; do
+        [ ! -e "$xd_path" ] && [ ! -L "$xd_path" ] || return 1
+    done
+    # Also refuse an orphan process of this installed inode.
+    for xd_exe in "${VWARD_PROC:-/proc}"/[0-9]*/exe; do
+        [ ! "$BIN" -ef "$xd_exe" ] || return 1
+    done
+}
+
+xray_version_authority() {
+    [ ! -L "$1" ] && [ -O "$1" ] || return 1
+    LC_ALL=C ls -ld "$1" 2>/dev/null | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}'
+}
+
+xray_exact_version() (
+    [ -f "$1" ] && [ -x "$1" ] && xray_version_authority "$1" && xray_version_authority "${1%/*}" || exit 1
+    command -v timeout >/dev/null 2>&1 || exit 1
+    umask 077
+    xv_file=$(mktemp "${TMPDIR:-/tmp}/vward-xray-version.XXXXXX") || exit 1
+    trap 'rm -f "$xv_file"' EXIT
+    ( ulimit -f 1 && exec timeout -s KILL 2 "$1" version ) >"$xv_file" 2>/dev/null || exit 1
+    LC_ALL=C awk 'NR == 1 && $1 == "Xray" && length($2) <= 23 &&
+      $2 ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {print $2; found=1}
+      END {if (!found) exit 1}' "$xv_file"
+)
+
+xray_pinned_candidate() (
+    xray_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || exit 1
+    [ -f "$ENGINE_SHARE/version" ] && xray_version_authority "$ENGINE_SHARE/version" || exit 1
+    [ -f "$BIN" ] && xray_version_authority "$BIN" && xray_version_authority "$ENGINE_SHARE" || exit 1
+    xp_old_sha=$(sha256_of "$BIN") || exit 1
+    case "$xp_old_sha" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#xp_old_sha}" -eq 64 ] || exit 1
+    xp_old=$(xray_exact_version "$BIN") || exit 1
+    [ "$(head -c 64 "$ENGINE_SHARE/version")" = "$xp_old" ] || exit 1
+    awk -v old="$xp_old" -v new="$XRAY_VERSION" 'BEGIN {
+        split(old,o,"."); split(new,n,".");
+        for (i=1;i<=3;i++) {
+            if (o[i]+0 < n[i]+0) exit 0;
+            if (o[i]+0 > n[i]+0) exit 1;
+        }
+        exit 1;
+    }' || exit 1
+    xp_arch=$(engine_arch) || exit 1
+    xp_zip=$(xray_zip "$xp_arch") || exit 1
+    xp_token=$(printf '%s\n' xray-dormant-candidate-v2 "$xp_old" "$xp_old_sha" "$XRAY_VERSION" "$xp_arch" "$xp_zip" | sha256sum | cut -d' ' -f1) || exit 1
+    [ "${#xp_token}" -eq 64 ] || exit 1
+    printf 'installed=%s\ncandidate=%s\narch=%s\ntoken=%s\n' "$xp_old" "$XRAY_VERSION" "$xp_arch" "$xp_token"
+)
+
 op_install() {
+    xi_pin=${1:-}
+    if [ -n "$xi_pin" ]; then
+        case "$xi_pin" in *[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#xi_pin}" -eq 64 ] || die invalid_candidate 64
+        [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
+    fi
     mkdir -p "$ENGINE_SHARE" || die write_failed
     read -r XI_PID _ < /proc/self/stat 2>/dev/null || XI_PID=$$
     if ! mkdir "$ENGINE_SHARE/.install.lock" 2>/dev/null; then
@@ -138,6 +235,7 @@ op_install() {
     [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required
     [ ! -L "$BIN" ] && [ ! -L "$ENGINE_SHARE/version" ] || die unsafe_install_target
     [ ! -e "$ENGINE_SHARE/version" ] || [ -f "$ENGINE_SHARE/version" ] || die unsafe_install_target
+    [ -z "$xi_pin" ] || [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
     xi_version_before=-
     [ ! -f "$ENGINE_SHARE/version" ] || xi_version_before=$(sha256_of "$ENGINE_SHARE/version")
     [ ! -x "$BIN" ] || [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" != "$XRAY_VERSION" ] || { echo "result=unchanged"; return 0; }
@@ -146,13 +244,22 @@ op_install() {
     [ "$#" -eq 3 ] || die arch_unsupported
     mkdir -p "$ENGINE_SHARE" || die write_failed
     TMPD=$(mktemp -d "$ENGINE_SHARE/.install.XXXXXX" 2>/dev/null) || die write_failed
+    xi_url=$XRAY_URL
+    [ -z "$xi_pin" ] || xi_url=https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION
     get -fsSL --connect-timeout 15 --max-time 600 --max-filesize 67108864 \
-        -o "$TMPD/x.zip" "$XRAY_URL/$1" 2>/dev/null || die download_failed
+        -o "$TMPD/x.zip" "$xi_url/$1" 2>/dev/null || die download_failed
     [ "$(sha256_of "$TMPD/x.zip")" = "$2" ] || die checksum_mismatch
-    unzip_one "$TMPD/x.zip" "$3" "$TMPD/xray" || die package_damaged
+    xi_unpack=legacy
+    [ -z "$xi_pin" ] || xi_unpack=pinned
+    unzip_one "$TMPD/x.zip" "$3" "$TMPD/xray" "$xi_unpack" || die package_damaged
     rm -f "$TMPD/x.zip"
     chmod 0755 "$TMPD/xray" || die write_failed
-    "$TMPD/xray" version >/dev/null 2>&1 || die binary_not_runnable
+    if [ -n "$xi_pin" ]; then
+        [ "$(xray_exact_version "$TMPD/xray")" = "$XRAY_VERSION" ] || die binary_version_mismatch
+        [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
+    else
+        "$TMPD/xray" version >/dev/null 2>&1 || die binary_not_runnable
+    fi
     [ ! -L "$BIN" ] && [ ! -L "$ENGINE_SHARE/version" ] || die unsafe_install_target
     [ ! -e "$ENGINE_SHARE/version" ] || [ -f "$ENGINE_SHARE/version" ] || die unsafe_install_target
     xi_version_now=-
@@ -571,7 +678,7 @@ pid_of() {
 start_one() {
     mkdir -p "$ENGINE_RUN" || return 1
     [ -z "$(pid_of "$1")" ] || return 0
-    rm -f "$ENGINE_RUN/v$1.down"
+    rm -f "$ENGINE_RUN/v$1.down" "$ENGINE_RUN/v$1.restart-probe" "$ENGINE_RUN/v$1.fallback-ok"
     (
         # Two threads, as the tunnel engine: the router keeps the rest.
         GOMAXPROCS=${VWARD_VLESS_THREADS:-2} GOGC=50 GODEBUG=madvdontneed=1
@@ -643,12 +750,87 @@ stop_one() {
     [ -z "$pf" ] || [ "$(cat "${VWARD_PROC:-/proc}/$pf/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-xray}" ] || pf=
     ps_=$( { [ -z "$pf" ] || echo "$pf"; procs_of "$1"; } | sort -u | tr '\n' ' ')
     [ -z "$ps_" ] || { kill $ps_ 2>/dev/null; sleep 1; kill -9 $ps_ 2>/dev/null; }
-    rm -f "$ENGINE_RUN/v$1.pid"
+    rm -f "$ENGINE_RUN/v$1.pid" "$ENGINE_RUN/v$1.restart-probe" "$ENGINE_RUN/v$1.fallback-ok"
 }
 
-# connected NAME [URL]: a page opened through the tunnel's adapter (no VLESS handshake to read).
+# connected NAME: a page opened through the tunnel's adapter (no VLESS handshake to read).
 connected() {
-    "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$(adapter_of "$1")" --connect-timeout 5 --max-time 8 "${2:-$CHECK_URL}" </dev/null 2>/dev/null
+    http_probe "$(adapter_of "$1")" "$CHECK_URL"
+}
+
+http_probe() {
+    probe_device=$1
+    shift
+    "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$probe_device" --connect-timeout 5 --max-time 8 "$@" </dev/null 2>/dev/null
+}
+
+lookup_completed() {
+    probe_lookup=${1#* }
+    case "$probe_lookup" in ''|*[!0-9.]*) return 1 ;; *[1-9]*) return 0 ;; esac
+    return 1
+}
+
+primary_probe() {
+    primary_rc=0
+    primary_reply=$(http_probe "$1" -w '%{http_code} %{time_namelookup}' "$CHECK_URL") || primary_rc=$?
+    primary_http=${primary_reply%% *}
+    case "$primary_http" in [0-9][0-9][0-9]) ;; *) primary_http=unknown; return 2 ;; esac
+    case "$primary_rc:$primary_http" in
+        0:200) return 0 ;;
+        0:2??) [ "$CHECK_URL" = http://1.1.1.1/cdn-cgi/trace ] || return 0 ;;
+        7:000|52:000|55:000|56:000) return 1 ;;
+        28:000)
+            case "$PRIMARY_CHECK_HOST" in
+                ''|*[!0-9.]*) lookup_completed "$primary_reply" && return 1 ;;
+                *) return 1 ;;
+            esac ;;
+    esac
+    return 2
+}
+
+secondary_dns_probe() {
+    dns_probe_bin=${VWARD_VLESS_DNS_PROBE_BIN:-}
+    if [ -z "$dns_probe_bin" ]; then
+        dns_probe_arch=$(engine_arch) || return 2
+        dns_probe_bin=${VWARD_ROOT_PREFIX:-}/opt/share/vward/dns-media/vward-dns-linux-$dns_probe_arch
+    fi
+    [ -x "$dns_probe_bin" ] && [ -f "$dns_probe_bin" ] && [ ! -L "$dns_probe_bin" ] && [ -O "$dns_probe_bin" ] || return 2
+    LC_ALL=C ls -ld "$dns_probe_bin" 2>/dev/null |
+        awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' || return 2
+    "$dns_probe_bin" check-path "$1" </dev/null >/dev/null 2>&1
+    case $? in 0) secondary_dns=0; return 0 ;; 1) secondary_dns=1; return 1 ;; esac
+    return 2
+}
+
+# Xray's TUN can complete TCP locally before contacting the VLESS server.
+# Require a real HTTP reply. If system DNS is unavailable, query the backup
+# provider by IP through the same device. A captive-portal redirect is unknown.
+secondary_probe() {
+    secondary_rc=0
+    secondary_dns=
+    probe_reply=$(http_probe "$1" -w '%{http_code} %{time_namelookup}' "$SECONDARY_CHECK_URL") || secondary_rc=$?
+    secondary_http=${probe_reply%% *}
+    case "$secondary_http" in [0-9][0-9][0-9]) ;; *) secondary_http=unknown; return 2 ;; esac
+    [ "$secondary_rc" != 0 ] || { [ "$secondary_http" = "$SECONDARY_CHECK_HTTP" ] && return 0; return 2; }
+    [ "$secondary_http" = 000 ] || return 2
+    case "$secondary_rc" in
+        7|52|55|56) return 1 ;;
+        28) if [ "$SECONDARY_CHECK_HTTP" = 200 ] || lookup_completed "$probe_reply"; then return 1; fi ;;
+        6) [ "$SECONDARY_CHECK_HTTP" = 204 ] || return 2 ;;
+        *) return 2 ;;
+    esac
+    secondary_dns=unknown
+    secondary_dns_probe "$1"
+}
+
+supervise_start() {
+    start_one "$1" || return 1
+    : > "$ENGINE_RUN/v$1.restart-probe" || :
+}
+
+supervise_recovered() {
+    if [ -e "$ENGINE_RUN/v$1.restart-probe" ]; then log "restart_recovered $2|probe=$3"; fi
+    rm -f "$ENGINE_RUN/v$1.miss" "$ENGINE_RUN/v$1.fails" "$ENGINE_RUN/v$1.restart-probe"
 }
 
 step() { { printf 'step=%s\n' "$1" >&3; } 2>/dev/null || :; }
@@ -666,7 +848,7 @@ op_add() {
     [ -n "$desc" ] || desc=VLESS
     case "$desc" in *'"'*|*"$(printf '\134')"*) die invalid_description 64 ;; esac
     [ -x "$BIN" ] && [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" = "$XRAY_VERSION" ] ||
-        { step download; ( TMPD=; trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
+        { step download; ( TMPD=; XL_LOCKED=0; trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
     mkdir -p "$ENGINE_ETC" && chmod 0700 "$ENGINE_ETC" || die write_failed
     n=$(free_slot) || die engine_full
     k=$(free_opkgtun) || die no_free_tunnel
@@ -760,10 +942,11 @@ op_supervise() {
         ! failover_busy "$n" || continue
         if [ -z "$(pid_of "$n")" ]; then
             restart_due "$n" "$name" || continue
-            start_one "$n" && started=$((started + 1)) && log "restart_attempted $name"
+            supervise_start "$n" && started=$((started + 1)) && log "restart_attempted $name"
             continue
         fi
-        link_up "$(adapter_of "$name")"
+        adapter=$(adapter_of "$name")
+        link_up "$adapter"
         case $? in
             1) : > "$ENGINE_RUN/v$n.down"; continue ;;
             2) continue ;;
@@ -771,16 +954,51 @@ op_supervise() {
         if recent "$n"; then rm -f "$ENGINE_RUN/v$n.down" "$ENGINE_RUN/v$n.miss"; continue; fi
         restart_reason=adapter_cycle
         if [ ! -e "$ENGINE_RUN/v$n.down" ]; then
-            connected "$name" </dev/null && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            primary_result=0
+            primary_probe "$adapter" || primary_result=$?
+            if [ "$primary_result" = 0 ]; then
+                supervise_recovered "$n" "$name" primary
+                [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ] || rm -f "$ENGINE_RUN/v$n.fallback-ok"
+                continue
+            fi
             # Not this module's decision (one decision, one agent): VWARD's tunnel for routes
-            # under the tunnel guard (it restarts, changes the server, takes the reserve
-            # channel), or no internet at the provider (a restart or another server would not
-            # help and could leave a working server).
-            if guard_owns "$name" || ! wan_alive; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
+            # under the tunnel guard (it restarts, changes the server, takes the reserve channel).
+            if guard_owns "$name"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
+            if [ "$primary_result" = 2 ]; then
+                rm -f "$ENGINE_RUN/v$n.miss"
+                log "probe_primary_unverified $name|primary_rc=$primary_rc|primary_http=$primary_http"
+                continue
+            fi
+            # No internet at the provider: restarting would not help.
+            if ! wan_alive "$adapter"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
             # Confirm a repeated primary failure against the other health-check address
             # on the same adapter before a restart or automatic server switch.
-            [ -e "$ENGINE_RUN/v$n.miss" ] || { : > "$ENGINE_RUN/v$n.miss"; continue; }
-            connected "$name" "$SECONDARY_CHECK_URL" && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            if [ ! -e "$ENGINE_RUN/v$n.miss" ]; then
+                : > "$ENGINE_RUN/v$n.miss"
+                if [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ]; then log "probe_primary_failed $name|primary_rc=$primary_rc"; fi
+                continue
+            fi
+            secondary_result=0
+            secondary_probe "$adapter" || secondary_result=$?
+            secondary_details="primary_rc=$primary_rc|secondary_rc=$secondary_rc|secondary_http=$secondary_http"
+            [ -z "$secondary_dns" ] || secondary_details="$secondary_details|secondary_dns=$secondary_dns"
+            case "$secondary_result" in
+                0)  fallback_event=probe_fallback_ok
+                    [ -z "$secondary_dns" ] || fallback_event=probe_fallback_dns_ok
+                    previous_fallback=
+                    [ ! -r "$ENGINE_RUN/v$n.fallback-ok" ] || read -r previous_fallback < "$ENGINE_RUN/v$n.fallback-ok"
+                    if [ "$previous_fallback" != "$fallback_event" ]; then
+                        printf '%s\n' "$fallback_event" > "$ENGINE_RUN/v$n.fallback-ok"
+                        log "$fallback_event $name|$secondary_details"
+                    fi
+                    if [ -z "$secondary_dns" ]; then supervise_recovered "$n" "$name" secondary
+                    else rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; fi
+                    continue ;;
+                2)  log "probe_unverified $name|$secondary_details"
+                    continue ;;
+            esac
+            rm -f "$ENGINE_RUN/v$n.fallback-ok"
+            log "probe_failed $name|$secondary_details"
             # Tests of an already running tunnel are part of VPN recovery,
             # even when the components agent executes the restart itself.
             recovery_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
@@ -806,18 +1024,18 @@ op_supervise() {
         restart_due "$n" "$name" || continue
         echo $((fails + 1)) > "$ENGINE_RUN/v$n.fails"
         stop_one "$n"
-        start_one "$n" && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
+        supervise_start "$n" && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
     done < "$TUNNELS"
     [ "$started" = 0 ] && echo "result=unchanged" || echo "result=changed"
 }
 
-# profile: the device profile, once a run and only when a tunnel is silent (VWARD's tunnel for
-# routes, the provider's device). Without it the module decides as before.
+# An incomplete profile does not authorize an automatic restart, even
+# if it happened to fill in a WAN variable before reporting failure.
 profile() {
     [ -z "${PROFILED:-}" ] || return 0
-    PROFILED=1
+    PROFILED=1 PROFILE_VERIFIED=0
     pl=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
-    { [ -r "$pl" ] && . "$pl" && vward_profile_load; } >/dev/null 2>&1 || :
+    if { [ -r "$pl" ] && . "$pl" && vward_profile_load; } >/dev/null 2>&1; then PROFILE_VERIFIED=1; fi
 }
 
 # guard_owns NAME: NAME is VWARD's tunnel for routes and the tunnel guard (network agent) is on.
@@ -829,15 +1047,15 @@ guard_owns() {
         [ ! -e "${VWARD_ETC:-/opt/etc/vward}/tunnel-guard.disabled" ]
 }
 
-# wan_alive: a page opens through the provider's device (unknown device: yes, as before).
-wan_alive() {
+# A known independent WAN is a prerequisite, never a fallback for
+# the protected tunnel's own probe.
+wan_alive() (
     profile
-    vward_valid_ifname "${VWARD_WAN_DEVICE:-}" 2>/dev/null || return 0
-    for wu in "$CHECK_URL" http://1.0.0.1/cdn-cgi/trace; do
-        "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$VWARD_WAN_DEVICE" --connect-timeout 5 --max-time 8 "$wu" </dev/null 2>/dev/null && return 0
-    done
-    return 1
-}
+    [ "${PROFILE_VERIFIED:-0}" = 1 ] || return 2
+    vward_valid_ifname "${VWARD_WAN_DEVICE:-}" 2>/dev/null &&
+        [ "$VWARD_WAN_DEVICE" != "${1:-}" ] || return 2
+    primary_probe "$VWARD_WAN_DEVICE" || secondary_probe "$VWARD_WAN_DEVICE"
+)
 
 # kick NAME: a restart unless the program has just been (re)started (the guard's own
 # attempt when the server stops answering).
@@ -1271,8 +1489,15 @@ sentinel_reload() { [ ! -x /opt/bin/vward-sentinel.sh ] || /opt/bin/vward-sentin
 
 case "${1:-}" in
     install) op_install ;;
+    pinned-update) [ "$#" -eq 1 ] || die usage 64; xray_pinned_candidate || die candidate_unavailable 75 ;;
+    install-pinned)
+        [ "$#" -eq 2 ] || die usage 64
+        case "$2" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#2}" -eq 64 ] || die invalid_candidate 64
+        xray_lifecycle_lock
+        op_install "$2" ;;
     servers) [ "$#" -eq 2 ] || die usage 64; op_servers "$2" ;;
-    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
+    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; xray_lifecycle_lock; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
     remove) [ "$#" -eq 2 ] || die usage 64; op_remove "$2"; sentinel_reload ;;
     restart) [ "$#" -eq 2 ] || die usage 64; op_restart "$2" ;;
     kick) [ "$#" -eq 2 ] || die usage 64; op_kick "$2" ;;

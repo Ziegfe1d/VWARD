@@ -28,6 +28,10 @@ const DOMAIN = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,6
 
 /* ---------- Иконки: одна сетка 24×24, одна толщина линии ---------- */
 const ICON_PATHS = {
+  aiCanva: '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="9.5" r="1"/><path d="m5 16 4-4 3 3 3.5-4 4.5 5"/>',
+  aiChat: '<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l.9-2.5a7.5 7.5 0 1 1 13.1-5zM9 10h7m-7 3.5h5"/>',
+  aiClaude: '<path d="M12 3.5v4m0 9v4M3.5 12h4m9 0h4M6 6l2.8 2.8m6.4 6.4L18 18M6 18l2.8-2.8m6.4-6.4L18 6"/><circle cx="12" cy="12" r="2"/>',
+  aiCopilot: '<rect x="4" y="5" width="11" height="9.5" rx="3"/><path d="M10 14.5V16a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3v-4a3 3 0 0 0-3-3h-2"/>',
   tools: '<path d="M14.7 6.3a4 4 0 0 0-5.3 5.3L4 17v3h3l5.4-5.4a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.6-.4-.4-2.6z"/>',
   home: '<path d="M4 10.5 12 4l8 6.5"/><path d="M6 9v11h4.5v-5.5h3V20H18V9"/>',
   platform: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
@@ -104,10 +108,10 @@ async function apiFetch(url, options) {
   try { r = await fetch(url, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, options || {}, { signal: controller.signal })); }
   catch (e) { clearTimeout(timer); throw new Error(e.name === 'AbortError' ? 'роутер не ответил за 20 секунд' : 'нет связи с роутером'); }
   r.vwardDone = () => clearTimeout(timer);
-  if (r.status === 401) { showLogin(); throw new Error('нужно войти'); }
+  if (r.status === 401) { if (r.vwardDone) r.vwardDone(); showLogin(); throw new Error('нужно войти'); }
   if (r.status === 403 && r.headers.get('Content-Type') && r.headers.get('Content-Type').includes('json')) {
     const x = await r.clone().json().catch(() => ({}));
-    if (x.error === 'device_not_registered') { showDeviceBlocked(); throw new Error('устройство не зарегистрировано'); }
+    if (x.error === 'device_not_registered') { if (r.vwardDone) r.vwardDone(); showDeviceBlocked(); throw new Error('устройство не зарегистрировано'); }
   }
   return r;
 }
@@ -254,6 +258,10 @@ function stabCheckRows(k) {
 const stabCls = i => i == null ? '' : i >= 95 ? 'ok' : i >= 80 ? 'warn' : 'crit';
 const pct = x => x == null ? '—' : (Math.round(x * 1000) / 10).toString().replace('.', ',') + '%';
 const API_ERRORS = {
+  receipt_not_found: 'результат операции не найден', ai_bulk_interrupted: 'операция прервана; проверь журнал восстановления',
+  service_job_interrupted: 'изменение сервиса прервано; проверьте журнал восстановления',
+  invalid_probe_method: 'неизвестный метод проверки', invalid_probe_timeout: 'тайм-аут от 5 до 15 секунд',
+  service_conflict: 'настройки сервиса конфликтуют', service_confirmation_required: 'подтвердите состав списка',
   reference_preview_changed: 'настройки изменились после предпросмотра; перечитай состояние и повтори выбор',
   jq_broken: 'на роутере не работает программа jq - переустановите её: opkg install --force-reinstall jq',
   upstream_not_encrypted: 'сначала зашифруйте выход AdGuard Home (https://... в «Upstream DNS-серверы»)', invalid_mac: 'неверный MAC-адрес',
@@ -262,7 +270,7 @@ const API_ERRORS = {
   not_upgradable: 'обновление уже не нужно - проверьте ещё раз', ext_update_busy: 'уже идёт проверка или установка',
   notes_unavailable: 'описание версии не найдено', invalid_version: 'неверная версия',
   smartdns_agh_failed: 'AdGuard Home не принял изменение строк Smart DNS', smartdns_agh_unavailable: 'модуль AdGuard Home не установлен', upstream_file_unsupported: 'upstream AdGuard Home заданы файлом - строки Smart DNS меняйте в нём вручную',
-  this_device_not_registered: 'это устройство не зарегистрировано в Keenetic - вы потеряли бы доступ', devices_unavailable: 'список устройств Keenetic сейчас недоступен', device_not_registered: 'устройство не зарегистрировано в Keenetic', host_not_allowed: 'VWARD открыт по чужому имени - откройте его по IP-адресу роутера или добавьте имя в ALLOWED_HOSTS файла /opt/etc/vward/console/auth.conf',
+  this_device_not_registered: 'это устройство не зарегистрировано в Keenetic - вы потеряли бы доступ', devices_unavailable: 'список устройств Keenetic сейчас недоступен', device_not_registered: 'устройство не зарегистрировано в Keenetic', host_not_allowed: 'Адрес панели не разрешён. Открой локальный адрес или проверь имя KeenDNS',
   file_closed: 'файл закрыт: в нём ключи или пароли', not_found: 'не найдено', invalid_path: 'недопустимый путь', folder_missing: 'папки нет на роутере',
   not_a_file: 'это не файл', not_a_folder: 'это не папка', invalid_root: 'неизвестная папка',
   updater_busy: 'идёт обновление, повторите позже', confirmation_required: 'требуется подтверждение',
@@ -289,16 +297,23 @@ const API_ERRORS = {
   profile_verification_failed: 'профиль устройства не принял новый туннель, изменения отменены',
   rollback_incomplete: 'откат не завершён: проверьте маршруты групп в веб-интерфейсе Keenetic',
   temporary_file_unavailable: 'нет места для временного файла', component_disabled: 'компонент выключен: включите его в «Система → Компоненты»',
-  core_component: 'базовый компонент нельзя выключить', wrong_credentials: 'неверный логин или пароль', invalid_mac: 'неверный MAC-адрес', invalid_backup: 'неверное имя копии', unknown_backup: 'копия не найдена', backup_damaged: 'копия повреждена', backup_failed: 'не удалось создать копию', restore_failed: 'не удалось восстановить', adguard_rejected: 'AdGuard Home не принял изменение', unknown_filter: 'такого списка нет в AdGuard Home', invalid_service: 'неизвестный сервис', invalid_setting: 'неизвестная настройка', invalid_name: 'недопустимое название', invalid_password: 'пароль: только латиница, цифры и обычные знаки, до 128 символов', too_many_attempts: 'слишком много попыток - подождите 5 минут',
+  core_component: 'базовый компонент нельзя выключить', wrong_credentials: 'неверный логин или пароль', invalid_mac: 'неверный MAC-адрес', invalid_backup: 'неверное имя копии', unknown_backup: 'копия не найдена', backup_damaged: 'копия повреждена', backup_failed: 'не удалось создать копию', restore_failed: 'не удалось восстановить', adguard_rejected: 'AdGuard Home не принял изменение', unknown_filter: 'такого списка нет в AdGuard Home', invalid_service: 'неизвестный сервис', https_required: 'Для этого имени панели нужен защищённый адрес HTTPS', local_access_settings_only: 'Настройки доступа меняются только по локальному адресу панели', disable_keendns_first: 'Сначала отключи доступ к панели через KeenDNS', invalid_setting: 'неизвестная настройка', invalid_name: 'недопустимое название', invalid_password: 'пароль: только латиница, цифры и обычные знаки, до 128 символов', too_many_attempts: 'слишком много попыток - подождите 5 минут',
   router_auth_unavailable: 'роутер не ответил на проверку пароля', invalid_login: 'недопустимый логин', auth_required: 'нужно войти', invalid_url: 'неверный адрес: нужен https без пробелов и логина', invalid_format: 'неизвестный формат списка',
   adguard_unavailable: 'AdGuard Home не ответил', adguard_not_configured: 'AdGuard Home не подключён: нет адреса в профиле роутера', adguard_auth_required: 'AdGuard Home требует логин и пароль — подключение не настроено', invalid_search: 'в поиске допустимы буквы, цифры, точки и дефисы', invalid_category: 'нет такой категории', invalid_component: 'нет такого компонента', retired_part: 'эта часть заморожена и не включается', registry_unavailable: 'реестр компонентов недоступен',
   // fix.31: the codes the Panel showed as they are.
   smartdns_doh_component: 'В Keenetic нет компонента «Прокси-сервер DNS-over-HTTPS»: установите его в веб-интерфейсе Keenetic («Общие настройки» → «Изменить набор компонентов»), роутер перезагрузится',
+  doh_catalog_unverified: 'список серверов не прочитан', stale_doh_catalog: 'список изменился, повторите выбор',
+  doh_server_duplicate: 'этот адрес уже есть', doh_server_in_use: 'сервер используется; привязка оставлена без изменений',
+  doh_usage_unverified: 'привязки не удалось проверить', doh_catalog_full: 'список серверов заполнен',
   smartdns_not_configured: 'Smart DNS не настроен: укажите сервер DoH в разделе «ИИ-сервисы»',
   smartdns_server_ambiguous: 'у этого сервера несколько адресов: вставьте точный адрес в поле «Свой сервер DoH» и нажмите «Убрать по адресу»', smartdns_keenetic_full: 'лимит Smart DNS в Keenetic исчерпан (8 из 8 доменов)',
   service_list: 'список сервиса не создан в Keenetic', invalid_arguments: 'неверные параметры запроса', helper_failed: 'действие завершилось без ответа',
   doh_limit: 'в Keenetic нет места для ещё одного сервера DNS-over-HTTPS', doh_remove_failed: 'Keenetic не удалил строку Smart DNS', doh_remove_unsafe: 'строка Smart DNS используется не только VWARD: не удалена',
-  package_install_refused: 'установка пакета отклонена проверкой безопасности или зависимостей', package_recovery_required: 'нужно разобрать незавершённую установку пакета', engine_in_use: 'у движка уже есть настроенные туннели', install_recovery_required: 'нужно разобрать незавершённую установку Xray', unzip_unavailable: 'не найдена программа распаковки ZIP',
+  candidate_changed_or_busy: 'кандидат изменился или ядро уже используется',
+  candidate_version_mismatch: 'версия файла не совпала с подтверждённой',
+  readback_failed_rolled_back: 'проверка после установки не прошла, прежнее ядро возвращено',
+  readback_failed_recovery_retained: 'проверка после установки не прошла, копия для восстановления сохранена',
+  package_install_refused: 'установка пакета отклонена проверкой безопасности или зависимостей', package_recovery_required: 'нужно разобрать незавершённую установку пакета', engine_in_use: 'у движка уже есть настроенные туннели', install_recovery_required: 'сначала восстановите незавершённую установку движка', candidate_changed: 'кандидат изменился, обновите карточку компонента', candidate_required: 'для установленного движка нужно подтвердить точную сборку', unzip_unavailable: 'не найдена программа распаковки ZIP',
   smartdns_off: 'Smart DNS выключен: включите его на странице «DNS»', settings_busy: 'настройки сохраняются, повторите через секунду',
   smartdns_dead: 'Smart DNS-сервер не отвечает', smartdns_unknown: 'ответ Smart DNS-сервера не подтверждён', list_dns_shared_domain: 'домен используется другим списком: нет права менять его DNS', list_dns_reference_only: 'DNS или список изменены вне операции: запись остановлена', list_dns_conflict: 'для домена уже настроен другой DNS-сервер', list_dns_concurrent: 'настройки изменились во время операции', list_dns_write_failed: 'роутер отклонил запись DNS списка', list_dns_verification_failed: 'результат записи DNS не подтверждён',
   list_dns_active: 'сначала выберите для списка VPN или Провайдер, затем меняйте домены или удаляйте список', operation_still_running: 'операция ещё выполняется, результат появится в журнале', install_busy: 'установка Xray уже выполняется', install_concurrent: 'файлы Xray изменились во время загрузки',
@@ -603,10 +618,12 @@ function probeText(r) {
   const hints = [...new Set((x.hints || []).map(h => h.category))];
   const s = siteState(r);
   const head2 = s.blocked ? esc(x.value) + ': заблокирован в AdGuard Home' : s.smart && !routes.length ? esc(x.value) + ': настроен Smart DNS' : head;
-  // One line says it: «claude.ai: напрямую - не входит ни в один список» (no «Основание» repeating it).
-  const head3 = !routes.length && !(x.groups || []).length && !s.blocked && !s.smart ? esc(x.value) + ': напрямую - не входит ни в один список' : head2;
+  const configAvailable = x.config_read !== false;
+  const noListMatch = !routes.length && !(x.groups || []).length;
+  const head3 = !s.blocked && !s.smart && (!configAvailable || noListMatch)
+    ? esc(x.value) + (configAvailable ? ': в полученном снимке совпадений в доменных списках не найдено' : ': настройки доменных списков недоступны') : head2;
   return '<p class="probe-verdict ' + (routes.length || s.blocked ? 'vpn' : '') + '">' + head3 + '</p>' + kv([
-    head3 === head2 ? ['Основание', why] : null,
+    configAvailable && head3 === head2 ? ['Основание', why] : null,
     s.smart ? ['Smart DNS', s.smartOwn ? 'задан для домена' : 'задан для родительского домена'] : null,
     s.agh ? ['AdGuard Home', s.blocked ? (s.userBlock ? 'блокировка пользовательским правилом' : 'блокировка списком фильтрации') : 'не фильтруется'] : null,
     hints.length ? ['В каталоге сервисов', hints.slice(0, 3).join(', ')] : null
@@ -627,6 +644,8 @@ const ADSV = { filter: 'all', search: '', blockedSearch: '', allowedSearch: '', 
 // Files page: the open folder.
 const FILES = { root: '', path: '' };
 const LOADERS = {
+  dohScope: () => apiGet('doh-service').then(x => x && x.error === 'native_admission_required' ? {ok:true, scope:'off'} : x),
+  componentVersions: () => apiGet("component-versions"),
   status: () => apiGet('status'), route: () => apiGet('route-data'), update: () => apiGet('update-data'), lists: () => apiGet('lists-data'),
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
@@ -666,12 +685,12 @@ function cacheWrite(k) {
   const v = JSON.stringify({ t: Date.now(), d: S[k] });
   if (v.length < CACHE_MAX) { try { localStorage.setItem('vward-cache-' + k, v); } catch (e) { /* хранилище браузера недоступно */ } }
 }
-function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; lastWan = null; }
+function cacheDrop() { CACHE_KEYS.forEach(k => store.del('vward-cache-' + k)); S.cached = {}; lastWan = null; delete S.dohScope; }
 const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
 // asking them every 15 seconds only loaded the router. An action reloads what it changed.
-const KEY_TTL = { off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
+const KEY_TTL = { componentVersions: 290, dohScope: 60, off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
   https: 290, security: 290, services: 290, update: 110, ext: 590, backups: 290, cron: 110, listsOverview: 110, awgOverview: 25 };
 // «Запустить проверку»: the progress, the result or the error stay on the page (the bell is only
 // an extra channel). load() keeps errors in S.errors, so a failed run is not reported as done.
@@ -795,7 +814,7 @@ const PAGES = [
   // ИИ-сервисы (owner 2026-10-17): each AI service through VPN, Smart DNS or the provider.
   { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['ai', 'status', 'config'] },
   // Programs VWARD works with (AdGuard Home, later its own tunnel engine): each has its page here.
-  { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
+  { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'componentVersions', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
   { id: 'system', title: 'Система', icon: 'platform', group: 'VWARD', data: ['status', 'diag', 'security', 'config', 'stab', 'cron', 'cleanup', 'backups', 'update', 'ext'] },
   { id: 'settings', title: 'Настройки', icon: 'sliders', group: 'VWARD', data: ['security', 'auth', 'status', 'config'] },
   // The raw journals: diagnostics to save or send; each section shows its own events itself.
@@ -856,14 +875,15 @@ const LOG_TABS = [
   { id: 'supervisor', label: 'Агент компонентов' }, { id: 'housekeeping', label: 'Обслуживание' }, { id: 'integrity', label: 'Целостность файлов' }, { id: 'off', label: 'Отключение VWARD' }
 ];
 // «Все»: every journal in one timeline (first, and open by default).
-const LOG_VIEW = [{ id: 'all', label: 'Все' }].concat(LOG_TABS);
+const LOG_VIEW = [{ id: 'all', label: 'Все' }, { id: 'vward', label: 'VWARD' }, { id: 'keenetic', label: 'Keenetic' }].concat(LOG_TABS);
 const logLabel = id => (LOG_VIEW.find(t => t.id === id) || {}).label || id;
+const logUnified = id => id === 'all' || id === 'vward' || id === 'keenetic';
 // logTime LINE: the time an entry starts with («2026-10-04 11:40:12», «…+0300», «…T…Z»), or null.
-function logTime(line) {
-  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?/.exec(line);
+function logTime(line, routerZone) {
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?/.exec(line);
   if (!m) return null;
-  const tz = !m[3] ? '' : m[3] === 'Z' ? 'Z' : m[3].replace(/^([+-]\d{2}):?(\d{2})$/, '$1:$2');
-  const t = Date.parse(m[1] + 'T' + m[2] + tz);
+  const tz = (m[4] || routerZone || '').replace(/^([+-]\d{2}):?(\d{2})$/, '$1:$2');
+  const t = Date.parse(m[1] + 'T' + m[2] + (m[3] || '') + tz);
   return isNaN(t) ? null : t;
 }
 // mergeLogs PARTS: [{label, text}] as one timeline, oldest first; a line without a time
@@ -879,7 +899,8 @@ function logTime(line) {
 // Each journal on its own keeps its raw lines.
 function logRestamp(line, t) {
   const d = new Date(t), p2 = n => String(n).padStart(2, '0'), off = -d.getTimezoneOffset();
-  const stamp = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) +
+  const ms = d.getMilliseconds() ? '.' + String(d.getMilliseconds()).padStart(3, '0') : '';
+  const stamp = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + ms +
     (off < 0 ? '-' : '+') + p2(Math.floor(Math.abs(off) / 60)) + p2(Math.abs(off) % 60);
   return line.replace(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})?/, stamp);
 }
@@ -888,9 +909,9 @@ function mergeLogs(parts, newestFirst, info, limit) {
   parts.forEach(p => {
     let last = null, latest = null, n = 0;
     const text = String(p.text || ''), first = text.trim().split('\n')[0] || '';
-    text.split('\n').forEach(line => {
-      if (!line.trim()) return;
-      const t = logTime(line);
+    text.replace(/\n$/, '').split('\n').forEach(line => {
+      if (!line.trim() && !last) return;
+      const t = logTime(line, p.zone);
       if (t == null && last) { last.lines.push('    ' + line); return; }
       if (t == null) return;
       last = { t: t, n: entries.length, lines: ['[' + p.label + '] ' + logRestamp(line, t)] };
@@ -898,7 +919,7 @@ function mergeLogs(parts, newestFirst, info, limit) {
     });
     if (info) info.push({ label: p.label, last: latest, state: n ? 'ok' : /^Журнал недоступен/.test(first) ? 'error' : /^Журнал ещё не создан/.test(first) ? 'missing' : /^За последние \d+ ч записей нет/.test(first) ? 'quiet' : 'empty' });
   });
-  entries.sort((a, b) => newestFirst ? b.t - a.t || b.n - a.n : a.t - b.t || a.n - b.n);
+  entries.sort((a, b) => (newestFirst ? b.t - a.t : a.t - b.t) || a.n - b.n);
   // limit: the newest LIMIT entries of the timeline, in the chosen order.
   const kept = !limit || entries.length <= limit ? entries : newestFirst ? entries.slice(0, limit) : entries.slice(-limit);
   return kept.map(e => e.lines.join('\n')).join('\n');
@@ -922,7 +943,7 @@ const LOG_CODES = {
   ADAPTIVE_RU_OUT: 'Российские домены выведены из VPN', AUTO_VPN: 'Через VPN (автоподбор)', AUTO_DIRECT_MAINT: 'Снова напрямую', VPN_OK: 'Открывается через VPN', VPN_OK_RETRY: 'Открывается через VPN',
   DIRECT_OK: 'Открывается напрямую', DIRECT_UNSTABLE: 'Напрямую нестабильно', NO_IPV4: 'Нет IPv4-адреса', ADAPTIVE_NO_IPV4: 'Нет IPv4-адреса', RECHECK_ADAPTIVE: 'Повторная проверка',
   BROKEN_ISP_AND_VPN: 'Не открывается ни напрямую, ни через VPN', MAINT_BROKEN: 'Не открывается ни напрямую, ни через VPN', MAINT_VPN_OK: 'Открывается через VPN',
-  MAINT_STILL_BLOCKED: 'Проверка списка автоподбора: по-прежнему не открываются напрямую',
+  MAINT_STILL_BLOCKED: 'Проверка списка автоподбора',
   MAINT_NO_PATH: 'Проверка списка автоподбора: не открывается ни напрямую, ни через VPN', MAINT_VPN_DOWN: 'Проверка списка автоподбора: VPN сейчас не отвечает, его отказы не считаются',
   DROPPED: 'Убран из автоподбора: не открывается ни напрямую, ни через VPN', WOULD_DROP: 'Наблюдение: убрал бы из автоподбора - не открывается ни напрямую, ни через VPN',
   MODE: 'Автоподбор: режим записи', SANDBOX_AD_SKIP: 'Песочница: не отправил бы в VPN - реклама или счётчик', SANDBOX_DNS_BLOCK: 'Песочница: провайдер скрывает имя - отправил бы в VPN, адрес через туннель', SANDBOX_AD_GROUP: 'Песочница: убрал бы из VPN рекламу и счётчики', MAINT_ISP_UNKNOWN: 'Проверка через провайдера без ответа', MAINT_ISP_BAD: 'Провайдер не пропускает', MAINT_DIRECT_CONFIRM: 'Напрямую: подтверждение', MAINT_DIRECT_CONFIRM_WAIT: 'Напрямую: ждём подтверждения',
@@ -944,18 +965,37 @@ const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запр�
   silent_10min: 'AdGuard Home не отвечал 10 минут', fast: 'AdGuard Home не отвечал 15 с', update: 'плановый перезапуск AdGuard Home', keenetic_busy: 'Keenetic был занят',
   provider_silent: 'DNS провайдера тоже не отвечал', hourly_limit: 'уже выводился в этот час',
   adapter_cycle: 'интерфейс туннеля включился снова', both_probes_failed: 'оба контрольных адреса через туннель без ответа' };
+const VLESS_PROBE_EVENTS = {
+  restart_recovered: ['Xray: HTTP через туннель восстановился', 'ok'],
+  probe_primary_failed: ['Основная HTTP-проба через туннель завершилась сбоем', 'warn'],
+  probe_primary_unverified: ['Результат основной HTTP-пробы не удалось подтвердить', 'warn'],
+  probe_fallback_ok: ['Резервная HTTP-проба через туннель прошла', 'info'],
+  probe_fallback_dns_ok: ['Google DNS ответил через туннель', 'info'],
+  probe_failed: ['Обе проверки через туннель завершились сбоем', 'warn'],
+  probe_unverified: ['Результат резервной HTTP-пробы не удалось подтвердить', 'warn']
+};
 function logField(f) {
   const m = /^([a-z_]+)=(.*)$/i.exec(f), k = m ? m[1] : '', v0 = m ? m[2] : f;
   if ((!k || k === 'reason') && LOG_VALUES[v0]) return (k ? 'причина: ' : '') + LOG_VALUES[v0];
   let v = v0.replace(/\b(\d+)\.(\d{3,})\b/g, (x, a, b) => (Math.round(+(a + '.' + b) * 100) / 100).toString().replace('.', ','));
   // A time field, or a bare fraction with 3+ decimals (curl's time of a probe): seconds.
   if ((/time|took|elapsed|dur|wait/i.test(k) && /^\d+([.,]\d+)?$/.test(v)) || (!k && /^\d+\.\d{3,}$/.test(v0))) v += '\u00a0с';
-  return (k ? k.replace(/_/g, ' ') + ': ' : '') + v;
+  const label = k === 'primary_rc' ? 'код curl основной пробы' : k === 'secondary_rc' ? 'код curl резервной пробы' :
+    k === 'primary_http' ? 'HTTP-статус основной пробы' : k === 'secondary_http' ? 'HTTP-статус резервной пробы' :
+    k === 'secondary_dns' ? 'код прямой DNS-пробы' : k.replace(/_/g, ' ');
+  return (label ? label + ': ' : '') + v;
 }
 function logEntry(raw) {
   let src = '', line = raw.split('\n')[0], more = raw.split('\n').slice(1).map(x => x.trim()).filter(Boolean);
   const sm = /^\[([^\]]+)\] (.*)$/.exec(line); if (sm) { src = sm[1]; line = sm[2]; }
   const t = logTime(line), body = line.replace(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*\|?\s*/, '');
+  const native = /^KEENETIC\|(info|warn|error|unknown)\|([^|]*)\|(.*)$/.exec(body);
+  if (native) {
+    const component = native[2] || 'система';
+    const caption = { info: 'Информация', warn: 'Предупреждение', error: 'Ошибка', unknown: 'Уровень неизвестен' }[native[1]];
+    return { t: t, src: (src || 'Keenetic') + ' · ' + component + ' · ' + caption, code: 'KEENETIC', text: native[3], more: more,
+      level: native[1] === 'error' ? 'crit' : native[1] === 'warn' ? 'warn' : 'info' };
+  }
   // A code first, after «|» or a space (CONSOLE_CONFIG op ...): words instead.
   const cm = /^([A-Z][A-Z0-9_]{2,})(?:\s*\|\s*|\s+|$)/.exec(body), code = cm ? cm[1] : '';
   const parts = (cm ? body.slice(cm[0].length) : body).split('|').map(x => x.trim()).filter(Boolean);
@@ -978,6 +1018,13 @@ function logEntry(raw) {
     const event = parts[0] || '';
     const attempted = /^restart_attempted (OpkgTun[0-9])(?: on its adapter)?$/.exec(event);
     const started = /^started (OpkgTun[0-9]) by request$/.exec(event);
+    const probe = /^(\w+) (OpkgTun[0-9])$/.exec(event);
+    if (probe && Object.prototype.hasOwnProperty.call(VLESS_PROBE_EVENTS, probe[1])) {
+      const state = VLESS_PROBE_EVENTS[probe[1]];
+      return { t: t, src: src, code: code, text: state[0],
+        more: ['Туннель ' + probe[2]].concat(parts.slice(1).map(p => p === 'probe=primary' ? 'Основная проба' :
+          p === 'probe=secondary' ? 'Резервная проба' : logField(p)), more), level: state[1] };
+    }
     const country = /^failover (OpkgTun[0-9]): applied server country could not be verified, current server kept$/.exec(event);
     if (country) return { t: t, src: src, code: code,
       text: 'Не удалось определить страну действующего VPN-сервера. Сервер сохранён.',
@@ -990,6 +1037,65 @@ function logEntry(raw) {
         level: attempted ? 'warn' : 'info' };
     }
   }
+  if ((!src || src === 'VPN') && code === 'DISABLED_BY_USER' && /^restored=[01]$/.test(parts.join(' '))) {
+    return { t: t, src: src, code: code, text: 'Восстановление VPN отключено пользователем',
+      more: (parts[0] === 'restored=1' ? ['Команда включения туннеля принята, связь не проверена'] : []).concat(more), level: 'info' };
+  }
+  if ((!src || src === 'Обслуживание') && /^(retention_errors=0|rotated=0\|errors=0|policy=reconcile)$/.test(body) && !more.length) {
+    return { t: t, src: src, code: code, text: parts.map(logField).join(' · '), more: more, level: 'info' };
+  }
+  // The old engine could log DIRECT_OK on a TLS alert before receiving an HTTP response.
+  if ((code === 'DIRECT_OK' || code === 'PROBE_UNKNOWN' || code === 'MAINT_DIRECT_UNKNOWN') &&
+      parts.length === 2 && /^(?:(?:direct:|streak=0\/\d+) )?tls: no application protocol$/.test(parts[1])) {
+    return { t: t, src: src, code: code, text: 'HTTPS не подтверждён: сервер не принял протокол проверки',
+      more: [parts[0]].concat(more), level: 'warn' };
+  }
+  if (code === 'DNS_LISTENER_HISTORY' || code === 'DNS_LISTENER_STATUS') {
+    const m = /^role=(auto|media) result=(unavailable|read_ok)(?: reason=(binary_missing|profile_missing|profile_unavailable|invalid_pilot_address|unclassified))?$/.exec(parts.join(' '));
+    if (m) {
+      const reasons = {
+        binary_missing: 'Не найден компонент DNS',
+        profile_missing: 'Не найден профиль устройства',
+        profile_unavailable: 'Профиль устройства не прочитан',
+        invalid_pilot_address: 'Адрес диагностического слушателя не подтверждён'
+      };
+      const detail = [(m[1] === 'auto' ? 'Автоподбор' : 'Медиасервисы') + ': работа слушателя не проверялась'];
+      if (m[2] === 'unavailable' && Object.prototype.hasOwnProperty.call(reasons, m[3])) detail.push(reasons[m[3]]);
+      return { t: t, src: src, code: code,
+        text: m[2] === 'unavailable' ? 'Не прочитана история DNS через VPN' : 'История DNS через VPN прочитана',
+        more: detail.concat(more), level: m[2] === 'unavailable' ? 'warn' : 'info' };
+    }
+  }
+  if (code === 'MAINT_STILL_BLOCKED') {
+    const m = /^still=(\d+) unknown=(\d+)$/.exec(parts[1] || '');
+    if (m && parts.length === 2 && parts[0] === '-') {
+      const results = [];
+      if (+m[1]) results.push('Напрямую не открываются: ' + m[1]);
+      if (+m[2]) results.push('Неоднозначный результат: ' + m[2]);
+      if (results.length) return { t: t, src: src, code: code, text: results.join('. '), more: more, level: +m[2] ? 'warn' : 'info' };
+    }
+  }
+  if (code === 'SERVICE_LIST_DEFERRED') {
+    const m = /^host=([a-z0-9._-]+) reason=([a-z_]+)$/.exec(parts[1] || '');
+    if (m && parts.length === 2) {
+      const reasons = {
+        admission_missing: 'служба допуска недоступна',
+        component_disabled: 'автоподбор выключен',
+        core_unverified: 'сборка Go не подтверждена',
+        admission_unavailable: 'не получен допуск к изменению',
+        route_lock_unavailable: 'не получен замок маршрутов',
+        update_in_progress: 'обновление запрошено или идёт',
+        recovery_unverified: 'состояние восстановления не подтверждено'
+      };
+      return { t: t, src: src, code: code,
+        text: 'Изменение списка сервиса отложено: ' + (Object.prototype.hasOwnProperty.call(reasons, m[2]) ? reasons[m[2]] : 'причина не записана'),
+        more: [parts[0], m[1]].concat(more), level: 'warn' };
+    }
+  }
+  if (code === 'SERVICE_LIST_VERIFIED' && parts.some(p => /(?:^|\s)result=covered$/.test(p))) {
+    return { t: t, src: src, code: code, text: 'Домен найден в группе. Путь трафика не проверялся',
+      more: parts.map(logField).concat(more), level: 'info' };
+  }
   if (code === 'DNS_RULES') {
     const fields = {};
     parts.forEach(p => {
@@ -1001,13 +1107,22 @@ function logEntry(raw) {
     switch (fields.result) {
       case 'ok':
         if (fields.config === '0' && fields.live === '0') {
-          text = 'Правил DNS через VPN нет. Контрольный запрос не выполнялся';
+          text = 'Правил DNS через VPN нет';
+          // Old logs can claim resolves=yes even when no scoped rule was in the check.
+          if (fields.resolves === 'skipped') text += '. Контрольный запрос не выполнялся';
           level = 'info';
           break;
         }
         text = active;
-        if (fields.resolves === 'no') text += '. Контрольный запрос не вернул IPv4-адрес';
-        else level = 'ok';
+        if (fields.resolves === 'yes') {
+          text += '. Контрольный запрос вернул IPv4-адрес. Остальные домены не проверялись';
+          level = 'ok';
+        } else if (fields.resolves === 'no') {
+          text += '. Контрольный запрос не вернул IPv4-адрес';
+        } else {
+          text += '. Контрольный запрос не выполнялся';
+          level = 'info';
+        }
         break;
       case 'mismatch':
         text = active + '. Keenetic принял ' + fields.reapplied + ' повторно поданных правил';
@@ -1050,18 +1165,28 @@ function logEntry(raw) {
   const words = (code ? (LOG_CODES[code] || code.toLowerCase().replace(/_/g, ' ')) : '') + (parts.length ? (code ? ': ' : '') + parts.map(logField).join(' · ') : '');
   return { t: t, src: src, code: code, text: words.replace(/\bCONSOLE\b/g, 'Панель VWARD').replace(/Консоль/g, 'Панель VWARD'), more: more, level: logLevel(code + ' ' + body) };
 }
+// Exact no-change messages only. This classifies presentation, never files or exports.
+function logRoutine(raw, e) {
+  if (e.t == null || (e.level !== 'ok' && e.level !== 'info') || raw.includes('\n')) return false;
+  const body = raw.replace(/^\[[^\]]+\] /, '').replace(
+    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})?\s*\|?\s*/, '');
+  if (e.src === 'VPN') return body === 'DISABLED_BY_USER|restored=0';
+  if (e.src === 'Обновления') return body === '[INFO] Manifest unchanged; no pending update';
+  return e.src === 'Обслуживание' && ['retention_errors=0', 'rotated=0|errors=0', 'policy=reconcile'].includes(body);
+}
 function logFeed(text) {
   if (text == null) return '<p class="panel-desc log-wait">Загрузка записей…</p>';
   const raw = [], lines = String(text).split('\n');
   lines.forEach(l => { if (!l.trim()) return; if (logTime(l.replace(/^\[[^\]]+\] /, '')) == null && raw.length) raw[raw.length - 1] += '\n' + l; else raw.push(l); });
   if (!raw.length) return '<p class="panel-desc">' + esc(String(text).trim() || 'Записей нет') + '</p>';
-  let day = '', html = '', hints = [], hintAt = -1;
+  let day = '', hints = [], hintAt = -1, routineCount = 0;
+  const routine = new Map();
   // The same entry again and again in a row (a minute check repeating itself) is one card that
   // says how often and since when; a different entry in between keeps both (owner 02.11).
   const tm = x => x ? new Date(x).toLocaleTimeString('ru-RU') : '';
   const card = (e, rep) => '<div class="log-e ' + e.level + '"><time>' + tm(e.t) + '</time>' + ico(LOG_SIGN[e.level], 'log-sign') +
     '<div class="log-t">' + (e.src ? '<small class="log-src">' + esc(e.src) + '</small>' : '') + wbr(esc(e.text)) + (e.more.length ? '<small class="log-more">' + wbr(esc(e.more.join(' '))) + '</small>' : '') +
-    (rep ? '<small class="log-more">Повторилось ' + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + ' подряд, ' + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
+    (rep ? '<small class="log-more">' + (rep.routine ? 'За день: ' : 'Повторилось ') + rep.n + ' ' + plural(rep.n, 'раз', 'раза', 'раз') + (rep.routine ? ', ' : ' подряд, ') + tm(Math.min(rep.a, rep.b)) + '–' + tm(Math.max(rep.a, rep.b)) + '</small>' : '') + '</div></div>';
   const out = [];
   let rep = null;
   const flush = () => {
@@ -1073,7 +1198,15 @@ function logFeed(text) {
     const e = logEntry(entry);
     const d = e.t ? new Date(e.t).toLocaleDateString('ru-RU') : '';
     const key = e.src + '\n' + e.level + '\n' + e.text + '\n' + e.more.join(' ');
-    if (rep && rep.key === key && d === day) { rep.n++; rep.b = e.t; return; }
+    if (logImportant && logRoutine(entry, e)) {
+      flush(); // Routine entries still interrupt a visible consecutive sequence.
+      const k = d + '\n' + key, rr = routine.get(k);
+      if (rr) { rr.n++; rr.a = Math.min(rr.a, e.t); rr.b = Math.max(rr.b, e.t); }
+      else routine.set(k, { day: d, e: e, n: 1, a: e.t, b: e.t, routine: true });
+      routineCount++;
+      return;
+    }
+    if (rep && rep.key === key && d === day && !/^(Keenetic|VWARD · )/.test(e.src)) { rep.n++; rep.b = e.t; return; }
     flush();
     if (d && d !== day) { day = d; out.push('<div class="log-day">' + esc(d) + '</div>'); }
     if (logImportant && /^HINT_/.test(e.code) && (e.level === 'info' || e.level === 'ok')) { if (hintAt < 0) { hintAt = out.length; out.push(''); } hints.push(card(e)); return; }
@@ -1081,12 +1214,23 @@ function logFeed(text) {
   });
   flush();
   if (hintAt >= 0) out[hintAt] = '<details class="log-group"><summary>' + ico('route', 'log-sign') + 'Автоподбор: ' + hints.length + ' ' + plural(hints.length, 'проверка', 'проверки', 'проверок') + '</summary>' + hints.join('') + '</details>';
+  if (routineCount) {
+    let lastDay = '';
+    const cards = [];
+    routine.forEach(rr => {
+      if (rr.day !== lastDay) { lastDay = rr.day; cards.push('<div class="log-day">' + esc(lastDay) + '</div>'); }
+      cards.push(card(rr.e, rr.n > 1 ? rr : null));
+    });
+    out.push('<details class="log-group log-routine"><summary>' + ico('clock', 'log-sign') +
+      'Фоновые проверки: ' + routineCount + ' ' + plural(routineCount, 'запись', 'записи', 'записей') + '</summary>' + cards.join('') + '</details>');
+  }
   return out.join('');
 }
 const DETAILS = {
   'd-diag': { title: 'Диагностика', parent: 'system' },
   'd-stability': { title: 'Стабильность', parent: 'system', data: ['stab', 'status'] },
   'd-files': { title: 'Файлы VWARD', parent: 'system', data: ['files'] },
+  'd-about': { title: 'О программе', parent: 'system', data: ['status'] },
   'd-control': { title: 'Управление', parent: 'system', data: ['config', 'status', 'ads', 'lists', 'ext'] },
   'd-cron': { title: 'Задания по расписанию', parent: 'd-diag' },
   'u-vward': { title: 'VWARD', parent: 'system', data: ['status', 'update', 'config'] },
@@ -1120,8 +1264,9 @@ const DETAILS = {
   'd-https': { title: 'HTTPS-фильтр', parent: 'ads' },
   'd-agh': { title: 'AdGuard Home', parent: 'utils', data: ['status', 'ads', 'agh', 'security', 'ext', 'adsstats'] },
   'd-dnsex': { title: 'Исключения фильтрации', parent: 'd-agh', data: ['ads'] },
+  'd-vward-dns': { title: 'VWARD DNS', parent: 'utils', data: ['status', 'componentVersions'] },
   'd-awg': { title: 'AmneziaWG', parent: 'utils', data: ['awg', 'status', 'ext', 'lists'] },
-  'd-vless': { title: 'Модуль VLESS', parent: 'utils', data: ['awg', 'status', 'lists'] },
+  'd-vless': { title: 'Модуль VLESS', parent: 'utils', data: ['awg', 'status', 'lists', 'componentVersions'] },
   'd-dnsmasq': { title: 'dnsmasq', parent: 'utils', data: ['status'] },
   'd-singbox': { title: 'sing-box', parent: 'utils', data: ['status', 'awg'] },
   'd-dnscap': { title: 'Захват DNS-запросов', parent: 'utils', data: ['status'] },
@@ -1132,7 +1277,7 @@ const DETAILS = {
 };
 // fix.38.1 (Panel audit 12.11.2026): the «Зависимости» pages had no way in since stage 3 - gone; an old
 // address opens the component (idOf), the links between parts stay in the switch-off confirmation.
-COMPONENTS.forEach(c => { DETAILS['c-' + c.id] = { get title() { return compName(c.id); }, parent: 'utils' }; });
+COMPONENTS.forEach(c => { DETAILS['c-' + c.id] = { get title() { return compName(c.id); }, parent: 'utils', data: c.id === 'route-engine' ? ['status', 'componentVersions'] : undefined }; });
 function page(id) {
   if (!id) return null;
   const p = PAGES.find(x => x.id === id);
@@ -1149,7 +1294,7 @@ function page(id) {
 const parentOf = id => { const p = page(id); return p && p.parent; };
 // Every page has its own address, built from the way to it: /network, /vpn/tunnel/<name>,
 // /domains/lists/<list>/ip.  Old #addresses still open.
-const SLUG = { ai: 'ai', 'd-control': 'control', overview: '', wan: 'network', vpn: 'vpn', routes: 'domains', lists: 'lists', wifi: 'wifi', ads: 'ads', system: 'system', settings: 'settings', logs: 'logs', utils: 'utilities', 'd-agh': 'adguard-home', 'd-awg': 'amneziawg',
+const SLUG = { ai: 'ai', 'd-control': 'control', overview: '', wan: 'network', vpn: 'vpn', routes: 'domains', lists: 'lists', wifi: 'wifi', ads: 'ads', system: 'system', settings: 'settings', logs: 'logs', utils: 'utilities', 'd-agh': 'adguard-home', 'd-vward-dns': 'vward-dns', 'd-awg': 'amneziawg',
   'd-mydomains': 'my', 'd-force': 'always-vpn', 'd-adaptive': 'autopick', 'd-rsources': 'sources', 'd-services': 'services', 'd-ipcats': 'ip-categories', 'd-wanrec': 'recovery', 'd-wificlients': 'clients',
   'u-vward': 'vward', 'u-agh': 'adguard-home-update', 'u-fw': 'firmware', 'u-opkg': 'entware', 'd-dnsex': 'exceptions', 'd-aghfilters': 'filters', 'd-aghservices': 'services', 'd-adcats': 'categories',
   'd-adrecent': 'recent', 'd-adspub': 'publish', 'd-adprobe': 'probe', 'd-adsettings': 'settings',
@@ -1190,7 +1335,10 @@ function idOf(path) {
   return null;
 }
 const navId = id => { let x = id; while (parentOf(x)) x = parentOf(x); return x; };
-const DATA_FOR = id => { if (DETAILS[id] && DETAILS[id].data) return DETAILS[id].data; const p = PAGES.find(x => x.id === navId(id)); return p ? p.data : []; };
+const DATA_FOR = id => {
+  const p = DETAILS[id] && DETAILS[id].data ? DETAILS[id] : PAGES.find(x => x.id === navId(id));
+  return legacyAdsRequests(id, p ? p.data : []);
+};
 
 /* ---------- Состояние интерфейса ---------- */
 const TAB_MAX = 4, TAB_DEFAULT = ['overview', 'wan', 'vpn', 'routes'];
@@ -1214,7 +1362,7 @@ let cardOrder = store.get('vward-card-order', CARD_IDS).filter(id => CARD_IDS.in
 CARD_IDS.forEach((id, i) => { if (!cardOrder.includes(id)) cardOrder.splice(Math.min(i, cardOrder.length), 0, id); });
 let hiddenCards = store.get('vward-card-hidden', []).filter(id => CARD_IDS.includes(id));
 let cardView = store.get('vward-card-view', 'grid'); if (!['grid', 'list'].includes(cardView)) cardView = 'grid';
-let authForm = false, loginOpen = false;
+let authForm = false, loginOpen = false, panelLocked = true;
 let current = 'overview', editing = false, confirm = null, logTab = 'all', logWrap = true, actionResult = null;
 // «Все»: newest first unless the viewer chose otherwise (kept in this browser); each source's state.
 let logNewest = store.get('vward-log-order') !== 'oldest';
@@ -1235,7 +1383,7 @@ const FOLDED = store.get('vward-folded', {});
 const foldKey = title => current + '|' + title;
 // «В разработке» starts folded (owner 13.11.2026: a third of the screen for two «скоро»); the owner's own
 // choice is kept: 1 folded, 0 open, none - as by default.
-const foldDefault = key => /\|В разработке$/.test(key);
+const foldDefault = key => /\|(?:В разработке|Версии и зависимости)$/.test(key);
 const isFolded = key => Object.prototype.hasOwnProperty.call(FOLDED, key) ? !!FOLDED[key] : foldDefault(key);
 function foldToggle(key) {
   const to = !isFolded(key);
@@ -1460,7 +1608,7 @@ function notifications() {
   if (qa.last_at && qa.last_to && Date.now() / 1000 - qa.last_at < 3600) n.push({ sev: 'news', icon: 'route', title: 'Туннель выбран по качеству', text: 'маршруты VWARD: «' + tunLabel(qa.last_from || '') + '» → «' + tunLabel(qa.last_to) + '», ' + fmtTime(qa.last_at * 1000), to: 'vpn' });
   if (lm.length) n.push({ sev: 'warn', title: lm.length === 1 ? 'Список переведён на другой туннель' : 'Списки переведены на другие туннели', text: lm.map(m => listLabel(m.name) + ': «' + tunLabel(m.from) + '» → «' + tunLabel(m.to) + '»').join(', '), to: 'vpn' });
   if (isTrue(wg.failopen_active)) { const ti = prof().tunnel_interface; n.push({ sev: 'warn', own: true, title: '«' + tunLabel(ti) + '» выключен агентом VPN' + (wg.failopen_at ? ' ' + fmtTime(wg.failopen_at * 1000) : ''), text: (foText(wg) ? 'Причина: ' + foText(wg) + '. ' : '') + 'Сайты из списков идут напрямую. Агент проверяет туннель раз в 5 минут и включит его сам.', to: 't-' + ti }); }
-  if (sv.adguard === false && sv.adguard_broken) n.push({ sev: 'crit', title: 'AdGuard Home не запускается', text: 'Она не запускается даже с --version. VWARD сам ставит официальную сборку AdGuard Home, или нажмите «Установить официальную сборку».', to: 'u-agh' });
+  if (legacyAdsPresent() && sv.adguard === false && sv.adguard_broken) n.push({ sev: 'crit', title: 'AdGuard Home не запускается', text: 'Ранее выбранный дополнительный компонент не запускается.', to: 'u-agh' });
   // An update stops the jobs for its minute: not news while it runs.
   const us = updateSummary(), updating = us.running;
   if (!updating && (sv.crond === false || sv.supervisor === false)) n.push({ sev: 'crit', title: 'Задания по расписанию остановлены', text: 'расписание заданий не работает', to: 'd-cron' });
@@ -1550,7 +1698,7 @@ function verHuman(v, seq) {
 }
 // ---- VWARD's parts (fix.38): one registry, one name, one state, one switch ----
 // Where a part's own page is (a component's is «c-ID»).
-const PART_PAGE = { agh: 'd-agh', awg: 'd-awg', vless: 'd-vless', dnsmasq: 'd-dnsmasq', singbox: 'd-singbox', doh: 'd-doh', dnscap: 'd-dnscap', sentinel: 'd-stability', 'routing-core': 'c-route-engine' };
+const PART_PAGE = { 'vward-dns': 'd-vward-dns', agh: 'd-agh', awg: 'd-awg', vless: 'd-vless', dnsmasq: 'd-dnsmasq', singbox: 'd-singbox', doh: 'd-doh', dnscap: 'd-dnscap', sentinel: 'd-stability', 'routing-core': 'c-route-engine' };
 // Parts that run by the clock (their last run's result), not all the time.
 const PART_RUNS = ['route-reconciler', 'tunnel-guard', 'wan-guard'];
 const partsList = () => (st().parts && st().parts.list) || [];
@@ -1575,6 +1723,7 @@ const coreCaptures = () => !!(partsList().find(x => x.id === 'routing-core') || 
 function partPill(p) {
   const mode = dnsMode();
   if (p.id === 'agh') return aghState();
+  if (p.id === 'vward-dns') return p.installed === true ? CS.installed : p.installed === false ? CS.none : CS.unknown;
   if (p.id === 'vless' && S.awg) return compStatus(vlessFacts());
   if (p.id === 'awg' && S.awg) return compStatus(awgFacts());
   if (p.id === 'dnsmasq') { const f = Object.assign(pkgFacts('dnsmasq-full'), { selected: mode === 'dnsmasq' }); if (f.selected) f.works = f.running ? null : false; return compStatus(f); }
@@ -1591,6 +1740,89 @@ function partPill(p) {
     p.kind === 'component' ? ['crit', 'Не работает'] : ['off', 'Не запущен'];
   return ['ok', 'Вкл'];
 }
+function dnsUpdateCandidate() {
+  const versions = S.componentVersions || {}, c = versions.dns_update_candidate;
+  const installed = (versions.installed_versions || {})['vward-dns'];
+  const versionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  if (!c || !versionPattern.test(c.version || '') || !versionPattern.test(installed || '') ||
+      !/^[0-9a-f]{64}$/.test(c.manifest_hash || '') || !c.release) return null;
+  const a = c.version.split('.'), b = installed.split('.');
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (a[i].length === b[i].length ? a[i] > b[i] : a[i].length > b[i].length) return c;
+    return null;
+  }
+  return null;
+}
+function xrayUpdateCandidate() {
+  const versions = S.componentVersions || {}, c = versions.xray_update_candidate;
+  const installed = (versions.installed_versions || {}).vless;
+  const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  return c && c.installed === installed && version.test(c.candidate || '') &&
+    /^(mips|mipsle|arm64|arm)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
+}
+function coreUpdateCandidate() {
+  const versions = S.componentVersions || {}, c = versions.core_update_candidate;
+  const installed = (versions.installed_versions || {})['routing-core'];
+  const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  return c && c.installed === installed && version.test(c.candidate || '') &&
+    /^(mips|mipsle|arm64)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
+}
+function awgUpdateCandidate() {
+  const c = ((S.componentVersions || {}).awg_update_candidate);
+  const version = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+  return c && c.os === 'linux' && version.test(c.installed || '') && version.test(c.candidate || '') &&
+    /^(mips|mipsle|arm64|arm)$/.test(c.arch || '') && /^[0-9a-f]{64}$/.test(c.token || '') ? c : null;
+}
+function componentDependencyRows(id) {
+  const versions = (S.componentVersions || {}).installed_versions || {};
+  const awg = S.awg || {};
+  const awgVersion = awg.installed && /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/.test(awg.version || '') ? awg.version : null;
+  const candidate = id === 'vward-dns' && dnsUpdateCandidate();
+  const labels = [['Последняя версия у автора', 'Нет данных'], ['Проверенный пакет VWARD', candidate ? candidate.release + ' (DNS ' + candidate.version + ')' : 'Нет данных']];
+  const xray = id === 'vless' && xrayUpdateCandidate();
+  const core = id === 'routing-core' && coreUpdateCandidate();
+  if (core) labels.push(['Закреплённое Go-ядро', core.candidate + ' (' + core.arch + ')']);
+  if (xray) labels.push(['Закреплённая сборка Xray', xray.candidate + ' (' + xray.arch + ')']);
+  const awgCandidate = id === 'awg' && awgUpdateCandidate();
+  if (awgCandidate) labels.push(['Закреплённая сборка AmneziaWG', awgCandidate.candidate + ' (Linux, ' + awgCandidate.arch + ')']);
+  if (id === 'awg') return [
+    ['Версия в локальной записи установки', awgVersion || 'Нет данных'],
+    ['В составе сборки', 'amneziawg-go', '', null, '', 'Штатная сборка; версия библиотеки на роутере не считана.'],
+    ...labels
+  ];
+  return [
+    ['Установленная версия', versions[id] || 'Нет данных'],
+    ...(id === 'vward-dns' ? [['В составе сборки', 'dnsproxy, miekg/dns', '', null, '', 'Штатная сборка; версии библиотек на роутере не считаны.']] : []),
+    ...labels
+  ];
+}
+function componentDependencyDetails(id) {
+  const candidate = id === 'vward-dns' && dnsUpdateCandidate();
+  const ask = candidate && !runningId ? btn('ask', 'save', 'Установить обновление VWARD', 'primary',
+    ' data-confirm="update-apply-dns" data-name="' + esc(candidate.manifest_hash) + '"') : '';
+  const conf = candidate && confirm && confirm.name === candidate.manifest_hash ? confirmBox('update-apply-dns',
+    'Установить VWARD ' + candidate.release + ' с DNS ' + candidate.version +
+    '? Обновится весь VWARD; компоненты перезапустятся.', 'Установить VWARD') : '';
+  const xray = id === 'vless' && xrayUpdateCandidate();
+  const xask = xray && !runningId ? btn('ask', 'save', 'Обновить Xray', 'primary',
+    ' data-confirm="update-pinned-xray" data-name="' + esc(xray.token) + '"') : '';
+  const xconf = xray && confirm && confirm.name === xray.token ? confirmBox('update-pinned-xray',
+    'Установить закреплённый Xray ' + xray.candidate + ' (' + xray.arch + ')? Туннели не запускаются.', 'Обновить Xray') : '';
+  const core = id === 'routing-core' && coreUpdateCandidate();
+  const cask = core && !runningId ? btn('ask', 'save', 'Обновить Go-ядро', 'primary',
+    ' data-confirm="update-pinned-core" data-name="' + esc(core.token) + '"') : '';
+  const cconf = core && confirm && confirm.name === core.token ? confirmBox('update-pinned-core',
+    'Установить Go-ядро ' + core.candidate + ' (' + core.arch + ')? Действующий Shell-режим сохраняется, ядро не запускается.', 'Обновить Go-ядро') : '';
+  const awg = id === 'awg' && awgUpdateCandidate();
+  const aask = awg && !runningId ? btn('ask', 'save', 'Обновить AmneziaWG', 'primary',
+    ' data-confirm="update-pinned-awg" data-name="' + esc(awg.token) + '"') : '';
+  const aconf = awg && confirm && confirm.name === awg.token ? confirmBox('update-pinned-awg',
+    'Обновить AmneziaWG ' + awg.installed + ' → ' + awg.candidate + ' (Linux, ' + awg.arch +
+    ')? Можно только без настроенных туннелей AmneziaWG.', 'Обновить AmneziaWG') : '';
+  return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || '') + aask + (aconf || '') + cask + (cconf || ''), { icon: 'tools', readonly: true });
+}
+
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
 function partRow(p) {
   const pill = partPill(p), page = partPage(p), why = p.why || pill[2] || '';
@@ -1605,7 +1837,11 @@ function partRow(p) {
     const line = pill[1] + ' · ' + (why || p.desc), sub = line.length <= HINT_MAX ? line : pill[1] + (why && (pill[1] + ' · ' + why).length <= HINT_MAX ? ' · ' + why : '');
     return ctrlRow(p.title, '<span class="part-ctl">' + sw(attr, on, p.title, !cfgOk()) + go + '</span>', sub);
   }
-  return kv([[p.title, pill[1], pill[0], page, '', why || p.desc]]).replace(/^<dl class="kv">|<\/dl>$/g, '');
+  const installedVersions = (S.componentVersions || {}).installed_versions || {};
+  const version = (p.id === 'routing-core' || p.id === 'vward-dns') && p.installed === true
+    ? 'Установленная версия: ' + (installedVersions[p.id] || 'не определена') : '';
+  const details = [version, why || p.desc].filter(Boolean).join(' · ');
+  return kv([[p.title, pill[1], pill[0], page, '', details]]).replace(/^<dl class="kv">|<\/dl>$/g, '');
 }
 // ---- VPN and updates: one summary each (owner 13.11.2026, one value - one place) ----
 // The card said «0 из 1 · не на связи» for a tunnel the VPN agent switched off or one without settings,
@@ -1689,14 +1925,16 @@ function cardData(id) {
         sub: direct === null ? 'Нет данных' : direct ? 'сейчас напрямую' : rs.lists == null ? 'списки и подсети' : rs.nets ? doms + ' ' + inl : inl,
         pill: direct === null ? ['', 'Нет данных'] : listsAge || (!S.route && rs.all == null ? ['', '—'] : direct ? ['warn', 'Напрямую'] : ['ok', 'Работает']) }; }
     case 'wifi': return { icon: 'wifi', title: 'Wi-Fi клиенты', to: 'wifi', value: S.wifi && !wf.enabled ? '—' : fmtInt(wf.count) + ' ' + plural(num(wf.count) || 0, 'клиент', 'клиента', 'клиентов'), sub: wf.enabled ? (warnWifi ? wifiWarnText(wf) : 'без замечаний') : 'сбор данных выключен', pill: !S.wifi ? ['', '—'] : warnWifi ? ['warn', 'Внимание'] : wf.enabled ? ['ok', 'Работает'] : ['', 'Выключен'] };
-    // What AdGuard Home blocked today (the domains VWARD itself blocked are a handful and read as
-    // «almost nothing blocked»: they are on the Ads page).
-    case 'ads': { const q = S.adsstats, a = S[adsStatusKey()];
-      // The component switched off (the scheduler leaves at its gate): «выключено», not «0 заблокировано».
+    // Only the still-selected legacy program can supply these old counters.
+    // Do not claim that the separate VWARD filter is active from that history.
+    case 'ads': { const a = S[adsStatusKey()], source = legacyAdsDNS();
       if (adsOff(a)) return { icon: 'block', title: 'Реклама', to: 'ads', value: 'выключено', sub: 'компонент выключен', pill: ['', 'Выкл'] };
-      return { icon: 'block', title: 'Реклама', to: 'ads', value: q && q.ok ? fmtInt(q.blocked) : '—',
-      // «заблокировано за сутки» was cut on a phone (fix.34): a shorter line.
-      sub: q && q.ok ? 'блокировок за сутки' : q ? 'нет статистики' : 'загрузка…', pill: !a ? ['', '—'] : a.paused ? ['warn', 'Пауза'] : ((a.dns_guard || {}).chain_state === 'out') ? ['warn', 'Не фильтруется'] : ['ok', 'Работает'] }; }
+      const q = source === 'legacy' && !S.cached.adsstats && !S.errors.adsstats ? S.adsstats : null;
+      const sub = source !== 'legacy' ? (source === 'absent' ? 'фильтр не настроен' : 'нет данных о фильтре') :
+        q && q.ok ? 'блокировок за сутки' : q ? 'нет статистики' : 'загрузка…';
+      const pill = a && a.paused ? ['warn', 'Пауза'] : source !== 'legacy' || !a ? ['', 'Нет данных'] :
+        ((a.dns_guard || {}).chain_state === 'out') ? ['warn', 'Не фильтруется'] : q && q.ok && sv.adguard === true ? ['ok', 'Работает'] : ['', 'Нет данных'];
+      return { icon: 'block', title: 'Реклама', to: 'ads', value: q && q.ok ? fmtInt(q.blocked) : '—', sub, pill }; }
     case 'storage': { const t = num(g.total_kb), f = num(g.free_kb), used = t ? Math.round((t - f) / t * 100) : null; return { icon: 'storage', title: 'Хранилище', to: 'system', value: t ? fmtKB(t - f) : '—', sub: t ? 'занято из ' + fmtKB(t) : 'нет данных', pill: used == null ? ['', '—'] : lowDisk(t, f) ? ['warn', used + ' %'] : ['ok', used + ' %'], meter: used }; }
   }
   return null;
@@ -1895,13 +2133,14 @@ function listPage(name) {
   // fix.38.1 (owner 12.11.2026): every list opens its own page, VWARD's own list too.
   if (listOwn(l)) return ownListPage(l);
   const fresh = d && d.name === name, title = l.description || l.name, can = ok && (viaIs(l, 'vpn') || viaIs(l, 'bypass'));
+  const scopedDNS = dohScopeList(l.domains);
   const editOk = ok && !l.dns_mode;
   const rm = (act, v, label) => '<button class="icon-btn" type="button" data-list-dom="' + act + '" data-dom="' + esc(v) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"' + (editOk ? '' : ' disabled') + '>' + ico('close') + '</button>';
   const addF = (kind, ph, label) => inputBar({ form: 'list-add', attrs: ' data-kind="' + kind + '"', label: label, name: 'domain', placeholder: ph, aria: 'Домен', off: !editOk, icon: 'plus', btn: 'Добавить' });
   const inc = fresh ? d.include : [], exc = fresh ? d.exclude : [];
   return cfgNote() + loadError(['listd']) +
     panel(title, '<dl class="kv">' +
-      listWayRows(l, tuns, title) + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
+      listWayRows(l, tuns, title) + (scopedDNS ? ctrlRow('Режим стенда', esc(scopedDNS)) : '') + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
       kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов списка']]) +
       (l.smartdns_conflict ? '<p class="field-warn">В списке есть домены Smart DNS: их общий адрес уйдёт в VPN, и Smart DNS перестанет работать для всех сервисов. Переведите список в обход VPN или уберите эти домены.</p>' : '') +
       (l.auto && viaIs(l, 'vpn') ? '<p class="field-warn">Переведён на VPN автоматически ' + esc(l.auto.at) + ': не открылся ' + esc(l.auto.host) + '</p>' : '')) +
@@ -1924,18 +2163,47 @@ function listPage(name) {
 const cardAlert = p => p && (p[0] === 'warn' || p[0] === 'crit') ? '<span class="pill card-alert ' + p[0] + '">' + ico('alert') + esc(p[1]) + '</span>' : '';
 
 /* ---------- Разделы ---------- */
-// AdGuard Home out of Keenetic's DNS chain: said on top, with why and what it means, so nobody
-// guesses why ads come back (the internet itself works through the provider's DNS).
+// History of the old DNS chain cannot prove that its optional component
+// exists, was selected as DNS, or is performing any filtering now.
+function legacyAdsPresent() {
+  const sv = S.status && S.status.services;
+  return !!(sv && !S.cached.status && !S.errors.status && sv.adguard_installed !== false &&
+    (sv.adguard === true || sv.adguard_installed === true));
+}
+// Bookmarks remain readable for legacy users. Normal navigation never offers
+// old pages or queries their APIs without a current positive device status.
+function legacyAdsPage(id) {
+  if (['d-agh', 'd-dnsex', 'd-aghfilters', 'd-aghservices'].includes(id)) return 'utils';
+  if (id === 'u-agh') return 'system';
+  if (['d-querylog', 'd-adspub', 'd-adprobe', 'd-adsettings'].includes(id)) return 'ads';
+  return '';
+}
+function legacyAdsRequests(id, keys) {
+  if (legacyAdsPage(id)) return legacyAdsPresent() ? keys : ['status'];
+  const ordinary = legacyAdsDNS() === 'legacy' ? keys : keys.filter(key => !['agh', 'adsstats', 'adspub', 'qlog'].includes(key));
+  return id === 'ads' && !ordinary.includes('status') ? ['status'].concat(ordinary) : ordinary;
+}
+function legacyAdsDNS() {
+  const sv = S.status && S.status.services;
+  if (!sv || S.cached.status || S.errors.status) return 'unknown';
+  if (sv.adguard_installed === false) return sv.adguard === true ? 'unknown' : 'absent';
+  const parts = Array.isArray(sv.components) ? sv.components : [];
+  const mode = parts.find(x => x.id === 'dns-mode');
+  if (!mode || !mode.state || mode.state === 'unknown') return 'unknown';
+  if (mode.state !== 'agh' || sv.adguard_disabled === true) return 'inactive';
+  return sv.adguard_installed === true || sv.adguard === true ? 'legacy' : 'unknown';
+}
+
 const CHAIN_WHY = { update: 'VWARD обновляет его', loop: 'он перезапускается по кругу', silent: 'он не отвечает', fast: 'он перестал отвечать',
   loop_upstream: 'его серверы DNS указывают обратно на роутер (петля)', silent_10min: 'он не отвечал 10 минут подряд', absent: 'на его порту никто не отвечает',
   released: 'он выключен в Панели' };
 function chainNotice(a = S.ads) {
   const g = (a && a.dns_guard) || {};
-  if (g.chain_state !== 'out') return '';
+  if (legacyAdsDNS() !== 'legacy' || g.chain_state !== 'out') return '';
   const since = num(g.chain_since), at = since ? ' с ' + new Date(since * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
   return '<p class="field-warn" data-go="d-agh" role="button" tabindex="0">AdGuard Home временно вне цепочки DNS' + at + ': ' + esc(CHAIN_WHY[g.chain_reason] || 'он недоступен') +
-    '. Интернет работает через DNS провайдера, реклама сейчас не фильтруется. ' +
-    (g.chain_reason === 'loop_upstream' ? 'Исправьте серверы DNS в AdGuard Home.' : 'VWARD вернёт его сам, как только он заработает.') + '</p>';
+    '. Это последнее состояние прежней DNS-цепочки. ' +
+    (g.chain_reason === 'loop_upstream' ? 'Проверьте серверы DNS этого компонента.' : 'Работа фильтра по этой записи не подтверждена.') + '</p>';
 }
 /* ---------- Аварийное отключение ---------- */
 // «Отключить VWARD»: VWARD steps aside and the router works as a plain Keenetic, for the day
@@ -2108,6 +2376,105 @@ async function svRecover(id, mode) {
     !j.done ? 'Ещё выполняется, проверьте позже' : 'Не завершено: ' + errText(j.x) + (j.why ? ' (' + svrWhy(j.why) + ')' : '') };
   await Promise.all([load('ai', true), load('services', true)]); render();
 }
+// Only these curated destinations are links. The downloaded catalog cannot supply clickable URLs.
+const AI_SITES = {
+  'canva.com': ['https://www.canva.com/', 'aiCanva'],
+  'chatgpt.com': ['https://chatgpt.com/', 'aiChat'],
+  'claude.ai': ['https://claude.ai/', 'aiClaude'],
+  copilot: ['https://copilot.com/', 'aiCopilot']
+};
+function aiServiceTitle(s) {
+  const title = esc(s.title);
+  if (!Object.prototype.hasOwnProperty.call(AI_SITES, s.id)) return '<b>' + title + '</b>';
+  const [url, icon] = AI_SITES[s.id];
+  return '<a class="ai-service-link" href="' + url + '" target="_blank" rel="noopener noreferrer" aria-label="Открыть ' + title + ' в новой вкладке">' +
+    ico(icon, 'ai-service-icon') + '<span>' + title + '</span>' + ico('external', 'ai-service-external') + '</a>';
+}
+function aiRouteSources(paths) {
+  const rows = Array.isArray(paths) ? paths.filter(p => p && (p.title || p.group)) : [];
+  if (!rows.length) return '';
+  const pickName = p => p.group === 'AdaptiveAuto' && (!p.title || p.title === p.group) ? 'Автоподбор доменов' : p.title || p.group;
+  const pickRoute = p => p.route === 'ISP' ? 'Провайдер' : p.route ? tunLabel(p.route) : 'Не задан';
+  return '<details class="ai-route-sources"><summary class="ai-route-toggle"><span class="ai-route-title">Источники маршрута</span>' +
+    '<span class="ai-route-count">' + fmtInt(rows.length) + '</span>' + ico('chevron', 'chev') + '</summary>' +
+    kv(rows.map(p => [pickName(p), pickRoute(p)])) +
+    '<p class="panel-desc">Показаны настройки. Путь устройства не проверен.</p></details>';
+}
+const DOH_MODES = [['auto', 'Авто'], ['vpn', 'VPN'], ['isp', 'Провайдер'], ['wait', 'Ожидание']];
+const DOH_SCOPE_EDIT = new Map();
+let DOH_SCOPE_BUSY = false;
+function dohScope() {
+  const x = S.dohScope;
+  return x && x.ok && !(S.errors || {}).dohScope && x.scope === 'linux_loopback_only' &&
+    /^[a-f0-9]{64}$/.test(x.token || '') && Array.isArray(x.services) ? x : null;
+}
+function dohScopeBinding(id) {
+  const v = (dohScope() || {}).bindings || {};
+  return Object.prototype.hasOwnProperty.call(v, id) ? v[id] : null;
+}
+function dohScopeList(domains) {
+  const x = dohScope();
+  if (!x || !Array.isArray(domains) || !domains.length) return '';
+  const roots = [].concat(...Object.values(x.domains || {}));
+  const count = domains.filter(d => typeof d === 'string' && roots.some(r => d === r || d.endsWith('.' + r))).length;
+  return count ? (count === domains.length ? 'DNS · стенд VWARD' : 'Домены DoH на стенде: ' + count + ' из ' + domains.length) : '';
+}
+function dohScopeSummary(id) {
+  const v = dohScopeBinding(id);
+  const label = v && DOH_MODES.find(([k]) => k === v.mode);
+  return label ? 'DNS · стенд VWARD · ' + label[1] : '';
+}
+function dohScopeEditor(id, title, sd) {
+  const x = dohScope(), bulk = id === 'all', bound = dohScopeBinding(id);
+  if (!x || !(bulk ? x.services.length : x.services.includes(id))) return '';
+  const c = sd.catalog;
+  const servers = c && c.ok && x.catalog_revision === c.revision ? c.servers.filter(v => !v.legacy && /^s[1-9]\d{0,7}$/.test(v.id)) : [];
+  const saved = DOH_SCOPE_EDIT.get(id) || {}, server = typeof saved.server === 'string' ? saved.server : (bound || {}).server || '', mode = saved.mode || (bound || {}).mode || 'vpn';
+  const off = DOH_SCOPE_BUSY || !servers.length, confirmation = bulk && confirm && confirm.id === 'doh-scope-all';
+  if (!servers.length && !bound) return '';
+  const methods = choiceSlider('doh-mode:' + esc(id), DOH_MODES.map(([k,v]) => [k,v,off]), mode, 'При отказе DoH', true);
+  return '<div class="doh-scope-edit"><dl class="kv">' +
+    ctrlRow('DoH · стенд VWARD', sel('data-doh-scope-server="' + esc(id) + '"' + (off ? ' disabled' : ''),
+      'Сервер DoH для ' + title, [['','Выбрать сервер']].concat(servers.map(v => [v.id,v.host + ' · ' + v.id.slice(1)])), server)) +
+    ctrlRow('При отказе DoH', methods) + '</dl><div class="panel-actions">' +
+    btn('doh-scope-save','save','Применить','small',' data-id="' + esc(id) + '"' + (off || !server ? ' disabled' : '')) +
+    (bound ? btn('doh-scope-clear','close','Снять DoH','small',' data-id="' + esc(id) + '"' + (DOH_SCOPE_BUSY ? ' disabled' : '')) : '') +
+    '</div>' + (confirmation ? confirmBox('doh-scope-all','Назначить выбранный сервер всем сервисам стенда (' + x.services.length + ')?','Применить') : '') +
+    (bulk ? resultBox('doh-scope') : '') + '</div>';
+}
+async function dohScopeApply(op, id, fields, expected) {
+  const x = dohScope();
+  if (DOH_SCOPE_BUSY || !x || (expected && x.token !== expected)) return;
+  const body = Object.assign({op, token: x.token, revision: x.catalog_revision}, fields);
+  if (op !== 'bind-all') body.service = id;
+  DOH_SCOPE_BUSY = true;
+  try {
+    let written = null;
+    try { written = await apiPost('doh-service', body); } catch (_) { }
+    const after = await load('dohScope', true, true);
+    const changed = after && after.ok && after.scope === 'linux_loopback_only' && after.token !== x.token && after.generation === x.generation + 1;
+    const ids = op === 'bind-all' ? x.services : [id];
+    const actual = changed && ids.every(k => {
+      const row = (after.bindings || {})[k];
+      return op === 'clear' ? !row : row && row.server === fields.server && row.mode === fields.mode;
+    });
+    const verified = actual && written && written.ok && written.token === after.token;
+    if (verified) {
+      ids.forEach(k => DOH_SCOPE_EDIT.delete(k)); DOH_SCOPE_EDIT.delete('all');
+    }
+    actionResult = {id:'doh-scope', text: verified ? 'Привязка на стенде подтверждена' :
+      'Привязка не подтверждена' + (written && written.error === 'upstream_unverified' ? ': сервер DoH не ответил' : '')};
+  } finally { DOH_SCOPE_BUSY = false; render(); }
+}
+function dohScopeSave(id) {
+  const x = dohScope(), entry = DOH_SCOPE_EDIT.get(id) || {}, bound = dohScopeBinding(id);
+  if (!x || (id !== 'all' && !x.services.includes(id))) return;
+  const server = typeof entry.server === 'string' ? entry.server : (bound || {}).server, mode = entry.mode || (bound || {}).mode || 'vpn';
+  if (!server) return;
+  if (id === 'all') { confirm = { id: 'doh-scope-all', server, mode, token:x.token }; render(); return; }
+  return dohScopeApply('bind',id,{server,mode},x.token);
+}
+
 function aiPage() {
   const a = S.ai, svc = (a && a.services) || [], sd = (a && a.smartdns) || {}, tuns = ((st().wg && st().wg.interfaces) || []).filter(t => !tunOff(t));
   const allVia = svc.length && svc.every(s => s.via === svc[0].via) ? svc[0].via : '';
@@ -2124,6 +2491,8 @@ function aiPage() {
   // While a check runs only the button's icon turns (owner 16.11.2026: no «проверяется…» line); the
   // line keeps what it said before the check, so the card does not jump.
   const status = s => {
+    const scoped = dohScopeSummary(s.id);
+    if (scoped) return '<span class="stat">' + esc(scoped) + '</span>';
     const c0 = AICHK[s.id], busy = !!(c0 && c0.busy), c = busy ? c0.prev : c0, w = s.via || 'isp';
     if (s.selected === null) {
       // No way chosen for the service: its domains go by the owner's lists. Said in plain words with
@@ -2152,31 +2521,36 @@ function aiPage() {
     return '<details class="ai-detail"><summary>Подробнее</summary>' + c.results.map(r => esc(('direct' === r.via ? 'напрямую' : tunLabel(r.via)) + ': ' + (SVC_VERDICT[r.verdict] || r.verdict) + (r.code && !/\d{3}/.test(SVC_VERDICT[r.verdict] || '') ? ' (HTTP ' + r.code + ')' : ''))).join('<br>') +
       (c.ip ? '<br>' + esc(siteSrc(c)) : '') + '<br>' + esc('Проверяется одна страница ' + (c.domain || '') + ' с роутера; это не подтверждает путь трафика устройств и работу всего сервиса.') + '</details>'; };
   const busyBtn = s => AICHK[s.id] && AICHK[s.id].busy;
-  const row = s => '<div class="ai-row"><div class="ai-head"><div class="row-main"><b>' + esc(s.title) + '</b></div>' +
+  const row = s => '<div class="ai-row"><div class="ai-head"><div class="row-main">' + aiServiceTitle(s) + '</div>' +
       btn('ai-check', 'refresh', 'Проверить', 'small' + (busyBtn(s) ? ' spinning' : ''), ' data-ai="' + esc(s.id) + '" data-dom="' + esc(s.domain) + '"' + (busyBtn(s) ? ' disabled' : '')) +
       '<small class="ai-status">' + status(s) + '</small></div>' +
-      aiSlider(s.id, s.selected === null ? '' : s.via, s.title, false, sdDown, sdReason) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + ((s.paths || []).length > 1 ? '<details class="ai-detail"><summary>Источники маршрута</summary>' + s.paths.map(p => esc((p.title || p.group) + ' (' + p.group + '): ' + (p.route === 'ISP' ? 'провайдер' : tunLabel(p.route)))).join('<br>') + '</details>' : '') + detail(s) + routingOutcomeNote(s.routing_outcome) +
+      aiSlider(s.id, dohScopeBinding(s.id) ? 'dns' : s.selected === null ? '' : s.via, s.title, !!dohScopeBinding(s.id), sdDown, sdReason) + dohScopeEditor(s.id, s.title, sd) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + aiRouteSources(s.paths) + detail(s) + routingOutcomeNote(s.routing_outcome) +
       (s.tunnel && tuns.length > 1 ? '<dl class="kv">' + ctrlRow('Туннель', sel('data-ai-tunnel="' + esc(s.id) + '"', 'Туннель для ' + s.title, tuns.map(t => [t.name, tunLabel(t.name)]), s.tunnel || prof().tunnel_interface)) + '</dl>' : '') + '</div>';
   // Smart DNS first: the services «через Smart DNS» open only while it works (owner 2026-10-17).
   // The server does not answer (01.11.2026: the subscription ended): its domains do not resolve.
   const sdDead = a && sd.alive === 'no' ? panel('Smart DNS не отвечает', '<p class="result-note warn">Сервер Smart DNS не отвечает на DNS-запросы: сайты, привязанные к нему (' +
     fmtInt((sd.keenetic || 0) + (sd.agh_domains || 0)) + '), не открываются. Уберите сервер кнопкой ниже или переведите сервисы на VPN.</p>') : '';
+  const sdLegacyForm = sd => inputBar({ form: 'ai-dns-add', label: sd.own ? 'Текущий сервер DoH' : 'Сервер для действующего режима', name: 'server', mono: true, placeholder: 'https://dns.example/dns-query', aria: 'Адрес DoH', off: !cfgOk(), icon: 'plus', btn: 'Сохранить' }) +
+      '<div class="panel-actions">' + (sd.own ? btn('ai-dns-clear', 'close', 'Убрать свой сервер') : '') +
+        ((sd.server_rows || []).length ? btn('ai-dns-clear-url', 'close', 'Убрать по адресу', '', cfgOk() ? '' : ' disabled') : '') + '</div>';
+  const allConfirm = confirm && confirm.id === 'ai-bulk' ? confirmBox('ai-bulk',
+    'Переключить все ИИ-сервисы (' + svc.length + '): ' + wayName[confirm.mode] + '?', 'Переключить') : '';
+  const bulkResult = !AIBULKROWS.length ? '' : '<details class="ai-detail"><summary>Результат по сервисам</summary>' +
+    AIBULKROWS.map(r => esc(aiName(r.id) + ': ' + (r.state === 'verified' ? 'настройка подтверждена' : 'ожидает места'))).join('<br>') + '</details>';
   return loadError(['ai']) + actionRecovery(a && a.recovery) + sdDead + aiQuestion(sd) + aiRoomPanel(sd) +
     panel('Smart DNS', '<dl class="kv">' + ctrlRow('Smart DNS', sw('data-sd-feature', !!(a && a.smartdns_enabled), 'Smart DNS', !cfgOk() || !a || (!a.smartdns_enabled && !sd.own)),
         a && a.smartdns_enabled ? 'включён: режим «DNS» доступен, пока сервер отвечает; Keenetic - не больше 8 строк' :
-          'выключен: VWARD не пишет строки Smart DNS в Keenetic и AdGuard Home и не проверяет сервер; ' +
+          'выключен: VWARD не меняет привязки DoH и не проверяет сервер; ' +
           (a && !sd.own ? 'включить можно, когда задан свой сервер DoH (ниже)' : 'включается, только если сервер отвечает')) + '</dl>' +
-      confirmBox('sd-off', 'Выключить Smart DNS? VWARD снимет свои строки Smart DNS (по адресу своего сервера) из Keenetic и AdGuard Home, с откатом при ошибке. Чужие строки, NextDNS, ваши правила DNS и DNS провайдера не трогаются. Адрес сервера сохранится.', 'Выключить', true) + kv([
+      confirmBox('sd-off', 'Выключить Smart DNS? VWARD снимет только свои привязки к выбранному серверу, с откатом при ошибке. Чужие строки, NextDNS, ваши правила DNS и DNS провайдера не трогаются. Адрес сервера сохранится.', 'Выключить', true) + kv([
         (sd.server_rows || []).length ? null : ['Сервер', !a ? '…' : 'не задан', a && noSd ? 'warn' : ''],
         ['Домены Smart DNS', 'открыть', '', 'd-smartdns', '', 'и агент: держит их мимо VPN']]) + sdStoreRow(a, sd) +
-      sdServers(a, sd) +
-      inputBar({ form: 'ai-dns-add', label: sd.own ? 'Заменить свой сервер DoH' : 'Свой сервер DoH', name: 'server', mono: true, placeholder: 'https://dns.example/dns-query', aria: 'Адрес DoH', off: !cfgOk(), icon: 'plus', btn: 'Сохранить' }) +
-      '<div class="panel-actions">' + (sd.own ? btn('ai-dns-clear', 'close', 'Убрать свой сервер') : '') +
-        ((sd.server_rows || []).length ? btn('ai-dns-clear-url', 'close', 'Убрать по адресу', '', cfgOk() ? '' : ' disabled') : '') + '</div>' + resultBox('aidns'),
-      { desc: 'Сервер, через который открываются сервисы с путём «Smart DNS». Без AdGuard Home VWARD пишет строки в Keenetic (не больше 8). Адрес хранится только на роутере.' }) +
-    panel('Все ИИ-сервисы', aiSlider('all', allVia, 'Все ИИ-сервисы', false, sdDown, sdReason) +
+      sdServers(a, sd) + (sd.catalog && sd.catalog.ok ? dohCatalog(sd) : '') + dohScopeEditor('all','всех сервисов',sd) +
+      ((!sd.own && !(sd.server_rows || []).length && sd.catalog && sd.catalog.ok) ? '<details class="ai-detail"><summary>Прежняя настройка</summary>' + sdLegacyForm(sd) + '</details>' : sdLegacyForm(sd)) + resultBox('aidns'),
+      { desc: 'Адрес DoH для выбранных сервисов. В штатном хранилище Keenetic до 8 строк. Привязки и их состояние показаны ниже.' }) +
+    panel('Все ИИ-сервисы', aiSlider('all', allVia, 'Все ИИ-сервисы', !svc.length, sdDown, sdReason) + allConfirm + bulkResult +
       (SVC.busy && AIBUSY && AIBUSY !== 'all' ? '<p class="seg-note muted">Переключается «' + esc(aiName(AIBUSY)) + '»: остальные сервисы доступны после него</p>' : '') + resultBox('svc'),
-      { beta: true, desc: allVia ? 'Одним нажатием переключить все сервисы, например когда Smart DNS сбоит.' : 'Сейчас у сервисов разный путь. Нажмите, чтобы отправить все одним путём.' }) +
+      { beta: true, desc: allVia ? 'Выбор применяется после подтверждения.' : 'Сейчас у сервисов разный путь.' }) +
     panel('Сервисы', !a ? empty('Загрузка…') : svc.length ? svc.map(row).join('') : empty('В каталоге нет ИИ-сервисов'),
       { desc: 'VPN - через туннель; Smart DNS - через DNS-сервер, который открывает сервис; Провайдер - напрямую.' });
 }
@@ -2197,7 +2571,7 @@ function sdServers(a, sd) {
   const rows = (a && sd.server_rows) || [];
   if (!rows.length) return '';
   return '<ul class="rows sd-servers">' + rows.map(r => {
-    const what = [r.keenetic ? 'в Keenetic ' + fmtInt(r.keenetic) : '', r.agh ? 'в AdGuard Home ' + fmtInt(r.agh) : ''].filter(Boolean).join(', ') || 'привязок нет';
+    const what = [r.keenetic ? 'в Keenetic ' + fmtInt(r.keenetic) : '', r.agh ? (legacyAdsPresent() ? 'в AdGuard Home ' : 'в прежнем хранилище ') + fmtInt(r.agh) : ''].filter(Boolean).join(', ') || 'привязок нет';
     const st = sdAnswer(r, sd), cid = 'sd-drop:' + r.host;
     const ctl = confirm && confirm.id === cid ? '' : btn('ask', 'close', 'Убрать', 'small', ' data-confirm="' + esc(cid) + '" aria-label="Убрать сервер ' + esc(r.host) + '"' + (cfgOk() ? '' : ' disabled'));
     return '<li class="row sd-server"><div class="row-main"><b class="sd-host">' + esc(r.host) + (r.own ? ' <small class="muted">свой</small>' : '') + '</b>' +
@@ -2206,21 +2580,66 @@ function sdServers(a, sd) {
       (confirm && confirm.id === cid ? '<li class="row">' + confirmBox(cid, 'Убрать привязки к ' + r.host + ' (' + what + ')? Другие серверы и общий DNS останутся.', 'Убрать', true) + '</li>' : '');
   }).join('') + '</ul>';
 }
+let DOH_EDIT = '', DOH_BUSY = false;
+function dohCatalog(sd) {
+  const c = sd.catalog;
+  if (!c || !c.ok || !Array.isArray(c.servers)) return '';
+  const off = DOH_BUSY || !cfgOk();
+  const rows = c.servers.filter(r => r && !r.legacy && /^s[1-9]\d{0,7}$/.test(r.id));
+  const form = (r) => inputBar({ form: r ? 'doh-catalog-edit' : 'doh-catalog-add', attrs: r ? ' data-id="' + esc(r.id) + '"' : '',
+    label: r ? 'Новый адрес ' + r.host : 'Добавить адрес DoH', name: 'server', mono: true,
+    placeholder: 'https://dns.example/dns-query', aria: 'Адрес DoH', maxlength: 480, off: off, icon: r ? 'save' : 'plus', btn: r ? 'Сохранить' : 'Добавить' });
+  return (rows.length ? '<ul class="rows sd-servers">' + rows.map(r => {
+    const id = 'doh-drop:' + r.id + ':' + c.revision, editing = DOH_EDIT === r.id;
+    return '<li class="row sd-server"><div class="row-main"><b class="sd-host">' + esc(r.host) + '</b><small>Сервер ' + esc(r.id.slice(1)) + '</small></div><span class="row-acts">' +
+      btn('doh-edit', 'edit', editing ? 'Отмена' : 'Редактировать', 'small', ' data-id="' + esc(r.id) + '"' + (off ? ' disabled' : '')) +
+      btn('ask', 'close', 'Удалить', 'small', ' data-confirm="' + esc(id) + '"' + (off ? ' disabled' : '')) + '</span></li>' +
+      (editing ? '<li class="row">' + form(r) + '</li>' : '') +
+      (confirm && confirm.id === id ? '<li class="row">' + confirmBox(id, 'Удалить сохранённый сервер ' + r.host + '?', 'Удалить', true) + '</li>' : '');
+  }).join('') + '</ul>' : '') + form(null) + resultBox('doh-catalog');
+}
+
+async function dohCatalogWrite(op, id, revision, address) {
+  if (DOH_BUSY) return;
+  const c = S.ai && S.ai.smartdns && S.ai.smartdns.catalog;
+  const show = text => { actionResult = { id: 'doh-catalog', text }; };
+  if (!c || !c.ok || c.revision !== revision) { show('Список изменился. Повторите выбор.'); render(); return; }
+  DOH_BUSY = true;
+  try {
+    const request = { op: 'catalog-' + op, revision };
+    if (id) request.id = id;
+    if (address) request.url = address;
+    let x = null, after = null;
+    try { x = await apiPost('smartdns-server', request); } catch (_) { }
+    try { after = await apiGet('doh-catalog'); } catch (_) { }
+    const readable = !!(after && after.ok && Array.isArray(after.servers));
+    if (readable && S.ai && S.ai.smartdns) S.ai.smartdns.catalog = after;
+    if (x && !x.ok) { show('Не сохранено: ' + errText(x)); return; }
+    const was = new Set(c.servers.map(r => r.id)), exists = readable && after.servers.some(r => r.id === id);
+    const changeSeen = !!(x && x.result === 'changed' && readable && after.revision === revision + 1 &&
+      (op === 'add' ? after.servers.filter(r => !was.has(r.id)).length === 1 : op === 'edit' ? exists : !exists));
+    const same = !!(x && x.result === 'unchanged' && op === 'edit' && exists && after.revision === revision);
+    if (changeSeen || same) { DOH_EDIT = ''; show(op === 'remove' ? 'Сервер удалён' : 'Сервер сохранён'); }
+    else show('Результат не подтверждён. Проверьте список.');
+  } finally { DOH_BUSY = false; render(); }
+}
+
 // Where new Smart DNS domains go, the owner's choice (fix.32); AdGuard Home only while it works.
 let SDSTORE_BUSY = false;
 function sdStoreRow(a, sd) {
   if (!a) return '';
-  const cap = sd.storage || {}, component = cap.component || 'AdGuard Home';
+  const cap = sd.storage || {}, legacy = legacyAdsDNS() === 'legacy';
+  const component = legacy ? cap.component || 'AdGuard Home' : 'Прежнее хранилище';
   const reason = ({ not_installed: 'компонент не установлен или не подключён', not_running: 'компонент не запущен', disabled: 'компонент выключен', inactive_handler: 'выбран другой DNS-обработчик', upstream_file_unsupported: 'привязки из внешнего файла не поддерживаются' })[cap.reason] || 'доступность не подтверждена';
   const counts = [(sd.keenetic || 0) ? 'Роутер: ' + fmtInt(sd.keenetic) + ' из ' + fmtInt(sd.keenetic_max || 8) : '', (sd.agh_domains || 0) ? component + ': ' + fmtInt(sd.agh_domains) : ''].filter(Boolean).join(' · ') || 'Привязок пока нет';
-  const target = cap.target === 'agh' ? component : cap.target === 'keenetic' ? 'Роутер' : 'недоступно';
+  const target = cap.target === 'agh' && legacy ? component : cap.target === 'keenetic' ? 'Роутер' : 'недоступно';
   const note = counts + '. ' + (sd.store === 'auto' || !sd.store ? 'Новые привязки: ' + target : 'Выбрано: ' + (sd.store === 'agh' ? component : 'Роутер')) +
     (sd.store === 'agh' && !cap.available ? ' · ' + reason : '') + '. Выбор действует только на новые привязки; существующие не переносятся.';
   // No AdGuard Home on the router (owner 12.11.2026: nothing pushes it): only «Авто» and «Роутер»,
   // unless it is already chosen or holds domains - then its state stays in view.
-  const aghOpt = cap.reason !== 'not_installed' || sd.store === 'agh' || (sd.agh_domains || 0) > 0;
+  const aghOpt = legacy && cap.available === true || sd.store === 'agh';
   return '<dl class="kv sd-storage">' + ctrlRow('Хранилище Smart DNS', choiceSlider('sd-store',
-    [['auto', 'Авто', SDSTORE_BUSY], ['keenetic', 'Роутер', SDSTORE_BUSY]].concat(aghOpt ? [['agh', String(component).replace(/ Home$/, ''), SDSTORE_BUSY]] : []), sd.store || 'auto', 'Хранилище Smart DNS'), note) + '</dl>';
+    [['auto', 'Авто', SDSTORE_BUSY], ['keenetic', 'Роутер', SDSTORE_BUSY]].concat(aghOpt ? [['agh', String(component).replace(/ Home$/, ''), SDSTORE_BUSY || !legacy || cap.available !== true]] : []), sd.store || 'auto', 'Хранилище Smart DNS'), note) + '</dl>';
 }
 async function sdStoreSet(v) {
   if (SDSTORE_BUSY) return;
@@ -2229,10 +2648,10 @@ async function sdStoreSet(v) {
   try {
     x = await apiPost('smartdns-server', { op: 'store', store: v });
   } catch (err) { x = { ok: false, error: err.message }; }
-  try { confirmed = await apiGet('ai-data'); } catch (_) { confirmed = null; }
-  const readable = confirmed && confirmed.ok && Array.isArray(confirmed.services) && confirmed.smartdns && typeof confirmed.smartdns === 'object';
-  const verified = readable && confirmed.smartdns.store === v;
-  if (readable) S.ai = confirmed;
+  try { confirmed = await apiGet('smartdns-server'); } catch (_) { confirmed = null; }
+  const readable = confirmed && confirmed.ok && ['auto', 'keenetic', 'agh'].includes(confirmed.store);
+  const verified = readable && confirmed.store === v;
+  if (readable && S.ai && S.ai.smartdns) S.ai = {...S.ai, smartdns: {...S.ai.smartdns, store: confirmed.store}};
   actionResult = { id: 'aidns', text: verified ? 'Хранилище сохранено. Существующие привязки не перенесены.' :
     'Выбор не подтверждён: ' + (x && !x.ok ? errText(x) : 'не удалось перечитать настройку') };
   SDSTORE_BUSY = false; render();
@@ -2276,12 +2695,16 @@ async function aiReference(id, group, token) {
 // The service being switched now ('all' for every one): only it says «Переключается…», the others
 // wait under one line on «Все ИИ-сервисы» (one switch at a time stays).
 let AIBUSY = null;
+let AIBULKROWS = [];
 async function aiJob(id, to, msg, keep) {
   const show = text => { if (id === 'all') actionResult = { id: 'svc', text: text }; else { AIRES[id] = text; actionResult = null; } render(); };
+  if (id === 'all') AIBULKROWS = [];
   SVC.busy = true; AIBUSY = id; AIQ = null; show(to === 'dns' ? 'Записываем домены Smart DNS…' : 'Переводим…');
   let j = { ok: false, done: true, x: { error: 'helper_failed' } }, confirmed = null;
   try {
-    j = await bgJob(Object.assign({ op: 'ai', id: id, tunnel: to }, keep ? { keep: '1' } : {}));
+    j = await bgJob(Object.assign({ op: 'ai', id: id, tunnel: to },
+      id === 'all' ? { confirm: 'AI_BULK_CHANGE' } : {}, keep ? { keep: '1' } : {}));
+    if (id === 'all') AIBULKROWS = j.members || [];
     try { confirmed = await apiGet('ai-data'); } catch (_) { confirmed = null; }
     if (confirmed && confirmed.ok && Array.isArray(confirmed.services) && confirmed.smartdns && typeof confirmed.smartdns === 'object') S.ai = confirmed;
     else confirmed = null;
@@ -2294,7 +2717,9 @@ async function aiJob(id, to, msg, keep) {
   if (to === 'dns' && (j.left || []).length) AIQ = { ids: j.left };
   const expected = to === 'dns' ? 'dns' : to === 'isp' ? 'isp' : 'vpn';
   const rows = confirmed && confirmed.ok ? (confirmed.services || []).filter(s => (id === 'all' || s.id === id) && !(j.left || []).includes(s.id)) : [];
-  const verified = rows.length > 0 && rows.every(s => s.selected === expected);
+  const checked = id === 'all' ? AIBULKROWS.filter(r => r.state === 'verified').map(r => r.id) : [];
+  const verified = rows.length > 0 && rows.every(s => s.selected === expected) &&
+    (id !== 'all' || (checked.length === rows.length && rows.every(s => checked.includes(s.id))));
   const conflict = verified && rows.some(s => s.effective !== expected);
   show(j.ok ? (!verified ? 'Результат переключения не подтверждён перечитыванием; смотри текущий путь и «Журналы».' : conflict ? 'Настройка сервиса применена. Есть пересекающиеся DNS или маршруты: смотри источники ниже.' : AIQ ? 'Часть сервисов переведена; для остальных выбери маршрут' : msg) :
     !j.done ? 'Ещё выполняется; результат появится в «Задания»' : AIQ ? '' : 'Не выполнено: ' + errText(j.x));
@@ -2312,7 +2737,7 @@ function aiQuestion(sd) {
   const tuns = ((st().wg && st().wg.interfaces) || []).filter(t => !tunOff(t) && !tunLost(t)), def = prof().tunnel_interface;
   const up = tuns.find(t => t.name === def && isTrue(t.connected)) || tuns.find(t => isTrue(t.connected));
   const names = AIQ.ids.map(aiName).join(', ');
-  const notes = [sd.agh && !sd.agh_running ? 'AdGuard Home не работает, поэтому домены записываются в Keenetic.' : '',
+  const notes = [legacyAdsPresent() && sd.agh && !sd.agh_running ? 'Старое хранилище недоступно; используется Keenetic.' : '',
     !tuns.length ? 'VPN-туннеля нет.' : !up ? 'Туннель ' + tunLabel(def || tuns[0].name) + ' не в сети: маршрут через VPN сейчас недоступен.' : ''].filter(Boolean);
   return panel('Нет места', '<p class="panel-desc">' + esc('Лимит Smart DNS в Keenetic исчерпан (' + (sd.keenetic || 8) + ' из ' + (sd.keenetic_max || 8) + ' доменов). Выберите маршрут для ' + names + '.') + '</p>' +
     (notes.length ? '<p class="field-warn">' + esc(notes.join(' ')) + '</p>' : '') +
@@ -2378,10 +2803,10 @@ function controlPage() {
       L ? ctrlRow('Агент Smart DNS', sw('data-smartdns-guard', L.smartdns_guard !== false, 'Агент Smart DNS', !ok), 'не пускать домены Smart DNS в VPN') : ''],
       '') +
     group('Реклама и DNS', [
-      a.agh_connected ? ctrlRow('Все устройства через AdGuard Home', sw('data-dnsg="enforce"', g.enforce === '1', 'Все устройства через AdGuard Home', g.upstream !== 'encrypted' && g.enforce !== '1')) : '',
-      a.agh_connected ? ctrlRow('Выводить AdGuard Home из DNS при сбое', sw('data-dnsg="chain"', g.chain !== '0', 'Выводить AdGuard Home из DNS при сбое')) : ''],
+      legacyAdsDNS() === 'legacy' && a.agh_connected ? ctrlRow('Все устройства через AdGuard Home', sw('data-dnsg="enforce"', g.enforce === '1', 'Все устройства через AdGuard Home', g.upstream !== 'encrypted' && g.enforce !== '1')) : '',
+      legacyAdsDNS() === 'legacy' && a.agh_connected ? ctrlRow('Выводить AdGuard Home из DNS при сбое', sw('data-dnsg="chain"', g.chain !== '0', 'Выводить AdGuard Home из DNS при сбое')) : ''],
       '') +
-    group('Автоматика', [S.ext ? ctrlRow('Обновлять AdGuard Home', sw('data-ext-auto="agh"', x.auto && x.auto.agh, 'Обновлять AdGuard Home автоматически')) : '',
+    group('Автоматика', [S.ext && legacyAdsPresent() ? ctrlRow('Обновлять AdGuard Home', sw('data-ext-auto="agh"', x.auto && x.auto.agh, 'Обновлять AdGuard Home автоматически')) : '',
       S.ext ? ctrlRow('Обновлять Entware', sw('data-ext-auto="entware"', x.auto && x.auto.entware, 'Обновлять пакеты Entware автоматически')) : '',
       S.ext && fw.auto_update != null ? ctrlRow('Обновлять прошивку', sw('data-fw-auto', fw.auto_update, 'Обновлять прошивку автоматически')) : '',
       ''], '') +
@@ -2459,7 +2884,7 @@ const AGENT_LOCKED = [
 ];
 // A row of an agent's page belongs to a part: a frozen part's row is not shown (fix.39), nor AdGuard
 // Home's when it is not installed (its code goes in fix.43; the guard moves to vward-dns).
-const agentRowShown = part => !part || (part === 'agh' ? !!(partsList().find(p => p.id === 'agh') || {}).installed : !partHidden(part));
+const agentRowShown = part => !part || (part === 'agh' ? legacyAdsPresent() : !partHidden(part));
 // «Действия агентов» (the sandbox's records): hidden, owner 13.11.2026 - they are in «Журналы»; kept to come back.
 const AGENT_ACTIONS_SHOWN = false;
 
@@ -2479,8 +2904,26 @@ const wifiClientRow = c => '<li class="row link" role="button" tabindex="0" data
 
 const RENDER = {
   'd-control'() { return controlPage(); },
+  'd-about'() {
+    const p = plat();
+    const sequence = Number.isSafeInteger(p.last_sequence) && p.last_sequence > 0 ? String(p.last_sequence) : 'Нет данных';
+    return panel('О программе', kv([
+      ['Установленная версия', typeof p.version === 'string' && p.version ? p.version : 'Нет данных'],
+      ['Номер выпуска', sequence],
+      ['Лицензия', 'MIT']
+    ]) + '<div class="panel-actions even">' +
+      '<a class="btn" href="https://github.com/Ziegfe1d/VWARD" target="_blank" rel="noopener noreferrer">Исходный код</a>' +
+      '<a class="btn" href="https://github.com/Ziegfe1d/VWARD/issues/new/choose" target="_blank" rel="noopener noreferrer">Сообщить о проблеме</a></div>' +
+      '<details><summary>Текст лицензии</summary><pre class="logbox">' +
+      esc("MIT License\n\nCopyright (c) 2026 Ziegfe1d\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n") + '</pre></details>', { readonly: true });
+  },
+
   ai() { return aiPage(); },
   overview() {
+    if (legacyAdsDNS() === 'legacy' && !S.adsstats && !adsStatsAsked) {
+      adsStatsAsked = true;
+      load('adsstats', true).then(render).catch(() => {});
+    }
     const list = cardOrder.filter(id => editing || !hiddenCards.includes(id));
     const at = S.cached.status || S.loadedAt.status, ts = at ? wanAt(at) : '—', busy = busyOn('overview');
     // While the page loads the icon spins; the text stays short so the bar never overflows.
@@ -2558,6 +3001,17 @@ const RENDER = {
     const nAd = (ad.names || []).length || (S.config ? (cfgRoute().adaptive || []).length : num(ad.count) || 0);
     const auto = cfgRoute().adaptive_enabled !== false;
     const mediaDns = (r.media_dns || {}).state;
+    const autoDns = (r.auto_dns || {}).state;
+    const autoDnsLabel = {
+      off: 'Выключен', idle: 'Ожидает подтверждённых доменов', ready: 'Пересылка подтверждена',
+      waiting_vpn: 'Ожидает VPN', recovering: 'Проверяется', recovery_required: 'Требуется восстановление',
+      route_unverified: 'Маршрут через VPN не подтверждён', snapshot_changed: 'Ожидает сверки целей',
+      resolver_unavailable: 'Нет подтверждённого DNS-ответа', unverified: 'Состояние не подтверждено'
+    }[autoDns];
+    const core = r.core;
+    const coreLabel = core && (core.running === 'outdated' ? 'Запущена прежняя сборка' :
+      core.installed === 'outdated' ? 'Ожидает загрузки новой сборки' : core.installed === 'missing' ? 'Не установлен' :
+      core.running === 'current' ? 'Актуальная сборка запущена' : core.running === 'not_running' ? 'Не запущено' : 'Состояние не подтверждено');
     const mediaDnsLabel = {
       ready: 'Подключён',
       waiting_vpn: 'Ожидает VPN',
@@ -2568,7 +3022,11 @@ const RENDER = {
     return loadError(['route']) + sitePanel() +
       panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
         cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
-        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>') +
+        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>' + kv([
+          autoDnsLabel ? ['Состояние авторежима', autoDnsLabel, /^(ready|off|idle)$/.test(autoDns) ? '' : 'warn'] : null,
+          coreLabel ? ['Ядро маршрутизации', coreLabel, core.running === 'current' ? '' : 'warn'] : null,
+          ['DNS в Chrome', 'Безопасный DNS', '', null, '', 'Если сайт открывается в других приложениях, а Chrome показывает NXDOMAIN, проверь «Безопасный DNS» в Chrome. Этот режим может отправлять DNS-запросы мимо Keenetic.']
+        ])) +
       panel('Домены через VPN', kv([
         ['Доменные списки', lists ? fmtInt(lists.length) + ' ' + plural(lists.length, 'список', 'списка', 'списков') : '—', '', 'lists', '', lists ? fmtInt(doms) + ' ' + plural(doms, 'домен', 'домена', 'доменов') : ''],
         ['Сервисы', svc ? (svc.length ? fmtInt(svc.length) + ' включено' : 'выбрать') : '—', '', 'd-services', '',
@@ -2617,6 +3075,7 @@ const RENDER = {
   },
 
   ads() {
+    const legacy = legacyAdsDNS() === 'legacy';
     // AdGuard Home first (fix.34): its state and the day's numbers; managing it is on its own page
     // (the reset and delete buttons stay there, not here).
     // The day's numbers are AdGuard Home's counters (slow): the overview's copy, else fetched after
@@ -2635,31 +3094,32 @@ const RENDER = {
     const off = adsOff();
     // ads-ui (owner 2026-11-01): switched on, waiting, recently checked, paused, failed and no data
     // are different things; green only for a check that finished recently, never for the wait.
-    const now = adsNow(a, s, j, sc, off, runMode);
+    const now = legacy ? adsNow(a, s, j, sc, off, runMode) :
+      ['', off ? 'Компонент выключен' : (legacyAdsDNS() === 'absent' ? 'Фильтр не подключён' : 'Работа фильтра не подтверждена')];
     const where = !pub.ok ? '—' : pub.mode === 'staged' ? 'не отправляются' : isTrue(s.AUTO_PUBLISH) ? 'автоматически' : 'после подтверждения';
     const recent = a.recent || [];
     // Order (owner 2026-11-01): VWARD's own check first, then lists and rules, then the blocking
     // check, AdGuard Home - an external program - last.
     return loadError(['ads']) + chainNotice() +
       panel('Проверка VWARD', (off ? '<p class="field-warn" data-go="c-ads-privacy-guard" role="button" tabindex="0">Компонент «Блокировка рекламы» выключен: проверки не идут. Включить его можно в «Компоненты».</p>'
-        : '<dl class="kv">' + ctrlRow('Проверка рекламы и трекеров', sw('data-ads-pause', !a.paused, 'Проверка рекламы и трекеров', !S.ads), a.paused ? 'на паузе: новые домены не проверяются, задания ждут' : 'домены, пропущенные AdGuard Home, проверяются по источникам и признакам рекламы') + '</dl>') +
+         : !legacy ? '' : '<dl class="kv">' + ctrlRow('Проверка рекламы и трекеров', sw('data-ads-pause', !a.paused, 'Проверка рекламы и трекеров', !S.ads), a.paused ? 'на паузе: новые домены не проверяются, задания ждут' : 'домены проверяются по источникам и признакам рекламы') + '</dl>') +
         kv([['Состояние', now[1], now[0], now[2]],
           ['Последняя проверка', sc.last_run ? fmtStamp(String(sc.last_run).replace(' ', 'T')) : 'ещё не было', '', 'a-ads', '',
             sc.last_run && sc.unique_allowed != null ? fmtInt(sc.unique_allowed) + ' ' + plural(num(sc.unique_allowed) || 0, 'домен', 'домена', 'доменов') + ' из ' + fmtInt(sc.allowed_records) + ' ' + plural(num(sc.allowed_records) || 0, 'запроса', 'запросов', 'запросов') + ', новых ' + fmtInt(sc.candidates) : ''],
           ['Заблокировано', fmtInt(c.blocked), '', 'd-blocked', '', 'признаны рекламой или трекерами'],
           ['На проверке', fmtInt(c.review), num(c.review) ? 'warn' : '', 'd-review', '', 'спорные: решение за вами'],
           ['Разрешено', fmtInt(c.allow), '', 'd-allowed', '', 'признаны безопасными'],
-          ['Правила в AdGuard Home', where, pending ? 'warn' : '', 'd-adspub', '', pending ? 'не опубликовано: ' + pending : '']]) +
-        '<div class="panel-actions">' + btn('ads-job', 'search', 'Проверить сейчас', 'primary', ' data-job="scan"') + '</div>' + resultBox('ads-job')) +
+          legacy ? ['Правила в AdGuard Home', where, pending ? 'warn' : '', 'd-adspub', '', pending ? 'не опубликовано: ' + pending : ''] : null]) +
+        (legacy ? '<div class="panel-actions">' + btn('ads-job', 'search', 'Проверить сейчас', 'primary', ' data-job="scan"') + '</div>' + resultBox('ads-job') : '')) +
       panel('Списки и правила', kv([
         ['Последние решения', recent.length ? fmtInt(recent.length) : 'нет', '', 'd-adrecent'],
-        ['Журнал запросов', 'последние 100', '', 'd-querylog'],
+        legacy ? ['Журнал запросов', 'последние 100', '', 'd-querylog'] : null,
         ['Категории блокировки', (a.categories || []).filter(x => x.active).length + ' из ' + (a.categories || []).length + ' включены', '', 'd-adcats'],
         ['Мои правила', fmtInt((a.manual_rules || []).length), '', 'd-rules'],
         ['Источники', (a.sources || []).filter(x => x.mode === 'active').length + ' из ' + (a.sources || []).length + ' активны', '', 'd-sources'],
         S.https && S.https.ok ? ['HTTPS-фильтр', S.https.status && isTrue(S.https.status.ENABLED) ? 'включён' : 'выключен', '', 'd-https'] : null,
-        ['Настройки проверки', ({ scheduled: 'по расписанию', dynamic: 'по запросам', manual: 'вручную' })[runMode] || '', '', 'd-adsettings']
-      ])) + adsCheckPanel() + aghTopPanel() +
+        legacy ? ['Настройки проверки', ({ scheduled: 'по расписанию', dynamic: 'по запросам', manual: 'вручную' })[runMode] || '', '', 'd-adsettings'] : null
+      ])) + (legacy ? adsCheckPanel() + aghTopPanel() : '') +
       // AdGuard Home is a program of its own: its page lives in «Компоненты» (no «Дополнительно», owner 2026-10-17).
       '';
   },
@@ -2726,20 +3186,20 @@ const RENDER = {
   utils() {
     const P = st().parts, known = !!S.status && !S.cached.status;
     if (!P || !Array.isArray(P.list)) return (known ? loadError(['status']) : '') + panel('Компоненты', empty(S.status ? 'Роутер не прислал список частей: обновите VWARD' : 'Загрузка…'));
-    const missing = [];
+    const missing = [], shown = P.list.filter(p => p.id !== 'agh' || legacyAdsPresent());
     const groups = (P.groups || []).map(g => {
       // VWARD's base (the Panel, the runtime, the version files) is always on, nothing to switch: one line,
       // the details on «Система» (owner 13.11.2026, ROADMAP fix.39 item 8).
       if (g === 'Платформа') {
-        const base = P.list.filter(p => p.group === g), pills = base.map(partPill), bad = pills.find(x => x[0] === 'crit') || pills.find(x => x[0] === 'warn');
+        const base = shown.filter(p => p.group === g), pills = base.map(partPill), bad = pills.find(x => x[0] === 'crit') || pills.find(x => x[0] === 'warn');
         return base.length ? panel(g, kv([['Основа VWARD', bad ? bad[1] : 'Работает', bad ? bad[0] : 'ok', 'system', '', base.map(p => p.title).join(', ')]])) : '';
       }
-      const rows = P.list.filter(p => p.group === g).map(p => {
+      const rows = shown.filter(p => p.group === g).map(p => {
         // Programs not installed fold into one line (owner 02.11); VWARD's own core stays in its group.
         if (p.installed === false && (p.kind === 'module' || p.kind === 'service' && p.id !== 'routing-core')) { missing.push(partRow(p)); return ''; }
         return partRow(p);
       }).filter(Boolean);
-      const confirms = P.list.filter(p => p.group === g && p.switch === 'component' && comp(p.id)).map(p => compConfirm(comp(p.id))).join('');
+      const confirms = shown.filter(p => p.group === g && p.switch === 'component' && comp(p.id)).map(p => compConfirm(comp(p.id))).join('');
       return rows.length ? panel(g, '<dl class="kv">' + rows.join('') + '</dl>' + confirms,
         g === 'Обслуживание' && !P.all_extras ? { desc: 'Облегчённая VWARD: работают VPN и автоподбор доменов, остальное включается по одному.' } : null) : '';
     }).join('');
@@ -2747,7 +3207,7 @@ const RENDER = {
       (missing.length ? '<details class="block missing-comps"><summary class="block-head"><h2>' + ico('box', 'head-ico') + 'Не установлены (' + missing.length + ')</h2></summary><div class="panel"><dl class="kv">' + missing.join('') + '</dl></div></details>' : '');
   },
   // Cards of the components added on 01.11.2026: what is known, nothing that cannot be done yet.
-  'd-dnsmasq'() { return compCard('dnsmasq-full', 'dnsmasq', 'dnsmasq', 'Альтернатива AdGuard Home в DNS-цепочке. После установки остаётся выключенным, пока вы не выберете его в настройках DNS.'); },
+  'd-dnsmasq'() { return compCard('dnsmasq-full', 'dnsmasq', 'dnsmasq', 'Дополнительный обработчик DNS. После установки остаётся выключенным до явного выбора в настройках DNS.'); },
   'd-singbox'() { return compCard('sing-box-go', 'sing-box', 'singbox', 'Движок для протоколов, которые он доказанно поддерживает. После установки выключен; туннели остаются на своих движках, пока вы их не переведёте.'); },
   'd-dnscap'() {
     const cp = (st().services || {}).dnscap || {}, p = partsList().find(x => x.id === 'dnscap'), go = coreCaptures();
@@ -2765,6 +3225,12 @@ const RENDER = {
     return loadError(['status']) + panel('DoH-клиент', kv([['Состояние', c[1], c[0]], ['Программа', d.installed ? 'https-dns-proxy' : 'не найдена'], ['Процесс', d.running ? 'запущен' : 'не запущен'],
       ['Подтверждение работы', 'проверки ответов пока нет']]), { desc: 'Отправляет запросы своего Smart DNS через DoH.' });
   },
+  'd-vward-dns'() {
+    const p = partsList().find(x => x.id === 'vward-dns');
+    const pill = p ? partPill(p) : CS.unknown;
+    return panel('VWARD DNS', kv([['Состояние', pill[1], pill[0]]]),
+      { desc: 'Резолвер VWARD для выбранных доменов через VPN.' }) + componentDependencyDetails('vward-dns');
+  },
   'd-awg'() {
     const w = S.awg;
     if (!w) return panel('AmneziaWG', empty('Загрузка…'));
@@ -2774,10 +3240,10 @@ const RENDER = {
       '</small></div><span class="pill ' + (t.running && t.handshake != null ? 'ok' : 'warn') + '">' + (t.running ? (t.handshake != null ? 'Работает' : 'Нет связи') : 'Не работает') + '</span>' + ico('chevron', 'chev') + '</li>';
     return awgLostPanel() + nativePanel() + panel('AmneziaWG', kv([
         // Not installed: plain text, no link (ROADMAP 5.0a); «Установить» is in «Управление».
-        w.installed ? ['Программа', 'vward-awg ' + (w.version || ''), '', 'https://github.com/Ziegfe1d/VWARD/tree/dev/tools/vward-awg', '', 'процессор ' + (w.arch || '—')]
+        w.installed ? ['Программа', 'vward-awg', '', 'https://github.com/Ziegfe1d/VWARD/tree/dev/tools/vward-awg', '', 'процессор ' + (w.arch || '—')]
           : ['Программа', 'не установлена', '', null, '', 'кнопка «Установить» ниже или сама при первом туннеле'],
         ['Туннели', fmtInt(tl.length)]]) + (tl.length ? '<ul class="rows">' + tl.map(row).join('') + '</ul>' : ''),
-      { desc: 'Держит туннели AmneziaWG 3.x, пока прошивка Keenetic их не умеет (до KeeneticOS 5.2). В Keenetic такой туннель - подключение OpkgTun. Скорость ниже встроенного WireGuard.' }) + compPanel('awg') + soonPanel('awg');
+      { desc: 'Держит туннели AmneziaWG 3.x, пока прошивка Keenetic их не умеет (до KeeneticOS 5.2). В Keenetic такой туннель - подключение OpkgTun. Скорость ниже встроенного WireGuard.' }) + compPanel('awg') + componentDependencyDetails('awg') + soonPanel('awg');
   },
   'd-agents'() {
     const am = agentsMode(), pr = ((S.config && S.config.agents) || {}).proposed || [];
@@ -2813,7 +3279,7 @@ const RENDER = {
       (t.running ? 'Работает' : 'Остановлен') + '</span></li>';
     return panel('Модуль VLESS', tl.length ? '<ul class="rows">' + tl.map(row).join('') + '</ul>' : empty('Туннелей VLESS нет'),
       { desc: 'Держит туннели VLESS и Trojan: программа Xray на каждый туннель.' }) +
-      (compButtons('vless').length ? compPanel('vless') : mgmtNote('Программа Xray ставится сама при добавлении первого туннеля VLESS или Trojan; отключать пока нечего.'));
+      (compButtons('vless').length ? compPanel('vless') : mgmtNote('Программа Xray ставится сама при добавлении первого туннеля VLESS или Trojan; отключать пока нечего.')) + componentDependencyDetails('vless');
   },
   'd-agh'() {
     const a = S.ads || {}, g = S.agh, st1 = S.adsstats, ag = (S.security && S.security.external_services && S.security.external_services.adguard) || {};
@@ -2849,6 +3315,7 @@ const RENDER = {
           // fix.38.1: the number on the right, the names under it (six lines on a phone before).
           return ['Управление', off.length ? 'выключено ' + off.length : 'всё включено', odd ? 'warn' : '', 'd-control', '', off.length ? off.join(', ') : 'все выключатели VWARD']; })(),
         agentsRow(),
+        ['О программе', 'открыть', '', 'd-about'],
         ['Диагностика', dg.length ? (dg.length - bad) + ' из ' + dg.length + ' в норме' : 'не запускалась', bad ? 'warn' : '', 'd-diag'],
         (() => { const sc = stabScore(stabRows(S.stab, 86400), stabChecks(S.stab)); return ['Стабильность', sc && sc.index != null ? sc.index + '% за сутки' : S.stab ? 'не проверено' : '…', stabCls(sc && sc.index), 'd-stability']; })()
       ])) +
@@ -2879,7 +3346,8 @@ const RENDER = {
     const fwVal = !x.firmware ? (S.ext ? 'нет данных' : '—') : fw.update_available ? 'доступна новая' : fw.title || fw.release;
     return panel('Обновления', kv([
         ['VWARD', vwardVal, pon ? 'info' : '', 'u-vward', '', pon ? 'установлена ' + (verHuman(p.version, p.last_sequence) || '—') : autoText(isTrue(p.auto_apply))],
-        ['AdGuard Home', aghVal, agh.available ? 'info' : '', 'u-agh', '', agh.available ? 'установлена ' + extVer(agh.installed) : autoText(x.auto && x.auto.agh)],
+        ['Компоненты VWARD', 'Версии и зависимости', '', 'utils'],
+        legacyAdsPresent() ? ['AdGuard Home', aghVal, agh.available ? 'info' : '', 'u-agh', '', agh.available ? 'установлена ' + extVer(agh.installed) : autoText(x.auto && x.auto.agh)] : null,
         ['Прошивка Keenetic', fwVal, fw.update_available ? 'info' : '', 'u-fw', '', fw.channel ? 'канал ' + fwChannel(fw.channel) + ' · ' + autoText(fw.auto_update) : ''],
         ['Пакеты Entware', pk.length ? pk.length + ' ' + plural(pk.length, 'обновление', 'обновления', 'обновлений') : S.ext && !x.checked_at ? 'не проверялись' : 'актуальны', pk.length ? 'info' : '', 'u-opkg', '', x.installed_count ? 'установлено ' + x.installed_count + ' · ' + autoText(x.auto && x.auto.entware) : '']
       ]) + '<div class="panel-actions">' + allCheckBtn() + '</div>' + resultBox('ext'),
@@ -2999,12 +3467,12 @@ const RENDER = {
       panel('Оформление', '<p class="panel-desc" data-key="Тема">Тема' + (theme === 'time' ? ': светлая с 07:00 до 20:00, тёмная ночью' : '') + '</p>' + themeSlider() +
         '<div class="panel-actions">' + btn('view-reset', 'reset', 'Вид Панели по умолчанию') + '</div>',
         { desc: 'Тема, меню и порядок карточек хранятся в этом браузере.' }) +
-      panel('Вход в Панель', '<dl class="kv">' + ctrlRow('Вход по учётной записи Keenetic', sw('data-auth', !!(au.enabled || authForm), 'Вход по учётной записи Keenetic', !S.auth),
+      panel('Вход в Панель', '<dl class="kv">' + ctrlRow('Вход по учётной записи Keenetic', sw('data-auth', !!(au.enabled || authForm), 'Вход по учётной записи Keenetic', !S.auth || !!au.keendns_enabled),
           au.enabled ? (au.logged_in ? 'вы вошли как ' + au.login + ' · сессия ' + au.session_hours + ' ч' : 'нужен вход') : 'выключен: Панель открыта всем в домашней сети') +
-        (S.auth && au.devices_only != null ? ctrlRow('Только зарегистрированные устройства', sw('data-auth-devices', !!au.devices_only, 'Только зарегистрированные устройства', !au.devices_only && (au.device || {}).state !== 'registered'), devicesHint(au)) : '') + '</dl>' +
+        (S.auth && au.devices_only != null ? ctrlRow('Только зарегистрированные устройства', sw('data-auth-devices', !!au.devices_only, 'Только зарегистрированные устройства', !!au.https_required || !au.devices_only && (au.device || {}).state !== 'registered'), devicesHint(au)) : '') + '</dl>' +
         (authForm && !au.enabled ? '<form class="inline-form multi" data-form="auth-enable">' + formLabel('Логин и пароль от Keenetic') + '<input class="input" name="login" placeholder="логин Keenetic" aria-label="Логин" autocomplete="username"><input class="input" name="password" type="password" placeholder="пароль" aria-label="Пароль" autocomplete="current-password"><button class="btn primary" type="submit">' + ico('check') + 'Включить вход</button></form><p class="panel-desc">Введите логин и пароль от веб-интерфейса роутера: вход включится, только если роутер их примет.</p>' : '') +
         confirmBox('auth-off', 'Выключить вход? Панель снова будет открыта любому устройству в домашней сети.', 'Выключить', true) +
-        kv([['Адрес Панели', (l.address || location.hostname) + ':' + (l.port || location.port || '80')]]) +
+        kv([['Адрес Панели', location.origin], au.https_required && l.address ? ['Локальный адрес', 'http://' + l.address + ':' + (l.port || '8088')] : null]) +
         (au.enabled && au.logged_in ? '<div class="panel-actions">' + btn('logout', 'logout', 'Выйти') + '</div>' : ''),
       { desc: au.enabled ? 'Сессия действует ' + (au.session_hours || 12) + ' ч. После 5 неверных попыток вход блокируется на 5 минут.' + (au.devices_only ? ' Устройства вне списка Keenetic входят логином и паролем Keenetic. Если доступ потерян: по SSH выполните /opt/bin/vward-console-config.sh console-devices 0.' : '') : '' }) +
       panel('Меню', '<div class="tabbar preview" data-key="Разделы на панели">' + tabsHtml() + '</div><dl class="kv">' + PAGES.map(p => {
@@ -3019,19 +3487,20 @@ const RENDER = {
     // request, «Показать ещё» for more; the filters sit under the button by the search, the
     // actions are buttons with words under the journal.
     const shown = !!logShown[logTab], text = shown ? S.logs[logTab] : null, busy = !!LOGRUN[logTab];
-    const set = logTab !== 'all' || !logImportant || logN !== 50 || !logNewest || !logWrap;
+    const set = logTab !== 'all' || !logImportant || logN !== 50 || LOG_HOURS !== 24 || !logNewest || !logWrap;
     const fbtn = '<button class="icon-btn filter-btn' + (set ? ' on' : '') + '" type="button" data-act="log-filters" aria-expanded="' + logFilters + '" aria-label="Фильтр" title="Фильтр">' + ico('sliders') + '</button>';
     const chips = (label, attr, opts, cur) => '<p class="chips-label">' + label + '</p><div class="chips" role="group" aria-label="' + label + '">' +
       opts.map(o => '<button type="button" ' + attr + ' data-v="' + o[0] + '" aria-pressed="' + (String(o[0]) === String(cur)) + '">' + esc(o[1]) + '</button>').join('') + '</div>';
-    const sum = [logLabel(logTab) === 'Все' ? 'Все источники' : logLabel(logTab), logImportant ? 'важное' : 'все записи', 'по ' + logN].concat(logTab === 'all' && !logNewest ? ['сначала старые'] : []).join(' · ');
-    const name = logTab === 'all' ? 'все журналы' : 'журнал «' + logLabel(logTab) + '»';
+    const sum = [logTab === 'all' ? 'VWARD и Keenetic' : logLabel(logTab), logImportant ? 'важное' : 'все записи', 'за ' + LOG_HOURS + ' ч', 'по ' + logN].concat(logUnified(logTab) && !logNewest ? ['сначала старые'] : []).join(' · ');
+    const name = logTab === 'all' || logTab === 'vward' ? 'журналы VWARD' : 'журнал «' + logLabel(logTab) + '»';
     return '<section class="block" aria-label="Журналы"><div class="panel">' + searchBar('log-search', logQuery, 'Найти в журнале', fbtn) +
       (logFilters ? '<p class="chips-label">Источник</p><div class="chips" role="group" aria-label="Источник журнала">' + LOG_VIEW.map(t => '<button type="button" data-log="' + t.id + '" aria-pressed="' + (t.id === logTab) + '">' + esc(t.label) + '</button>').join('') + '</div>' +
         chips('Важность', 'data-act="log-view"', [['important', 'Важное'], ['all', 'Все']], logImportant ? 'important' : 'all') +
+        chips('Период', 'data-act="log-hours"', [1, 6, 24, 72, 168].map(h => [h, h + ' ч']), LOG_HOURS) +
         chips('Записей за раз', 'data-act="log-n"', LOG_STEPS.map(n => [n, String(n)]), logN) +
-        (logTab === 'all' ? chips('Порядок', 'data-act="log-order"', [['newest', 'Сначала новые'], ['oldest', 'Сначала старые']], logNewest ? 'newest' : 'oldest') : '') +
+        (logUnified(logTab) ? chips('Порядок', 'data-act="log-order"', [['newest', 'Сначала новые'], ['oldest', 'Сначала старые']], logNewest ? 'newest' : 'oldest') : '') +
         chips('Длинные строки', 'data-act="log-wrap"', [['1', 'Переносить'], ['0', 'В одну строку']], logWrap ? '1' : '0') +
-        (logTab === 'all' && shown ? '<div id="logSrc">' + logSources() + '</div>' : '')
+        (logUnified(logTab) && shown ? '<div id="logSrc">' + logSources() + '</div>' : '')
         : '<p class="panel-desc log-sum">' + esc(sum) + '</p>') +
       (shown ? '<div class="logfeed' + (logWrap ? '' : ' nowrap') + '" id="logBox">' + logFeed(logPick(text, logQuery)) + '</div>' +
           (LOGMORE[logTab] && !logQuery ? '<div class="panel-actions log-more-row">' + btn('log-more', '', 'Показать ещё ' + logN, 'small') + '</div>' : '')
@@ -3039,9 +3508,9 @@ const RENDER = {
       '<p class="field-warn" id="logWarn"' + (shown && LOGWARN[logTab] ? '' : ' hidden') + '>' + esc(LOGWARN[logTab] || '') + '</p>' +
       (shown ? '<p class="log-at" id="logAt">' + esc(logStamp(logTab)) + '</p>' : '') +
       '<div class="panel-actions"><button class="btn primary log-show' + (busy ? ' spinning' : '') + '" type="button" data-act="log-show"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + ico(shown ? 'refresh' : 'logs') + (shown ? 'Обновить журнал' : 'Показать журнал') + '</button></div>' +
-      '<div class="panel-actions even log-acts">' + btn('log-save', 'download', 'Скачать') + btn('log-copy', 'copy', 'Копировать') + btn('log-save-all', 'archive', 'Архивировать') +
-        btn('ask', 'trash', 'Очистить', 'danger', ' data-confirm="log-clear" data-what="' + esc(logTab) + '"') + '</div>' +
-      confirmBox('log-clear', 'Очистить ' + name + '? Записи удалятся с роутера, архивы останутся.', 'Очистить', true) +
+      '<div class="panel-actions even log-acts">' + (logTab === 'all' ? '' : btn('log-save', 'download', 'Скачать')) + btn('log-copy', 'copy', 'Копировать') + btn('log-save-all', 'archive', 'Скачать оба') +
+        (logTab === 'keenetic' ? '' : btn('ask', 'trash', 'Очистить', 'danger', ' data-confirm="log-clear" data-what="' + esc(logTab === 'vward' ? 'all' : logTab) + '"')) + '</div>' +
+      (logTab === 'keenetic' ? '' : confirmBox('log-clear', 'Очистить ' + name + '? Записи удалятся с роутера, архивы останутся.', 'Очистить', true)) +
       '</div></section>' + journalPanel();
   },
 
@@ -3052,6 +3521,7 @@ const RENDER = {
         { desc: 'Нажмите, чтобы открыть задания.' }) +
       panel('Диагностика', (d && d.checks ? '<ul class="rows">' + d.checks.map(x => { const to = x.id === 'smartdns' && /IP-категория/.test(x.detail || '') ? 'd-ipcats' : map[x.id]; return '<li class="row' + (to ? ' link" role="button" tabindex="0" data-go="' + to + '"' : '"') + '><div class="row-main"><b>' + esc(x.label) + '</b><small>' + esc(x.detail || '') + '</small></div><span class="pill ' + (x.status === 'PASS' ? 'ok' : x.status === 'FAIL' ? 'crit' : 'warn') + '">' + (x.status === 'PASS' ? 'Работает' : x.status === 'FAIL' ? 'Не работает' : x.status === 'FOREIGN' ? 'Чужой маршрут' : 'Внимание') + '</span>' + (to ? ico('chevron', 'chev') : '') + '</li>'; }).join('') + '</ul>' : empty(S.errors.diag ? 'Диагностика не выполнена: ' + S.errors.diag : 'Загрузка…')) +
       diagRunNote() + '<div class="panel-actions">' + btn('diag-run', 'check', DIAG_RUN && DIAG_RUN.busy ? 'Проверка выполняется…' : 'Запустить проверку', 'primary', DIAG_RUN && DIAG_RUN.busy ? ' disabled aria-busy="true"' : '') + '</div>') +
+      localReportPanel() +
       keeneticCallsPanel(d && d.keenetic) +
       panel('Журналы', kv([['Технические журналы', 'для сохранения и отправки', '', 'logs']]), { desc: 'Журналы как есть, для диагностики.' });
   },
@@ -3108,6 +3578,7 @@ const RENDER = {
     // VWARD adds found domains to; the path is chosen on a list's own page.
     // fix.38.1 (owner 12.11.2026): technical words - «маршрут: VPN», «список VWARD», «не под управлением VWARD».
     const words = l => fmtInt(l.count) + ' ' + plural(l.count, 'домен', 'домена', 'доменов') + ' · маршрут: ' + listRoute(l) +
+      (dohScopeList(l.domains) ? ' · ' + dohScopeList(l.domains) : '') +
       (l.name === own ? ' · список VWARD' : !l.managed ? ' · не под управлением VWARD' : '');
     const row = l => '<li class="row link" role="button" tabindex="0" data-go="l-' + esc(l.name) + '" data-find="' + esc((l.domains || []).join(' ').toLowerCase()) + '">' +
       '<div class="row-main"><b>' + esc(l.description || l.name) + '</b><small>' + esc(words(l)) + '</small>' +
@@ -3163,13 +3634,13 @@ const RENDER = {
     if (!V) return loadError(['services']) + panel('Сервисы', empty('Загрузка…'));
     if (!V.ok) return panel('Сервисы', empty(errText(V)));
     const on = V.enabled || [], cats = V.categories || [], all = V.services || [], ok = cfgOk() && !SVC.busy;
-    const shown = all.filter(x => SVC.cat === 'on' ? on.some(e => e.id === x.id) : !SVC.cat || x.category === SVC.cat);
+    const shown = all.filter(x => SVC.cat === 'on' ? !!dohScopeBinding(x.id) || on.some(e => e.id === x.id) : !SVC.cat || x.category === SVC.cat);
     const chips = [['on', 'Включённые']].concat(cats.map(c => [c.id, c.title]));
     const row = x => {
-      const e = on.find(v => v.id === x.id), n = x.count + ' ' + plural(x.count, 'домен', 'домена', 'доменов');
-      return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + (e ? esc(svcVia(e)) + ' · ' : '') + esc(x.too_big ? 'слишком много доменов для Keenetic' : n) + '</small></div>' +
-        '<span class="row-acts">' + sw('data-svc="' + esc(x.id) + '"', !!e, (e ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big) +
-        (e ? '<button class="icon-btn" type="button" data-go="s-' + esc(x.id) + '" aria-label="Настройки ' + esc(x.title) + '" title="Настройки">' + ico('chevron') + '</button>' : '') + '</span></li>';
+      const e = on.find(v => v.id === x.id), scoped = dohScopeSummary(x.id), n = x.count + ' ' + plural(x.count, 'домен', 'домена', 'доменов');
+      return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + (scoped ? esc(scoped) + ' · ' : e ? esc(svcVia(e)) + ' · ' : '') + esc(x.too_big ? 'слишком много доменов для Keenetic' : n) + '</small></div>' +
+        '<span class="row-acts">' + sw('data-svc="' + esc(x.id) + '"', !!e || !!scoped, (e || scoped ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || !!scoped) +
+        ((e || scoped) ? '<button class="icon-btn" type="button" data-go="s-' + esc(x.id) + '" aria-label="Настройки ' + esc(x.title) + '" title="Настройки">' + ico('chevron') + '</button>' : '') + '</span></li>';
     };
     const tuns = (st().wg && st().wg.interfaces) || [], catObj = cats.find(c => c.id === SVC.cat);
     const catPin = catObj && tuns.length >= 2 ? panel('Туннель', '<dl class="kv">' + ctrlRow(catObj.title, sel('data-svc-cat="' + esc(catObj.id) + '"' + (ok ? '' : ' disabled'), 'Туннель категории ' + catObj.title,
@@ -3900,6 +4371,13 @@ function choiceSlider(key, opts, cur, label, local) {
     opts.map(o => '<button type="button" role="radio" data-seg="' + key + '" data-v="' + esc(o[0]) + '" aria-checked="' + (o[0] === cur) + '"' + (on && !o[2] ? '' : ' disabled') + '>' + esc(o[1]) + '</button>').join('') + '</div>';
 }
 function segPick(key, v) {
+  if (key.startsWith('doh-mode:') && DOH_MODES.some(([id]) => id === v)) {
+    const id = key.slice(9);
+    DOH_SCOPE_EDIT.set(id, Object.assign({}, DOH_SCOPE_EDIT.get(id), {mode:v})); render(); return;
+  }
+  if (key.startsWith('tprobe-method:') && TPROBE_METHODS.some(([id]) => id === v)) {
+    tprobeOptions(key.slice(14)).method = v; render(); return;
+  }
   if (key === 'ad-way') { const d = ADV.open; if (!d || v === 'auto') return; ADV.open = '';
     cfgSet({ op: 'adaptive', action: v === 'vpn' ? 'pin' : 'remove', target: d }, v === 'vpn' ? d + ': всегда через VPN' : d + ': напрямую, автоподбор его больше не берёт', ['route', 'config']); return; }
   if (key === 'ad-dns') { cfgSet({ op: 'adaptive-dnsblock', value: v }, 'Обход блокировки по имени: ' + (v === 'sandbox' ? 'песочница' : 'выкл'), ['route']); return; }
@@ -4393,10 +4871,10 @@ function servicePage(id) {
   if (!x) return loadError(['services']) + panel('Сервис', empty(V ? 'Такого сервиса нет в каталоге' : 'Загрузка…'));
   const tuns = (st().wg && st().wg.interfaces) || [], ok = cfgOk() && !SVC.busy;
   const l = e && ((S.lists && S.lists.lists) || []).find(v => v.name === e.group);
-  const doms = d && d.ok && d.id === id ? d.domains : null;
+  const doms = d && d.ok && d.id === id ? d.domains : null, scoped = dohScopeSummary(id);
   return cfgNote() + loadError(['svcd']) + panel(x.title, '<dl class="kv">' +
-      ctrlRow('Через VPN', sw('data-svc="' + esc(id) + '"', !!e, (e ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big), e ? svcVia(e) : 'выключен - идёт напрямую') +
-      (e ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
+      ctrlRow('Через VPN', sw('data-svc="' + esc(id) + '"', !!e || !!scoped, (e || scoped ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || !!scoped), scoped || (e ? svcVia(e) : 'выключен - идёт напрямую')) +
+      (e && !scoped ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
         : sel('data-svc-tun="' + esc(id) + '"' + (ok ? '' : ' disabled'), 'Туннель для ' + x.title, [['auto', 'Автоматически']].concat(tuns.map(t => [t.name, tunLabel(t.name)])), e.tunnel), e.tunnel === 'auto' ? 'автовыбор по проверке туннелей' : 'туннель закреплён') : '') + '</dl>' +
       (l ? kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов сервиса']]) : '') + resultBox('svc'),
       { desc: (l ? 'В Keenetic - доменный список «' + (l.description || l.name) + '». ' : '') + 'Домены из каталога iplist, обновляются сами раз в сутки.' }) +
@@ -4423,20 +4901,32 @@ async function bgJob(fields, minutes) {
   try { x = await apiPost('services', fields); } catch (err) { x = { ok: false, error: err.message }; }
   if (!x || !x.ok) return { ok: false, done: true, x: x || { error: 'helper_failed' } };
   const deadline = Date.now() + (minutes || 3) * 60 * 1000;
+  const receipt = /^[a-zA-Z0-9]{12}$/.test(x.receipt || '') ? x.receipt : '';
+  const singleService = ['on', 'off', 'tunnel'].includes(fields.op);
+  if ((singleService || (fields.op === 'ai' && fields.id === 'all')) && !receipt)
+    return { ok: false, done: true, x: { error: 'receipt_not_found' } };
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 2000));
-    try { run = (await apiGet('control-data')).run || {}; } catch (err) { continue; }
+    try {
+      const data = await apiGet('control-data', receipt ? { receipt: receipt } : null);
+      if (receipt && data.error === 'receipt_not_found')
+        return { ok: false, done: true, x: { error: 'receipt_not_found' } };
+      const current = data.run || {};
+      if (!receipt || current.receipt === receipt) run = current;
+    } catch (err) { continue; }
+    if (run.interrupted) return { ok: false, done: true, members: run.members || [],
+      x: { error: singleService ? 'service_job_interrupted' : 'ai_bulk_interrupted' } };
     if (run.finished) break;
   }
-  if (!run.finished) return { ok: false, done: false, x: {}, out: [] };
+  if (!run.finished) return { ok: false, done: false, x: {}, out: [], members: run.members || [] };
   const out = String(run.output || '').trim().split('\n'), last = out[out.length - 1] || '';
   const left = (out.filter(l => /^info\.left=/.test(l)).pop() || '').slice(10).split(',').filter(Boolean);
   const reason = (out.filter(l => /^reason=/.test(l)).pop() || '').slice(7), why = (out.filter(l => /^info\.why=/.test(l)).pop() || '').slice(9);
   // fix.39.4: a user's list of the service is there already - what it holds of the catalog (sandbox).
   const cv = (out.filter(l => /^info\.cover=/.test(l)).pop() || '').slice(11).split('|');
   const cover = cv.length >= 5 ? { group: cv[0], route: cv[1], have: +cv[2], all: +cv[3], miss: +cv[4], first: (cv[5] || '').split(',').filter(Boolean) } : null;
-  return run.rc === 0 ? { ok: true, done: true, left: left, why: why, x: { ok: true, result: last.replace(/^result=/, '') } } :
-    { ok: false, done: true, left: left, why: why, cover: cover, x: { ok: false, error: /^error=/.test(last) ? last.slice(6) : 'helper_failed', reason: reason } };
+  return run.rc === 0 ? { ok: true, done: true, left: left, why: why, members: run.members || [], x: { ok: true, result: last.replace(/^result=/, '') } } :
+    { ok: false, done: true, out: out, left: left, why: why, cover: cover, members: run.members || [], x: { ok: false, error: /^error=/.test(last) ? last.slice(6) : 'helper_failed', reason: reason } };
 }
 // Switching on writes up to 300 domains into Keenetic: a background job, as for tunnels.
 async function serviceJob(fields, okMsg) {
@@ -4444,10 +4934,43 @@ async function serviceJob(fields, okMsg) {
   // (owner 15.11.2026): no line under the switch that stays after the switch has changed.
   const gone = popup({ sev: 'info', stay: true, title: fields.op === 'off' ? 'Выключаем…' : fields.op === 'on' ? 'Записываем домены в Keenetic…' : 'Переводим…' });
   SVC.busy = true; if (actionResult && actionResult.id === 'svc') actionResult = null; render();
-  const j = await bgJob(fields);
+  let confirmed = null;
+  let j = await bgJob(fields);
+  if (!j.ok && j.x && j.x.error === 'service_confirmation_required' && fields.op === 'on') {
+    const plan = (j.out || []).find(l => l.startsWith('info.complete='));
+    const [token, group, via, count, names] = (plan || '').slice(14).split('|');
+    const missing = (names || '').split(',').filter(Boolean);
+    if (/^[0-9a-f]{64}$/.test(token) && missing.length === Number(count)) {
+      const question = 'Подключить сервис к списку «' + group + '» через ' + via + '?\n' +
+        (missing.length ? 'Добавить следующие домены\n' + missing.join('\n') : 'Все обязательные домены уже в списке.') +
+        '\nМаршрут и исключения сохранятся.';
+      if (!window.confirm(question)) {
+        SVC.busy = false;
+        if (gone) gone();
+        render();
+        return;
+      }
+      confirmed = { group: group, via: via, missing: missing };
+      j = await bgJob(Object.assign({}, fields, { token: token, confirm: 'SERVICE_COMPLETE' }));
+    }
+  }
+  await Promise.all([load('services', true, true), load('lists', true, true)]);
   SVC.busy = false; SVREC_ACTION = !j.ok && j.done;
   if (gone) gone();
-  await Promise.all([load('services', true), load('lists', true)]); render();
+  render();
+  if (j.ok && confirmed) {
+    const row = ((S.services && S.services.enabled) || []).find(x => x.id === fields.id);
+    const list = ((S.lists && S.lists.lists) || []).find(x => x.name === confirmed.group);
+    if (S.errors.services || S.errors.lists || !row || row.group !== confirmed.group || row.tunnel !== 'auto' ||
+        !list || list.route !== confirmed.via || !confirmed.missing.every(d => (list.domains || []).includes(d))) {
+      toast('Не удалось подтвердить состав списка и маршрут после записи. Обновите данные.', 'warn', actKey(fields));
+      return;
+    }
+  }
+  if (!j.ok && j.x && j.x.error === 'service_conflict' && j.x.reason) {
+    toast('Не выполнено. ' + j.x.reason, 'err', actKey(fields));
+    return;
+  }
   // fix.39.4 (owner 16.11.2026): not «Не выполнено» for a list the owner made - it is there and works; what
   // the service would add to it is the sandbox's answer, nothing is written.
   if (!j.ok && j.cover && j.x && j.x.error === 'service_reference_only') {
@@ -4839,6 +5362,210 @@ async function vlessSelect(name, n) {
 const BACKUP_PERIODS = [['off', 'Выкл'], ['auto', 'Авто'], ['6', '6 ч'], ['12', '12 ч'], ['24', '24 ч']];
 const BACKUP_PERIOD_TEXT = { off: 'по расписанию не создаются; копия делается сама перед восстановлением, сбросом и первым за сутки изменением списков',
   auto: 'каждый час, если настройки изменились', 6: 'раз в 6 часов, если настройки изменились', 12: 'раз в 12 часов, если настройки изменились', 24: 'раз в сутки, если настройки изменились' };
+// Portable settings v1 preview: only explicitly selected domain-list rules.
+const PORTABLE_LIMIT = 128 * 1024;
+const PORTABLE_RULES = 1000;
+const PORTABLE_KIND = 'vward-portable-domain-list';
+let portableState = null, portableEpoch = 0;
+const portableKeys = (o, keys) => !!o && typeof o === 'object' && !Array.isArray(o) &&
+  Object.keys(o).length === keys.length && keys.every(k => Object.prototype.hasOwnProperty.call(o, k));
+const portableName = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) &&
+  name.toLowerCase() !== 'adaptiveauto';
+const portableDomain = domain => typeof domain === 'string' && domain.length <= 253 &&
+  domain.split('.').length >= 2 && !/^[0-9.]+$/.test(domain) &&
+  domain.split('.').every(p => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p));
+function portableValidate(o) {
+  if (!portableKeys(o, ['format', 'version', 'list']) || o.format !== PORTABLE_KIND || o.version !== 1)
+    throw Error('Неподдерживаемый формат или версия файла.');
+  const l = o.list;
+  if (!portableKeys(l, ['name', 'include', 'exclude']) || !portableName(l.name) ||
+      !Array.isArray(l.include) || !Array.isArray(l.exclude) || l.include.length + l.exclude.length > PORTABLE_RULES ||
+      !l.include.every(portableDomain) || !l.exclude.every(portableDomain) ||
+      new Set(l.include).size !== l.include.length || new Set(l.exclude).size !== l.exclude.length)
+    throw Error('Список содержит неподдерживаемые правила, повторения или превышает ограничение.');
+  return o;
+}
+function portableParse(raw) {
+  if (typeof raw !== 'string' || raw.length > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
+  let o;
+  try { o = JSON.parse(raw); } catch (e) { throw Error('Не удалось прочитать JSON. Архив резервной копии не поддерживается.'); }
+  portableValidate(o);
+  // Only ASCII allowlisted data is accepted. Reject duplicate keys, escaped
+  // hidden values and other ambiguous input, even when JSON.parse ignored them.
+  if (raw.replace(/[ \t\r\n]+/g, '') !== JSON.stringify(o)) throw Error('Файл содержит неоднозначные поля.');
+  return o;
+}
+function portableFromRouter(expected, reply) {
+  if (!reply || !reply.ok || reply.name !== expected) throw Error('Не удалось прочитать список целиком.');
+  // Never serialize the full API answer: it also holds local metadata.
+  const data = portableValidate({ format: PORTABLE_KIND, version: 1,
+    list: { name: reply.name, include: reply.include, exclude: reply.exclude } });
+  const result = JSON.stringify(data, null, 2) + '\n';
+  if (result.length > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
+  return result;
+}
+function portableExportReason(code, selected) {
+  switch (code) {
+    case 'portable_provenance_unavailable':
+      return 'Не удалось подтвердить происхождение списков. Экспорт недоступен; маршруты не изменены.';
+    case 'portable_provenance_changed':
+    case 'portable_list_not_manual':
+    case 'list_not_found':
+      return 'Список изменился или больше не доступен для экспорта. Нажми «Экспорт списков» и обнови список.';
+    case 'router_config_unavailable':
+      return 'Не удалось прочитать свежий список на роутере. Повтори попытку позже.';
+    case 'portable_list_too_large':
+      return 'Список превышает 1000 правил. Файл не создан.';
+    case 'portable_rule_unsupported':
+      return 'В списке есть правила, которые этот формат не поддерживает. Файл не создан.';
+    default:
+      return selected ? 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' :
+        'Не удалось прочитать список групп.';
+  }
+}
+function portablePlanPanel(x) {
+  const names = x.targetNames || [];
+  const selected = x.planTarget || '';
+  const options = names.length ?
+    '<label>Список назначения <select class="input" data-portable-target aria-label="Список назначения"' + (x.busy ? ' disabled' : '') +
+     '><option value="">Выберите список</option>' + names.map(n=>'<option value="' + esc(n) + '"' +
+       (n===selected?' selected':'') + '>' + esc(n) + '</option>').join('') + '</select></label>' : '';
+  const add = x.plan && x.plan.add;
+  const rows = (title, terms) => terms.length ? '<p class="panel-desc">' + title + '</p><ul>' +
+    terms.map(name=>'<li>' + esc(name) + '</li>').join('') + '</ul>' : '';
+  const plan = add ? '<details><summary>Включений к добавлению: ' + add.include.length +
+    ' · исключений: ' + add.exclude.length + '</summary>' +
+    rows('Включения', add.include) + rows('Исключения', add.exclude) + '</details>' : '';
+  return '<div class="panel-actions">' + btn('portable-plan-targets', 'list', 'Список назначения', '', x.busy ? ' disabled' : '') +
+    '</div>' + options + plan;
+}
+function portableBackups() {
+  const x = portableState || {};
+  const options = x.names && x.names.length ?
+    '<label>Список <select class="input" data-portable-list aria-label="Список для экспорта"><option value="">Выберите список</option>' +
+      x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
+  return '<div class="field"><p class="panel-desc"><b>Перенос настроек (предпросмотр)</b>. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
+    '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
+    options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
+    (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
+    (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
+      ' · доменов: ' + x.preview.list.include.length + ' · исключений: ' + x.preview.list.exclude.length +
+      '. Список и маршрут не изменены.</p>' + portablePlanPanel(x) + '<button class="btn" type="button" disabled>Применить</button>' : '') +
+    '</div>';
+}
+async function portableLoadLists() {
+  const ticket = ++portableEpoch;
+  portableState = { busy: true, info: 'Читаем список групп…' }; render();
+  try {
+    const data = await apiGet('portable-list');
+    if (ticket !== portableEpoch) return;
+    if (!data || !data.ok || !Array.isArray(data.names)) {
+      portableState = { info: portableExportReason(data && data.error, false) }; render(); return;
+    }
+    const names = data.names.filter(portableName).sort();
+    portableState = names.length && names.length <= 128 ? { names, info: 'Выбери ручной список.' } :
+      { info: names.length ? 'Слишком много списков для экспорта из панели.' : 'Нет ручных списков с подтверждённым происхождением. Список может быть виден в маршрутах, но недоступен для экспорта.' };
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { info: 'Не удалось прочитать список групп.' };
+  }
+  render();
+}
+async function portableExportList(name) {
+  const { names } = portableState || {};
+  if (!names || !names.includes(name)) return;
+  const ticket = ++portableEpoch;
+  portableState = { busy: true, info: 'Читаем выбранный список…' }; render();
+  try {
+    const reply = await apiGet('portable-list', { name });
+    if (ticket !== portableEpoch) return;
+    if (!reply || !reply.ok) {
+      portableState = { names, info: portableExportReason(reply && reply.error, true) }; render(); return;
+    }
+    const content = portableFromRouter(name, reply);
+    download('vward-domain-list-' + today() + '.json', content, 'application/json;charset=utf-8');
+    portableState = { names, info: 'Файл экспорта подготовлен.' };
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { names, info: 'Экспорт не выполнен: список недоступен или содержит неподдерживаемые правила.' };
+  }
+  render();
+}
+async function portablePlanTargets() {
+  const prev = portableState || {};
+  if (!prev.preview || prev.busy) return;
+  const ticket = ++portableEpoch;
+  portableState = { preview: prev.preview, busy: true, info: 'Читаем список групп…' }; render();
+  try {
+    const result = await apiGet('portable-list');
+    if (ticket !== portableEpoch) return;
+    if (!result || !result.ok || !Array.isArray(result.names)) {
+      portableState = { preview: prev.preview, info: portableExportReason(result && result.error, false) };
+    } else {
+      const names = Array.from(new Set(result.names.filter(portableName))).sort();
+      portableState = { preview: prev.preview, targetNames: names.length <= 128 ? names : [],
+        info: names.length > 128 ? 'Слишком много списков для предпросмотра.' :
+          names.length ? 'Выберите список назначения.' : 'Нет подходящих ручных списков.' };
+    }
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { preview: prev.preview, info: 'Не удалось прочитать список групп.' };
+  }
+  render();
+}
+async function portablePlanTarget(name) {
+  const prev = portableState || {};
+  if (!prev.preview || !prev.targetNames || prev.busy) return;
+  if (!name) {
+    ++portableEpoch;
+    portableState = { preview: prev.preview, targetNames: prev.targetNames, info: 'Выберите список назначения.' };
+    render(); return;
+  }
+  if (!prev.targetNames.includes(name)) return;
+  const ticket = ++portableEpoch;
+  const state = { preview: prev.preview, targetNames: prev.targetNames, planTarget: name };
+  portableState = Object.assign({}, state, { busy: true, info: 'Сравниваем правила…' }); render();
+  try {
+    const result = await apiJson(await apiFetch(API + '?action=portable-list-plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-VWARD-Request': 'console' },
+      body: JSON.stringify({ target: name, source: JSON.stringify(prev.preview) })
+    }));
+    if (ticket !== portableEpoch) return;
+    const add = result && result.add;
+    if (result && result.ok === true && result.target === name && result.write_authorized === false &&
+        portableKeys(add, ['include', 'exclude']) && Array.isArray(add.include) && Array.isArray(add.exclude) &&
+        add.include.length + add.exclude.length <= PORTABLE_RULES && add.include.every(portableDomain) &&
+        add.exclude.every(portableDomain)) {
+      portableState = Object.assign({}, state, { plan: { add }, info: 'Предпросмотр готов. Правила не изменены.' });
+    } else {
+      const code = result && result.error;
+      const info = code === 'portable_list_bound' ? 'Список связан с маршрутом или другой настройкой.' :
+        code === 'portable_plan_invalid' ? 'Не удалось сопоставить правила файла и списка.' :
+          code ? portableExportReason(code, true) : 'Роутер не подтвердил предпросмотр.';
+      portableState = Object.assign({}, state, { info });
+    }
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = Object.assign({}, state, { info: 'Не удалось проверить добавления.' });
+  }
+  render();
+}
+async function portablePreviewFile(file) {
+  const ticket = ++portableEpoch;
+  portableState = null;
+  if (!file) { render(); return; }
+  try {
+    if (file.size > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
+    const preview = portableParse(await file.text());
+    if (ticket !== portableEpoch) return;
+    portableState = { preview, info: 'Файл проверен. Применение в этой версии недоступно.' };
+  } catch (e) {
+    if (ticket !== portableEpoch) return;
+    portableState = { info: e.message || 'Не удалось прочитать файл.' };
+  }
+  render();
+}
 function backupPanel() {
   const b = S.backups, list = (b && b.backups) || [], kinds = { manual: 'вручную', auto: 'по расписанию', prerestore: 'перед восстановлением', prelist: 'перед изменением списков', prereset: 'перед сбросом' };
   const period = (b && b.period) || 'off', can = cfgOk() ? '' : ' disabled';
@@ -4855,7 +5582,7 @@ function backupPanel() {
       (list.length ? '<ul class="rows">' + rows + '</ul>' : empty('Копий пока нет'))) +
     '<div class="panel-actions">' + btn('backup-create', 'archive', 'Создать копию сейчас', '', can) +
       (list.length ? btn('backup-delete-all', 'trash', 'Удалить все', 'danger', can) : '') + '</div>' +
-    ask('backup-delete-all', '', 'Удалить все ' + list.length + ' ' + plural(list.length, 'копию', 'копии', 'копий') + ' настроек? Вернуть их будет нельзя.', 'Удалить все') + resultBox('backup'),
+    ask('backup-delete-all', '', 'Удалить все ' + list.length + ' ' + plural(list.length, 'копию', 'копии', 'копий') + ' настроек? Вернуть их будет нельзя.', 'Удалить все') + portableBackups() + resultBox('backup'),
     { desc: 'Хранятся 7 последних копий.' });
 }
 // AdGuard Home's own ad settings, changed through its API (the rest stays in its web UI).
@@ -4897,15 +5624,35 @@ function aghConnectPanel(a) {
   return panel('Подключить VWARD к AdGuard Home', '<form class="inline-form multi" data-form="agh-connect">' + formLabel('Логин и пароль от AdGuard Home') + '<input class="input" name="login" placeholder="логин AdGuard Home" aria-label="Логин AdGuard Home" autocomplete="username"><input class="input" name="password" type="password" placeholder="пароль" aria-label="Пароль AdGuard Home" autocomplete="current-password"><button class="btn primary" type="submit">Подключить</button></form>',
     { desc: 'Пароль проверяется и хранится только на роутере.' });
 }
+const TPROBE_METHODS = [['auto', 'Авто'], ['get', 'HTTP GET'], ['icmp', 'ICMP']];
+const TPROBE_SETTINGS = Object.create(null);
+function tprobeOptions(name) {
+  return TPROBE_SETTINGS[name] || (TPROBE_SETTINGS[name] = { method: 'auto', timeout: 8 });
+}
+document.addEventListener('input', e => {
+  const t = e.target, name = t.dataset && t.dataset.tprobeTimeout;
+  if (!name) return;
+  const n = Number(t.value);
+  if (!Number.isInteger(n) || n < 5 || n > 15) return;
+  tprobeOptions(name).timeout = n;
+  t.closest('.tprobe-timeout').querySelector('output').textContent = n + ' с';
+});
 function tunnelProbePanel(name) {
   const r = S.tprobe[name], ex = r && r.exit, sv = (r && r.server) || {}, pg = (r && r.ping) || {};
   const place = ex ? [ex.city, ex.region, ex.country].filter(Boolean).join(', ') : '';
-  const body = !r ? '' : r.busy ? empty('Проверка… до 10 секунд') : !r.ok ? empty(errText(r)) : kv([
+  const opts = tprobeOptions(name), busy = Boolean(r && r.busy);
+  const isHttp = pg.method === 'get' || /^http/.test(pg.target || '');
+  const tprobeControls = '<div class="tprobe-controls">' +
+    choiceSlider('tprobe-method:' + name, busy ? TPROBE_METHODS.map(([id, label]) => [id, label, true]) : TPROBE_METHODS, opts.method, 'Метод проверки', true) +
+    '<label class="tprobe-timeout"><span>Тайм-аут</span><input aria-label="Тайм-аут, секунды" type="range" min="5" max="15" step="1" value="' +
+    opts.timeout + '" data-tprobe-timeout="' + esc(name) + '"' + (busy ? ' disabled' : '') +
+    '><output>' + opts.timeout + ' с</output></label></div>';
+  const body = !r ? '' : r.busy ? empty('Проверка…') : !r.ok ? empty(errText(r)) : kv([
     ['Внешний IP', ex ? ex.ip : 'не определён', ex ? '' : 'warn'],
     ['Местоположение', place || '—'],
     ['Провайдер', (ex && ex.org) || '—'],
-    [/^http/.test(pg.target || '') ? 'Отклик страницы 1.1.1.1' : 'Пинг до ' + (pg.target || '1.1.1.1'), pg.avg_ms != null ? Math.round(pg.avg_ms) + ' мс' : 'нет ответа', pg.avg_ms != null ? '' : 'warn'],
-    ['Потери', pg.loss != null ? pg.loss + '%' : '—', pg.loss ? (pg.loss >= 50 ? 'crit' : 'warn') : ''],
+    [isHttp ? 'Отклик HTTP 1.1.1.1' : 'Пинг до ' + (pg.target || '1.1.1.1'), pg.avg_ms != null ? Math.round(pg.avg_ms) + ' мс' : 'нет ответа', pg.avg_ms != null ? '' : 'warn'],
+    [isHttp ? 'Ошибки запросов' : 'Потери', pg.loss != null ? pg.loss + '%' : '—', pg.loss ? (pg.loss >= 50 ? 'crit' : 'warn') : ''],
     // A VLESS tunnel: its server is the engine's, and the WireGuard rows do not apply.
     ['Сервер', vlessOf(name) ? ([vlessOf(name).server_name, vlessOf(name).server].filter(Boolean).join(' · ') || '—') : (sv.host || '—') + (sv.port ? ':' + sv.port : '')],
     vlessOf(name) ? null : ['Обфускация AmneziaWG', sv.awg ? 'Включена' : 'Выключена'],
@@ -4913,8 +5660,8 @@ function tunnelProbePanel(name) {
   ]) + '<p class="panel-desc">Проверено в ' + esc(r.at) + '</p>';
   // On and off: the switch in the tunnel's own header (owner 2026-10-17); here what is done with it -
   // check, restart, delete - in one place (owner 13.11.2026: «Управление», the delete moved here).
-  return panel('Управление', body +
-    '<div class="panel-actions even">' + btn('tunnel-probe', 'check', 'Проверить', 'primary', ' data-name="' + esc(name) + '"' + (r && r.busy ? ' disabled' : '')) +
+  return panel('Управление', tprobeControls + body +
+    '<div class="panel-actions even tunnel-actions">' + btn('tunnel-probe', 'check', 'Проверить', 'primary', ' data-name="' + esc(name) + '"' + (r && r.busy ? ' disabled' : '')) +
     btn('tunnel-restart', 'refresh', 'Перезапустить', '', ' data-name="' + esc(name) + '"' + (cfgOk() && !TUNBUSY[name] && !TUNUP[name] ? '' : ' disabled')) + '</div>' +
     tunnelDeleteHtml(name, name === prof().tunnel_interface));
 }
@@ -4967,7 +5714,8 @@ function compPage(c) {
       // fix.38.1: «Версия» and «Установлен» were VWARD's own version and «—» on every part - gone.
       kv([['Запуск', c.when]]) +
       '<div class="panel-actions even">' + (c.page ? '<button class="btn" type="button" data-go="' + c.page + '">Открыть раздел</button>' : '') + (activityOf(c.log) ? '<button class="btn" type="button" data-go="a-' + activityOf(c.log) + '">События</button>' : '') + '</div>' + cfgNote(),
-    { desc: capFirst((partOf(c.id) || {}).desc || ''), right: headPill(!on ? 'warn' : x.health === 'PASS' ? 'ok' : '', !on ? 'Выкл' : x.health === 'PASS' ? 'Работает' : 'Нет данных') });
+    { desc: capFirst((partOf(c.id) || {}).desc || ''), right: headPill(!on ? 'warn' : x.health === 'PASS' ? 'ok' : '', !on ? 'Выкл' : x.health === 'PASS' ? 'Работает' : 'Нет данных') }) +
+    (c.id === 'route-engine' ? componentDependencyDetails('routing-core') : '');
 }
 
 /* ---------- Навигация ---------- */
@@ -5163,25 +5911,27 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = opts[(at + (e.key === 'ArrowDown' ? 1 : -1) + opts.length) % opts.length]; if (n) n.focus(); }
   else if (e.key === 'Tab') ddClose();
 });
-window.addEventListener('resize', () => { ddClose(); fitTitle($('pageTitle').firstChild); });
+window.addEventListener('resize', () => { ddClose(); if (panelLocked) return; fitTitle($('pageTitle').firstElementChild); });
 window.addEventListener('scroll', e => { if (ddOpen && !(e.target && e.target.closest && e.target.closest('#ddMenu'))) ddClose(); }, true);
 
 let PAGEQ = null;
 function fitTitle(el) {
-  if (!el) return;
+  if (!el || !el.style || !el.clientWidth) return;
   el.style.fontSize = '';
   for (let fs = parseFloat(getComputedStyle(el).fontSize) || 18; el.scrollWidth > el.clientWidth + 1 && fs > 13; fs -= 1) el.style.fontSize = (fs - 1) + 'px';
 }
 function render(background = false) {
+  if (panelLocked) return;
   pendingPageDraw = null;
-  const p = page(current);
+  const legacyHome = legacyAdsPage(current), unavailable = legacyHome && !legacyAdsPresent();
+  const p = page(unavailable ? legacyHome : current);
   PAGEQ = null;
   document.title = p.title + ' · VWARD';
   const back = $('backBtn');
   back.classList.toggle('detail', !!p.parent);
   back.hidden = current === 'overview';
   back.setAttribute('aria-label', p.parent ? 'Назад: ' + page(p.parent).title : 'Назад к обзору');
-  const html = current.startsWith('c-') ? compPage(comp(current.slice(2))) : current.startsWith('l-') ? listPage(current.slice(2)) : current.startsWith('ip-') ? addrPage(current.slice(3)) : current.startsWith('s-') ? servicePage(current.slice(2)) : current.startsWith('t-') ? tunnelPage(current.slice(2)) : current.startsWith('tn-') ? tunnelNetsPage(current.slice(3)) : current.startsWith('w-') ? wifiClientPage(current.slice(2)) : RENDER[current]();
+  const html = unavailable ? panel(p.title, empty('Раздел недоступен в текущей конфигурации.')) : current.startsWith('c-') ? compPage(comp(current.slice(2))) : current.startsWith('l-') ? listPage(current.slice(2)) : current.startsWith('ip-') ? addrPage(current.slice(3)) : current.startsWith('s-') ? servicePage(current.slice(2)) : current.startsWith('t-') ? tunnelPage(current.slice(2)) : current.startsWith('tn-') ? tunnelNetsPage(current.slice(3)) : current.startsWith('w-') ? wifiClientPage(current.slice(2)) : RENDER[current]();
   // The page title and, when the page's own block has a long explanation, its «?» right by it.
   // No «?» in the top bar on any page (owner 02.11): back, title, search, bell, theme; the page's
   // own explanation is shown in its block instead.
@@ -5206,6 +5956,7 @@ const histDepth = () => (history.state && history.state.d) || 0;
 // fix.38: pages merged into another; an old link, a bookmark or a notification lands there.
 const MOVED = { 'd-components': 'utils' };
 function go(id, key, mode) {
+  if (panelLocked) return;
   if (MOVED[id]) id = MOVED[id];
   if (!page(id)) id = 'overview';
   if (mode !== 'pop') {
@@ -5268,6 +6019,7 @@ async function refreshPage(busy, auto) {
   if (id.startsWith('t-')) keys.push('status', 'lists', 'awg', 'ext', 'tq');
   if (id.startsWith('tn-')) keys.push('status', 'lists');
   if (id.startsWith('l-')) keys.push('listd');
+  if (id === 'ai' || id === 'lists' || id === 'd-services' || id.startsWith('l-') || id.startsWith('s-')) keys.push('dohScope');
   if (id.startsWith('ip-')) keys.push('laddr');
   if (id.startsWith('s-')) keys.push('services', 'svcd', 'lists', 'status', 'config');
   if (id.startsWith('w-')) keys.push('wifi');
@@ -5286,7 +6038,7 @@ async function refreshPage(busy, auto) {
 }
 // The open journal follows the router: on opening, every REFRESH_SEC while shown,
 // on coming back to the tab, and right before it is saved.
-const LOG_HOURS = 24;
+let LOG_HOURS = 24;
 // fix.35.3 (02.11: «Журналы пусты» at 21:45 over entries shown until 21:41, every source «не
 // читается», the time renewed): a failed refresh keeps the last good text of each source and its
 // time, with a warning; an empty window is said only when the sources answered so. One load per
@@ -5308,60 +6060,89 @@ function loadLog(tab, force, auto) {
   return run.p;
 }
 const logFailed = x => /^Журнал недоступен/.test(String(x || '').trim());
-// logFull TAB: the whole live journal of a source; «Все» - every source in one timeline, as on the screen.
+const logSourceLabel = id => id === 'keenetic' ? 'Keenetic' : 'VWARD · ' + logLabel(id);
+function logTimelineExport(tab, hours, got, newestFirst) {
+  const wanted = tab === 'keenetic' ? ['keenetic'] : LOG_TABS.map(t => t.id).concat(['wifi', 'policysync'], tab === 'all' ? ['keenetic'] : []);
+  const ids = Array.from(new Set(wanted));
+  const parts = ids.map(id => ({ label: logSourceLabel(id), text: got[id], zone: got.zone }));
+  const notes = ids.flatMap(id => {
+    const text = got[id], first = String(text || '').split('\n')[0];
+    const status = text == null ? 'Журнал недоступен: источник отсутствует в ответе.' : /^Журнал /.test(first) ? first : '';
+    return [status].concat(got.notes[id] || []).filter(Boolean).map(s => '[' + logSourceLabel(id) + '] ' + s);
+  });
+  const undated = ids.flatMap(id => (got.untimed[id] || []).map(s => '[' + logSourceLabel(id) + '] ' + s));
+  const merged = mergeLogs(parts, newestFirst, null, 0).split('\n').map(line =>
+    line.startsWith('[VWARD · ') ? line + '|level=' + logEntry(line).level : line).join('\n');
+  return ['Журналы: ' + (tab === 'all' ? 'Keenetic и VWARD' : logLabel(tab)),
+    'Период: последние ' + hours + ' ч. Смещение времени роутера: ' + (got.zone || 'неизвестно') + '.',
+    ...notes, '', merged || 'В доступных данных нет записей с отметкой времени.',
+    ...(undated.length ? ['', 'Строки без отметки времени:', ...undated] : []), ''].join('\n');
+}
+// Other tabs retain their original per-component download.
 async function logFull(tab) {
-  if (tab !== 'all') {
+  if (!logUnified(tab)) {
     const text = await apiText('log', { name: tab, full: 1 });
     if (logFailed(text)) throw new Error(text.trim());
     return text;
   }
-  const got = logSplit(await apiText('log', { name: 'all', full: 1 }));
-  const parts = LOG_TABS.filter(tb => tb.id !== 'cron').map(tb => {
-    const text = got[tb.id];
-    if (text == null) throw new Error('ответ неполный, нет журнала «' + tb.label + '»');
-    if (logFailed(text)) throw new Error('«' + tb.label + '»: ' + text.trim());
-    return { label: tb.label, text };
-  });
-  return mergeLogs(parts, logNewest, null, 0);
+  const hours = LOG_HOURS;
+  const got = logSplit(await apiText('log', { name: tab, timeline: 1, history: 1, hours: hours }));
+  return logTimelineExport(tab, hours, got, logNewest);
 }
 async function loadLogOnce(tab) {
   const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-  const want = logShown[tab] || logN;
-  if (tab === 'all') {
-    // «Расписание» is crond's own record of every start, not events: only in its tab.
-    // The last 24 hours only, cut by the API (owner 02.11); older entries stay in the files and archives.
-    // One request for every source (owner 12.11.2026), each source after its «@@VWARD-LOG name» line.
-    const srcs = LOG_TABS.filter(tb => tb.id !== 'cron'), old = (tb, why) => { const g = LOGGOOD[tb.id]; return { label: tb.label, text: g ? g.text : 'Журнал недоступен: ' + why, err: why, at: g && g.at }; };
+  const want = logShown[tab] || logN, hours = LOG_HOURS;
+  if (logUnified(tab)) {
+    const ids = tab === 'keenetic' ? ['keenetic'] : LOG_TABS.filter(t => t.id !== 'cron').map(t => t.id).concat(tab === 'all' ? ['keenetic'] : []);
+    const key = id => id + ':' + hours;
+    const old = (id, why) => {
+      const g = LOGGOOD[key(id)];
+      return { label: logSourceLabel(id), text: g ? g.text : 'Журнал недоступен: ' + why, zone: g && g.zone, err: why, at: g && g.at };
+    };
     let parts;
     try {
-      const got = logSplit(await apiText('log', { name: 'all', count: want, hours: LOG_HOURS }));
-      parts = srcs.map(tb => {
-        const x = got[tb.id];
-        if (x == null) return old(tb, 'нет в ответе роутера');
-        if (!logFailed(x)) LOGGOOD[tb.id] = { text: x, at: Date.now() };
-        return { label: tb.label, text: x };
+      const got = logSplit(await apiText('log', { name: tab, timeline: 1, count: want, hours: hours }));
+      parts = ids.map(id => {
+        const x = got[id];
+        if (x == null) return old(id, 'нет в ответе роутера');
+        if (logFailed(x)) return old(id, x.trim().split('\n')[0].replace(/^Журнал недоступен: */, ''));
+        LOGGOOD[key(id)] = { text: x, zone: got.zone, at: Date.now() };
+        return { label: logSourceLabel(id), text: x, zone: got.zone, notes: got.notes[id] || [] };
       });
-    } catch (e) { parts = srcs.map(tb => old(tb, e.message)); }
-    LOGPARTS.length = 0; parts.forEach(p => LOGPARTS.push(p));
+    } catch (e) { parts = ids.map(id => old(id, e.message)); }
+    if (hours !== LOG_HOURS) return S.logs[tab];
+    LOGPARTS[tab] = parts;
     const info = [], merged = mergeLogs(parts, logNewest, info, want);
-    LOGMORE.all = want < LOG_MAX && merged.split('\n').filter(l => l && !l.startsWith('    ')).length >= want;
-    parts.forEach((p, i) => { if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err }); });
-    LOGINFO.length = 0; info.forEach(i => LOGINFO.push(i));
+    LOGMORE[tab] = want < LOG_MAX && merged.split('\n').filter(l => l && !l.startsWith('    ')).length >= want;
+    parts.forEach((p, i) => {
+      if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err });
+      info[i].notes = p.notes || [];
+    });
+    if (logTab === tab) { LOGINFO.length = 0; info.forEach(i => LOGINFO.push(i)); }
     const bad = parts.filter(p => p.err), why = bad.length ? bad[0].err : '';
-    LOGBACK.all = bad.length ? Date.now() + 60000 : 0;
-    if (bad.length === parts.length && LOGGOOD.all) {
-      // Nothing came: the last good timeline stays with its own time.
-      S.logs.all = LOGGOOD.all.text;
-      LOGWARN.all = 'Журналы не обновились (' + why + '): показаны записи на ' + hhmm(LOGGOOD.all.at);
+    LOGBACK[tab] = bad.length ? Date.now() + 60000 : 0;
+    const snapshot = 'timeline:' + key(tab), g = LOGGOOD[snapshot];
+    if (bad.length === parts.length && g) {
+      S.logs[tab] = g.text;
+      LOGWARN[tab] = 'Журналы не обновились (' + why + '): показаны записи на ' + hhmm(g.at);
     } else {
-      S.logs.all = merged || (bad.length ? 'Журналы не прочитаны: ' + why : 'Журналы пусты');
-      S.loadedAt['log:all'] = Date.now();
-      if (merged) LOGGOOD.all = { text: merged, at: Date.now() };
-      LOGWARN.all = bad.length ? 'Не обновились ' + bad.length + ' из ' + parts.length + ' журналов (' + why + ')' + (bad.some(p => p.at) ? ': у них показаны прежние записи' : '') : '';
+      const limited = parts.filter(p => p.notes && p.notes.length);
+      S.logs[tab] = merged || (bad.length || limited.length ? 'За период нет подтверждённых записей в доступной части журнала.' : 'За период записей нет.');
+      S.loadedAt['log:' + tab] = Date.now();
+      if (merged) LOGGOOD[snapshot] = { text: merged, at: Date.now() };
+      const relevant = bad.find(p => p.label === 'Keenetic') || bad[0];
+      const native = limited.find(p => p.label === 'Keenetic');
+      LOGWARN[tab] = [
+        relevant ? 'Не обновились ' + bad.length + ' из ' + parts.length + ' источников. ' + relevant.label + ': ' + relevant.err +
+          (relevant.at ? ' Показаны прежние записи.' : '') : '',
+        native ? native.label + ': ' + native.notes.join(' ') : '',
+        limited.some(p => p !== native) ? 'Часть записей VWARD ограничена. Подробности в списке источников.' : ''
+      ].filter(Boolean).join(' ');
     }
   } else {
     try {
-      const x = await apiText('log', { name: tab, count: want, hours: LOG_HOURS });
+      const x = await apiText('log', { name: tab, count: want, hours: hours });
+      if (hours !== LOG_HOURS) return S.logs[tab];
       S.logs[tab] = x; S.loadedAt['log:' + tab] = Date.now(); LOGWARN[tab] = ''; LOGBACK[tab] = 0;
       LOGMORE[tab] = want < LOG_MAX && x.split('\n').filter(Boolean).length >= want;
       if (!logFailed(x)) LOGGOOD[tab] = { text: x, at: Date.now() };
@@ -5375,14 +6156,18 @@ async function loadLogOnce(tab) {
 }
 // logSplit TEXT: {name: text} of the «Все» answer, one «@@VWARD-LOG name» line before each source.
 function logSplit(text) {
-  const out = {}; let cur = null;
+  const out = { notes: Object.create(null), untimed: Object.create(null) }; let cur = null;
   String(text || '').split('\n').forEach(l => {
     const m = /^@@VWARD-LOG ([a-z]+)$/.exec(l);
-    if (m) { cur = m[1]; out[cur] = ''; } else if (cur != null) out[cur] += (out[cur] ? '\n' : '') + l;
+    if (m) { cur = m[1]; out[cur] = ''; }
+    else if (/^@@VWARD-TZ [+-]\d{4}$/.test(l)) out.zone = l.slice(11);
+    else if (cur != null && l.startsWith('@@VWARD-NOTE ')) (out.notes[cur] ||= []).push(l.slice(13));
+    else if (cur != null && l.startsWith('@@VWARD-UNTIMED ')) (out.untimed[cur] ||= []).push(l.slice(16));
+    else if (cur != null) out[cur] += (out[cur] ? '\n' : '') + l;
   });
   return out;
 }
-const LOGPARTS = [];
+const LOGPARTS = {};
 // logPick TEXT, Q: the entries whose words hold Q (an entry keeps its continuation lines).
 function logPick(text, q) {
   q = String(q || '').trim().toLowerCase();
@@ -5399,11 +6184,12 @@ function logPick(text, q) {
 // not answer this time says so, with the time of the entries still shown for it.
 function logSources() {
   if (!LOGINFO.length) return '';
-  const st1 = { empty: 'записей нет', missing: 'ещё не создан', error: 'не читается', quiet: 'за 24 ч записей нет' };
+  const st1 = { empty: 'записей нет', missing: 'ещё не создан', error: 'не читается', quiet: 'за выбранный период записей нет' };
   const val = i => i.state === 'stale' ? 'не обновился, записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : i.state === 'error' && i.err ? 'не прочитан: ' + i.err :
     i.last != null ? fmtTime(new Date(i.last).toISOString()) : st1[i.state];
   return '<details class="log-sources"><summary>' + ico('clock', 'log-sign') + '<span>Последняя запись по источникам</span>' + ico('chevron', 'chev') + '</summary><dl class="kv">' +
-    LOGINFO.map(i => '<div class="kv-row"><dt>' + esc(i.label) + '</dt><dd' + (i.state === 'error' || i.state === 'stale' ? ' class="warn"' : '') + '>' + esc(val(i)) + '</dd></div>').join('') + '</dl></details>';
+    LOGINFO.map(i => '<div class="kv-row"><dt>' + esc(i.label) + '</dt><dd' + (i.state === 'error' || i.state === 'stale' ? ' class="warn"' : '') + '>' +
+      esc([val(i)].concat(i.notes || []).filter(Boolean).join(' · ')) + '</dd></div>').join('') + '</dl></details>';
 }
 function logStamp(tab) {
   const t = S.loadedAt['log:' + tab];
@@ -5413,7 +6199,7 @@ function logStamp(tab) {
 /* ---------- Всплывающие панели ---------- */
 function closeLayer(fromHistory) {
   const open = !!$('layer').innerHTML;
-  loginOpen = false; $('layer').innerHTML = '';
+  $('layer').innerHTML = '';
   if (open && !fromHistory && history.state && history.state.sheet) history.back();
   ['searchBtn', 'bellBtn'].forEach(b => $(b).setAttribute('aria-expanded', 'false'));
 }
@@ -5427,7 +6213,7 @@ function openSheet(title, body, cls, btnId) {
 }
 // Only registered devices may open VWARD, and this one is not.
 function showDeviceBlocked() {
-  cacheDrop();
+  lockPanel();
   if (document.getElementById('deviceBlocked')) return;
   document.body.insertAdjacentHTML('beforeend', '<div id="deviceBlocked" class="blocked-screen" role="alertdialog" aria-label="Устройство не зарегистрировано"><div class="blocked-card">' + ico('lock') +
     '<h2>Устройство не зарегистрировано</h2><p>VWARD открывается с устройств, зарегистрированных в Keenetic. Телефон или компьютер, подключённый к роутеру по его VPN, получает адрес из пула VPN, и Keenetic не узнаёт его в списке.</p>' +
@@ -5435,11 +6221,33 @@ function showDeviceBlocked() {
     '<p>Или зарегистрируйте устройство в веб-интерфейсе роутера: «Список устройств» → устройство → «Зарегистрировать», затем обновите страницу.</p>' +
     '<div class="panel-actions"><a class="btn" href="http://' + esc(location.hostname) + '/" target="_blank" rel="noopener">' + ico('external') + 'Открыть Keenetic</a><button class="btn primary" type="button" data-act="page-reload">' + ico('refresh') + 'Обновить</button></div></div></div>');
 }
-function showLogin() {
+function lockPanel() {
+  panelLocked = true;
+  if (timer) { clearInterval(timer); timer = null; }
   cacheDrop();
+  $('panelApp').hidden = true;
+  $('panelAccess').hidden = false;
+  $('content').replaceChildren();
+  $('tabbar').replaceChildren();
+  $('layer').replaceChildren();
+}
+function showAccessError(message) {
+  lockPanel();
+  loginOpen = false;
+  $('panelAccess').innerHTML = '<section class="login-card"><h1>Панель VWARD</h1><p role="alert">' + esc(message) +
+    '</p><button class="btn" type="button" data-act="page-reload">Повторить</button></section>';
+}
+function showLogin() {
   if (loginOpen) return;
-  openSheet('Вход в Панель VWARD', '<div class="sheet-body"><form class="inline-form multi" data-form="login">' + formLabel('Логин и пароль от Keenetic') + '<input class="input" name="login" placeholder="логин Keenetic" aria-label="Логин" autocomplete="username"><input class="input" name="password" type="password" placeholder="пароль" aria-label="Пароль" autocomplete="current-password"><button class="btn primary" type="submit">Войти</button></form><p class="panel-desc">Логин и пароль от веб-интерфейса роутера.</p></div>');
+  lockPanel();
   loginOpen = true;
+  history.replaceState({ login: true, target: current }, '', '/login');
+  $('panelAccess').innerHTML = '<section class="login-card"><h1>Вход в панель VWARD</h1>' +
+    '<p>Для входа нужна учётная запись Keenetic.</p><form method="post" data-form="login">' +
+    '<label>Логин<input class="input" name="login" autocomplete="username" required></label>' +
+    '<label>Пароль<input class="input" name="password" type="password" autocomplete="current-password" required></label>' +
+    '<button class="btn primary" type="submit">Войти</button></form></section>';
+  $('panelAccess').querySelector('[name=login]').focus();
 }
 const noteWhen = at => { const d = new Date(at * 1000), now = new Date(); return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : fmtTime(at * 1000); };
 // «{t}» in a note the router's agents wrote: the tunnel's name as the Panel shows it.
@@ -5482,7 +6290,9 @@ function openSearch() {
 function renderResults(q) {
   q = q.trim().toLowerCase();
   const out = [], pages = PAGES.filter(p => !q || p.title.toLowerCase().includes(q));
-  const params = SEARCH_INDEX.filter(x => q && (x[1] + ' ' + page(x[0]).title).toLowerCase().includes(q));
+  const params = SEARCH_INDEX.filter(x => q &&
+    (legacyAdsPresent() || !legacyAdsPage(x[0]) && !/AdGuard|Журнал запросов|Не опубликовано|Режим работы/.test(x[1])) &&
+    (x[1] + ' ' + page(x[0]).title).toLowerCase().includes(q));
   const comps = COMPONENTS.filter(c => q && compName(c.id).toLowerCase().includes(q));
   if (pages.length) out.push('<div class="result-group">Разделы</div>' + pages.map(p => '<button class="result" type="button" data-go="' + p.id + '">' + ico(p.icon) + '<span>' + esc(p.title) + '</span></button>').join(''));
   if (params.length) out.push('<div class="result-group">Параметры</div>' + params.map(x => '<button class="result" type="button" data-go="' + x[0] + '" data-key="' + esc(x[1]) + '">' + ico(page(x[0]).icon) + '<span>' + esc(x[1]) + '<small>' + esc(page(x[0]).title) + '</small></span></button>').join(''));
@@ -5625,7 +6435,11 @@ async function runAction(resultId, action, fields, okMsg) {
   finally { render(); }
 }
 const CONFIRMED = {
+  'ai-bulk': c => aiJob('all', c.mode === 'vpn' ? 'auto' : c.mode,
+    'Все ИИ-сервисы: ' + AI_VIA.find(o => o[0] === c.mode)[1]),
   'sd-drop': c => smartdnsServer('clear', '', c.id.slice(8)),
+  'doh-scope-all': c => dohScopeApply('bind-all','all',{server:c.server,mode:c.mode,confirm:'DOH_BIND_ALL'},c.token),
+  'doh-drop': c => { const [, id, revision] = c.id.split(':'); return dohCatalogWrite('remove', id, Number(revision), ''); },
   'svrec-accept': c => svRecover(c.id.slice(13), 'accept'),
   'svrec-restore': c => svRecover(c.id.slice(14), 'restore'),
   'list-merge': c => cfgSet({ op: 'list', action: 'merge', target: c.name, value: c.what, confirm: 'LIST_MERGE' }, 'Списки объединены', ['lists']),
@@ -5652,6 +6466,42 @@ const CONFIRMED = {
   'route-reconcile': () => runLong('routes', 'control', { op: 'route-reconcile', confirm: 'ROUTE_RECONCILE' }, 'control-data', 'Маршруты сверены').then(() => load('route', true)).then(render),
   'policy-refresh': () => runLong('routes', 'control', { op: 'policy-refresh', confirm: 'POLICY_REFRESH' }, 'control-data', 'IP-категории обновлены').then(() => load('route', true)).then(render),
   'update-apply': () => updateOp('apply', 'APPLY_UPDATE'),
+  'update-apply-dns': c => {
+    const candidate = dnsUpdateCandidate();
+    if (!candidate || candidate.manifest_hash !== c.name) { toast('Кандидат изменился, обновите карточку'); render(); return; }
+    return runLong('updates', 'update-control',
+      { op: 'apply-dns-candidate', confirm: 'APPLY_DNS_VWARD_UPDATE', candidate: c.name },
+      'update-data', 'Обновление VWARD установлено').then(() => Promise.all([
+        load('update', true), load('status', true), load('componentVersions', true)
+      ])).then(render);
+  },
+  'update-pinned-core': c => {
+    const candidate = coreUpdateCandidate();
+    if (!candidate || candidate.token !== c.name) { toast('Кандидат Go-ядра изменился, обновите карточку'); render(); return; }
+    return runLong('comp-routing-core', 'services',
+      { op: 'comp', id: 'routing-core', action: 'update-pinned', confirm: 'UPDATE_PINNED_CORE', candidate: c.name },
+      'control-data', 'Go-ядро обновлено без запуска').then(() => Promise.all([
+        load('status', true), load('componentVersions', true)
+      ])).then(render);
+  },
+  'update-pinned-xray': c => {
+    const candidate = xrayUpdateCandidate();
+    if (!candidate || candidate.token !== c.name) { toast('Кандидат Xray изменился, обновите карточку'); render(); return; }
+    return runLong('comp-vless', 'services',
+      { op: 'comp', id: 'vless', action: 'update-pinned', confirm: 'UPDATE_PINNED_XRAY', candidate: c.name },
+      'control-data', 'Закреплённый Xray обновлён').then(() => Promise.all([
+        load('status', true), load('awg', true), load('componentVersions', true)
+      ])).then(render);
+  },
+  'update-pinned-awg': c => {
+    const candidate = awgUpdateCandidate();
+    if (!candidate || candidate.token !== c.name) { toast('Кандидат AmneziaWG изменился, обновите карточку'); render(); return; }
+    return runLong('comp-awg', 'services',
+      { op: 'comp', id: 'awg', action: 'update-pinned', confirm: 'UPDATE_PINNED_AWG', candidate: c.name },
+      'control-data', 'Закреплённая сборка AmneziaWG обновлена').then(() => Promise.all([
+        load('status', true), load('awg', true), load('componentVersions', true)
+      ])).then(render);
+  },
   'update-retry': () => updateOp('retry', 'RETRY_UPDATE'),
   'update-rollback': () => updateOp('rollback', 'ROLLBACK_UPDATE'),
   'update-recover': () => updateOp('recover', 'RECOVER_UPDATE'),
@@ -5698,9 +6548,13 @@ async function cfgSet(fields, okMsg, reload) {
 }
 const WAN_ERRORS = {
   COOLDOWN: 'между ручными действиями нужна минута', BUSY: 'идёт автоматическое восстановление связи, повторите через минуту',
-  UPDATER_BUSY: 'идёт обновление, повторите позже', RENEW_FAILED: 'роутер не принял запрос адреса', DOWN_FAILED: 'роутер не отключил интерфейс, связь не менялась',
-  UP_FAILED: 'интерфейс не включился - VWARD продолжит включать его каждую минуту', INCOMPLETE_BOUNCE: 'не удалось завершить прошлое переподключение',
-  PROFILE_UNAVAILABLE: 'интерфейс интернета не определён', INTERRUPTED: 'действие прервано, интерфейс включён обратно'
+  UPDATER_BUSY: 'идёт обновление, повторите позже', RENEW_FAILED: 'роутер не принял запрос адреса', DOWN_FAILED: 'роутер не принял отключение',
+  WAN_STATE_UNVERIFIED: 'исходное состояние интерфейса не подтверждено, отключение не запущено',
+  DOWN_UNVERIFIED: 'отключение не подтверждено. VWARD не будет переключать интерфейс повторно',
+  MARKER_FAILED: 'не удалось сохранить запись для безопасного восстановления',
+  UP_FAILED: 'включение интерфейса не подтверждено, запись восстановления сохранена',
+  INCOMPLETE_BOUNCE: 'состояние после прошлого переподключения не подтверждено',
+  PROFILE_UNAVAILABLE: 'интерфейс интернета не определён', INTERRUPTED: 'действие прервано'
 };
 async function wanOp(op, token, okMsg) {
   runningId = op; render();
@@ -5907,8 +6761,41 @@ async function adsSetting(key, value) {
   const x = await runAction('ads', 'ads-settings', fields, 'Сохранено');
   await load('ads', true); render(); return x;
 }
-function download(name, text) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+
+let LOCAL_REPORT_BUSY = false;
+function localReportPanel() {
+  const local = '<p class="seg-note muted">Файл сохраняется на устройство. Сетевые проверки не запускаются.</p>' +
+    '<div class="panel-actions">' + btn('diag-save-local', 'download', 'Сохранить диагностику', 'primary',
+      LOCAL_REPORT_BUSY ? ' disabled aria-busy="true"' : '') + '</div>';
+  const sending = '<dl class="kv">' + ctrlRow('Состояние', '<span class="pill warn">В разработке</span>',
+    'Сервер приёма отчётов пока не подключён.') + '</dl>' +
+    '<div class="seg-slider" role="group" aria-label="Режим отправки диагностики" data-i="0">' +
+    '<i class="seg-thumb" aria-hidden="true"></i><button type="button" aria-pressed="true" disabled>Выкл</button>' +
+    '<button type="button" aria-pressed="false" disabled>Вручную</button>' +
+    '<button type="button" aria-pressed="false" disabled>Авто</button></div>';
+  return panel('Локальный отчёт', local) + panel('Отправка диагностики', sending);
+}
+async function saveLocalReport() {
+  if (LOCAL_REPORT_BUSY) return;
+  LOCAL_REPORT_BUSY = true;
+  render();
+  try {
+    const x = await apiGet('diagnostic-report');
+    if (!x || x.ok !== true || !x.report || x.report.schema !== 1) {
+      toast(x && x.error ? errText(x) : 'Не удалось подготовить диагностику');
+      return;
+    }
+    download('vward-diagnostic-' + today() + '.json', JSON.stringify(x.report, null, 2) + '\n', 'application/json;charset=utf-8');
+  } catch (e) {
+    toast('Не удалось подготовить диагностику');
+  } finally {
+    LOCAL_REPORT_BUSY = false;
+    render();
+  }
+}
+
+function download(name, text, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -5937,7 +6824,7 @@ document.addEventListener('click', e => {
   if (t.dataset.vserver) { vlessSelect(t.dataset.name, t.dataset.vserver); return; }
   if (t.dataset.go) { if (t.closest('.preview')) return; go(t.dataset.go, t.dataset.key); return; }
   // Another source: shown at once only when the owner already asked for a journal on this visit.
-  if (t.dataset.log) { const was = Object.keys(logShown).length; logTab = t.dataset.log; if (was) { logShown[logTab] = logN; loadLog(logTab, true); } render(); return; }
+  if (t.dataset.log) { const was = Object.keys(logShown).length; logTab = t.dataset.log; LOGINFO.length = 0; if (was) { logShown[logTab] = logN; loadLog(logTab, true); } render(); return; }
   if (t.dataset.adsRemove) { adsControl({ op: 'remove-override', domain: t.dataset.adsRemove, scope: t.dataset.scope || 'exact' }, 'Правило удалено', 'ads-rule'); return; }
   if (t.dataset.qfilter && !t.dataset.go) { ADSV.filter = t.dataset.qfilter; S.qlog = null; render(); load('qlog', true).then(render); return; }
   if (t.dataset.adsRule) { const d = t.dataset.domain; t.disabled = true; adsControl({ op: t.dataset.adsRule, domain: d, scope: 'exact' }, (t.dataset.adsRule === 'allow' ? d + ' разрешён' : d + ' заблокирован'), 'ads-rule').then(adsViews); return; }
@@ -5977,6 +6864,7 @@ document.addEventListener('click', e => {
   if (t.dataset.aiVia) {
     if (t.getAttribute('aria-checked') === 'true' || SVC.busy) return;
     const id = t.dataset.ai, v = t.dataset.aiVia, name = id === 'all' ? 'Все ИИ-сервисы' : ((((S.ai || {}).services || []).find(s => s.id === id) || {}).title || id);
+    if (id === 'all') { confirm = { id: 'ai-bulk', mode: v }; render(); return; }
     aiJob(id, v === 'vpn' ? 'auto' : v, name + ': ' + AI_VIA.find(o => o[0] === v)[1]);
     return;
   }
@@ -6031,7 +6919,7 @@ document.addEventListener('click', e => {
   else if (a === 'all-check') extOp('check').then(() => updateOp('check'));
   else if (a === 'confirm-no') { confirm = null; render(); }
   else if (a === 'vward-on') { t.disabled = true; vwardPower('on'); }
-  else if (a === 'confirm-yes') { const c = confirm; confirm = null; const id = c && /^list-merge-/.test(c.id) ? 'list-merge' : c && /^sd-drop:/.test(c.id) ? 'sd-drop' : c && /^svrec-(accept|restore):/.test(c.id) ? c.id.split(':')[0] : c && c.id; if (c && CONFIRMED[id]) CONFIRMED[id](c); else render(); }
+  else if (a === 'confirm-yes') { const c = confirm; confirm = null; const id = c && /^list-merge-/.test(c.id) ? 'list-merge' : c && /^(sd-drop|doh-drop):/.test(c.id) ? c.id.split(':')[0] : c && /^svrec-(accept|restore):/.test(c.id) ? c.id.split(':')[0] : c && c.id; if (c && CONFIRMED[id]) CONFIRMED[id](c); else render(); }
   else if (a === 'ads-urule') { t.disabled = true; adsUserRule(t.dataset.op, t.dataset.kind, t.dataset.dom); }
   else if (a === 'ads-chain-block') { t.disabled = true; adsChainBlock(t.dataset.doms.split(' ').filter(d => DOMAIN.test(d))); }
   else if (a === 'site-fix') siteFix(t.dataset.dom);
@@ -6050,6 +6938,9 @@ document.addEventListener('click', e => {
   else if (a === 'ai-answer') aiAnswer(t.dataset.way);
   else if (a === 'ai-reference') aiReference(t.dataset.ai, t.dataset.group, t.dataset.token);
   else if (a === 'ai-room') { if (!SVC.busy) aiJob(t.dataset.ai, 'dns', aiName(t.dataset.ai) + ': Smart DNS'); }
+  else if (a === 'doh-scope-save') { dohScopeSave(t.dataset.id); }
+  else if (a === 'doh-scope-clear') { dohScopeApply('clear',t.dataset.id,{}); }
+  else if (a === 'doh-edit') { DOH_EDIT = DOH_EDIT === t.dataset.id ? '' : t.dataset.id; render(); }
   else if (a === 'ai-dns-clear') smartdnsServer('clear', '');
   else if (a === 'svrec-resolve') svRecover(t.dataset.id, 'resolve');
   else if (a === 'journal-reload') load('journal', true).then(render, render);
@@ -6059,10 +6950,14 @@ document.addEventListener('click', e => {
   else if (a === 'prop-more') { PROP_ALL = true; render(); }
   else if (a === 'vsrv-open') { const k = t.dataset.name + '|' + t.dataset.code; if (VOPEN.has(k)) VOPEN.delete(k); else VOPEN.add(k); render(); }
   else if (a === 'tunnel-probe') {
-    const n = t.dataset.name; S.tprobe[n] = { busy: true }; render();
-    apiGet('tunnel-probe', { name: n }).then(r => r, e => ({ ok: false, error: e.message }))
+    const n = t.dataset.name, opts = tprobeOptions(n);
+    if (S.tprobe[n] && S.tprobe[n].busy) return;
+    S.tprobe[n] = { busy: true }; render();
+    apiGet('tunnel-probe', { name: n, method: opts.method, timeout: opts.timeout }).then(r => r, e => ({ ok: false, error: e.message }))
       .then(r => { S.tprobe[n] = Object.assign(r, { at: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }); render(); });
   }
+  else if (a === 'portable-list-load') portableLoadLists();
+  else if (a === 'portable-plan-targets') portablePlanTargets();
   else if (a === 'backup-delete-all') { confirm = { id: 'backup-delete-all', name: '' }; render(); }
   else if (a === 'backup-create') { actionResult = { id: 'backup', text: 'Создаём копию…' }; render(); apiPost('backup-control', { op: 'create' }).then(x => { toast(x.ok ? 'Копия создана' : 'Не выполнено: ' + errText(x)); actionResult = null; return load('backups', true); }, e => { toast('Ошибка: ' + e.message); actionResult = null; }).then(render); }
   else if (a === 'upd-reload') location.reload();
@@ -6092,12 +6987,16 @@ document.addEventListener('click', e => {
   else if (a === 'tunnel-health') runAction('tunnel-health', 'control', { op: 'tunnel-health' }, 'Проверка туннеля выполнена').then(() => load('status', true)).then(render);
   else if (a === 'page-reload') location.reload();
   else if (a === 'probe-report' && PROBE) openSheet('Проверка ' + PROBE.domain, '<div class="sheet-body"><pre class="logbox">' + esc(PROBE.out || '') + '</pre></div>', 'wide');
-  else if (a === 'logout') apiPost('auth', { op: 'logout' }).then(() => { toast('Вы вышли'); S.auth = null; showLogin(); });
+  else if (a === 'logout') apiPost('auth', { op: 'logout' }).then(x => {
+    if (!x.ok) { toast(errText(x)); return; }
+    S.auth = null; showLogin();
+  }, e => toast(e.message));
   else if (a === 'housekeeping') runLong('storage', 'control', { op: 'housekeeping' }, 'control-data', 'Журналы проверены').then(() => load('status', true)).then(render);
   else if (a === 'refresh-hints') runLong('routes', 'control', { op: 'refresh-hints' }, 'control-data', 'Подсказки обновлены').then(() => load('route', true)).then(render);
   else if (a === 'update-op') updateOp(t.dataset.op);
   else if (a === 'panel-reload') location.reload();
   else if (a === 'diag-run') diagRun();
+  else if (a === 'diag-save-local') saveLocalReport();
   else if (a === 'agh-clients') aghClientsOp('sync');
   else if (a === 'ads-job') adsControl({ op: 'enqueue', job: t.dataset.job }, 'Задание поставлено в очередь', 'ads-job');
   else if (a === 'ads-job-run') { t.disabled = true; adsControl({ op: 'job-run' }, 'Очередь запущена', 'ads-job-run'); }
@@ -6110,7 +7009,14 @@ document.addEventListener('click', e => {
   else if (a === 'log-filters') { logFilters = !logFilters; render(); }
   else if (a === 'log-n') { logN = +t.dataset.v; store.set('vward-log-n', String(logN)); if (logShown[logTab]) { logShown[logTab] = logN; loadLog(logTab, true); } render(); }
   // The order re-sorts the entries already here: no request.
-  else if (a === 'log-order') { logNewest = t.dataset.v !== 'oldest'; store.set('vward-log-order', logNewest ? 'newest' : 'oldest'); if (LOGPARTS.length) S.logs.all = mergeLogs(LOGPARTS, logNewest, null, logShown.all || logN) || S.logs.all; render(); }
+  else if (a === 'log-order') { logNewest = t.dataset.v !== 'oldest'; store.set('vward-log-order', logNewest ? 'newest' : 'oldest'); if (LOGPARTS[logTab]) S.logs[logTab] = mergeLogs(LOGPARTS[logTab], logNewest, null, logShown[logTab] || logN) || S.logs[logTab]; render(); }
+  else if (a === 'log-hours') {
+    LOG_HOURS = +t.dataset.v;
+    Object.keys(logShown).forEach(id => { if (id !== logTab) delete logShown[id]; });
+    LOGINFO.length = 0;
+    delete LOGPARTS[logTab]; delete S.logs[logTab]; delete LOGWARN[logTab]; delete LOGMORE[logTab];
+    if (logShown[logTab]) { logShown[logTab] = logN; loadLog(logTab, true); } render();
+  }
   else if (a === 'log-wrap') { logWrap = t.dataset.v !== '0'; render(); }
   else if (a === 'log-view') { logImportant = t.dataset.v !== 'all'; store.set('vward-log-view', logImportant ? 'important' : 'all'); render(); }
   // «Копировать» (owner 13.11.2026: «Поделиться» only copied - the Panel at http:// has no share menu):
@@ -6124,8 +7030,11 @@ document.addEventListener('click', e => {
   else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt';
     toast('Скачиваем журнал…', 'info');
     logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message, 'err')); }
-  // The whole history, the archived journals included: the router packs it as it sends it.
-  else if (a === 'log-save-all') { const l = document.createElement('a'); l.href = API + '?action=log-archive'; l.download = ''; document.body.appendChild(l); l.click(); l.remove(); toast('Запрашиваем архив журналов…', 'info'); }
+  else if (a === 'log-save-all') {
+    toast('Скачиваем журналы Keenetic и VWARD…', 'info');
+    logFull('all').then(text => download('keenetic-vward-' + today() + '.txt', text),
+      e => toast('Журналы не скачаны: ' + e.message, 'err'));
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeLayer();
@@ -6147,6 +7056,9 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.hasAttribute('data-portable-list')) { portableExportList(t.value); return; }
+  if (t.hasAttribute('data-portable-file')) { portablePreviewFile(t.files && t.files[0]); return; }
+  if (t.hasAttribute('data-portable-target')) { portablePlanTarget(t.value); return; }
   if (t.dataset.tabpick) {
     const id = t.dataset.tabpick;
     if (t.checked) { if (tabIds.length >= TAB_MAX) { t.checked = false; toast('На панели помещается не больше ' + TAB_MAX + ' разделов'); return; } tabIds.push(id); }
@@ -6227,7 +7139,7 @@ document.addEventListener('change', e => {
     return;
   }
   if (t.dataset.svc) { const id = t.dataset.svc, x = ((S.services && S.services.services) || []).find(v => v.id === id), title = x ? x.title : id; t.disabled = true;
-    serviceJob(t.checked ? { op: 'on', id: id, tunnel: 'auto' } : { op: 'off', id: id }, t.checked ? title + ' идёт через VPN' : title + ' идёт напрямую'); return; }
+    serviceJob(t.checked ? { op: 'on', id: id, tunnel: 'auto' } : { op: 'off', id: id }, t.checked ? title + ' идёт через VPN' : title + ' выключен, ручные маршруты сохранены'); return; }
   if (t.dataset.svcCat) { const c = t.dataset.svcCat, v = t.value, ct = ((S.services && S.services.categories) || []).find(x => x.id === c); t.disabled = true;
     serviceJob({ op: 'category', id: c, tunnel: v }, (ct ? ct.title : c) + (v === 'auto' ? ': туннель выбирается автоматически' : ': через ' + tunLabel(v))); return; }
   if (t.dataset.svcTun) { const id = t.dataset.svcTun, v = t.value; t.disabled = true; serviceJob({ op: 'tunnel', id: id, tunnel: v }, v === 'auto' ? 'Туннель выбирается автоматически' : 'Закреплён за ' + tunLabel(v)); return; }
@@ -6292,6 +7204,7 @@ document.addEventListener('change', e => {
   }
   if (t.hasAttribute('data-ads-autopub')) { if (t.checked) { t.checked = false; confirm = { id: 'ads-autopub' }; render(); } else adsSetting('AUTO_PUBLISH', '0').then(() => load('adspub', true)).then(render); return; }
   if (t.dataset.adsCat) { adsControl({ op: 'source-category', category: t.dataset.adsCat, state: t.checked ? 'on' : 'off' }, t.checked ? 'Категория включена' : 'Категория выключена', 'ads-rule'); return; }
+  if (t.dataset.dohScopeServer) { const id = t.dataset.dohScopeServer; DOH_SCOPE_EDIT.set(id, Object.assign({}, DOH_SCOPE_EDIT.get(id), {server:t.value})); render(); return; }
   if (t.dataset.adsSource) { adsControl({ op: 'source-mode', source: t.dataset.adsSource, mode: t.value }, 'Режим источника изменён', 'ads-rule'); return; }
 });
 // A field with its button inside shows the button busy until the form's work is done.
@@ -6306,6 +7219,13 @@ document.addEventListener('submit', async e => {
 async function onSubmit(e, f) {
   // «Найти в журнале» filters as the owner types (the input handler); Enter changes nothing.
   if (f === 'log-search') return;
+  if (f === 'doh-catalog-add' || f === 'doh-catalog-edit') {
+    const input = e.target.querySelector('input'), v = input.value.trim();
+    if (!v.startsWith('https://') || v.length > 480) { fieldErr(e.target, 'Адрес DoH: https://сервер/путь'); return; }
+    const c = S.ai && S.ai.smartdns && S.ai.smartdns.catalog;
+    if (c && c.ok) await dohCatalogWrite(f === 'doh-catalog-add' ? 'add' : 'edit', e.target.dataset.id || '', c.revision, v);
+    return;
+  }
   if (f === 'ai-dns-add') {
     const v = e.target.querySelector('input').value.trim();
     if (!/^https:\/\/[A-Za-z0-9.-]+(:\d{1,5})?(\/[A-Za-z0-9._~\/-]{0,200})?$/.test(v)) { fieldErr(e.target, 'Адрес DoH: https://сервер/путь'); return; }
@@ -6423,8 +7343,9 @@ async function onSubmit(e, f) {
     catch (err) { fieldErr(e.target, 'Ошибка: ' + err.message); return; }
     e.target.querySelector('[name=password]').value = '';
     if (!x.ok) { fieldErr(e.target, errText(x)); return; }
+    if (f === 'login') { location.replace(pathOf(current)); return; }
     loginOpen = false; authForm = false; closeLayer();
-    toast(f === 'login' ? 'Вы вошли' : 'Вход включён');
+    toast('Вход включён');
     await Promise.all(['auth', 'security', 'status'].map(k => load(k, true)));
     refreshPage();
   }
@@ -6473,7 +7394,7 @@ function setTheme(v) { theme = THEMES[v] ? v : 'system'; store.set('vward-theme'
 let timer = null;
 // A hidden tab does not poll the router; it catches up as soon as it is shown.
 function tick() {
-  if (document.hidden) return;
+  if (panelLocked || document.hidden) return;
   const ph = plat().phase;
   if (UPD_BUSY.includes(ph)) updOverlayShow({ op: ph === 'ROLLING_BACK' ? 'rollback' : 'apply', phase: ph, done: false });
   else if (updOverlay && !updOverlay.done && !updOverlay.manual && ph === 'IDLE' && updOverlay.seenBusy) updOverlayShow({ done: true, ok: true, version: plat().version });
@@ -6499,6 +7420,10 @@ document.addEventListener('visibilitychange', () => {
 $('backBtn').innerHTML = ico('back');
 $('backBtn').addEventListener('click', () => { if (histDepth() > 0) history.back(); else go(parentOf(current) || 'overview', null, 'replace'); });
 window.addEventListener('popstate', e => {
+  if (panelLocked) {
+    if (loginOpen && location.pathname !== '/login') history.replaceState({ login: true, target: current }, '', '/login');
+    return;
+  }
   // No state: the address was typed or a link changed it.
   const s = e.state || { p: idOf(location.pathname) || 'overview', d: 0 };
   if (!e.state) history.replaceState({ p: page(s.p) ? s.p : 'overview', d: histDepth() }, '', pathOf(page(s.p) ? s.p : 'overview'));
@@ -6511,15 +7436,44 @@ $('searchBtn').addEventListener('click', openSearch);
 $('bellBtn').addEventListener('click', openNotes);
 $('themeBtn').addEventListener('click', () => { setTheme(({ system: 'time', time: 'light', light: 'dark', dark: 'system' })[theme] || 'system'); });
 applyTheme();
-{ const h = decodeURIComponent(location.hash.slice(1)), id = h && page(h) ? h : idOf(location.pathname); if (id && page(id)) current = id; }
-cacheRead();
-history.replaceState({ p: current, d: 0 }, '', pathOf(current));
-busyStart(current, DATA_FOR(current));
-render();
-const initialPage = current;
-refreshPage(true);
-for (const key of ['status', 'security', 'update']) {
-  load(key).then(() => schedulePageDraw(initialPage));
+{
+  let h = '';
+  try { h = decodeURIComponent(location.hash.slice(1)); } catch (_) { /* malformed bookmark */ }
+  const saved = location.pathname === '/login' && history.state && history.state.target;
+  const id = saved && page(saved) ? saved : h && page(h) ? h : idOf(location.pathname);
+  if (id && page(id)) current = id;
 }
-restartTimer();
+function startPanel() {
+  panelLocked = false;
+  $('panelAccess').hidden = true;
+  $('panelApp').hidden = false;
+  cacheRead();
+  history.replaceState({ p: current, d: 0 }, '', pathOf(current));
+  busyStart(current, DATA_FOR(current));
+  render();
+  const initialPage = current;
+  refreshPage(true);
+  for (const key of ['status', 'security', 'update']) {
+    load(key).then(() => schedulePageDraw(initialPage));
+  }
+  restartTimer();
+}
+async function bootPanel() {
+  try {
+    const access = await apiGet('auth', { view: 'gate' });
+    if (!access.ok || typeof access.enabled !== 'boolean' || typeof access.logged_in !== 'boolean') {
+      showAccessError(access.error ? errText(access) : 'Не удалось проверить доступ к панели.');
+      return;
+    }
+    S.auth = access;
+    if (access.enabled && !access.logged_in) { showLogin(); return; }
+    if (access.devices_only && !access.logged_in && access.device && access.device.state === 'unregistered') {
+      showDeviceBlocked(); return;
+    }
+    startPanel();
+  } catch (e) {
+    showAccessError(e.message);
+  }
+}
+bootPanel();
 })();

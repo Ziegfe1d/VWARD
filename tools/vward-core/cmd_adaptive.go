@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -38,7 +39,7 @@ const logBatch = 64
 
 // urgentEvent: written at once (the process may end right after, the owner wants to see it now).
 func urgentEvent(event string) bool {
-	return event == "START" || event == "STOP" || event == "SERVICE_LIST_VERIFIED" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
+	return event == "START" || event == "STOP" || event == "SERVICE_LIST_VERIFIED" || event == "SERVICE_LIST_DEFERRED" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
 }
 
 func (l *eventLog) flush() {
@@ -185,6 +186,19 @@ func runAdaptive(args []string) {
 		fmt.Fprintln(os.Stderr, "adaptive: already running")
 		os.Exit(1)
 	}
+	defer lock.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := runAdaptiveWorker(ctx, f, nil, nil); err != nil {
+		os.Exit(1)
+	}
+}
+
+// runAdaptiveWorker is the installed adaptive worker; the two dependencies
+// are process-local seams for isolated tests. Normal CLI supplies neither.
+func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture func() (dnsCapture, error), source lifecycleSource) error {
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
 	log := &eventLog{path: f.logPath}
 	r := router.New(rci.New(f.rciAddr, !f.apply), true)
 	j := &journal.Journal{Dir: f.jdir}
@@ -294,7 +308,7 @@ func runAdaptive(args []string) {
 	reloadHints()
 	var checkEmptyMemberGroup func(*ndm.Model)
 	var refreshMu sync.Mutex
-	refresh := func() bool {
+	refresh := func() *ndm.Model {
 		refreshMu.Lock()
 		defer refreshMu.Unlock()
 		m, err := r.Read([]string{"groups", "routes", "doh"})
@@ -303,7 +317,7 @@ func runAdaptive(args []string) {
 				_ = os.Remove(f.dnsAutoPath)
 			}
 			log.put("ROUTER_UNREAD", "-", err.Error())
-			return false
+			return nil
 		}
 		e.SetConfig(m)
 		omu.Lock()
@@ -329,10 +343,16 @@ func runAdaptive(args []string) {
 		if checkEmptyMemberGroup != nil {
 			checkEmptyMemberGroup(m)
 		}
-		return true
+		return m
 	}
-	for !refresh() {
-		time.Sleep(30 * time.Second)
+	initial := refresh()
+	for initial == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(30 * time.Second):
+			initial = refresh()
+		}
 	}
 	for h, left := range owned.StillRefused(time.Now()) {
 		e.Refuse(h, left)
@@ -402,6 +422,11 @@ func runAdaptive(args []string) {
 		})
 		omu.Unlock()
 		if err != nil {
+			var deferred *serviceOperationDeferred
+			if errors.As(err, &deferred) {
+				log.put("SERVICE_LIST_DEFERRED", id, "host="+observed.Host+" reason="+deferred.reason)
+				return
+			}
 			log.put("SERVICE_LIST_FAILED", id, observed.Host+" "+err.Error())
 			return
 		}
@@ -446,7 +471,11 @@ func runAdaptive(args []string) {
 			log.put("SERVICE_ROUTE_FAILED", request.Service, err.Error())
 			return false
 		}
-		log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		if request.Kind == "complete" {
+			log.put("SERVICE_LIST_VERIFIED", request.Service, "group="+request.Group+" route=auto")
+		} else {
+			log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		}
 		return true
 	}
 	serviceSnapshot := router.New(rci.New(f.rciAddr, true), true)
@@ -464,32 +493,56 @@ func runAdaptive(args []string) {
 			for id, record := range newServiceRecoveryRounds(serviceInputs).owned(j, model) {
 				changed = applyService(serviceOperation{Kind: "withdraw", Service: id, Tunnel: f.tunDev, Image: &record.Image}) || changed
 			}
-		} else if decisions, err := serviceInputs.trusted(own.Default(), model, f.tunDev); err != nil {
+		} else if plan, err := serviceInputs.selectionPlan(own.Default(), model, f.tunDev); err != nil {
 			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
 		} else {
-			for id := range decisions {
-				changed = applyService(serviceOperation{Kind: "selected", Service: id, Tunnel: f.tunDev}) || changed
+			for id, reason := range plan.refused {
+				log.put("SERVICE_ROUTE_FAILED", id, reason.Error())
+			}
+			for _, request := range plan.operations {
+				changed = applyService(request) || changed
 			}
 		}
 		if changed {
 			refresh()
 		}
 	}
-	syncServices()
-	openCapture := func() (dnsCapture, error) {
-		capture, err := adaptive.OpenCapture(f.lan)
-		if err != nil {
-			return nil, err
+	var lastLifecycle string
+	runLifecycle := func(model *ndm.Model) {
+		if model == nil && source == nil {
+			return
 		}
-		return capture, nil
+		omu.Lock()
+		syncMode()
+		result := lifecycleCycle(ctx, source, model, applyOn.Load(), perDomain(), time.Now())
+		omu.Unlock()
+		state := strings.ToUpper(result.State)
+		if result.State == "hold" {
+			state = "HELD"
+		}
+		key := state + ":" + result.Reason
+		if key != lastLifecycle || result.State == "committed" {
+			log.put("DOMAIN_LIST_LIFECYCLE_"+state, "-", "reason="+result.Reason)
+			lastLifecycle = key
+		}
+	}
+	syncServices()
+	runLifecycle(initial)
+	if openCapture == nil {
+		openCapture = func() (dnsCapture, error) {
+			capture, err := adaptive.OpenCapture(f.lan)
+			if err != nil {
+				return nil, err
+			}
+			return capture, nil
+		}
 	}
 	capt, err := openCapture()
 	if err != nil {
 		log.put("CAPTURE_FAILED", f.lan, err.Error())
-		os.Exit(1)
+		log.flush()
+		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
 
 	names := make(chan string, 512)
 	captureDone := make(chan struct{})
@@ -911,10 +964,10 @@ func runAdaptive(args []string) {
 			}
 			log.put("STOP", "-", "")
 			log.flush()
-			return
+			return nil
 		case <-reread.C:
 			syncServices()
-			refresh()
+			runLifecycle(refresh())
 			reloadHints()
 			e.Prune()
 			log.flush()

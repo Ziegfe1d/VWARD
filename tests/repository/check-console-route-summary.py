@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 JS = (ROOT / "web/assets/vward-console.js").read_text(encoding="utf-8")
+API = (ROOT / "web/cgi-bin/api.cgi").read_text(encoding="utf-8")
 
 
 def fail(m):
@@ -78,4 +79,12 @@ if "if (((st().wg && st().wg.interfaces) || []).length < 2) return '';" not in t
 page = JS[JS.index("  routes() {"):JS.index("  },", JS.index("  routes() {"))]
 if "routeSummary()" not in page or "['Подсети туннелей'" not in page or "!rs.ipOn ? 'выкл'" not in page:
     fail("the «Маршруты» page: the summary, the tunnels' subnets, «выкл» for IP categories switched off")
+for need in ("(r.auto_dns || {}).state", "core.running === 'outdated'", "'Безопасный DNS'", "мимо Keenetic"):
+    if need not in page:
+        fail(f"the routes page lacks {need}")
+route_data = API[API.index('if [ "$ACTION" = "route-data" ]'):]
+for need in ('"$MEDIA_DNS_HELPER" auto-status', '"$ROUTE_CORE_INIT" core-status', 'auto_dns:{state:$auto_dns}',
+             'core:{installed:$core_installed,running:$core_running}'):
+    if need not in route_data:
+        fail(f"the routes API lacks {need}")
 print("CONSOLE_ROUTE_SUMMARY=PASS")

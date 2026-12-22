@@ -52,6 +52,7 @@ if 'Автоподбор его не берёт' not in src or src.count('ip: tr
     fail("the sources page must say what each source is for, as the core of fix.39.2 uses them")
 at = js.index('  const status = s => {', js.index('function aiPage()'))
 status = js[at:js.index('\n  };', at)+5]
+scope_helpers = js[js.index('const DOH_MODES = '):js.index('function dohScopeEditor(')]
 at = js.index('function aiSlider(')
 slider = js[at:js.index('\n}', at)+2]
 # The owner's «Smart DNS» switch (08.11) the slider reads; S.ai has no smartdns_enabled here (on).
@@ -67,7 +68,7 @@ const AICHK={},SVC_VERDICT={},aiPrev={}; const AIBUSY=null;
 const AI_VIA=[['vpn','VPN'],['dns','Smart DNS'],['isp','Провайдер']];
 const wayName={vpn:'VPN',dns:'Smart DNS',isp:'Провайдер'};
 let sdDown=false,sdServerDown=false,sdReason='';
-'''+status+'\n'+slider+'''
+'''+scope_helpers+'\n'+status+'\n'+slider+'''
 assert(status({id:'s',via:'vpn',selected:'vpn'}).includes('VPN · не проверен'));
 // Owner 16.11.2026: while a check runs only the button's icon turns - no «проверяется…» line; the
 // line keeps what it said before (the card does not jump), empty before the first check.
@@ -102,13 +103,32 @@ if r.returncode:
 # consume its width. Render the real card template, then inspect semantic DOM.
 at=js.index('  const row = s =>',js.index('function aiPage()'))
 card=js[at:js.index('  // Smart DNS first:',at)]
+# Keep the real service-title and route-source helpers in the isolated renderer.
+# The shared layout and routing inputs below are fixtures, not a second copy of the card.
+card_helpers = js[js.index('const AI_SITES = {'):js.index('function aiPage()')]
+esc_helper = re.search(r'^const esc = .*$', js, re.M).group()
 prepared_note=re.search(r'^function routingOutcomeNote\(o\) \{.*?^\}\n',js,re.M|re.S).group()
 markup=subprocess.check_output(['node','-e', '''
-const esc=String,AICHK={},AIRES={},tuns=[],sdDown=false,sdReason='';
+const assert=require('node:assert/strict');
+const AICHK={},AIRES={},tuns=[],sdDown=false,sdReason='',S={},sd={};
+const fmtInt=String,tunLabel=String;
+const ico=(name, cls)=>'<span class="'+cls+'" data-icon="'+name+'"></span>';
+const kv=rows=>'<dl>'+rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')+'</dl>';
 const status=()=>'<span class="stat">Длинный статус сервиса с подробной причиной</span>';
 const btn=(a,i,t,c,x)=>'<button '+x+'>'+t+'</button>';
 const busyBtn=()=>false,aiSlider=()=>'',aiReferenceChoice=()=>'',detail=()=>'';
-'''+prepared_note+card+'''console.log(row({id:'canva',title:'Canva',domain:'canva.example',selected:'vpn',via:'vpn'}));'''],text=True)
+'''+esc_helper+'\n'+card_helpers+prepared_note+card+'''
+const svc={id:'canva.com',title:'Canva',domain:'canva.com',selected:'vpn',via:'vpn'};
+const markup=row({...svc,paths:[{group:'AdaptiveAuto',route:'ISP'}]});
+assert(markup.includes('href="https://www.canva.com/"') && markup.includes('rel="noopener noreferrer"'));
+assert(markup.includes('data-icon="aiCanva"') && markup.includes('data-icon="external"'));
+assert(markup.includes('<details class="ai-route-sources">') && markup.includes('data-icon="chevron"'));
+assert(markup.includes('Автоподбор доменов') && markup.includes('Провайдер'));
+const noPaths=row({...svc,id:'other',title:'<Сервис>',url:'https://other.example/',paths:[null,{}]});
+assert(noPaths.includes('<b>&lt;Сервис&gt;</b>') && !noPaths.includes('href='));
+assert(!noPaths.includes('ai-route-sources'));
+console.log(markup);
+'''],text=True)
 class Card(HTMLParser):
     def __init__(self):super().__init__();self.stack=[];self.parents={}
     def handle_starttag(self,tag,attrs):

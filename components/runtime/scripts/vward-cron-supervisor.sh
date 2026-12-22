@@ -52,6 +52,15 @@ log_event()
 OFF_FLAG=${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}/vward.off
 OFF_BIN=${VWARD_OFF_BIN:-/opt/bin/vward-off.sh}
 
+read_crond_pids()
+{
+    PIDS=$(pidof crond 2>/dev/null)
+    # pidof emits whitespace-separated numeric PIDs.
+    # shellcheck disable=SC2086
+    set -- $PIDS
+    CNT=$#
+}
+
 recover_critical()
 {
     # VWARD switched off as a whole: cron and the Panel only.
@@ -574,33 +583,16 @@ vward-update-watch.sh|updates|/opt/var/log/vward/updater-watch.log|3600|0
 "
 AGENT_NOTED=" "
 
-# age_of PID: seconds the process has run (its start in /proc/PID/stat, 100 ticks a second).
-age_of()
-{
-    AS=
-    read -r AS 2>/dev/null < "$PROC/$1/stat" || return 1
-    AS=${AS##*) }
-    # shellcheck disable=SC2086
-    set -- $AS
-    [ "$#" -ge 20 ] || return 1
-    shift 19
-    AU=; read -r AU _ 2>/dev/null < "$UPTIME_FILE" || return 1
-    echo $(( ${AU%%.*} - $1 / 100 ))
-}
-
-# ppid_of PID
-ppid_of() { PS_=; read -r PS_ 2>/dev/null < "$PROC/$1/stat" || return 1; PS_=${PS_##*) }; set -- $PS_; echo "$2"; }
-
 watch_agents()
 {
     WA_UP=; [ ! -r "$UPTIME_FILE" ] || read -r WA_UP _ < "$UPTIME_FILE" || :
     WA_UP=${WA_UP%%.*}; case "$WA_UP" in ''|*[!0-9]*) WA_UP=0 ;; esac
     WA_NOW=$(date +%s)
     WA_NET=ok WA_UPD=ok WA_MNT=ok
-    # The runs going on now, once: «pid script» of every agent script.
+    # A single snapshot of running jobs, as space-separated script:pid tokens.
     WA_RUNS=$(ps w 2>/dev/null | awk -v jobs="$AGENT_JOBS" '
         BEGIN {n = split(jobs, j, "\n"); for (i = 1; i <= n; i++) if (split(j[i], f, "|") >= 5) s[f[1]] = 1}
-        {for (k in s) if (index($0, "/" k) && $0 !~ /awk/) {print $1, k; break}}')
+        $1 ~ /^[0-9]+$/ {for (k in s) if (index($0, "/" k) && $0 !~ /awk/) {printf "%s:%s ", k, $1; break}}')
     OLDIFS_A=$IFS
     IFS='
 '
@@ -623,19 +615,35 @@ watch_agents()
                 WST=late
                 case "$AGENT_NOTED" in *" late:$WS "*) ;; *) log_event "AGENT_LATE|$WG|$WS|last=$WT"; AGENT_NOTED="$AGENT_NOTED late:$WS " ;; esac
             else
-                AGENT_NOTED=$(printf '%s' "$AGENT_NOTED" | sed "s/ late:$WS //")
+                case "$AGENT_NOTED" in
+                    *" late:$WS "*) AGENT_NOTED=${AGENT_NOTED%%" late:$WS "*}" "${AGENT_NOTED#*" late:$WS "} ;;
+                esac
             fi
         fi
         # Runs of this script that are not a part of another run of it (its own subshells are).
         WN=0
-        for WP in $(printf '%s\n' "$WA_RUNS" | awk -v s="$WS" '$2 == s {print $1}'); do
-            WPP=$(ppid_of "$WP") || continue
-            printf '%s\n' "$WA_RUNS" | awk -v p="$WPP" -v s="$WS" '$1 == p && $2 == s {f = 1} END {exit !f}' && continue
+        for WR in $WA_RUNS; do
+            case "$WR" in "$WS":*) WP=${WR#*:} ;; *) continue ;; esac
+            read -r WSTAT 2>/dev/null < "$PROC/$WP/stat" || continue
+            # After the process name: parent PID is field 2 and start time
+            # (in clock ticks) is field 20.
+            # shellcheck disable=SC2086
+            set -- ${WSTAT##*) }
+            [ "$#" -ge 20 ] || continue
+            WSTART=${20}
+            case "$WSTART" in ''|*[!0-9]*|0[0-9]*) continue ;; esac
+            case " $WA_RUNS" in *" $WS:$2 "*) continue ;; esac
             WN=$((WN + 1))
-            WAGE=$(age_of "$WP") || continue
+            WAGE=$(( WA_UP - WSTART / 100 ))
             if [ "$WH" -gt 0 ] && [ "$WAGE" -gt "$WH" ] &&
                { ! command -v vward_agent_acts >/dev/null 2>&1 ||
                  vward_agent_acts components "hung:$WS" "$WS работает $WAGE с (больше $WH с): остановить зависший запуск"; }; then
+                # Approval may take time. If the PID now represents a
+                # different process, the earlier observation is not authority.
+                read -r WNEW 2>/dev/null < "$PROC/$WP/stat" || continue
+                # shellcheck disable=SC2086
+                set -- ${WNEW##*) }
+                [ "${20:-}" = "$WSTART" ] || continue
                 kill "$WP" 2>/dev/null && log_event "AGENT_HUNG|$WG|$WS|pid=$WP|age=$WAGE|stopped"
                 WST=hung
             fi
@@ -956,8 +964,7 @@ while :; do
     date > "$HEARTBEAT"
 
     CROND_RECOVERED=0
-    PIDS=$(pidof crond 2>/dev/null)
-    CNT=$(echo "$PIDS" | wc -w)
+    read_crond_pids
 
     if [ "$CNT" -eq 0 ]; then
 
@@ -968,8 +975,7 @@ while :; do
 
         sleep 2
 
-        PIDS=$(pidof crond 2>/dev/null)
-        CNT=$(echo "$PIDS" | wc -w)
+        read_crond_pids
 
         if [ "$CNT" -eq 1 ]; then
 

@@ -143,41 +143,67 @@ func readServiceSelections(paths own.Paths) (map[string]serviceSelection, error)
 	return selections, scanner.Err()
 }
 
-// trusted checks the existing panel selections against the running native
-// routes and their ownership proofs.
-func (s *serviceInputs) trusted(paths own.Paths, model *ndm.Model, tunnel string) (map[string]adaptive.ServicePolicyDecision, error) {
+// A panel reference is not proof of route ownership. Keep the two kinds
+// of work separate: verify a trusted policy, or complete an existing auto
+// list without touching its route. S91 re-reads both inputs before writing.
+type selectionPlan struct {
+	trusted    map[string]adaptive.ServicePolicyDecision
+	operations map[string]serviceOperation
+	refused    map[string]error
+}
+
+func (s *serviceInputs) selectionPlan(paths own.Paths, model *ndm.Model, tunnel string) (selectionPlan, error) {
+	plan := selectionPlan{
+		trusted:    make(map[string]adaptive.ServicePolicyDecision),
+		operations: make(map[string]serviceOperation),
+		refused:    make(map[string]error),
+	}
 	selections, err := readServiceSelections(paths)
 	if err != nil {
-		return nil, err
+		return selectionPlan{}, err
 	}
-	results := make(map[string]adaptive.ServicePolicyDecision)
 	for id, selection := range selections {
-		group, pin := selection.group, selection.pin
 		input, found := s.byID[id]
 		if !found {
 			continue
 		}
-		target := pin
-		if pin == "auto" {
+		routes := model.RoutesOf(selection.group)
+		req := serviceOperation{Kind: "selected", Service: id, Tunnel: tunnel, Group: selection.group}
+		target := selection.pin
+		if target == "auto" {
 			target = tunnel
 		}
-		routes := model.RoutesOf(group)
-		if len(routes) != 1 || !strings.EqualFold(routes[0].Target, target) ||
-			!adaptive.IsDNSAutoTunnel(strings.ToLower(target)) ||
-			!selectedServiceCanExtend(paths, model, id, selection, target) {
+		if len(routes) != 1 {
+			plan.refused[id] = fmt.Errorf("group %s has %d routes, expected one via %s", selection.group, len(routes), target)
+			continue
+		}
+		route := routes[0]
+		if !strings.EqualFold(route.Target, target) || !adaptive.IsDNSAutoTunnel(strings.ToLower(target)) {
+			plan.refused[id] = fmt.Errorf("group %s routes via %s, expected VPN %s", selection.group, route.Target, target)
+			continue
+		}
+		if selection.pin == "auto" && route.Options == "auto" {
+			req.Kind = "complete"
+			plan.operations[id] = req
+		}
+		if !selectedServiceCanExtend(paths, model, id, selection, target) {
+			if req.Kind != "complete" {
+				plan.refused[id] = fmt.Errorf("group %s lacks proof for exclusive routing via %s", selection.group, target)
+			}
 			continue
 		}
 		input.Policy = adaptive.ServiceTrustedVPN
-		if pin != "auto" {
+		if selection.pin != "auto" {
 			input.Policy = adaptive.ServiceManualVPN
 		}
 		decision, err := s.catalog.Decide(input)
 		if err != nil {
-			return nil, err
+			return selectionPlan{}, err
 		}
-		results[id] = decision
+		plan.trusted[id] = decision
+		plan.operations[id] = req
 	}
-	return results, nil
+	return plan, nil
 }
 
 func selectedServiceCanExtend(paths own.Paths, model *ndm.Model, id string, selection serviceSelection, target string) bool {
@@ -190,7 +216,7 @@ func selectedServiceCanExtend(paths own.Paths, model *ndm.Model, id string, sele
 		return false
 	}
 	routes := model.RoutesOf(selection.group)
-	if len(routes) != 1 || routes[0].Options != "" {
+	if len(routes) != 1 || routes[0].Options != ndm.GlobalDNSRouteExclusiveOptions {
 		return false
 	}
 	_, err := os.Lstat(filepath.Join(paths.Etc, "services/owned", selection.group))

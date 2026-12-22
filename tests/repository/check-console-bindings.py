@@ -110,12 +110,27 @@ for token in set(re.findall(r"confirm: '([A-Z_0-9]+)'", js)) | set(re.findall(r"
 if "'X-VWARD-Request': 'console'" not in js or "application/x-www-form-urlencoded" not in js:
     fail("POST-запросы без заголовка защиты от подделки")
 
-# Journals: every tab is in the server-side allowlist.
-# «all» is built in the Panel from the others and never asked of the API.
-log_tabs = set(re.findall(r"\{ id: '([a-z]+)', label: '", js)) - {"all"}
-api_logs = set(re.findall(r"^\s{8}([a-z]+)\)\s*$", api, re.MULTILINE))
-if log_tabs - api_logs:
-    fail("вкладки журналов вне allowlist API: " + ", ".join(sorted(log_tabs - api_logs)))
+# Journals: component tabs go through log_file; aggregate tabs go through
+# the timeline dispatcher. Check the actual server cases for each, separately.
+def log_ids(block: str) -> set[str]:
+    return set(re.findall(r"\{ id: '([a-z]+)', label: '", block))
+
+
+log_tabs = log_ids(js.split("const LOG_TABS = [", 1)[1].split("];", 1)[0])
+log_views = log_ids(js.split("const LOG_VIEW = [", 1)[1].split("].concat(LOG_TABS);", 1)[0])
+raw_dispatch = re.search(r'(?ms)^log_file\(\) \{\n\s*case "\$1" in\n(.*?)^    esac$', api)
+timeline_dispatch = re.search(
+    r'(?ms)^    if \[ "\$TIMELINE" = 1 \]; then\n.*?^        case "\$NAME" in\n(.*?)^        esac$',
+    api,
+)
+if not raw_dispatch or not timeline_dispatch:
+    fail("не найден диспетчер источников журналов API")
+api_logs = set(re.findall(r"^ {8}([a-z]+)\)\s*$", raw_dispatch.group(1), re.MULTILINE))
+timeline_cases = re.findall(r"^ {12}([a-z]+(?:\|[a-z]+)*)\)\s*$", timeline_dispatch.group(1), re.MULTILINE)
+api_views = {name for clause in timeline_cases for name in clause.split("|")}
+missing_logs = (log_tabs - api_logs) | (log_views - api_views)
+if missing_logs:
+    fail("вкладки журналов вне allowlist API: " + ", ".join(sorted(missing_logs)))
 
 # Server-side guarantees that the Panel relies on.
 if "action=exec" in api or "action=file" in api or "action=ndmc" in api:

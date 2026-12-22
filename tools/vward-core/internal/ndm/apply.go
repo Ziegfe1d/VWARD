@@ -27,6 +27,8 @@ func (m *Model) Clone() *Model {
 	c.NameServers = append([]NameServer(nil), m.NameServers...)
 	c.IPRoutes = append([]IPRoute(nil), m.IPRoutes...)
 	c.Interfaces = append([]string(nil), m.Interfaces...)
+	c.DNSOther = append([]string(nil), m.DNSOther...)
+	c.DNSFilterMayApply = m.DNSFilterMayApply
 	c.groupReferences = maps.Clone(m.groupReferences)
 	return c
 }

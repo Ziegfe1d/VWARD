@@ -28,7 +28,7 @@ m = re.search(r"^dns_rules_check\(\)\n\{\n.*?^\}\n", SRC, re.S | re.M)
 # agent (always on) once a minute; the agent's own rounds no longer run it (no second writer).
 if not m or SRC.count("    dns_rules_check\n") != 1 or 'if [ "${1:-}" = dns-rules ]; then' not in SRC:
     fail("vward-tunnel-health.sh dns-rules must check the DNS rules of the tunnel, and only that mode")
-if SRC.index('if [ "${1:-}" = dns-rules ]; then') > SRC.index("vward_component_gate tunnel-guard"):
+if SRC.index('if [ "${1:-}" = dns-rules ]; then') > SRC.index("\nvward_component_gate tunnel-guard"):
     fail("the mode must run whatever the VPN agent's switch")
 if "dns_rules_tick()" not in SUP or "|| dns_rules_tick" not in SUP or '"$DNS_RULES_BIN" dns-rules' not in SUP:
     fail("the components agent must run the check once a minute")
@@ -60,10 +60,12 @@ with tempfile.TemporaryDirectory() as tmp:
                                   f"ndmc() {{ echo \"$2\" >> {t}/ndmc.log; }}\n")
     (t / "sys/opkgtun0").mkdir(parents=True)
     (t / "tmp").mkdir()
+    (t / "components").mkdir()
+    (t / "components/tunnel-guard.disabled").touch()
     env = {"PATH": f"{t}:/usr/bin:/bin", "VWARD_PROFILE_LIB": str(t / "profile.sh"), "VWARD_SYSFS_NET": str(t / "sys"),
            "VWARD_UPTIME_FILE": str(t / "uptime"), "VWARD_NDNPROXY_CONF": str(t / "live.conf"), "VWARD_DOMAIN_LISTS_CONF": str(t / "lists.conf"),
            "VWARD_DNS_RULES_STATE": str(t / "state"), "VWARD_DNS_RULES_LOG": str(t / "log"), "VWARD_NSLOOKUP": "true",
-           "VWARD_ROOT_PREFIX": str(t),
+           "VWARD_ROOT_PREFIX": str(t), "VWARD_COMPONENT_STATE": str(t / "components"),
            "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh")}
     script = ROOT / "components/tunnel-guard/scripts/vward-tunnel-health.sh"
     (t / "sys/opkgtun0/flags").write_text("0x1002\n")

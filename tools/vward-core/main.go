@@ -45,7 +45,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
 
-var version = "proto-5"
+const componentVersion = "0.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -53,7 +53,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", componentVersion, runtime.GOOS, runtime.GOARCH)
 	case "probe":
 		probe(os.Args[2:])
 	case "dry-run":
@@ -73,6 +73,22 @@ func main() {
 		const maxConfig = 2 << 20
 		config, err := io.ReadAll(io.LimitReader(os.Stdin, maxConfig))
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
+			os.Exit(1)
+		}
+	case "ru-wan-preview":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := ruWANPreview(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "ru-wan-legacy-preview":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := ruWANLegacyPreview(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	case "service-route-plan":
@@ -115,6 +131,8 @@ func usage() {
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
+		"       | ru-wan-preview WAN (saved running-config on stdin; no writes)\n"+
+		"       | ru-wan-legacy-preview WAN (offline fixture JSON on stdin; no writes)\n"+
 		"       | service-route-plan-fresh CATALOG (read-only running-config, JSON on stdin)\n"+
 		"       | list add|remove|exclude|unexclude|pin LIST DOMAIN | unadapt DOMAIN | clear|delete LIST | merge SRC DST\n"+
 		"       | list route LIST IFACE|none | retarget FROM TO GROUP...")

@@ -91,7 +91,9 @@ sys.exit(22)
 
 FAKE_NETSTAT = r'''#!/bin/sh
 [ "$(cat "$FAKE_AGH_UP")" = 1 ] || exit 0
-echo "udp        0      0 192.168.1.1:65053       0.0.0.0:*                           1234/AdGuardHome"
+owner="$(cat "$FAKE_AGH_PID" 2>/dev/null)"
+echo "udp        0      0 192.168.1.1:65053       0.0.0.0:*                           ${owner:--}/AdGuardHome"
+case "$1" in *t*) echo "tcp        0      0 192.168.1.1:65053       0.0.0.0:*           LISTEN       ${owner:--}/AdGuardHome" ;; esac
 '''
 
 FAKE_NSLOOKUP = r'''#!/bin/sh
@@ -155,6 +157,16 @@ with tempfile.TemporaryDirectory() as tmp:
     patched = tmp / "lib.sh"
     patched.write_text(lib.replace('case "$ads_auth_meta" in "0 -rw-------"', f'case "$ads_auth_meta" in "{os.getuid()} -rw-------"'))
     (tmp / "root/tmp").mkdir(parents=True)
+    # These positive legacy cases model an explicitly selected installation;
+    # the configured executable and socket PID must name the same program.
+    legacy_root = tmp / "root"
+    legacy_mode = legacy_root / "opt/etc/vward/dns-mode.conf"
+    legacy_mode.parent.mkdir(parents=True)
+    legacy_mode.write_text("mode=agh\n")
+    legacy_bin = legacy_root / "opt/bin/AdGuardHome"
+    legacy_bin.parent.mkdir(parents=True)
+    legacy_bin.write_text("#!/bin/sh\nexit 99\n"); legacy_bin.chmod(0o755)
+
     fw, router, yaml, up = tmp / "fw.json", tmp / "router.json", tmp / "agh.yaml", tmp / "agh-up"
     hooks = tmp / "netfilter.d"
     ROUTER = {"hosts": [
@@ -178,10 +190,23 @@ with tempfile.TemporaryDirectory() as tmp:
         "VWARD_NDMC": str(bindir / "ndmc"), "VWARD_PIDOF": str(bindir / "pidof"), "VWARD_DNS_CHAIN_STATE": str(tmp / "chain"),
         "VWARD_DNS_CHAIN_PAUSE": "0", "VWARD_AGH_BINDINGS": str(tmp / "agh-bindings.txt"), "FAKE_RC": str(tmp / "rc"), "FAKE_ISP_ANSWER": str(tmp / "isp-answer"), "FAKE_NDMC_LOG": str(tmp / "ndmc.log"), "FAKE_AGH_PID": str(tmp / "agh.pid"),
         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
+        "VWARD_DNS_MODE_LIB": str(ROOT / "components/runtime/lib/vward-dns-mode.sh"),
     }
     shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+    requested = os.environ.get("VWARD_DNS_GUARD_TEST_SHELL")
+    if requested:
+        shells = [sh for sh in shells if sh[0] == requested]
+        if not shells:
+            fail("requested optional fixture shell is unavailable")
 
     def run(*args, shell=("sh",), extra=None):
+        legacy_pidfile = Path(env["FAKE_AGH_PID"])
+        runtime_pid = legacy_pidfile.read_text().strip() if legacy_pidfile.exists() else ""
+        if runtime_pid.isdecimal() and runtime_pid != "0":
+            runtime_exe = legacy_root / "proc" / runtime_pid / "exe"
+            runtime_exe.parent.mkdir(parents=True,exist_ok=True)
+            if not runtime_exe.exists():
+                runtime_exe.symlink_to(legacy_bin)
         return subprocess.run([*shell, str(GUARD), *args], env=env | (extra or {}), text=True, capture_output=True, timeout=60)
 
     def tables():

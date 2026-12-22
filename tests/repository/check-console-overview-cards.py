@@ -56,7 +56,7 @@ code = "".join([line("const isTrue = "), grab("const tunPill = ", "];\n"), line(
                 line("const tunnelModuleState = "), line("const vlessOf = "), line("const awgOf = "), grab("const tunLost = ", "\n};\n"),
                 grab("function visibleLists() {"), grab("function adsStatusKey() {"),
                 grab("function routeSummary() {"), grab("function vpnSummary() {"), grab("function updateSummary() {"),
-                grab("function overviewWan("), grab("function cardData(id) {")])
+                grab("function overviewWan("), grab("function legacyAdsDNS("), grab("function cardData(id) {")])
 harness = """
 let STATUS = {}; const current = 'overview'; const S = { lists: null, loadedAt: {}, cached: {}, errors: {}, route: null, wifi: null, ads: null, adsstats: null };
 const inflight = {}; let lastWan = null;
@@ -71,12 +71,12 @@ const wifiName = mac => mac === 'aa' ? 'iPhone' : mac;
 const compOn = id => true; const svcOf = g => null;
 """ + code + """
 const T = (name, connected, state) => ({ name, connected: connected ? 'yes' : 'no', state });
-STATUS = { wan: { internet: true, address: '100.86.0.1', speed: 1000 }, storage: { total_kb: 60606054, free_kb: 60186624 },
+STATUS = { services:{adguard:true, adguard_installed:true, components:[{id:'dns-mode',state:'agh'}]}, wan: { internet: true, address: '100.86.0.1', speed: 1000 }, storage: { total_kb: 60606054, free_kb: 60186624 },
   wg: { interfaces: [T('OpkgTun0', false, 'down'), T('OpkgTun2', true, 'up')] } };
 S.lists = { lists: [{ name: 'a', via: 'vpn', count: 300 }, { name: 'b', via: 'vpn', count: 100 }, { name: 'c', via: 'bypass', count: 18 }], subnet_counts: { OpkgTun2: 431 } };
 S.route = { ip: { managed_routes: 431, active_count: 8 } };
 S.wifi = { enabled: true, count: 6, clients: [{ mac: 'aa', health: 'WARNING', recommendation: 'bind_2g' }, { mac: 'bb', health: 'OK' }] };
-S.ads = { counts: { blocked: 1 } }; S.adsstats = { ok: true, blocked: 12430 };
+S.status = STATUS; S.ads = { counts: { blocked: 1 } }; S.adsstats = { ok: true, blocked: 12430 };
 const out = {};
 for (const id of ['wan', 'vpn', 'lists', 'routes', 'wifi', 'ads', 'storage']) { const c = cardData(id); out[id] = [c.title, c.value, c.sub]; }
 S.listsOverview = { ok: true, stale_at: 1791770000, ...S.lists }; S.lists = null;
@@ -238,7 +238,7 @@ const request = key => {
   return new Promise((done, fail) => { replies[key] = {done, fail}; });
 };
 const LOADERS = Object.fromEntries(['status', 'route', 'off', 'notes'].map(key => [key, () => request(key)]));
-""" + grab("function rememberWan(") + wan_loader + grab("function overviewWan(") + grab("function adsStatusKey() {") + overview + loading + r"""
+""" + grab("function rememberWan(") + wan_loader + grab("function overviewWan(") + grab("function adsStatusKey() {") + grab("function legacyAdsDNS(") + overview + loading + r"""
 (async () => {
   assert.match(overview(), /card skel/);
   const first = refreshPage(true);

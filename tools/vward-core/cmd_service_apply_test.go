@@ -2,8 +2,10 @@ package main
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -158,7 +160,7 @@ func TestSelectedServicePreservesManualExclusionsAndRequiresCoverage(t *testing.
 		{name: "parent exclusion", exclusion: "media.video.example.com"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			model := ndm.ParseRunning(fmt.Sprintf("interface %s\n!\nobject-group fqdn Video\n include %s\n exclude %s\n!\ndns-proxy\n route object-group Video %s\n!\n", tunnel, service, tc.exclusion, tunnel))
+			model := ndm.ParseRunning(fmt.Sprintf("interface %s\n!\nobject-group fqdn Video\n include %s\n exclude %s\n!\ndns-proxy\n route object-group Video %s auto reject\n!\n", tunnel, service, tc.exclusion, tunnel))
 			router := &serviceTestRouter{model: model}
 			paths := own.Paths{Etc: t.TempDir()}
 			if err := os.MkdirAll(filepath.Join(paths.Etc, "services/owned"), 0o700); err != nil {
@@ -195,7 +197,7 @@ func TestExclusiveEvidenceIsBoundToFirmwareAndTunnel(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "service-exclusive.sha256")
 	version := func() ([]byte, error) { return []byte("firmware"), nil }
 	b, _ := version()
-	if err := os.WriteFile(file, []byte(fmt.Sprintf("%x opkgtun0\n", sha256.Sum256(b))), 0o600); err != nil {
+	if err := os.WriteFile(file, []byte(fmt.Sprintf("global-default-auto-reject-v1 %x opkgtun0\n", sha256.Sum256(b))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if !serviceExclusiveVerified(version, file, "OpkgTun0") || serviceExclusiveVerified(version, file, "OpkgTun1") ||
@@ -222,7 +224,7 @@ func TestExistingServiceScopeReadback(t *testing.T) {
 	for _, mode := range []string{"changed route", "incomplete readback"} {
 		t.Run(mode, func(t *testing.T) {
 			r := &memberTestRouter{serviceTestRouter: serviceTestRouter{model: ndm.ParseRunning(
-				"interface OpkgTun0\n!\nobject-group fqdn OwnerVideo\n include video.example.com\n!\ndns-proxy\n route object-group OwnerVideo OpkgTun0\n!\n",
+				"interface OpkgTun0\n!\nobject-group fqdn OwnerVideo\n include video.example.com\n!\ndns-proxy\n route object-group OwnerVideo OpkgTun0 auto reject\n!\n",
 			)}}
 			before := r.model.Fingerprint("group:" + group)
 			r.onRead = func(read int, model *ndm.Model) {
@@ -364,5 +366,52 @@ func TestNightlyKeepsLearnedDependencyWithoutBinding(t *testing.T) {
 	}
 	if err := applyServiceOperation(r, j, "return-full-scope", inputs, paths, paths.Etc, request, true); err != nil {
 		t.Fatalf("known full scope did not permit a confirmed return: %v", err)
+	}
+}
+
+func TestDispatchServiceDeferralIsTypedAndDoesNotExposeRawOutput(t *testing.T) {
+	for _, tt := range []struct {
+		name, output, reason string
+		code                 int
+	}{
+		{"valid", "diagnostic fixture-private\nVWARD_SERVICE_GATE=route_lock_unavailable\n", "route_lock_unavailable", 75},
+		{"old-launcher", "diagnostic fixture-private\n", "unknown", 75},
+		{"unknown", "VWARD_SERVICE_GATE=private\n", "unknown", 75},
+		{"duplicate", "VWARD_SERVICE_GATE=route_lock_unavailable\nVWARD_SERVICE_GATE=update_in_progress\n", "unknown", 75},
+		{"fake-prefix", "prefix VWARD_SERVICE_GATE=route_lock_unavailable\n", "unknown", 75},
+		{"hard-failure", "VWARD_SERVICE_GATE=route_lock_unavailable\n", "", 1},
+		{"covered", "group=test host=cdn.example.test result=covered\n", "", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "entry")
+			if err := os.WriteFile(path, []byte(fmt.Sprintf("test \"$1\" = core-service-apply || exit 64\nprintf '%%s' '%s' >&2\nexit %d\n", tt.output, tt.code)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := dispatchServiceOperationOutput(path, serviceOperation{Kind: "member", Service: "example.test"})
+			var exit *exec.ExitError
+			if tt.code != 0 && (!errors.As(err, &exit) || exit.ExitCode() != tt.code) {
+				t.Fatalf("service call did not preserve exit %d: %v", tt.code, err)
+			}
+			if tt.code == 0 && (err != nil || !strings.HasSuffix(out, "result=covered")) {
+				t.Fatalf("ordinary success changed: %q, %v", out, err)
+			}
+			if tt.code == 75 && (out != "" || strings.Contains(err.Error(), "fixture-private") || strings.Contains(err.Error(), "VWARD_SERVICE_GATE=") || !strings.HasSuffix(err.Error(), "reason="+tt.reason)) {
+				t.Fatalf("deferral must record only its safe reason: output=%q error=%v", out, err)
+			}
+		})
+	}
+}
+
+func TestKeenetic51GlobalExclusiveRejectsLegacyProof(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "service-exclusive.sha256")
+	const tunnel = "OpkgTun0"
+	version := func() ([]byte, error) { return []byte("firmware"), nil }
+	b, _ := version()
+	// The old marker was for a different syntax and did not declare the scope.
+	if err := os.WriteFile(file, []byte(fmt.Sprintf("%x opkgtun0\n", sha256.Sum256(b))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if serviceExclusiveVerified(version, file, tunnel) {
+		t.Fatal("legacy proof must not authorize the global auto-reject path")
 	}
 }

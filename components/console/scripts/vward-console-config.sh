@@ -254,7 +254,7 @@ core_list() {
 }
 
 done_ok() {
-    if [ "$2" = changed ] && [ "$OP" != journal ]; then
+    if [ "$2" = changed ] && [ "$OP" != journal ] && [ "$OP" != smartdns-store ]; then
         rm -rf "${VWARD_CONSOLE_CACHE_DIR:-/tmp/vward-console-cache}" "${VWARD_KCACHE:-${VWARD_ROOT_PREFIX:-}/tmp/vward-keenetic}/running-config" 2>/dev/null
     fi
     audit "$1 result=$2"; printf 'result=%s\n' "$2"; exit 0
@@ -320,6 +320,45 @@ set_kv() {
     [ "$(awk -F= -v k="$2" '$1==k{print substr($0,index($0,"=")+1);exit}' "$1")" = "$3" ] || die verification_failed
 }
 
+# Panel alias only: no Keenetic DNS, firewall or proxy commands.
+panel_setting() { awk -F= -v k="$1" '$1==k {value=substr($0,index($0,"=")+1)} END {print value}' "$AUTH_CONF" 2>/dev/null; }
+op_console_keendns() {
+    pk_name=$1; pk_proxy=$2
+    if [ "$pk_name" = off ]; then
+        [ -z "$pk_proxy" ] || die usage 64
+        pk_name=; pk_proxy=
+    else
+        valid_domain "$pk_name" || die invalid_domain 64
+        case "$pk_name" in
+            *.*.keenetic.pro|*.*.keenetic.link|*.*.keenetic.name|*.*.keenetic.io|*.*.netcraze.pro|*.*.netcraze.link|*.*.netcraze.io) ;;
+            *) die invalid_domain 64 ;;
+        esac
+        case "$pk_proxy" in tls) pk_proxy= ;; loopback) ;; *) die invalid_value 64 ;; esac
+        [ "$(panel_setting AUTH_ENABLED)" = 1 ] || die local_auth_required
+    fi
+    if [ "$(panel_setting KEENDNS_HOST)" = "$pk_name" ] && [ "$(panel_setting KEENDNS_PROXY)" = "$pk_proxy" ]; then
+        done_ok console-keendns unchanged
+    fi
+    [ ! -L "$AUTH_CONF" ] || die write_failed
+    pk_epoch=$(panel_setting KEENDNS_EPOCH)
+    case "$pk_epoch" in ''|*[!0-9]*|0[0-9]*) pk_epoch=0 ;; esac
+    [ "${#pk_epoch}" -le 9 ] || die verification_failed
+    pk_epoch=$((pk_epoch + 1))
+    backup_file "$AUTH_CONF" && new_tmp "$AUTH_CONF" || die write_failed
+    {
+        if [ -f "$AUTH_CONF" ]; then
+            awk -F= '$1!="KEENDNS_HOST" && $1!="KEENDNS_PROXY" && $1!="KEENDNS_EPOCH"' "$AUTH_CONF" || die write_failed
+        fi
+        printf 'KEENDNS_HOST=%s\nKEENDNS_PROXY=%s\nKEENDNS_EPOCH=%s\n' "$pk_name" "$pk_proxy" "$pk_epoch"
+    } > "$TMPFILE" || die write_failed
+    chmod 0600 "$TMPFILE" && mv -f "$TMPFILE" "$AUTH_CONF" || die write_failed
+    TMPFILE=
+    [ "$(panel_setting KEENDNS_HOST)" = "$pk_name" ] &&
+        [ "$(panel_setting KEENDNS_PROXY)" = "$pk_proxy" ] &&
+        [ "$(panel_setting KEENDNS_EPOCH)" = "$pk_epoch" ] || die verification_failed
+    done_ok console-keendns changed
+}
+
 # ---------- Router configuration ----------
 
 # Same shared election as runtime take/sweep. No dead-owner observation is
@@ -383,6 +422,8 @@ routing_live_dispatch() {
     [ "$OP" = service ] || return 0
     case $ARG1 in on|tunnel|off) ;; *) return 0 ;; esac
     routing_live_load || return 0
+    # A legacy confirmation must never turn into an unscoped live on.
+    [ -z "${ARG4:-}" ] || die reference_preview_changed 75
     rld_rc=0;rld_out=$(vward_routing_live_command "$ARG1" "$ARG2" "$ARG3") || rld_rc=$?
     [ "$rld_rc" = 0 ] || { [ -z "$rld_out" ] || printf '%s\n' "$rld_out";die routing_not_applied "$rld_rc"; }
     rld_result=changed
@@ -495,6 +536,14 @@ ndm_secret() {
     printf '%s\n' "$ns_out" | "$JQ" -e 'type == "array" and length > 0 and ([.. | objects | select(.status? == "error")] | length == 0)' >/dev/null 2>&1
 }
 
+invalidate_device_map() {
+    if command -v vward_device_map_invalidate >/dev/null 2>&1; then
+        vward_device_map_invalidate
+    else
+        rm -f "$VWARD_DEVICE_MAP_CACHE"
+    fi
+}
+
 load_profile_base() {
     lib=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
     [ -r "$lib" ] || die profile_unavailable
@@ -539,7 +588,7 @@ load_profile_own() {
         og_routed=1
     fi
     set_kv "$VWARD_DEVICE_CONFIG" VWARD_POLICY_GROUP "$OWN_GROUP" 0600 || :
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     ( unset VWARD_POLICY_GROUP; vward_profile_load >/dev/null 2>&1 && [ "$VWARD_POLICY_GROUP" = "$OWN_GROUP" ] ) || {
         [ "$og_routed" = 0 ] || ndm "dns-proxy no route object-group $OWN_GROUP $VWARD_TUNNEL_INTERFACE"
         [ "$og_made" = 0 ] || ndm "no object-group fqdn $OWN_GROUP"
@@ -641,6 +690,55 @@ route_group_change() {
         die verification_failed
     fi
     return 0
+}
+
+# Portable-list v1 server-side planning (advisory). Stdin is one internal envelope with
+# raw source JSON and the caller's observed target transcript. Eligibility here
+# means no known obstruction in that view. A preview does not establish saved
+# state, complete references or authority to write.
+portable_list_plan_json() {
+    "$JQ" -ces '
+      def exact($wanted): type == "object" and (keys == ($wanted | sort));
+      def lower: . >= 97 and . <= 122;
+      def upper: . >= 65 and . <= 90;
+      def digit: . >= 48 and . <= 57;
+      def alnum: lower or digit;
+      def name:
+        type == "string" and length >= 1 and length <= 64 and
+        (explode | (.[0] | alnum or upper) and all(.[]; alnum or upper or . == 45 or . == 46 or . == 95)) and
+        ascii_downcase != "adaptiveauto";
+      def domain_label:
+        length >= 1 and length <= 63 and
+        (explode | (.[0] | alnum) and (.[-1] | alnum) and all(.[]; alnum or . == 45));
+      def domain:
+        type == "string" and length <= 253 and (explode | any(.[]; (digit or . == 46) | not)) and
+        (split(".") | length >= 2 and all(.[]; domain_label));
+      def rules:
+        (.include | type == "array") and (.exclude | type == "array") and
+        ((.include | length) + (.exclude | length) <= 1000) and
+        ([.include[], .exclude[]] | all(.[]; domain) and length == (unique | length));
+      if length != 1 then error("missing or repeated request") else first end |
+      if exact(["source", "target"]) and (.source | type == "string" and utf8bytelength <= 131072) then .
+      else error("invalid request") end |
+      .source as $raw | .target as $dst | ($raw | fromjson) as $src |
+      if ($src | exact(["format", "version", "list"]) and .format == "vward-portable-domain-list" and .version == 1
+        and (.list | exact(["name", "include", "exclude"]) and (.name | name) and rules))
+        and (($raw | explode | map(select(. != 32 and . != 9 and . != 13 and . != 10)) | implode) == ($src | tojson))
+      then . else error("invalid portable list") end |
+      if ($dst | exact(["name", "eligible", "route", "include", "exclude"]) and
+        (.name | name) and .eligible == true and .route == "" and rules)
+      then . else error("target not eligible or routed") end |
+      ($src.list.include - $dst.include | sort) as $inc |
+      ($src.list.exclude - $dst.exclude | sort) as $exc |
+      if ((($inc - $dst.exclude) | length) != ($inc | length)) or
+         ((($exc - $dst.include) | length) != ($exc | length))
+      then error("conflicting include and exclude") else . end |
+      if (($dst.include | length) + ($dst.exclude | length) + ($inc | length) + ($exc | length)) > 1000
+      then error("too many destination rules") else . end |
+      {version: 1, target: $dst.name,
+       before: {include: ($dst.include | sort), exclude: ($dst.exclude | sort)},
+       add: {include: $inc, exclude: $exc}}
+    ' 2>/dev/null
 }
 
 # ---------- Operations ----------
@@ -972,13 +1070,17 @@ tunnel_undo() {
         1) cp -p "$DEVCONF_ORIG" "$VWARD_DEVICE_CONFIG" || undo_rc=1 ;;
         0) rm -f "$VWARD_DEVICE_CONFIG" || undo_rc=1 ;;
     esac
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     return "$undo_rc"
 }
 
 route_present() {
-    # route_present GROUP TARGET: a DNS route of GROUP to TARGET exists.
-    awk -v g="$1" -v t="$2" '$1=="route" && $2=="object-group" && $3==g && $4==t {f=1} END{exit f ? 0 : 1}' "$RUNCFG"
+    # Only the top-level Default-policy block can confirm a global route.
+    awk -v g="$1" -v t="$2" '
+        /^[^ \t!]/ {global=($1=="dns-proxy" && NF==1); next}
+        /^!/ {global=0; next}
+        global && $1=="route" && $2=="object-group" && $3==g && $4==t {f=1}
+        END{exit f ? 0 : 1}' "$RUNCFG"
 }
 
 # The Keenetic group "Мои домены" adds to.  Discovery picks it alone only while one
@@ -986,7 +1088,9 @@ route_present() {
 # chooses one of them, and the choice is pinned in device.conf.
 policy_group_candidates() {
     awk -v i="$VWARD_TUNNEL_INTERFACE" -v d="$VWARD_TUNNEL_DEVICE" -v a="$ADAPTIVE_GROUP" '
-        $1=="route" && $2=="object-group" && ($4==i || $4==d) && $3!=a && !s[$3]++ {print $3}' "$RUNCFG"
+        /^[^ \t!]/ {global=($1=="dns-proxy" && NF==1); next}
+        /^!/ {global=0; next}
+        global && $1=="route" && $2=="object-group" && ($4==i || $4==d) && $3!=a && !s[$3]++ {print $3}' "$RUNCFG"
 }
 
 op_policy_group() {
@@ -997,7 +1101,7 @@ op_policy_group() {
     policy_group_candidates | grep -qxF "$1" || die group_not_routed
     change_lock
     set_kv "$VWARD_DEVICE_CONFIG" VWARD_POLICY_GROUP "$1" 0600 || done_ok "policy-group $1" unchanged
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     (
         unset VWARD_POLICY_GROUP
         vward_profile_load >/dev/null 2>&1 && [ "$VWARD_POLICY_GROUP" = "$1" ]
@@ -1022,7 +1126,7 @@ op_tunnel() {
     case "$OLD_IF" in OpkgTun[0-9]|OpkgTun[0-9][0-9]) engine_tunnel "$OLD_IF" || MOVE_ALL=1 ;; esac
     [ "$(awk -F= '$1=="FAILOPEN_ACTIVE"{print $2}' "$TUNNEL_GUARD_STATE" 2>/dev/null)" != 1 ] || die failopen_active
 
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     map=$(vward_device_map 2>/dev/null) || die router_config_unavailable
     NEW_DEV=$(vward_map_vpns "$map" "${VWARD_WAN_DEVICE:-}" | awk -v n="$NEW_IF" '$1==n {print $2; exit}')
     vward_valid_ifname "$NEW_DEV" || die unknown_tunnel 64
@@ -1156,7 +1260,7 @@ op_tunnel() {
         { k=$0; sub(/=.*/, "", k); if (k in v) { if (!(k in done)) print k "=" v[k]; done[k]=1; next } print }
         END {for (k in v) if (!(k in done)) print k "=" v[k]}' > "$TMPFILE" || die write_failed
     install_tmp "$VWARD_DEVICE_CONFIG" 0600 || die write_failed
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     (
         unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
         vward_profile_load >/dev/null 2>&1 &&
@@ -2224,6 +2328,10 @@ service_txn_begin() {
 
 service_txn_group() {
     valid_group "$1" && service_owned "$1" || die service_reference_only 64
+    service_txn_snapshot "$1"
+}
+
+service_txn_snapshot() {
     grep -Fxq "$1" "$SV_DIR/groups" && return 0
     service_signature_raw "$1" > "$SV_DIR/group.$1" &&
         group_routes "$1" > "$SV_DIR/route.$1" &&
@@ -2319,6 +2427,9 @@ service_txn_rollback() {
     fi
     while IFS= read -r sv_g; do
         [ ! -f "$SV_DIR/foreign.$sv_g" ] || continue
+        # The confirmed switch touched include lines only. Never restore
+        # someone else's route, DNS bookkeeping or group claim.
+        [ ! -f "$SV_DIR/receipt-id" ] || continue
         "$NDMC" -c "show running-config" > "$RUNCFG" 2>/dev/null && config_snapshot_valid "$RUNCFG" || return 1
         group_routes "$sv_g" > "$SV_DIR/routes.now"
         while IFS="$(printf '\t')" read -r sv_t sv_o; do
@@ -2341,6 +2452,11 @@ service_txn_rollback() {
         service_matches "$sv_g" "$SV_DIR/group.$sv_g" || sv_bad=1
         group_routes "$sv_g" | cmp -s - "$SV_DIR/route.$sv_g" || sv_bad=1
     done < "$SV_DIR/groups"
+    if [ -f "$SV_DIR/receipt-id" ]; then
+        sv_rid=$(cat "$SV_DIR/receipt-id")
+        case "$sv_rid" in ''|*[!a-z0-9.@_-]*) return 1 ;; esac
+        service_txn_restore_written "$SERVICES_ETC/members.$sv_rid" receipt || sv_bad=1
+    fi
     service_txn_restore_written "$SERVICES_STATE" enabled || sv_bad=1
     service_txn_restore_written "$SERVICES_CATS" categories || sv_bad=1
     service_txn_restore_written "$SERVICES_FETCHED" catalog || sv_bad=1
@@ -2868,9 +2984,222 @@ service_reference_token() {
         c {print} /^!/ {c=0}' "$RUNCFG" | sha256sum | cut -d' ' -f1
 }
 
+# The switch may extend a managed list, never claim it. Only the shipped
+# functional profile can authorize new names, not a downloaded category.
+service_conflict() {
+    printf 'reason=%s\n' "$1"
+    RELAY_REASON=$1
+    die service_conflict 64
+}
+
+service_required() {
+    "$JQ" -er --arg i "$1" '
+        [.services[] | select(.id==$i)] as $s |
+        if ($s|length)==0 or ($s[0].routing_dependencies // [] | length)==0 then "unbound"
+        elif ($s|length)!=1 then error("duplicate service")
+        else $s[0] as $x |
+            [$x.routing_dependencies[] | select(.required==true)] as $deps |
+            if ($deps|length)==0 or any($deps[]; .excluded or
+              (.host as $h | ($x.domains|index($h))==null)) then error("bindings")
+            else $deps[].host end end' "$SERVICES_BUNDLED" > "$JOURNAL.moves" || die catalog_invalid
+    [ "$(cat "$JOURNAL.moves")" != unbound ] || return 1
+    while IFS= read -r sc_d; do
+        valid_domain "$sc_d" || die catalog_invalid
+    done < "$JOURNAL.moves"
+    sort -u "$JOURNAL.moves" > "$JOURNAL.doh" || die write_failed
+    [ -s "$JOURNAL.doh" ] || die catalog_invalid
+}
+
+# Search by required names, independently of titles and list order. Refuse
+# overlaps before falling through to the normal new-list path.
+service_manual_scope() {
+    awk '
+        function under(x,d){return x==d || (length(x)>length(d) && substr(x,length(x)-length(d))=="."d)}
+        FILENAME==ARGV[1] {want[$1]=1;next}
+        /^object-group fqdn / {g=$3; if(seen[g]++) bad=1; next}
+        /^!/ {g="";next}
+        g!="" && $1=="include" {
+            x=tolower($2); own=0
+            for(d in want) if(under(x,d)||under(d,x)){
+                hit[g]=1; own=1
+                if(!under(x,d)) broad[g]=x
+            }
+            if(!own) other[g]=x
+            next
+        }
+        g!="" && $1=="exclude" {
+            for(d in want) if(under(d,tolower($2))) excluded[g]=d
+            next
+        }
+        g!="" && NF && $1!="description" {bad=1}
+        END {
+            if(bad || g!=""){print "Неполный или неоднозначный снимок групп";exit 1}
+            for(g in hit){
+                if(found!=""){print "Совпадают две группы "found" и "g;exit 1}
+                found=g
+            }
+            if(found=="") exit
+            if(excluded[found]){print "В группе "found" исключён обязательный домен "excluded[found];exit 1}
+            if(other[found] || broad[found]){print "Смешанная группа "found" содержит посторонние или более широкие правила";exit 1}
+            print found
+        }' "$JOURNAL.doh" "$RUNCFG"
+}
+
+# A preview is scoped to the selection, route, DNS, list contents and the
+# required names. It is not a claim and has no effect on enabled.tsv.
+service_choice_digest() {
+    {
+        printf '%s\n' "$sv_id" "$G" "$sc_target"
+        cat "$JOURNAL.doh"
+        # Skip generated headers, include all FQDN scopes, DNS and tunnels.
+        service_reference_token
+        awk '/^ip name-server |^interface / {print}' "$RUNCFG"
+        [ ! -f "$SERVICES_STATE" ] || cat "$SERVICES_STATE"
+        [ ! -f "$LISTS_CONF" ] || cat "$LISTS_CONF"
+    } | sha256sum | cut -d' ' -f1
+}
+
+# Only compare addresses already learned by Keenetic. Never create an IP
+# rule, probe a domain or infer that the other names on a CDN are related.
+service_address_conflicts() {
+    awk -v t="$sc_target" '$1=="route" && $2=="object-group" && $4!=t {print $3}' "$RUNCFG" > "$JOURNAL.nets"
+    [ -s "$JOURNAL.nets" ] || return 0
+    "${VWARD_CURL_BIN:-curl}" -fsS --connect-timeout 2 --max-time 10 \
+        "${VWARD_RCI_BASE:-http://127.0.0.1:79/rci}/show/object-group/fqdn" > "$JOURNAL.agh.inc" 2>/dev/null ||
+        service_conflict "Не удалось сверить адреса групп с разными маршрутами"
+    "$JQ" -r '
+        def many: if .==null then [] elif type=="array" then . else [.] end;
+        if (.group|type)=="object" or (.group|type)=="array" then
+          (.group|many)[] as $g | ($g.entry|many)[] as $e |
+          (($e.ipv4|many)+($e.ipv6|many))[] |
+          select(.address!=null) | [$g["group-name"],$e.fqdn,.address] | @tsv
+        else error("incomplete group data") end' "$JOURNAL.agh.inc" > "$JOURNAL.agh.undo" ||
+        service_conflict "Неполный ответ Keenetic об адресах групп"
+    sc_overlap=$(awk -F'\t' '
+        FILENAME==ARGV[1] {other[$1]=1;next}
+        FILENAME==ARGV[2] {need[$1]=1;next}
+        NF==3 {
+            if ($1 in other) direct[$3]=$1
+            x=tolower($2); sub(/[.]$/,"",x)
+            while(x!=""){if(x in need) vpn[$3]=x; if(!sub(/^[^.]+[.]/,"",x))break}
+        }
+        END {for(a in vpn)if(a in direct){print vpn[a]" и группа "direct[a]" используют общий IP при разных маршрутах";exit}}
+    ' "$JOURNAL.nets" "$JOURNAL.doh" "$JOURNAL.agh.undo") || die verification_failed
+    [ -z "$sc_overlap" ] || service_conflict "$sc_overlap"
+}
+
+service_manual_check() {
+    valid_group "$G" && [ "$G" != "${VWARD_POLICY_GROUP:-}" ] || service_conflict "Системная группа $G"
+    [ ! -e "$SERVICES_ETC/owned/$G" ] && [ ! -L "$SERVICES_ETC/owned/$G" ] ||
+        service_conflict "Состав или владелец группы $G изменился"
+    [ -n "$sc_target" ] && [ "$sc_target" != ISP ] && [ "$sc_target" != "${VWARD_WAN_INTERFACE:-}" ] ||
+        service_conflict "Для сервиса не выбран VPN"
+    sc_routes=$(group_routes "$G")
+    [ "$sc_routes" = "$sc_target$(printf '\t')auto" ] || {
+        case "$sc_routes" in
+            "$sc_target$(printf '\t')-") service_conflict "Для $G не подтверждён режим Только VPN (Exclusive) на $sc_target" ;;
+            *) service_conflict "Маршрут $G через $(printf '%s' "${sc_routes:-—}" | tr '\t\n' ' '), нужен $sc_target auto" ;;
+        esac
+    }
+    list_managed "$G" || service_conflict "Сначала возьмите список $G под управление в разделе Доменные списки"
+    ! grep -qx 'service_adopt=0' "$LISTS_CONF" 2>/dev/null || service_conflict "Подключение к существующим спискам отключено"
+    list_dns_inactive "$G"
+    if [ -f "$SERVICES_STATE" ]; then
+        awk -F'\t' -v i="$sv_id" -v g="$G" 'NF!=3 || seen[$1]++ || ($2==g && $1!=i) {exit 1}' "$SERVICES_STATE" ||
+            service_conflict "Группа $G занята или выбор сервисов изменился"
+    fi
+    grep -Fxq "interface $sc_target" "$RUNCFG" || service_conflict "В снимке нет интерфейса $sc_target"
+    group_domains "$G" > "$JOURNAL.moves"
+    service_difference "$JOURNAL.doh" "$JOURNAL.moves" > "$JOURNAL.adds" || die write_failed
+    sc_n=$(grep -c . "$JOURNAL.adds")
+    sc_count=$(service_signature "$G" | grep -Ec '^(include|exclude) ')
+    [ $((sc_count + sc_n)) -le "$SERVICE_LIMIT" ] || service_conflict "В $G нет места для $sc_n доменов, лимит $SERVICE_LIMIT"
+    # Preserve both native and AdGuard Home DNS decisions.
+    sc_yaml=${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}
+    [ ! -e "$sc_yaml" ] || [ -r "$sc_yaml" ] || die config_unavailable
+    { doh_lines | awk '$(NF-1)=="domain"{print $NF}'
+      awk '/^ip name-server / {print $4}' "$RUNCFG"
+      vward_agh_smartdns_domains
+    } > "$JOURNAL.agh"
+    awk 'FILENAME==ARGV[1]{d[$1]=1;next}
+        NF {x=tolower($1);for(a in d)if(a==x||substr("."a,length(a)-length(x)+1)=="."x||substr("."x,length(x)-length(a)+1)=="."a)exit 1}' \
+        "$JOURNAL.doh" "$JOURNAL.agh" || service_conflict "Домены $G пересекаются с настройками DNS"
+}
+
+# Register the exact before image for existing service compensation. No
+# route or claim is granted. The receipt covers only this switch's delta.
+service_manual_apply() {
+    service_txn_begin
+    service_txn_snapshot "$G"
+    service_txn_backup "$sc_receipt" receipt || die backup_failed
+    printf '%s\n' "$sv_id" > "$SV_DIR/receipt-id" || die write_failed
+    cp "$SV_DIR/group.$G" "$SV_DIR/expected" || die write_failed
+    while IFS= read -r sc_d; do
+        valid_domain "$sc_d" || die catalog_invalid
+        snapshot
+        service_matches "$G" "$SV_DIR/expected" || die reference_preview_changed 75
+        if [ "$sv_op" = off ]; then
+            printf 'object-group fqdn %s include %s\n' "$G" "$sc_d" >> "$SV_DIR/undo" || die write_failed
+            group_set "$G" "$sc_d" remove || die router_rejected
+            awk -v d="$sc_d" '!($1=="include" && $2==d)' "$SV_DIR/expected" > "$SV_DIR/next" &&
+                mv "$SV_DIR/next" "$SV_DIR/expected" || die write_failed
+        else
+            printf 'no object-group fqdn %s include %s\n' "$G" "$sc_d" >> "$SV_DIR/undo" || die write_failed
+            group_set "$G" "$sc_d" add || die router_rejected
+            printf 'include %s\n' "$sc_d" >> "$SV_DIR/expected" || die write_failed
+        fi
+    done < "$JOURNAL.adds"
+    snapshot
+    service_matches "$G" "$SV_DIR/expected" || die verification_failed
+    if [ -s "$JOURNAL.adds" ]; then
+        save_router || die config_save_failed
+        snapshot
+        service_matches "$G" "$SV_DIR/expected" || die verification_failed
+    fi
+    mkdir -p "$SERVICES_ETC" || die write_failed
+    new_tmp "$sc_receipt" || die write_failed
+    if [ "$sv_op" = on ]; then
+        { printf '%s\n' "$G"; service_signature "$G" | sha256sum | cut -d' ' -f1; cat "$JOURNAL.adds"; } > "$TMPFILE" || die write_failed
+    fi
+    service_txn_intend receipt "$sc_receipt"
+    install_tmp "$sc_receipt" 0600 || die write_failed
+    if [ "$sv_op" = off ]; then
+        service_state_set "$sv_id"
+        [ -z "$(service_row "$sv_id")" ] || die verification_failed
+    else
+        service_state_set "$sv_id" "$G" auto
+        [ "$(service_row "$sv_id")" = "$sv_id$(printf '\t')$G$(printf '\t')auto" ] || die verification_failed
+    fi
+    service_txn_commit
+    done_ok "service $sv_op $sv_id $G manual delta=$sc_n" changed
+}
+
+service_manual_on() {
+    sc_target=$(service_target auto "$sv_id")
+    [ "$sc_target" != vpn ] || sc_target=$VWARD_TUNNEL_INTERFACE
+    service_manual_check
+    service_address_conflicts
+    [ "$(wc -c < "$JOURNAL.adds")" -le 700 ] || service_conflict "Слишком много доменов для подтверждения в панели"
+    sc_sum=$(service_choice_digest)
+    [ "${#sc_sum}" -eq 64 ] || die config_unavailable
+    if [ -z "$1" ]; then
+        printf 'info.complete=%s|%s|%s|%s|%s\n' "$sc_sum" "$G" "$sc_target" "$sc_n" "$(awk '{printf "%s%s", sep, $0;sep=","}' "$JOURNAL.adds")"
+        die service_confirmation_required 64
+    fi
+    [ "$1" = "$sc_sum" ] || die reference_preview_changed 75
+    snapshot
+    [ "$1" = "$(service_choice_digest)" ] || die reference_preview_changed 75
+    service_manual_check
+    service_manual_apply
+}
+
 op_service() {
     # service on ID auto|TUNNEL | tunnel ID auto|TUNNEL | off ID
     sv_op=$1 sv_id=$2 sv_to=${3:-}
+    sc_receipt="$SERVICES_ETC/members.$sv_id"
+    if [ "$sv_op" = on ] && [ -n "${4:-}" ]; then
+        [ "$sv_to" = auto ] && printf '%s\n' "$4" | grep -Eq '^[0-9a-f]{64}$' || die invalid_value 64
+    fi
     printf '%s\n' "$sv_id" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' || die invalid_service 64
     case "$sv_op" in
         on|tunnel)
@@ -2905,6 +3234,29 @@ op_service() {
     row=$(service_row "$sv_id")
     G=$(printf '%s' "$row" | cut -f2)
     if [ -n "$row" ]; then
+        [ "$sv_op" != on ] || [ -z "${4:-}" ] || die reference_preview_changed 75
+        if [ -s "$sc_receipt" ]; then
+            change_lock
+            snapshot
+            valid_group "$G" && [ -f "$sc_receipt" ] && [ ! -L "$sc_receipt" ] && [ -O "$sc_receipt" ] &&
+                [ "$(ls -ln "$sc_receipt" | awk '{print $1}')" = -rw------- ] &&
+                [ "$(head -n 1 "$sc_receipt")" = "$G" ] &&
+                [ "$(service_row "$sv_id")" = "$row" ] &&
+                [ "$(service_signature "$G" | sha256sum | cut -d' ' -f1)" = "$(sed -n '2p' "$sc_receipt")" ] ||
+                service_conflict "Состав или маршрут $G изменился после включения сервиса"
+            JOURNAL=$(mktemp /tmp/vward-console-service.XXXXXX) || die temporary_file_unavailable
+            service_required "$sv_id" || die catalog_invalid
+            sc_target=$(service_target auto "$sv_id")
+            [ "$sc_target" != vpn ] || sc_target=$VWARD_TUNNEL_INTERFACE
+            service_manual_check
+            if [ "$sv_op" = on ] && [ "$sv_to" = auto ] && [ "$sc_n" = 0 ]; then
+                done_ok "service on $sv_id $G verified" unchanged
+            fi
+            [ "$sv_op" = off ] || die service_reference_only 64
+            sed '1,2d' "$sc_receipt" > "$JOURNAL.adds" || die write_failed
+            sc_n=$(grep -c . "$JOURNAL.adds")
+            service_manual_apply
+        fi
         snapshot
         if ! service_owned "$G"; then
             if [ "$sv_op" = off ]; then
@@ -2976,6 +3328,18 @@ op_service() {
     n=$(grep -c . "$JOURNAL.doh")
     [ "$n" -le "$SERVICE_LIMIT" ] || die service_too_big 64
     snapshot
+    sc_bound=0
+    if [ "$sv_to" = auto ] && service_required "$sv_id"; then
+        sc_bound=1
+        n=$(grep -c . "$JOURNAL.doh")
+        [ "$n" -le "$SERVICE_LIMIT" ] || die service_too_big 64
+    fi
+    if [ -n "${4:-}" ]; then
+        [ "$sc_bound" = 1 ] && [ -z "$(service_row "$sv_id")" ] || die reference_preview_changed 75
+        G=$(service_manual_scope) || service_conflict "$G"
+        [ -n "$G" ] || die reference_preview_changed 75
+        service_manual_on "$4"
+    fi
     sv_proven=$(service_origin "$sv_id" "$(service_target "$sv_to" "$sv_id")")
     if [ -n "$sv_proven" ]; then
         G=$sv_proven
@@ -2987,6 +3351,10 @@ op_service() {
         service_txn_commit
         done_ok "service on $sv_id $G $sv_to reconnected" changed
     fi
+    if [ "$sc_bound" = 1 ]; then
+        G=$(service_manual_scope) || service_conflict "$G"
+        if [ -n "$G" ]; then service_manual_on ""; fi
+    fi
     sv_found=$(service_adopt "$title" "$JOURNAL.doh")
     if [ -n "$sv_found" ]; then
         # The list is there already: it is taken, not made again; the others are duplicates.
@@ -2997,6 +3365,11 @@ op_service() {
         # Panel and the journal; nothing is written.
         service_cover "$G" "$JOURNAL.doh" "$sv_id"
         die service_reference_only 64
+    fi
+    if [ "$sc_bound" = 0 ] && [ "$sv_to" = auto ]; then
+        # A low-overlap unbound service must not create a shadow group.
+        sc_hit=$(service_manual_scope) || service_conflict "$sc_hit"
+        [ -z "$sc_hit" ] || service_conflict "Для списка $sc_hit нет подтверждённых обязательных доменов сервиса"
     fi
     G=$(free_list_name) || die no_free_list
     service_txn_begin
@@ -3067,6 +3440,10 @@ op_services_refresh() {
                 OpkgTun[0-9]"$sv_tab-") continue ;;
             esac
             service_domains "$id" "$JOURNAL.doh" || die catalog_invalid
+            if service_required "$id"; then
+                # A daily list cannot shrink or broaden the functional profile.
+                continue
+            fi
             [ "$(grep -c . "$JOURNAL.doh")" -le "$SERVICE_LIMIT" ] || die service_too_big 64
             service_txn_group "$grp"
             group_domains "$grp" > "$JOURNAL.moves"
@@ -3369,7 +3746,7 @@ create_on_engine() {
                  die "$en_err" ;;
         *) die engine_failed ;;
     esac
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     printf '%s\n' "$en_out" | grep -E '^info\.(name|handshake)=' | head -n 2
     tunnel_summary "$PLAN"
     done_ok "tunnel-conf create engine $(printf '%s\n' "$en_out" | sed -n 's/^info\.name=//p') endpoint=$(conf_get endpoint "$PLAN")" changed
@@ -3479,7 +3856,7 @@ op_tunnel_vless() {
     case "$(printf '%s\n' "$vl_out" | tail -n 1)" in
         result=checked) printf '%s\n' "$vl_out" | grep '^info\.'; done_ok "tunnel-conf check vless" checked ;;
         result=changed)
-            rm -f "$VWARD_DEVICE_MAP_CACHE"
+            invalidate_device_map
             printf '%s\n' "$vl_out" | grep -E '^info\.(name|handshake)=' | head -n 2
             done_ok "tunnel-conf create vless $(printf '%s\n' "$vl_out" | sed -n 's/^info\.name=//p')" changed ;;
         error=*) relay_reason "$vl_out"
@@ -3531,7 +3908,8 @@ op_tunnel_conf() {
                              die "$en_err" ;;
                     *) die engine_failed ;;
                 esac
-                rm -f "$VWARD_DEVICE_MAP_CACHE" "$TUNNEL_HEALTH_STATE"
+                invalidate_device_map
+                rm -f "$TUNNEL_HEALTH_STATE"
                 printf '%s\n' "$en_out" | grep '^info\.handshake=' | head -n 1
                 tunnel_summary "$PLAN"
                 done_ok "tunnel-conf replace engine $tc_arg endpoint=$(conf_get endpoint "$PLAN")" changed
@@ -3624,7 +4002,7 @@ op_tunnel_conf() {
             save_router || die config_save_failed
             TXN=0
             store_conf "$NEW_IF" "$tc_file" || audit "tunnel $NEW_IF conf not stored"
-            rm -f "$VWARD_DEVICE_MAP_CACHE"
+            invalidate_device_map
             printf 'info.name=%s\n' "$NEW_IF"
             tunnel_summary "$PLAN"
             done_ok "tunnel-conf create $NEW_IF endpoint=$(conf_get endpoint "$PLAN")" changed ;;
@@ -3651,7 +4029,7 @@ op_tunnel_conf() {
                 *) die engine_failed ;;
             esac
             ad_new=$(printf '%s\n' "$en_out" | sed -n 's/^info\.name=//p' | head -n 1)
-            rm -f "$VWARD_DEVICE_MAP_CACHE"
+            invalidate_device_map
             printf 'info.name=%s\n' "$ad_new"
             # The VWARD tunnel itself moves first; then lists and subnets, and the old one goes.
             step move
@@ -3685,7 +4063,8 @@ op_tunnel_state() {
         fi
         ndm "interface $2 down" || { ! engine_tunnel "$2" || "$ENG" enable "$2" >/dev/null 2>&1; die router_rejected; }
         save_router || die config_save_failed
-        rm -f "$VWARD_DEVICE_MAP_CACHE" "$TUNNEL_HEALTH_STATE"
+        invalidate_device_map
+        rm -f "$TUNNEL_HEALTH_STATE"
         done_ok "tunnel-state down $2" changed
     fi
     if engine_tunnel "$2"; then
@@ -3700,7 +4079,8 @@ op_tunnel_state() {
         ndm "interface $2 up" || die router_rejected
     fi
     [ "$1" != up ] || save_router || die config_save_failed
-    rm -f "$VWARD_DEVICE_MAP_CACHE" "$TUNNEL_HEALTH_STATE"
+    invalidate_device_map
+    rm -f "$TUNNEL_HEALTH_STATE"
     done_ok "tunnel-state $1 $2" changed
 }
 
@@ -3842,7 +4222,8 @@ op_tunnel_delete() {
     save_router || die config_save_failed
     TXN=0
     td_lists=$(grep -c . "$JOURNAL.lists") td_nets=$(grep -c . "$JOURNAL.nets")
-    rm -f "${TUNNEL_STORE:?}/$1/"*.conf "$VWARD_DEVICE_MAP_CACHE" "$JOURNAL.lists" "$JOURNAL.nets"
+    invalidate_device_map
+    rm -f "${TUNNEL_STORE:?}/$1/"*.conf "$JOURNAL.lists" "$JOURNAL.nets"
     rmdir "${TUNNEL_STORE:?}/$1" 2>/dev/null
     # The guard's memory of lists moved off this tunnel: nothing to come back to any more.
     td_gd=${TUNNEL_GUARD_STATE%/*}
@@ -4193,7 +4574,7 @@ op_backup_restore() {
         mkdir -p "$ROUTE_STATE" && cp "$br_stage/state/adaptive-persist.txt" "$PERSIST" || { rm -rf "${br_stage:?}"; die restore_failed; }
     fi
     rm -rf "${br_stage:?}"
-    rm -f "$VWARD_DEVICE_MAP_CACHE"
+    invalidate_device_map
     mkdir -p "$ROUTE_STATE" 2>/dev/null && echo 0 > "$REFRESH_TS" 2>/dev/null
     done_ok "backup-restore $1" changed
 }
@@ -4231,6 +4612,115 @@ op_wifi_host() {
     esac
     save_router || die config_save_failed
     done_ok "wifi-host $wh_mac $2" changed
+}
+
+# Additional DoH endpoints, separate from the pre-existing single-server file.
+# Full addresses (which may contain tokens) never leave stdin or private files.
+DOH_CATALOG="$ETC/doh-catalog.private"
+dcat_url_ok() {
+    LC_ALL=C awk '
+        length($0) > 480 || $0 !~ /^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?(\/[A-Za-z0-9._~\/-]*)?$/ {exit 1}
+        {u=substr($0,9); sub(/\/.*/, "", u); n=split(u, hp, ":");
+         if(n>1 && (length(hp[2])>5 || hp[2]+0<1 || hp[2]+0>65535)) exit 1;
+         if(length(hp[1])>253) exit 1;
+         l=split(hp[1], h, "."); if(l<2) exit 1;
+         for(i=1;i<=l;i++) if(length(h[i])>63 || h[i]!~/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/) exit 1;
+         ok=1} END{if(!ok) exit 1}'
+}
+
+dcat_host() {
+    LC_ALL=C awk '{u=substr($0,9); sub(/[\/:].*/, "", u); print tolower(u)}'
+}
+
+dcat_load() {
+    DC_REV=0; DC_RAW=
+    if [ -e "$DOH_CATALOG" ] || [ -L "$DOH_CATALOG" ]; then
+        [ ! -L "$DOH_CATALOG" ] && [ -f "$DOH_CATALOG" ] && [ -O "$DOH_CATALOG" ] || return 1
+        [ "$(LC_ALL=C ls -ld "$DOH_CATALOG" | cut -c1-10)" = '-rw-------' ] || return 1
+        DC_RAW=$(head -c 32769 "$DOH_CATALOG") || return 1
+        [ "${#DC_RAW}" -le 32768 ] || return 1
+        DC_REV=$(printf '%s\n' "$DC_RAW" | LC_ALL=C awk -F '\t' '
+            NR==1 {if(NF!=2 || $1!="VWARD_DOH_CATALOG_V1" || $2!~/^[1-9][0-9]*$/ || length($2)>8) bad=1; v=$2; next}
+            NF!=2 || NR>33 || $1!~/^s[1-9][0-9]*$/ || length($1)>9 || substr($1,2)+0>v+0 ||
+            id[$1]++ || url[$2]++ || $2!~/^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?(\/[A-Za-z0-9._~\/-]*)?$/ {bad=1}
+            END{if(bad || !v) exit 1; print v}') || return 1
+    fi
+    DC_LEGACY=
+    if [ -e "$SMARTDNS_CONF" ] || [ -L "$SMARTDNS_CONF" ]; then
+        [ ! -L "$SMARTDNS_CONF" ] && [ -f "$SMARTDNS_CONF" ] && [ -O "$SMARTDNS_CONF" ] || return 1
+        [ "$(wc -c < "$SMARTDNS_CONF")" -le 16384 ] || return 1
+        DC_LEGACY=$(awk -F= '$1=="SMARTDNS_URL" {n++; u=substr($0, index($0,"=")+1)} END {if(n>1) exit 1; if(n==1) print u}' "$SMARTDNS_CONF") || return 1
+        if [ -n "$DC_LEGACY" ] && ! printf '%s\n' "$DC_LEGACY" | dcat_url_ok; then return 1; fi
+    fi
+    return 0
+}
+
+dcat_show() {
+    dcat_load || { printf '%s\n' '{"ok":false,"error":"doh_catalog_unverified"}'; return; }
+    {
+        [ -z "$DC_LEGACY" ] || printf 'legacy\t%s\n' "$(printf '%s\n' "$DC_LEGACY" | dcat_host)"
+        [ -z "$DC_RAW" ] || printf '%s\n' "$DC_RAW" | LC_ALL=C awk -F '\t' 'NR>1 {u=substr($2,9); sub(/[\/:].*/, "", u); print $1 "\t" tolower(u)}'
+    } | "$JQ" -Rnc --argjson rev "$DC_REV" '{ok:true,revision:$rev,servers:[inputs|split("\t")|{id:.[0],host:.[1],legacy:(.[0]=="legacy")}]}'
+}
+
+# Catalog settings do not activate or remove route rules. For active endpoints,
+# refuse edit/delete until a separate verified binding migration exists.
+dcat_edit() {
+    dc_op=$1 dc_expected=$2 dc_id=$3 dc_new= dc_old=
+    case "$dc_op" in add|edit|remove) ;; *) die invalid_operation 64 ;; esac
+    case "$dc_expected" in ''|*[!0-9]*) die invalid_value 64 ;; esac
+    case "$dc_op:$dc_id" in
+        add:) ;;
+        edit:s*|remove:s*)
+            printf '%s\n' "$dc_id" | grep -Eq '^s[1-9][0-9]{0,7}$' || die invalid_value 64 ;;
+        *) die invalid_value 64 ;;
+    esac
+    case "$dc_op" in
+        add|edit)
+            IFS= read -r dc_new || die invalid_value 64
+            ! IFS= read -r dc_more || die invalid_value 64
+            printf '%s\n' "$dc_new" | dcat_url_ok || die invalid_value 64 ;;
+    esac
+    change_lock
+    dcat_load || die doh_catalog_unverified
+    [ "$dc_expected" = "$DC_REV" ] || die stale_doh_catalog 75
+    [ "$DC_REV" -lt 99999999 ] || die doh_catalog_full
+    if [ "$dc_op" = add ]; then
+        [ "$(printf '%s\n' "$DC_RAW" | awk 'END {print NR-1}')" -lt 32 ] || die doh_catalog_full
+    else
+        dc_old=$(printf '%s\n' "$DC_RAW" | awk -F '\t' -v i="$dc_id" '$1==i {print $2; exit}')
+        [ -n "$dc_old" ] || die unknown_doh_server 64
+        [ "$dc_new" != "$dc_old" ] || done_ok "doh-catalog edit" unchanged
+        # A complete, independently read DNS section is required. Neither a
+        # short/unknown configuration nor legacy external storage authorizes
+        # a change when absence from active bindings cannot be demonstrated.
+        snapshot
+        awk '
+            /^dns-proxy$/ {n++; active=1; next}
+            /^!/ {if(active) ended++; active=0}
+            /^[^ \t!]/ {if(active) bad=1}
+            END {exit bad || n!=1 || ended!=1}' "$RUNCFG" || die doh_usage_unverified
+        if {
+            printf '%s\n' "$dc_old" "$DC_LEGACY"
+            doh_lines | awk '{print $3}'
+        } | awk 'NR==1 {match_url=$0; next} $0==match_url {found=1} END {exit !found}'; then die doh_server_in_use; fi
+        [ ! -e "${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}" ] || die doh_usage_unverified
+    fi
+    if [ -n "$dc_new" ]; then
+        [ "$dc_new" != "$DC_LEGACY" ] || die doh_server_duplicate 64
+        if { printf '%s\n' "$dc_new"; printf '%s\n' "$DC_RAW" | cut -f2; } |
+            awk 'NR==1 {match_url=$0; next} $0==match_url {found=1} END {exit !found}'; then die doh_server_duplicate 64; fi
+    fi
+    dc_next=$((DC_REV + 1))
+    new_tmp "$DOH_CATALOG" || die write_failed
+    {
+        printf 'VWARD_DOH_CATALOG_V1\t%s\n' "$dc_next"
+        printf '%s\n' "$DC_RAW" | awk -F '\t' -v i="$dc_id" 'NR>1 && $1!=i {print}'
+        case "$dc_op" in add) printf 's%s\t%s\n' "$dc_next" "$dc_new" ;; edit) printf '%s\t%s\n' "$dc_id" "$dc_new" ;; esac
+    } > "$TMPFILE" || die write_failed
+    install_tmp "$DOH_CATALOG" 0600 || die write_failed
+    dcat_load && [ "$DC_REV" = "$dc_next" ] || die doh_catalog_unverified
+    done_ok "doh-catalog $dc_op" changed
 }
 
 # smartdns-domain add|remove DOMAIN: the domain resolved by Smart DNS in AdGuard Home,
@@ -4309,14 +4799,41 @@ smartdns_store() {
     ss_v=$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$SMARTDNS_CONF" 2>/dev/null)
     case "$ss_v" in keenetic|agh) echo "$ss_v" ;; *) echo auto ;; esac
 }
+# Saved future-write preference only. Its value is never proof of current
+# DNS or route state, and an unreadable local file is not a default choice.
+smartdns_store_verified() (
+    if [ ! -e "$SMARTDNS_CONF" ] && [ ! -L "$SMARTDNS_CONF" ]; then echo auto; exit 0; fi
+    [ -f "$SMARTDNS_CONF" ] && [ ! -L "$SMARTDNS_CONF" ] && [ -O "$SMARTDNS_CONF" ] || exit 1
+    LC_ALL=C ls -ld "$SMARTDNS_CONF" 2>/dev/null |
+        awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' || exit 1
+    bytes=$(wc -c < "$SMARTDNS_CONF") || exit 1
+    [ "$bytes" -le 8192 ] || exit 1
+    awk -F= '
+        $1=="SMARTDNS_STORE" {
+            if (++n>1 || NF!=2 || $2 !~ /^(auto|keenetic|agh)$/) bad=1
+            v=$2
+        }
+        END {if (bad) exit 1; print n ? v : "auto"}
+    ' "$SMARTDNS_CONF"
+)
+smartdns_store_show() {
+    local_store=$(smartdns_store_verified) || { echo "error=verification_failed"; return 1; }
+    printf 'store=%s\n' "$local_store"
+}
 op_smartdns_store() {
     case "$1" in auto|keenetic|agh) ;; *) die invalid_value 64 ;; esac
-    [ "$(smartdns_store)" != "$1" ] || done_ok "smartdns-store $1" unchanged
-    # Preference for future writes may be chosen before a server/component exists.
-    # Availability is checked by the writer, never by silently replacing this choice.
+    ss_saved=$(smartdns_store_verified) || die verification_failed
+    if [ "$ss_saved" = "$1" ]; then
+        printf 'store=%s\n' "$ss_saved"
+        done_ok "smartdns-store $1" unchanged
+    fi
+    # This selection never moves existing bindings or sets a live resolver.
     new_tmp "$SMARTDNS_CONF" || die write_failed
     { grep -v '^SMARTDNS_STORE=' "$SMARTDNS_CONF" 2>/dev/null; [ "$1" = auto ] || printf 'SMARTDNS_STORE=%s\n' "$1"; } > "$TMPFILE" || die write_failed
-    if [ -s "$TMPFILE" ]; then install_tmp "$SMARTDNS_CONF" 0600 || die write_failed; else rm -f "$SMARTDNS_CONF"; fi
+    if [ -s "$TMPFILE" ]; then install_tmp "$SMARTDNS_CONF" 0600 || die write_failed; else rm -f "$SMARTDNS_CONF" || die write_failed; fi
+    ss_saved=$(smartdns_store_verified) || die verification_failed
+    [ "$ss_saved" = "$1" ] || die verification_failed
+    printf 'store=%s\n' "$ss_saved"
     done_ok "smartdns-store $1" changed
 }
 smartdns_effective_store() {
@@ -4702,6 +5219,7 @@ ai_scope() {
 ai_checkpoint() {
     [ "$AI_TXN" = 1 ] || return 0
     ai_scope > "$AI_DIR/checkpoint.next" && mv -f "$AI_DIR/checkpoint.next" "$AI_DIR/checkpoint" || die write_failed
+    AI_STEP_SNAP=1
 }
 ai_inventory() {
     doh_lines | awk '$(NF-1)=="domain" {print tolower($NF) "\tkeenetic"}'
@@ -4873,6 +5391,7 @@ op_ai() {
     ai_journal_begin "$1" "$2" "${3:-}"
     ai_n=0 ai_left=
     for ai_id in $ai_ids; do
+        AI_STEP_SNAP=0
         ai_on=$(service_row "$ai_id")
         case "$2" in
             vpn*) if [ -n "$ai_on" ]; then ai_step service tunnel "$ai_id" "$ai_to" || ai_fail "$AI_ERR"
@@ -4905,6 +5424,7 @@ op_ai() {
                     ai_undo "$ai_added" || die rollback_incomplete
                     ai_wait add "$ai_id"
                     ai_left="$ai_left${ai_left:+,}$ai_id"
+                    [ "$1" != all ] || printf 'info.ai-member=%s|waiting\n' "$ai_id"
                     continue
                 fi
                 if [ -n "$ai_on" ] && ! ai_step service off "$ai_id"; then
@@ -4915,8 +5435,13 @@ op_ai() {
                for ai_d in $(ai_main "$ai_id"); do ai_step smartdns-domain remove "$ai_d" || ai_fail "$AI_ERR"; done
                [ "${3:-}" = keep ] || ai_wait del "$ai_id" ;;
         esac
-        snapshot
+        # The checked postimage was acquired after the last child completed
+        # and already contains the native data needed for this per-service check.
+        # Do not reuse it across services; the unconditional closing reads below
+        # still detect any intervening owner change before composite success.
+        [ "$AI_STEP_SNAP" = 1 ] || snapshot
         ai_verify_service "$ai_id" "$2" || ai_fail ai_verification_failed
+        [ "$1" != all ] || printf 'info.ai-member=%s|verified\n' "$ai_id"
         ai_n=$((ai_n + 1))
     done
     if [ -n "$ai_left" ]; then
@@ -4931,12 +5456,14 @@ op_ai() {
     fi
     # A later group step may observe an owner edit to an earlier service.
     # Recheck every completed member before promising composite success.
-    snapshot
+    ai_scope > "$AI_DIR/final" || ai_fail router_config_unavailable
     for ai_id in $ai_ids; do
         case ",$ai_left," in *",$ai_id,"*) continue ;; esac
         ai_verify_service "$ai_id" "$2" || ai_fail ai_verification_failed
     done
-    ai_checkpoint
+    ai_scope > "$AI_DIR/final.next" || ai_fail router_config_unavailable
+    cmp -s "$AI_DIR/final" "$AI_DIR/final.next" || ai_fail ai_verification_failed
+    mv -f "$AI_DIR/final.next" "$AI_DIR/checkpoint" || die write_failed
     AI_TXN=0
     SVR_WHY=composite_verified
     svr_close "$AI_DIR" committed
@@ -5930,7 +6457,25 @@ op_module_component() {
     case "$1" in awg|vless) ;; *) die invalid_component 64 ;; esac
     # Install (owner 02.11, «Управление»): the AmneziaWG program, the same download the engine does
     # by itself for the first tunnel (signed sums, checked); tunnels and routes are not touched.
-    case "$1:$2" in awg:install|vless:install)
+    case "$1:$2" in
+      awg:update-pinned|vless:update-pinned)
+        case "${3:-}" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#3}" -eq 64 ] || die invalid_candidate 64
+        mi_engine=$AWG_ENGINE
+        if [ "$1" = vless ]; then
+            mi_engine=$VLESS_ENGINE
+            [ ! -s "$VLESS_TUNNELS" ] || die engine_in_use 75
+            command -v unzip >/dev/null 2>&1 || command -v busybox >/dev/null 2>&1 || die unzip_unavailable
+        else
+            [ ! -s "$AWG_TUNNELS" ] || die engine_in_use 75
+        fi
+        [ -x "$mi_engine" ] || die engine_unavailable
+        mi_out=$("$mi_engine" install-pinned "$3" 2>/dev/null | tail -n 1)
+        case "$mi_out" in result=changed) done_ok "module-component $1 update-pinned" changed ;; esac
+        mi_err=${mi_out#error=}; case "$mi_err" in ''|*[!a-z0-9_]*) mi_err=helper_failed ;; esac
+        die "$mi_err"
+        ;;
+      awg:install|vless:install)
         mi_engine=$AWG_ENGINE
         if [ "$1" = vless ]; then
             mi_engine=$VLESS_ENGINE
@@ -5939,7 +6484,8 @@ op_module_component() {
             command -v unzip >/dev/null 2>&1 || command -v busybox >/dev/null 2>&1 || die unzip_unavailable
         fi
         [ -x "$mi_engine" ] || die engine_unavailable
-        mi_out=$("$mi_engine" install 2>/dev/null | tail -n 1)
+        mi_action=install-fresh; [ "$1" != vless ] || mi_action=install
+        mi_out=$("$mi_engine" "$mi_action" 2>/dev/null | tail -n 1)
         case "$mi_out" in result=changed|result=unchanged) done_ok "module-component $1 install" "${mi_out#result=}" ;; esac
         mi_err=${mi_out#error=}; case "$mi_err" in ''|*[!a-z0-9_]*) mi_err=helper_failed ;; esac
         die "$mi_err"
@@ -6037,16 +6583,19 @@ fi
 OP=$1; shift
 case "$OP" in
     tunnel-guard|tunnel-fallback|tunnel-return|wan-guard|update-feed|adaptive-mode|adaptive-ads|adaptive-dnsblock|adaptive-dns-auto|classifier|console-auth|console-devices|smartdns-guard|backup-create|backup-restore|backup-delete|backup-period|ext-check|ext-daily|ext-agh-official|policy-group|services-refresh|cleanup|reset|smartdns-server|smartdns-store|smartdns-feature|routing-root) [ "$#" -eq 1 ] || die usage 64 ;;
+    portable-list-plan) [ "$#" -eq 1 ] || die usage 64 ;;
     tunnel) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
+    console-keendns) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
     tunnel-conf) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
     tunnel-subnet|list-domain) [ "$#" -eq 3 ] || die usage 64 ;;
     tunnel-delete) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     vless-server) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
-    service) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$1" = reference ]; } || die usage 64 ;;
+    service) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && { [ "$1" = reference ] || [ "$1" = on ]; }; } || die usage 64 ;;
     ai) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     wifi-host) [ "$#" -eq 3 ] || die usage 64 ;;
     list) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     agh-component|module-component) [ "$#" -ge 1 ] && [ "$#" -le 3 ] || die usage 64 ;;
+    doh-catalog) [ "$#" -eq 3 ] || { [ "$#" -eq 1 ] && [ "$1" = show ]; } || die usage 64 ;;
     smartdns-keenetic) [ "$#" -eq 2 ] || die usage 64 ;;
     component-recover) [ "$#" -eq 1 ] || die usage 64 ;;
     service-recover) [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die usage 64 ;;
@@ -6060,6 +6609,17 @@ ARG3=${3:-}
 ARG4=${4:-}
 case "$OP" in route-domain|force-vpn|adaptive|smartdns-domain) ARG2=$(printf '%s' "$ARG2" | tr 'A-Z' 'a-z') ;; esac
 case "$OP" in list-domain) ARG3=$(printf '%s' "$ARG3" | tr 'A-Z' 'a-z') ;; esac
+
+[ "$OP:$ARG1" != doh-catalog:show ] || { dcat_show; exit $?; }
+[ "$OP:$ARG1" != smartdns-store:show ] || { smartdns_store_show; exit $?; }
+# Pure computation for an authenticated CGI's advisory preview. Deliberately
+# before runtime locks/admission: the command has no native reader or writer.
+if [ "$OP" = portable-list-plan ]; then
+    [ "$#" -eq 1 ] && [ "$ARG1" = preview ] || die usage 64
+    portable_list_plan_json
+    exit $?
+fi
+
 
 # VWARD switched off as a whole («Отключить VWARD»): nothing changes until it is on again
 # (a copy of the settings and a look for updates of other software are no change).
@@ -6089,11 +6649,11 @@ case "$OP" in
     adaptive-dns-auto) change_lock ;;
     force-vpn|domain-category|tunnel-guard|tunnel-fallback|tunnel-return|tunnel-auto|component|\
     adaptive-mode|classifier|ip-category|domain-list-watch|list-adopt|\
-    smartdns-guard|smartdns-domain|smartdns-server|smartdns-store|wifi|update|wan-param|wifi-host|service|service-category|services-refresh|firmware|cleanup|reset|package-install)
+    smartdns-guard|smartdns-domain|smartdns-server|smartdns-store|doh-catalog|wifi|update|wan-param|wifi-host|service|service-category|services-refresh|firmware|cleanup|reset|package-install)
         edit_lock ;;
     # Settings no routing step reads (owner 08.11: a switch does not wait for a long routing change):
     # their own short lock, not the routing edit lock.
-    wan-guard|console-auth|console-devices|update-feed|ext-auto|journal|agents-mode|adaptive-ads|adaptive-dnsblock)
+    wan-guard|console-auth|console-devices|console-keendns|update-feed|ext-auto|journal|agents-mode|adaptive-ads|adaptive-dnsblock)
         dir_lock "$SETTINGS_LOCK" || die settings_busy 75
         SETTINGS_LOCKED=1 ;;
 esac
@@ -6101,11 +6661,11 @@ esac
 # Check before any file-only/AGH-only dispatch, then again under CHANGE for
 # router mutations, closing the wait-for-lock window.
 case "$OP" in
-    route-domain|force-vpn|adaptive|domain-category|domain-list|domain-list-watch|list-mode|list|list-domain|service|service-category|services-refresh|tunnel|tunnel-delete|tunnel-subnet|policy-group|smartdns-domain|smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|backup-restore|reset|agh-component|module-component|component|component-recover|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|tunnel-return|tunnel-fallback|wan-guard|adaptive-mode|classifier|ip-category|ai)
+    route-domain|force-vpn|adaptive|domain-category|domain-list|domain-list-watch|list-mode|list|list-domain|service|service-category|services-refresh|tunnel|tunnel-delete|tunnel-subnet|policy-group|smartdns-domain|smartdns-server|smartdns-store|doh-catalog|smartdns-keenetic|smartdns-guard|backup-restore|reset|agh-component|module-component|component|component-recover|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|tunnel-return|tunnel-fallback|wan-guard|adaptive-mode|classifier|ip-category|ai)
         routing_recovery_check ;;
 esac
 case "$OP" in
-    domain-list|list-mode|smartdns-domain|smartdns-server|smartdns-store|smartdns-keenetic)
+    domain-list|list-mode|smartdns-domain|smartdns-server|smartdns-store|doh-catalog|smartdns-keenetic)
         service_pending_check ;;
 esac
 
@@ -6128,7 +6688,9 @@ case "$OP" in
         set_kv "$CLASSIFIER_FILE" CLASSIFIER_ENABLED "$ARG1" 0600 || done_ok "classifier enabled=$ARG1" unchanged
         done_ok "classifier enabled=$ARG1" changed ;;
     ip-category) op_ip_category "$ARG1" "$ARG2" ;;
+    console-keendns) op_console_keendns "$ARG1" "$ARG2" ;;
     console-auth) case "$ARG1" in 0|1) ;; *) die invalid_value 64 ;; esac
+        [ "$ARG1" != 0 ] || [ -z "$(panel_setting KEENDNS_HOST)" ] || die disable_keendns_first
         set_kv "$AUTH_CONF" AUTH_ENABLED "$ARG1" 0600 || done_ok "console-auth enabled=$ARG1" unchanged
         done_ok "console-auth enabled=$ARG1" changed ;;
     # Only devices registered in Keenetic may open VWARD.  Recovery over SSH:
@@ -6158,6 +6720,7 @@ case "$OP" in
     backup-restore) op_backup_restore "$ARG1" ;;
     cleanup) op_cleanup "$ARG1" ;;
     smartdns-server) op_smartdns_server "$ARG1" ;;
+    doh-catalog) dcat_edit "$ARG1" "$ARG2" "$ARG3" ;;
     smartdns-feature) op_smartdns_feature "$ARG1" ;;
     ai) op_ai "$ARG1" "$ARG2" "$ARG3" ;;
     list) op_list "$ARG1" "$ARG2" "$ARG3" ;;

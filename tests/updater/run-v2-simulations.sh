@@ -131,6 +131,20 @@ check 'the last run is recorded' grep -qx 'changed_files=1' "$ROOT/opt/var/lib/v
 check 'the version is committed' grep -qx 'installed_version=0.2.0-rc.2' "$ROOT/opt/var/lib/vward/updater/committed.state"
 check 'the engine stays in slot A' [ "$(slot)" = "$SLOTS/slots/A" ]
 
+# The stable product uses 2.0; the updater engine remains independently versioned.
+new_root stable-product
+printf '%s\n' 0.2.0-rp.2 > "$ROOT/opt/share/vward/VERSION"
+make_manifest stable-product 2.0 10 "$CUR_ENGINE"
+run --apply; rc=$?
+check 'signed per-file stable 2.0 applies over RP2' [ "$rc" -eq 0 ]
+check 'stable product spelling remains 2.0' grep -qx 'installed_version=2.0' "$ROOT/opt/var/lib/vward/updater/committed.state"
+make_manifest stable-equivalent 2.0.0 11 "$CUR_ENGINE"
+run --apply; rc=$?
+check 'newer sequence with equivalent stable 2.0.0 is rejected' [ "$rc" -eq 32 ]
+make_manifest stable-next 2.0.1 12 "$CUR_ENGINE"
+run --apply; rc=$?
+check 'stable 2.0 can upgrade to 2.0.1' [ "$rc" -eq 0 ]
+
 # 2. A file that differs from its signed sha256 stops everything.
 new_root tampered
 make_manifest tampered 0.2.0-rc.2 10 "$CUR_ENGINE"
@@ -472,6 +486,50 @@ check 'the refusal releases update admission and leaves DNS ownership intact' sh
 touch "$dns_state/can-restore"
 run --apply; rc=$?
 check 'a retry after a confirmed DNS restore can install and commit' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-dns-quiesce ] && [ ! -e "$3/media-owned" ]' sh "$rc" "$ROOT" "$dns_state"
+
+# Component-card confirmation selects one exactly verified release.
+if [ "$(uname -m)" = x86_64 ]; then
+    bind_dns_fixture() {
+        dns_installed="$ROOT/opt/share/vward/dns-media/vward-dns-linux-amd64"
+        mkdir -p "${dns_installed%/*}"
+        printf '%s\n' dns-test-old > "$dns_installed"
+        printf '%s\n' dns-test-new > "$WORK/dns-artifact"
+        set -- $(blob "$WORK/dns-artifact")
+        jq -cS --arg hash "$1" --argjson size "$2" --arg target "/opt/share/vward/dns-media/vward-dns-linux-amd64" '
+            .signed | .files += [{target:$target,sha256:$hash,size:$size,mode:"0755",component:"runtime"}] |
+            .affected_components += ["runtime"] |
+            .component_candidates = [{id:"vward-dns",version:"0.1.1",arch:"amd64",target:$target,sha256:$hash}]
+        ' "$MANIFEST" > "$WORK/dns-signed.json"
+        openssl pkeyutl -sign -inkey "$WORK/private.pem" -rawin -in "$WORK/dns-signed.json" -out "$WORK/dns.sig"
+        jq -n --slurpfile s "$WORK/dns-signed.json" --arg sig "$(openssl base64 -A -in "$WORK/dns.sig")" '{signed:$s[0],signature:$sig}' > "$MANIFEST"
+        run --check
+    }
+    new_root dns-card
+    make_manifest dns-card 0.2.0-rc.2 10 "$CUR_ENGINE"
+    bind_dns_fixture
+    check 'a DNS candidate is available from the locally verified manifest' run --status-dns-candidate
+    candidate_hash=$(jq -er '.manifest_hash' "$WORK/last.out") || candidate_hash=
+    pending="$ROOT/opt/var/lib/vward/updater/pending/manifest.json"
+    cp "$pending" "$WORK/candidate-original.json"
+    jq '.signature = "AAAA"' "$WORK/candidate-original.json" > "$pending"
+    run --status-dns-candidate; rc=$?
+    check 'a failed signature cannot advertise a DNS candidate or a confirmation hash' sh -c '[ "$1" -ne 0 ] && ! grep -q manifest_hash "$2"' sh "$rc" "$WORK/last.out"
+    cp "$WORK/candidate-original.json" "$pending"
+    bad_hash=$(printf '%064d' 0)
+    cp "$ROOT/opt/var/lib/vward/updater/journal.state" "$WORK/dns-journal-before"
+    VWARD_UPDATE_MANUAL=1 run --apply-pending-dns "$bad_hash"; rc=$?
+    check 'stale DNS confirmation changes neither files nor phase' sh -c '[ "$1" -eq 32 ] && [ "$(cat "$2")" = dns-test-old ] && cmp "$3" "$4"' sh "$rc" "$dns_installed" "$WORK/dns-journal-before" "$ROOT/opt/var/lib/vward/updater/journal.state"
+    VWARD_UPDATE_MANUAL=1 VWARD_TEST_FORCE_HEALTH_FAIL=1 run --apply-pending-dns "$candidate_hash"; rc=$?
+    check 'confirmed DNS release rolls back the previously installed DNS after a health failure' sh -c '[ "$1" -eq 41 ] && [ "$(cat "$2")" = dns-test-old ]' sh "$rc" "$dns_installed"
+
+    new_root dns-card-ok
+    make_manifest dns-card-ok 0.2.0-rc.2 10 "$CUR_ENGINE"
+    bind_dns_fixture
+    run --status-dns-candidate
+    candidate_hash=$(jq -er '.manifest_hash' "$WORK/last.out") || candidate_hash=
+    VWARD_UPDATE_MANUAL=1 run --apply-pending-dns "$candidate_hash"; rc=$?
+    check 'confirmed DNS action installs the full matching v2 release' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2")" = dns-test-new ] && [ "$(cat "$3")" = route-dns-card-ok ]' sh "$rc" "$dns_installed" "$ROOT/opt/bin/vward-route.sh"
+fi
 
 printf 'v2 simulations: %s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

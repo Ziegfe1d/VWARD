@@ -50,7 +50,16 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "ping.out").write_text(PING_OK)
     (tools / "ndmc").write_text(f'#!/bin/sh\n[ "$2" = "show running-config" ] && cat "{tmp}/running"\n')
     (tools / "ping").write_text(f'#!/bin/sh\necho "$*" >> "{tmp}/ping.args"\ncat "{tmp}/ping.out"\n')
-    (tools / "curl").write_text(f'#!/bin/sh\necho "$*" >> "{tmp}/curl.args"\ncat "{tmp}/curl.out" 2>/dev/null\n')
+    (tmp / "vless").mkdir()
+    (tmp / "http.out").write_text("200:0.021")
+    (tools / "curl").write_text(f"""#!/bin/sh
+echo "$*" >> "{tmp}/curl.args"
+case " $* " in
+  *" -w "*) cat "{tmp}/http.out"; [ ! -e "{tmp}/curl.failed" ] ;;
+  *) cat "{tmp}/curl.out" 2>/dev/null ;;
+esac
+""")
+
     for f in ("ndmc", "ping", "curl"):
         (tools / f).chmod(0o755)
     # The device map as vward-device-profile.sh returns it: logical name -> kernel device.
@@ -62,7 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     env = os.environ | {"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(tools / "curl"),
                         "VWARD_NDMC": str(tools / "ndmc"), "VWARD_PING": str(tools / "ping"), "VWARD_SYSFS_NET": str(tmp / "sys"),
-                        "VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_ROOT_PREFIX": str(tmp / "root")}
+                        "VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_VLESS_ETC": str(tmp / "vless"), "VWARD_ROOT_PREFIX": str(tmp / "root")}
 
     def probe(name):
         r = subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], env=env | {"QUERY_STRING": "action=tunnel-probe&name=" + name},
@@ -78,8 +87,38 @@ with tempfile.TemporaryDirectory() as tmp:
             "ping": {"target": "1.1.1.1", "loss": 25, "avg_ms": 41.5}}
     if got != want:
         fail(f"probe result: {got}")
-    if "--interface nwg0" not in (tmp / "curl.args").read_text() or "-I nwg0" not in (tmp / "ping.args").read_text():
+    if "--interface if!nwg0" not in (tmp / "curl.args").read_text() or "-I nwg0" not in (tmp / "ping.args").read_text():
         fail("curl and ping must be bound to the tunnel device")
+
+    # New request parameters affect only this manual on-demand check.
+    old_ping = (tmp / "ping.args").read_text()
+    chosen = probe("Wireguard0&method=get&timeout=5")
+    assert chosen["ping"]["method"] == "get" and chosen["ping"]["requested_method"] == "get"
+    assert chosen["ping"]["timeout_s"] == 5 and chosen["ping"]["avg_ms"] == 21
+    args = (tmp / "curl.args").read_text().splitlines()
+    gets = [l for l in args if " -w " in l]
+    assert len(gets) == 3 and all("--interface if!nwg0" in l and "--noproxy *" in l and "--max-time 5" in l for l in gets)
+    assert (tmp / "ping.args").read_text() == old_ping
+    chosen = probe("Wireguard0&method=icmp&timeout=15")
+    assert chosen["ping"]["method"] == "icmp" and chosen["ping"]["timeout_s"] == 15
+    assert "-I nwg0" in (tmp / "ping.args").read_text().splitlines()[-1] and "-w 15" in (tmp / "ping.args").read_text().splitlines()[-1]
+    chosen = probe("Wireguard0&method=auto")
+    assert chosen["ping"]["requested_method"] == "auto" and chosen["ping"]["method"] == "icmp" and chosen["ping"]["timeout_s"] == 8
+    for extra in ("&method=head", "&method=icmp&timeout=4", "&method=get&timeout=16", "&timeout=5x"):
+        assert not probe("Wireguard0" + extra).get("ok"), extra
+
+    (tmp / "vless/tunnels.tsv").write_text("sample\tWireguard0\n")
+    chosen = probe("Wireguard0&method=auto&timeout=12")
+    assert chosen["ping"]["requested_method"] == "auto" and chosen["ping"]["method"] == "get" and chosen["ping"]["timeout_s"] == 12
+    chosen = probe("Wireguard0&method=icmp&timeout=5")
+    assert chosen["ping"]["method"] == "icmp" and chosen["ping"]["loss"] == 25
+    (tmp / "http.out").write_text("503:0.005")
+    chosen = probe("Wireguard0&method=get&timeout=5")
+    assert chosen["ping"]["loss"] == 100 and chosen["ping"]["avg_ms"] is None
+    (tmp / "http.out").write_text("200:0.005")
+    (tmp / "curl.failed").touch()
+    chosen = probe("Wireguard0&method=get&timeout=5")
+    assert chosen["ping"]["loss"] == 100 and chosen["ping"]["avg_ms"] is None
 
     # A second tunnel: plain WireGuard, no keepalive; the exit service is down; ping lost.
     (tmp / "curl.out").unlink(); (tmp / "ping.out").write_text("4 packets transmitted, 0 packets received, 100% packet loss\n")

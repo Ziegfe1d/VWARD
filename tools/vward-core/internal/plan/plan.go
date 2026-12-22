@@ -38,12 +38,13 @@ func (r DoHRow) Raw() string {
 
 // Desired: the whole desired image of what VWARD owns, and what it owns now.
 type Desired struct {
-	Groups      []Group
-	OwnedGroups map[string]bool // groups proven VWARD's (claim or creation journal) or created by this plan
-	RouteGroups map[string]bool // the owner's managed lists: their dns-proxy route only
-	DoH         []DoHRow        // complete set of VWARD's rows
-	OwnedDoH    map[string]bool // raw rows proven VWARD's
-	DoHLimit    int
+	Groups                []Group
+	OwnedGroups           map[string]bool // groups proven VWARD's (claim or creation journal) or created by this plan
+	RouteGroups           map[string]bool // the owner's managed lists: their dns-proxy route only
+	GlobalExclusiveGroups map[string]bool // only the separately gated owned whole-service groups
+	DoH                   []DoHRow        // complete set of VWARD's rows
+	OwnedDoH              map[string]bool // raw rows proven VWARD's
+	DoHLimit              int
 	// OwnerCommand: the owner asked for exactly this change in the Panel (a domain into one of
 	// their lists): a domain another group routes elsewhere is added all the same - the owner's
 	// explicit choice, as the shell Panel did. Protected objects and the allowlist still hold.
@@ -310,6 +311,7 @@ func sameSet(a, b []string) bool {
 //
 //	[no ]object-group fqdn OWNED [include|exclude DOMAIN | description TEXT]
 //	dns-proxy [no ]route object-group OWNED|MANAGED TARGET [auto]
+//	dns-proxy route object-group OWNED TARGET auto reject (verified whole-service path only)
 //	dns-proxy [no ]https upstream URL dnsm [on IFACE] domain DOMAIN   (VWARD's rows)
 //	system configuration save
 func allowed(cmd string, want Desired) string {
@@ -343,9 +345,16 @@ func allowed(cmd string, want Desired) string {
 			g = g[1:]
 		}
 		switch {
-		case len(g) >= 4 && len(g) <= 5 && g[0] == "route" && g[1] == "object-group":
+		case len(g) >= 4 && len(g) <= 6 && g[0] == "route" && g[1] == "object-group":
 			if !want.OwnedGroups[g[2]] && !want.RouteGroups[g[2]] {
 				return "route of a group not VWARD's"
+			}
+			if len(g) == 6 {
+				if f[1] != "no" && !strings.HasPrefix(cmd, "no ") && want.OwnedGroups[g[2]] &&
+					want.GlobalExclusiveGroups[g[2]] && strings.Join(g[4:], " ") == ndm.GlobalDNSRouteExclusiveOptions {
+					return ""
+				}
+				return "global exclusive options require owned service route authorization"
 			}
 			if len(g) == 5 && g[4] != "auto" {
 				return "unknown route option"

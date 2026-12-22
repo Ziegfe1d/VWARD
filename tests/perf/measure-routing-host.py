@@ -125,7 +125,7 @@ log() {{ :; }}
 ndm() {{ printf 'UNEXPECTED_MUTATION=%s\\n' "$*" >&2; return 99; }}
 '''
     if case == 'policy-sync-noop':
-        script += shell_functions('sync', 'prefix_mask', 'route_line', 'reconcile_routes')
+        script += shell_functions('sync', 'prefix_mask', 'route_line', 'policy_route_change', 'policy_save', 'reconcile_routes')
         for key, value in {'WORK': work, 'CATALOG': catalog, 'OWNED': payload / 'owned',
                            'OWNED_DEVICE': payload / 'owned-device', 'ACTIVE': payload / 'active',
                            'SHRINK_PENDING': payload / 'shrink.pending', 'LAST_GOOD': payload / 'last-good',

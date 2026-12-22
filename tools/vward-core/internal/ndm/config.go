@@ -11,6 +11,10 @@ import (
 	"strings"
 )
 
+// RUWANGroupName is a reserved native list name. A dangling occurrence
+// blocks creation just like the existing vwardservice-* reservations.
+const RUWANGroupName = "VwardRUWAN"
+
 // Group is one «object-group fqdn NAME».
 type Group struct {
 	Name        string
@@ -20,6 +24,11 @@ type Group struct {
 	Other       []string // any other line of the group, kept verbatim (never dropped)
 	Lines       []string // every non-empty line without indentation, as printed (signature)
 }
+
+// GlobalDNSRouteExclusiveOptions is the documented KeeneticOS 5.1 syntax
+// for an exclusive FQDN route outside a custom access policy (§3.24.18).
+// A syntactic match is not a proof of effective forwarding or ownership.
+const GlobalDNSRouteExclusiveOptions = "auto reject"
 
 // Route is one «dns-proxy route object-group GROUP TARGET [OPTIONS]».
 type Route struct {
@@ -174,7 +183,7 @@ func ParseRunning(text string) *Model {
 				r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
 		}) {
 			name := strings.ToLower(token)
-			if groupNames[name] || strings.HasPrefix(name, "vwardservice-") {
+			if groupNames[name] || name == strings.ToLower(RUWANGroupName) || strings.HasPrefix(name, "vwardservice-") {
 				m.groupReferences[name]++
 			}
 		}
@@ -290,6 +299,14 @@ func canonicalDescription(l string) string {
 func (m *Model) GroupHasNoReferences(group string) bool {
 	return m.Read["groups"] && m.Read["routes"] && m.Groups[group] != nil &&
 		m.groupReferences[strings.ToLower(group)] == 1 && len(m.RoutesOf(group)) == 0
+}
+
+// GroupHasOnlyRouteReference is a conservative check of the objects in this
+// parsed image. It does not attest the origin, freshness or native completeness
+// of that image. Additional occurrences, including unknown syntax, are a veto.
+func (m *Model) GroupHasOnlyRouteReference(group string) bool {
+	return m.Read["groups"] && m.Read["routes"] && m.Groups[group] != nil &&
+		m.groupReferences[strings.ToLower(group)] == 2 && len(m.RoutesOf(group)) == 1
 }
 
 // ServiceGroupNameUnused also rejects dangling native references to an absent

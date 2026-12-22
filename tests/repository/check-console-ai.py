@@ -157,9 +157,20 @@ with tempfile.TemporaryDirectory() as tmp:
 
     API = (ROOT / "web/cgi-bin/api.cgi").read_text()
     for need in ('printf \'%s\\n\' "$SSURL" | VWARD_SMARTDNS_SELECTOR=1 "$CONFIG_HELPER" smartdns-server "$SSOP"', 'if [ "$ACTION" = ai-data ]; then',
-                 'sub(/[\\/:].*$/, "", h)', 'ai) case "$STO" in dns|isp) ARGS="ai $SID $STO"'):
+                 'sub(/[\\/:].*$/, "", h)'):
         if need not in API:
             fail(f"the API lacks {need}")
+    # Rely on the shell case contract, not nearby formatting or a one-line
+    # legacy implementation. DNS and ISP must go to the helper unchanged.
+    import re
+    services = API.split('if [ "$ACTION" = services ]; then', 1)[1]
+    ai = re.search(r'(?ms)^[ \t]*ai\)(.*?)^[ \t]*use\)', services)
+    dispatch = r'case "\$STO" in\s+dns\|isp\)\s+ARGS="ai \$SID \$STO"'
+    if not ai or not re.search(dispatch, ai[1]):
+        fail("AI DNS and ISP must dispatch to the existing explicit route helper")
+    if "AI_BULK_CHANGE" not in ai[1] or '"error":"confirmation_required"' not in ai[1]:
+        fail("bulk AI changes still require explicit confirmation")
+
 
 # The Panel finds the same main domains as the helper (one rule in two languages, one shared list).
 import re as _re

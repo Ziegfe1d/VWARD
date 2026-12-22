@@ -51,6 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "VWARD_CONSOLE_AUTH_CONF": str(auth_conf), "VWARD_CONSOLE_DEVICES_CACHE": str(cache),
                         "VWARD_CONSOLE_SESSIONS": str(tmp / "sessions"), "VWARD_CONSOLE_CONFIG_BIN": str(HELPER),
                         "VWARD_CONSOLE_ETC": str(etc), "VWARD_CONSOLE_AUDIT_LOG": str(tmp / "audit"),
+                        "VWARD_CONSOLE_BACKUP_DIR": str(tmp / "backup"),
                         "VWARD_ROUTE_CHANGE_LOCK": str(tmp / "lock"), "VWARD_ROUTE_STATE": str(tmp / "route"),
                         "VWARD_ROOT_PREFIX": str(tmp / "root"), "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh")}
 

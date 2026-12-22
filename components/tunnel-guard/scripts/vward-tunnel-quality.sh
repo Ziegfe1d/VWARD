@@ -8,6 +8,9 @@
 #       name<TAB>device<TAB>last_loss<TAB>last_ms<TAB>ok_streak<TAB>samples<TAB>loss_pct<TAB>avg_ms<TAB>jitter_ms<TAB>up_pct<TAB>fail_streak<TAB>speed_mbps<TAB>speed_at
 #   vward-tunnel-quality.sh speed     download 10 MB through every tunnel, one after another
 #                                     (traffic and CPU: at night or by the Panel's button).
+#   vward-tunnel-quality.sh delivery NAME TRUSTED_IPV4
+#                                     explicitly verify one pinned HTTPS peer through one tunnel.
+#                                     The latest result is recorded in RAM in delivery.last.
 #   vward-tunnel-quality.sh services  services on «Автоматически» (Panel «Сервисы»): each one
 #                                     opened through every answering tunnel; one that does not
 #                                     open through its tunnel moves to the fastest that opens
@@ -42,6 +45,11 @@ SPEED_URL=${VWARD_SPEED_URL:-https://speed.cloudflare.com/__down?bytes=10000000}
 SPEED_LOCK=${VWARD_TUNNEL_SPEED_LOCK:-/tmp/vward-tunnel-speed.lock}
 AUTO_CONF="${VWARD_ETC:-/opt/etc/vward}/tunnel-auto.conf"
 CURL=${VWARD_CURL_BIN:-curl}
+# Immutable public asset. Keep the URL, size and digest together when changing it.
+DELIVERY_HOST=raw.githubusercontent.com
+DELIVERY_URL=https://raw.githubusercontent.com/Ziegfe1d/VWARD/c621bc28844bd083f05cc312bc91f35a4d51427d/web/assets/vward-console.css
+DELIVERY_BYTES=51660
+DELIVERY_SHA256=d46c23ff1ce2b1e545821dc5ccfb5a34c6ad02764f11ca04378ea15e6c14c091
 SERVICES_ETC="${VWARD_ETC:-/opt/etc/vward}/services"
 SERVICES_CATALOGS="${VWARD_SERVICES_FETCHED:-/opt/var/lib/vward/services/catalog.json} ${VWARD_SERVICES_BUNDLED:-/opt/share/vward/console/services-catalog.json}"
 SERVICES_DIR=${VWARD_TUNNEL_SERVICES_DIR:-/tmp/vward-tunnel-services}
@@ -114,6 +122,121 @@ speed() {
     done < "$SPEED_LOCK/targets"
     [ -s "$SPEED_LOCK/new" ] || return 0
     cp "$SPEED_LOCK/new" "$SPEED_FILE.tmp.$$" && mv -f "$SPEED_FILE.tmp.$$" "$SPEED_FILE"
+}
+
+# #186: local source and kernel lookup are prerequisites for this on-demand
+# diagnostic only. There is no client ownership proof and no route writer here.
+delivery_ipv4() {
+    # Never allow alternate spellings or more than one curl --resolve address.
+    case "$1" in ''|*[!0-9.]*|0[0-9]*|*.0[0-9]*) return 1 ;; esac
+    vward_valid_ipv4 "$1"
+}
+
+delivery_source_now() {
+    delivery_addr_rows=$(ip -f inet -o addr show dev "$delivery_dev" 2>/dev/null) || return 1
+    printf '%s\n' "$delivery_addr_rows" | awk '
+        $3 == "inet" {split($4, a, "/"); source=a[1]; n++}
+        END {if(n==1 && source!="") print source; else exit 1}'
+}
+
+delivery_exact_route() {
+    # The observed BusyBox syntax is supported on loopback. A remote answer
+    # must independently match the actual requested tuple before and after I/O.
+    lookup=$(ip -f inet route get "$delivery_peer" from "$delivery_source" oif "$delivery_dev" 2>/dev/null) ||
+        return 1
+    printf '%s\n' "$lookup" | awk -v peer="$delivery_peer" -v src="$delivery_source" -v dev="$delivery_dev" '
+        NF {
+            if (++rows == 1) {
+                if ($1 != peer || $2 != "from" || $3 != src) bad=1
+                for (i=4; i<=NF; i++) {
+                    if ($i ~ /^(unreachable|blackhole|prohibit|throw|linkdown|dead)$/) bad=1
+                    if ($i=="dev") {n++; if ($(i+1)!=dev) bad=1; i++}
+                }
+            } else if (rows!=2 || $1!="cache") bad=1
+        }
+        END {exit (rows==0 || bad || n!=1)}'
+}
+
+delivery_path_ok() {
+    [ "$(cat "$SYSFS/$delivery_dev/ifindex" 2>/dev/null)" = "$delivery_ifindex" ] &&
+        [ "$(delivery_source_now)" = "$delivery_source" ] && delivery_exact_route
+}
+
+delivery() {
+    delivery_name=$1
+    delivery_peer=$2
+    vward_valid_ndm_name "$delivery_name" || return 64
+    umask 077
+    mkdir -p "$DIR" || return 1
+    delivery_tmp=$(mktemp -d "$DIR/delivery.XXXXXX") || return 1
+    trap 'rm -rf "$delivery_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    delivery_dev= delivery_ifindex= delivery_source= delivery_bytes=0 delivery_seconds=0 delivery_http=000 delivery_rc=-
+    delivery_status=unknown_path
+
+    if [ -z "$delivery_peer" ]; then
+        delivery_status=bootstrap_required
+    elif ! delivery_ipv4 "$delivery_peer"; then
+        delivery_status=bootstrap_invalid
+    else
+        if vward_profile_load && vward_valid_ifname "${VWARD_WAN_DEVICE:-}"; then
+            delivery_dev=$(vward_map_vpns "$(vward_device_map 2>/dev/null)" "$VWARD_WAN_DEVICE" |
+                awk -v name="$delivery_name" '$1 == name { dev = $2; matches++ } END { if (matches == 1) print dev }')
+        fi
+        if vward_valid_ifname "$delivery_dev" && [ "$delivery_dev" != "$VWARD_WAN_DEVICE" ] &&
+            read -r delivery_ifindex 2>/dev/null < "$SYSFS/$delivery_dev/ifindex"; then
+            case "$delivery_ifindex" in ''|0|*[!0-9]*) ;; *) delivery_source=$(delivery_source_now) || delivery_source= ;; esac
+        fi
+    fi
+    if delivery_ipv4 "$delivery_source" && delivery_path_ok; then
+        # --resolve bypasses the system resolver while keeping the immutable TLS
+        # name and normal trust/hostname checks. No redirects, proxies or retries.
+        delivery_rc=0
+        (ulimit -f 128 &&
+            "$CURL" --disable --http1.1 -4 --silent --noproxy '*' --proto '=https' \
+                --interface "if!$delivery_dev" --resolve "$DELIVERY_HOST:443:$delivery_peer" \
+                --connect-timeout 4 --max-time 12 \
+                --max-filesize "$DELIVERY_BYTES" --header 'Cache-Control: no-cache, no-store' \
+                --output "$delivery_tmp/body" --write-out '%{http_code} %{time_total} %{local_ip} %{remote_ip}\n' \
+                "$DELIVERY_URL?vward-diag=$(date +%s)-$$" </dev/null) > "$delivery_tmp/transfer" 2>/dev/null ||
+            delivery_rc=$?
+        if [ -f "$delivery_tmp/body" ]; then
+            delivery_bytes=$(wc -c < "$delivery_tmp/body" | awk '{print $1}')
+        fi
+        read -r delivery_http delivery_seconds delivery_local delivery_remote < "$delivery_tmp/transfer" || :
+        case "$delivery_rc" in
+            5|6) delivery_status=bootstrap_error ;;
+            35|51|58|59|60|77|82|83|90|91) delivery_status=tls_error ;;
+            *)
+                if [ "$delivery_local" = "$delivery_source" ] && [ "$delivery_remote" = "$delivery_peer" ] &&
+                    delivery_path_ok; then
+                    if [ "$delivery_http" != 200 ]; then
+                        case "$delivery_http" in
+                            000|'') delivery_status=transport_error ;;
+                            *) delivery_status=resource_error ;;
+                        esac
+                    elif [ "$delivery_bytes" -gt 0 ] && [ "$delivery_bytes" -lt "$DELIVERY_BYTES" ]; then
+                        delivery_status=partial
+                    elif [ "$delivery_rc" = 63 ]; then
+                        delivery_status=integrity_error
+                    elif [ "$delivery_rc" != 0 ]; then
+                        delivery_status=transport_error
+                    elif [ "$delivery_bytes" != "$DELIVERY_BYTES" ] ||
+                        ! printf '%s  %s\n' "$DELIVERY_SHA256" "$delivery_tmp/body" | sha256sum -c >/dev/null 2>&1; then
+                        delivery_status=integrity_error
+                    else
+                        delivery_status=ok
+                    fi
+                fi
+                ;;
+        esac
+    fi
+    printf 'status=%s tunnel=%s device=%s expected_bytes=%s received_bytes=%s seconds=%s http_code=%s curl_rc=%s\n' \
+        "$delivery_status" "$delivery_name" "${delivery_dev:--}" "$DELIVERY_BYTES" "$delivery_bytes" \
+        "${delivery_seconds:-0}" "${delivery_http:-000}" "$delivery_rc" > "$delivery_tmp/result" &&
+        cat "$delivery_tmp/result" &&
+        mv -f "$delivery_tmp/result" "$DIR/delivery.last" &&
+        [ "$delivery_status" = ok ]
 }
 
 # svc_open DOMAIN IP DEV: "verdict ms" of https://DOMAIN/ at IP through DEV, the Panel's
@@ -241,6 +364,9 @@ speed_due() {
 case "${1:-}" in
     summary) summary; exit 0 ;;
     speed) speed; exit $? ;;
+    delivery)
+        case "$#" in 2) delivery "$2" "" ;; 3) delivery "$2" "$3" ;; *) exit 64 ;; esac
+        exit $? ;;
     services) vward_profile_load || exit 1; services; exit $? ;;
 esac
 

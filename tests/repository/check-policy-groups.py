@@ -11,7 +11,13 @@ ROOT = Path(__file__).resolve().parents[2]
 SYNC = (ROOT / "components/policy-sync/scripts/vward-policy-sync.sh").read_text()
 FUNC = SYNC[SYNC.index("collect_vpn_domains()\n"):SYNC.index("collect_categories()\n")]
 
-RUN = """dns-proxy
+# Synthetic nesting, not an asserted 5.2 RCI format.
+RUN = """ip policy CustomVPN
+    dns-proxy
+        route object-group policy-only Wireguard0 auto reject
+    !
+!
+dns-proxy
     route object-group domain-list0 Wireguard0 auto
     route object-group domain-list1 nwg0 auto
     route object-group domain-list4 ISP auto
@@ -24,6 +30,9 @@ object-group fqdn domain-list1
 !
 object-group fqdn domain-list4
     include claude.ai
+!
+object-group fqdn policy-only
+    include policy-only.example
 !
 """
 

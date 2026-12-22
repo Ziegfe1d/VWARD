@@ -12,7 +12,8 @@ VU_ENGINE_SWITCHED=${VWARD_ENGINE_SWITCHED:-}
 unset VWARD_ENGINE_SWITCHED
 
 usage() {
-    printf '%s\n' 'Usage: vward-update.sh --status|--status-components|--check|--dry-run|--apply|--apply-pending|--install|--rollback|--recover'
+    printf '%s\n' 'Usage: vward-update.sh --status|--status-components|--status-dns-candidate|--check|--dry-run|--apply|--apply-pending|--install|--rollback|--recover'
+    printf '%s\n' '       vward-update.sh --apply-pending-dns MANIFEST_HASH'
     printf '%s\n' '       vward-update.sh --self-test MANIFEST | --engine-adopt DIR MANIFEST | --engine-revert'
 }
 
@@ -66,6 +67,11 @@ fetch_and_verify_manifest() {
             44) vu_fetch_bounded "$manifest_url" "$manifest" "$max_manifest_size" || return "$VU_NETWORK_ERROR" ;;
             *) return "$VU_NETWORK_ERROR" ;;
         esac
+    fi
+    if [ -n "$expected_dns_manifest" ]; then
+        [ "$use_pending_manifest" = 1 ] &&
+            vu_dns_pending_candidate "$manifest" "$expected_dns_manifest" >/dev/null &&
+            ! vu_engine_outdated "$manifest" || return "$VU_COMPAT_ERROR"
     fi
     manifest_bytes=$(wc -c < "$manifest" | tr -d ' ')
     [ "$manifest_bytes" -le "$max_manifest_size" ] || return "$VU_VERIFY_ERROR"
@@ -412,7 +418,13 @@ else
     persist_trust=1
 fi
 use_pending_manifest=0
-[ "$command" = --apply-pending ] && use_pending_manifest=1
+case "$command" in --apply-pending|--apply-pending-dns|--status-dns-candidate) use_pending_manifest=1 ;; esac
+expected_dns_manifest=
+if [ "$command" = --apply-pending-dns ]; then
+    expected_dns_manifest=${2:-}
+    case "$expected_dns_manifest" in ''|*[!0-9a-f]*) exit "$VU_CONFIG_ERROR" ;; esac
+    [ "$#" -eq 2 ] && [ "${#expected_dns_manifest}" -eq 64 ] || exit "$VU_CONFIG_ERROR"
+fi
 
 vu_load_config
 vu_require_commands awk cmp cp curl date df find grep jq kill ls mkdir mv openssl sed sha256sum sleep sort stat tar tr wc xargs
@@ -466,6 +478,27 @@ case "$command" in
             "$(vu_committed_get last_sequence 2>/dev/null || printf 0)" \
             "$(vu_trust_get highest_seen_sequence 2>/dev/null || vu_committed_get last_sequence 2>/dev/null || printf 0)"
         exit "$VU_OK" ;;
+    --status-dns-candidate)
+        # Read-only: report locally verified metadata, not an upstream check.
+        # Snapshot one small manifest in private RAM so concurrent pending writes
+        # can only hide the offer, never mix the displayed version and hash.
+        persist_trust=0
+        VWARD_NO_PERSIST_LOG=1
+        export VWARD_NO_PERSIST_LOG
+        [ "$update_enabled" = 1 ] && ! vu_recovery_phase >/dev/null 2>&1 || exit "$VU_NO_UPDATE"
+        candidate_dir=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vward-dns-candidate.XXXXXX") || exit "$VU_CONFIG_ERROR"
+        candidate_tmp=$candidate_dir/manifest.json
+        trap 'rm -f "$candidate_tmp" "$candidate_dir/signed.json" "$candidate_dir/signature.bin"; rmdir "$candidate_dir"' EXIT
+        trap 'exit 1' HUP INT TERM
+        [ -r "$VU_PENDING_DIR/manifest.json" ] && vu_feed_bound &&
+            [ "$(wc -c < "$VU_PENDING_DIR/manifest.json")" -le "$max_manifest_size" ] &&
+            cp "$VU_PENDING_DIR/manifest.json" "$candidate_tmp" &&
+            vu_manifest_validate_v2 "$candidate_tmp" &&
+            (VU_STAGING_DIR=$candidate_dir; vu_manifest_verify_signature "$candidate_tmp") &&
+            (vu_manifest_check_policy "$candidate_tmp" 0) &&
+            ! vu_engine_outdated "$candidate_tmp" &&
+            vu_dns_pending_candidate "$candidate_tmp" || exit "$VU_NO_UPDATE"
+        exit "$VU_OK" ;;
     --status-components)
         if [ -r "$VU_COMPONENT_STATE_FILE" ]; then jq . "$VU_COMPONENT_STATE_FILE"; else printf '%s\n' '{"schema":1,"components":{}}'; fi
         exit "$VU_OK" ;;
@@ -496,7 +529,7 @@ case "$command" in
             CHECKING|VERIFIED|BACKING_UP) vu_transition IDLE; exit "$VU_OK" ;;
             *) vu_log INFO "No interrupted transaction requires recovery"; exit "$VU_OK" ;;
         esac ;;
-    --check|--dry-run|--apply|--apply-pending) ;;
+    --check|--dry-run|--apply|--apply-pending|--apply-pending-dns) ;;
     --install)
         # First install on a router without VWARD (install.sh): the same signed
         # package, checks and rollback as an update, with no installed version
@@ -514,6 +547,16 @@ trap 'if [ "$command" = --dry-run ]; then cleanup; else vu_lock_release || :; fi
 trap 'exit 1' HUP INT TERM
 if recovery_phase=$(vu_recovery_phase); then
     vu_die "$VU_SAFETY_ERROR" "Update recovery required ($recovery_phase)"
+fi
+if [ -n "$expected_dns_manifest" ]; then
+    # Hold the native production lock while verifying pending identity.
+    # Do this before recovery, phase changes, downloads or trust writes.
+    [ -r "$VU_PENDING_DIR/manifest.json" ] && vu_feed_bound &&
+        [ "$(wc -c < "$VU_PENDING_DIR/manifest.json")" -le "$max_manifest_size" ] &&
+        vu_manifest_validate_v2 "$VU_PENDING_DIR/manifest.json" &&
+        vu_dns_pending_candidate "$VU_PENDING_DIR/manifest.json" "$expected_dns_manifest" >/dev/null &&
+        ! vu_engine_outdated "$VU_PENDING_DIR/manifest.json" ||
+        vu_die "$VU_COMPAT_ERROR" "DNS candidate changed or unavailable; refresh Components"
 fi
 trap cleanup EXIT
 if [ "$command" = --dry-run ]; then
@@ -576,7 +619,13 @@ if [ "$schema" = 2 ]; then
     # settings kept), only the changed files when chosen; either way the other one when the
     # first cannot be done - a per-file download that failed while curl crashed on HTTPS left
     # fix.24 uninstalled on a Viva.
-    if [ "$update_method" = files ] && vu_v2_stage "$manifest"; then
+    if [ "$command" = --apply-pending-dns ]; then
+        # The v1 archive is independently signed and does not bind this file
+        # identity. Apply the whole v2 release via its listed file digests.
+        vu_v2_stage "$manifest" || vu_die "$VU_VERIFY_ERROR" "Verified DNS candidate could not be staged"
+        package_dir=$VU_PACKAGE_DIR
+        method_used=files
+    elif [ "$update_method" = files ] && vu_v2_stage "$manifest"; then
         package_dir=$VU_PACKAGE_DIR
         method_used=files
     else
@@ -616,6 +665,6 @@ case "$command" in
     --dry-run)
         if vu_hard_safety_check "$package_dir"; then printf '%s\n' 'Safety: ready'; else printf '%s\n' 'Safety: blocked'; fi
         exit "$VU_OK" ;;
-    --apply|--apply-pending|--install) apply_update "$manifest" "$package_dir"; vu_method_note "$method_used"
+    --apply|--apply-pending|--apply-pending-dns|--install) apply_update "$manifest" "$package_dir"; vu_method_note "$method_used"
         vu_note ok "Установлено обновление $(jq -r '.signed.version' "$manifest")" "$([ "$method_used" = files ] && echo 'изменённые файлы' || echo 'целиком')" ;;
 esac

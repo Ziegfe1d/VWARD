@@ -1,0 +1,154 @@
+// Package dnsfilter provides VWARD's immutable domain-rule policy shared by its DNS listeners.
+package dnsfilter
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"strings"
+
+	"github.com/miekg/dns"
+)
+
+const MaxRules = 20000
+const MaxRuleBytes = 2 << 20
+const (
+	noRule = iota
+	allow
+	block
+)
+
+type Policy struct {
+	exact  map[string]int
+	suffix map[string]int
+}
+
+func NormalizeName(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
+
+func ValidName(s string) bool {
+	if len(s) > 253 || !strings.Contains(s, ".") {
+		return false
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for _, c := range l {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func Parse(r io.Reader) (*Policy, error) {
+	p := &Policy{exact: make(map[string]int), suffix: make(map[string]int)}
+	limit := &io.LimitedReader{R: r, N: MaxRuleBytes + 1}
+	scan := bufio.NewScanner(limit)
+	scan.Buffer(make([]byte, 1024), 1024)
+	line, count := 0, 0
+	for scan.Scan() {
+		line++
+		fields := strings.Fields(scan.Text())
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("invalid syntax on line %d", line)
+		}
+		act := noRule
+		if fields[0] == "allow" {
+			act = allow
+		}
+		if fields[0] == "block" {
+			act = block
+		}
+		m := p.exact
+		if fields[1] == "suffix" {
+			m = p.suffix
+		}
+		name := NormalizeName(fields[2])
+		if act == noRule || fields[1] != "exact" && fields[1] != "suffix" || !ValidName(name) {
+			return nil, fmt.Errorf("invalid rule on line %d", line)
+		}
+		if old, ok := m[name]; ok && old != act {
+			return nil, fmt.Errorf("conflicting duplicate on line %d", line)
+		}
+		m[name] = act
+		count++
+		if count > MaxRules {
+			return nil, errors.New("too many filter rules")
+		}
+	}
+	if err := scan.Err(); err != nil {
+		return nil, err
+	}
+	if limit.N == 0 {
+		return nil, errors.New("filter file too large")
+	}
+	return p, nil
+}
+
+// Exceptions take precedence over blocks. Match suffixes by DNS label, not
+// raw string suffix. Scope remains limited to rules explicitly supplied.
+func (p *Policy) decision(q string) int {
+	if p == nil {
+		return noRule
+	}
+	name := NormalizeName(q)
+	result := p.exact[name]
+	for tail := name; ; {
+		a := p.suffix[tail]
+		if a == allow {
+			return allow
+		}
+		if a == block && result == noRule {
+			result = block
+		}
+		_, next, found := strings.Cut(tail, ".")
+		if !found {
+			break
+		}
+		tail = next
+	}
+	return result
+}
+
+func (p *Policy) BlocksAnswer(q string, msg *dns.Msg) bool {
+	if p == nil || msg == nil || msg.Rcode != dns.RcodeSuccess || p.decision(q) == allow {
+		return false
+	}
+	aliases := make(map[string][]string)
+	for _, rr := range msg.Answer {
+		if cn, ok := rr.(*dns.CNAME); ok && cn.Hdr.Class == dns.ClassINET {
+			name := NormalizeName(cn.Hdr.Name)
+			aliases[name] = append(aliases[name], NormalizeName(cn.Target))
+		}
+	}
+	visited := map[string]bool{NormalizeName(q): true}
+	queue := []string{NormalizeName(q)}
+	for len(queue) != 0 {
+		name := queue[0]
+		queue = queue[1:]
+		for _, dest := range aliases[name] {
+			if visited[dest] {
+				continue
+			}
+			visited[dest] = true
+			if p.BlocksQuery(dest) {
+				return true
+			}
+			queue = append(queue, dest)
+		}
+	}
+	return false
+}
+
+// BlocksQuery reports a local block before any transport or resolver is selected.
+func (p *Policy) BlocksQuery(name string) bool { return p.decision(name) == block }

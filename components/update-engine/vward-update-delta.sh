@@ -49,6 +49,22 @@ vu_target_mode_allowed() {
 VU_JQ_V2_DEFS='
   def hex64: type == "string" and length == 64 and (explode | all(. >= 48 and . <= 57 or . >= 97 and . <= 102));
   def count: type == "number" and . >= 0 and . == floor;
+  def dns_candidate_version: type == "string" and length <= 32 and
+    (split(".") | length == 3 and all(.[];
+      length > 0 and (length == 1 or .[0:1] != "0") and (explode | all(. >= 48 and . <= 57))));
+  def component_candidates_valid:
+    if (has("component_candidates") | not) then true
+    else . as $m | .component_candidates |
+      type == "array" and length > 0 and length <= 4 and
+      (map(.arch) | length == (unique | length)) and
+      all(.[]; . as $c |
+        (keys == ["arch","id","sha256","target","version"]) and .id == "vward-dns" and
+        (.arch | IN("amd64","arm64","mips","mipsle")) and (.version | dns_candidate_version) and
+        (.sha256 | hex64) and
+        (.target == ("/opt/share/vward/dns-media/vward-dns-linux-" + .arch)) and
+        any($m.files[]; .target == $c.target and .sha256 == $c.sha256 and
+          .component == "runtime" and .mode == "0755" and .size > 0))
+    end;
   def fname: type == "string" and length > 0 and length <= 64 and
     (explode | all(. >= 48 and . <= 57 or . >= 65 and . <= 90 or . >= 97 and . <= 122 or . == 45 or . == 46 or . == 95));
 '
@@ -73,6 +89,7 @@ vu_manifest_validate_v2() {
       all(.signed.files[];
         (.target | type == "string" and startswith("/")) and (.sha256 | hex64) and (.size | count) and
         (.mode | IN("0644", "0755")) and (.component | type == "string" and length > 0)) and
+      (.signed | component_candidates_valid) and
       (.signed.engine | type == "object") and
       (.signed.engine.version | type == "string") and
       (.signed.engine.files | type == "array" and length > 0 and length <= 32) and
@@ -103,6 +120,38 @@ vu_manifest_validate_any() {
         *) return 1 ;;
     esac
 }
+
+# Only artifacts matching the router's native userspace architecture are eligible.
+vu_dns_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) printf '%s\n' amd64 ;;
+        aarch64|arm64) printf '%s\n' arm64 ;;
+        mips*)
+            case "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" in
+                "$(printf '\001')") printf '%s\n' mipsle ;;
+                "$(printf '\002')") printf '%s\n' mips ;;
+                *) return 1 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# The locally recorded signed hash is written by the verified pending path.
+# Checking it against the exact manifest also fails closed during a pending-state replacement.
+vu_dns_pending_candidate() (
+    dpc_manifest=$1 dpc_expected=${2:-}
+    dpc_arch=$(vu_dns_arch) || exit 1
+    dpc_hash=$(vu_signed_hash "$dpc_manifest") || exit 1
+    case "$dpc_hash" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#dpc_hash}" -eq 64 ] && [ "$(vu_pending_get manifest_hash)" = "$dpc_hash" ] || exit 1
+    [ -z "$dpc_expected" ] || [ "$dpc_expected" = "$dpc_hash" ] || exit 1
+    jq -ce --arg arch "$dpc_arch" --arg hash "$dpc_hash" '
+        .signed as $s | select($s.schema == 2) |
+        [$s.component_candidates[]? | select(.id == "vward-dns" and .arch == $arch)] |
+        select(length == 1) | .[0] |
+        {version, arch, manifest_hash:$hash, release:$s.version}
+    ' "$dpc_manifest"
+)
 
 # ---------- Files ----------
 

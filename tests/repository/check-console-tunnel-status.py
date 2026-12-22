@@ -45,7 +45,7 @@ code = "".join([
     line("const tunOff = "), line("const viaIs = "), line("const vpnDirect = "),
     grab("function tunDupAddresses("), grab("function vpnSummary() {"), grab("function updateSummary() {"),
     grab("function visibleLists() {"), grab("function routeSummary() {"), line("const compsOff = "), line("const compsOffUnexpected = "),
-    grab("function adsStatusKey() {"), grab("function notifications() {"), grab("function cardData(id) {"),
+    grab("function adsStatusKey() {"), grab("function legacyAdsPresent() {"), grab("function notifications() {"), grab("function cardData(id) {"),
 ])
 harness = """
 let current = 'overview', STATUS = null; const S = { errors: {}, lists: null, loadedAt: {}, cached: {} };

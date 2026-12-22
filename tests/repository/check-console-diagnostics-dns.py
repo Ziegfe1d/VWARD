@@ -57,6 +57,16 @@ with tempfile.TemporaryDirectory() as tmp:
         return {c["id"]: c for c in json.loads(r.stdout.split("\n\n", 1)[1])["checks"]}
 
     AET = "[/claude.ai/]https://tr.example:8443/dns-query/x"
+    env["VWARD_AGH_BIN_DIRS"] = str(tools)
+    (tools / "old-init").write_text("#!/bin/sh\nexit 0\n"); (tools / "old-init").chmod(0o755)
+    env["VWARD_AGH_INIT"] = str(tools / "old-init")
+    d = diag("ip name-server 192.0.2.53\n!\n", ["192.0.2.53", AET], 65053)
+    if d["dns-chain"]["status"] != "WARN" or "AdGuard" in d["dns-chain"]["detail"] or "старые настройки" not in d["dns-chain"]["detail"].lower():
+        fail(f"orphaned YAML/init shown as live DNS: {d['dns-chain']}")
+    if "не используется" not in d["smartdns"]["detail"]:
+        fail(f"old YAML counted as current DoH policy: {d['smartdns']}")
+    executable = tools / "AdGuardHome"
+    executable.write_text("#!/bin/sh\nexit 99\n"); executable.chmod(0o755)
     d = diag("ip name-server 192.168.1.1:65053\n!\n", ["9.9.9.10", AET], 65053)
     if d["dns-chain"]["status"] != "PASS" or "Keenetic → AdGuard Home (192.168.1.1:65053) → 9.9.9.10" not in d["dns-chain"]["detail"]:
         fail(f"chain Keenetic → AdGuard Home: {d['dns-chain']}")

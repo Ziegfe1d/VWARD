@@ -343,7 +343,7 @@ func TestServiceMembershipPreservesExistingExclusiveRouteProof(t *testing.T) {
 	if record, err := adaptive.RecoverServiceRouteOwnership(j, r.model, service); err != nil || record == nil {
 		t.Fatalf("lost prior route proof: %+v %v", record, err)
 	}
-	if routes := r.model.RoutesOf(target.Group); len(routes) != 1 || routes[0].Target != "OpkgTun0" || routes[0].Options != "" {
+	if routes := r.model.RoutesOf(target.Group); len(routes) != 1 || routes[0].Target != "OpkgTun0" || routes[0].Options != "auto reject" {
 		t.Fatalf("the membership operation changed the route: %+v", routes)
 	}
 }

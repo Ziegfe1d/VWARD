@@ -727,6 +727,155 @@ vward_route_sources_publish()
     ' "$vrsp_old" "$2" > "$vrsp_tmp" && mv -f "$vrsp_tmp" "$1"
 )
 
+# Fresh, strict administrative readback. Runtime state and carrier are not
+# substitutes for Keenetic's admin switch. Bind an alias to the same stable ID
+# both around a down and when finishing a later recovery.
+vward_wan_admin_snapshot() (
+    vward_valid_ndm_name "$1" || exit 1
+    vwas_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    [ -n "$vwas_jq" ] || exit 1
+    vwas_json=$(vward_rci_get "show/interface?name=$1" 5) || exit 1
+    [ "${#vwas_json}" -le 32768 ] || exit 1
+    printf '%s\n' "$vwas_json" | "$vwas_jq" -ers --arg requested "$1" '
+        select(length==1) | .[0] |
+        select(type=="object" and (has("error")|not)) |
+        # Entware jq does not have Oniguruma. Accept only 1–63 ASCII
+        # letters, digits, period, underscore or hyphen as the stable ID.
+        select(.id | type=="string" and (length>=1 and length<=63) and
+            (explode | all(.[]; (.>=65 and .<=90) or (.>=97 and .<=122) or
+                (.>=48 and .<=57) or .==46 or .==95 or .==45))) |
+        select(.id==$requested or .name==$requested) |
+        .id as $id | .summary.layer.conf |
+        select(.=="running" or .=="disabled") |
+        $id + " " + .
+    ' 2>/dev/null
+)
+
+# vward_wan_bounce_step LOCK MARKER NDMC INTERFACE down|up
+# A separate shell owns the publication gate after the dispatching job dies.
+# An unverified attempt is recorded before the controller receives a command;
+# only a confirmed transaction promotes it to ownership of a future up.
+vward_wan_bounce_step() (
+    vwb_lock=$1 vwb_marker=$2 vwb_ndmc=$3 vwb_iface=$4 vwb_step=$5
+    trap '' HUP INT TERM
+    vward_lock_gate_enter "$vwb_lock" || exit 75
+    vwb_pending= vwb_reply=
+    trap '
+        if [ -n "$vwb_pending" ]; then rm -f "$vwb_pending"; fi
+        if [ -n "$vwb_reply" ]; then rm -f "$vwb_reply"; fi
+        vward_lock_gate_leave "$vwb_lock" || :
+    ' EXIT
+    vward_lock_gate_decimal_var "$vwb_lock/pid" && [ "$vlg_dec" = "$$" ] || exit 75
+    vward_lock_gate_decimal_var "$vwb_lock/pid_start" || exit 75
+    vwb_owner=$vlg_boot.$$.$vlg_dec
+    vward_lock_gate_live "$vwb_owner" || exit 75
+    vward_wan_recovery_dir_ok "${vwb_marker%/*}" || exit 2
+    umask 077
+
+    vwb_before=$(vward_wan_admin_snapshot "$vwb_iface") || exit 3
+    vwb_id=${vwb_before% *}
+    vward_valid_ndm_name "$vwb_id" || exit 3
+    if [ "$vwb_step" = up ]; then
+        vward_wan_marker_ok "$vwb_marker" || exit 2
+        {
+            IFS= read -r vwb_record && [ "$vwb_record" = "$vwb_iface" ] || exit 2
+            if IFS= read -r vwb_record; then
+                [ "$vwb_record" = "id=$vwb_id" ] || exit 3
+                if IFS= read -r vwb_record; then exit 2; fi
+            else
+                # A legacy one-line marker does not bind the alias to an ID.
+                # It may be retired read-only, never used to turn a port on.
+                [ "$vwb_before" = "$vwb_id running" ] || exit 3
+            fi
+        } < "$vwb_marker"
+        vwb_reply=$(mktemp "$vwb_marker.reply.XXXXXX") || exit 2
+        vwb_up_rc=0
+        vward_wan_bounce_up "$vwb_ndmc" "$vwb_iface" "$vwb_reply" "$vwb_id" &&
+            vward_lock_gate_exec rm -f "$vwb_marker" || vwb_up_rc=1
+        printf '%s\n' "$vwb_try"
+        exit "$vwb_up_rc"
+    fi
+    [ "$vwb_step" = down ] || exit 2
+    [ "$vwb_before" = "$vwb_id running" ] || exit 3
+    [ ! -e "$vwb_marker" ] && [ ! -L "$vwb_marker" ] &&
+        ! vward_wan_bounce_uncertain "$vwb_marker" || exit 75
+    vwb_pending=$(mktemp "$vwb_marker.pending.XXXXXX") || exit 2
+    vwb_reply=$(mktemp "$vwb_marker.reply.XXXXXX") || exit 2
+    printf '%s\nid=%s\n' "$vwb_iface" "$vwb_id" > "$vwb_pending" || exit 2
+    vward_lock_gate_live "$vwb_owner" || exit 75
+    vwb_uncertain=$vwb_marker.unverified
+    vward_lock_gate_exec mv -f "$vwb_pending" "$vwb_uncertain" || exit 2
+    vwb_down_rc=0
+    LD_LIBRARY_PATH= vward_lock_gate_exec "$vwb_ndmc" -c "interface $vwb_iface down" \
+        > "$vwb_reply" 2>&1 || vwb_down_rc=$?
+    vwb_after=$(vward_wan_admin_snapshot "$vwb_iface") || exit 4
+    [ "$vwb_down_rc" -eq 0 ] || exit 4
+    if ! vward_wan_ndmc_reply_ok "$vwb_reply"; then
+        # A refusal and the same running port are a definitive no-op.
+        if [ "$vwb_after" = "$vwb_before" ]; then
+            vward_lock_gate_exec rm -f "$vwb_uncertain" || exit 4
+            exit 1
+        fi
+        exit 4
+    fi
+    [ "$vwb_after" = "$vwb_id disabled" ] || exit 4
+    # Some accepted commands print nothing. rc=0 without this exact, fresh
+    # administrative transition can never create an owned-down marker.
+    if ! vward_lock_gate_exec mv -f "$vwb_uncertain" "$vwb_marker"; then
+        # The verified down belongs to this transaction, but publication
+        # failed. Compensate under the same gate, without granting a retry
+        # from a merely provisional marker on a later invocation.
+        vward_wan_bounce_up "$vwb_ndmc" "$vwb_iface" "$vwb_reply" "$vwb_id" &&
+            vward_lock_gate_exec rm -f "$vwb_uncertain" || :
+        exit 2
+    fi
+)
+
+vward_wan_bounce_uncertain() {
+    [ -e "$1.unverified" ] || [ -L "$1.unverified" ]
+}
+
+vward_wan_bounce_up() {
+    vwb_try=0
+    while [ "$vwb_try" -lt 3 ]; do
+        vwb_admin=$(vward_wan_admin_snapshot "$2") || return 1
+        case "$vwb_admin" in
+            "$4 running") return 0 ;;
+            "$4 disabled") ;;
+            *) return 1 ;;
+        esac
+        vwb_try=$((vwb_try + 1))
+        LD_LIBRARY_PATH= vward_lock_gate_exec "$1" -c "interface $2 up" > "$3" 2>&1 || :
+        # Clear authority only for the same, demonstrably running port.
+        # If the reply was lost but readback says running, never retry up.
+        vwb_admin=$(vward_wan_admin_snapshot "$2") || return 1
+        case "$vwb_admin" in
+            "$4 running") return 0 ;;
+            "$4 disabled") ;;
+            *) return 1 ;;
+        esac
+        [ "$vwb_try" = 3 ] || sleep 2
+    done
+    return 1
+}
+
+vward_wan_recovery_dir_ok() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" || return 1
+    case "$vl_lsmode" in d???[r-]-[xsS-][r-]-[xtT-]) return 0 ;; esac
+    return 1
+}
+
+vward_wan_marker_ok() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" || return 1
+    case "$vl_lsmode $vl_lslinks" in '-rw-'[r-]'--'[r-]'-- 1') return 0 ;; esac
+    return 1
+}
+
+vward_wan_ndmc_reply_ok() {
+    grep -Eqi '(^|[^a-z])(error|fail(ed|ure)?|invalid|unknown command|not found|refus(ed|al)?|denied|tim(e|ed) ?out|unable)' "$1" && return 1
+    [ "$?" -eq 1 ]
+}
+
 # Sweep and take participate in the SAME short election. The stale test is
 # inside it; a stale value observed before entering grants no deletion right.
 vward_locks_sweep() {

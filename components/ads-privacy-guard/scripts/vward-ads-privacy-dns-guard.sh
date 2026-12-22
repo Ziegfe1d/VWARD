@@ -50,7 +50,6 @@ LIB="${VWARD_ADS_LIB:-/opt/share/vward/ads-privacy-guard/vward-ads-privacy-commo
 [ -r "$LIB" ] || LIB="$SELF_DIR/../lib/vward-ads-privacy-common.sh"
 [ -r "$LIB" ] || { echo "FAIL: common library not found" >&2; exit 1; }
 . "$LIB"
-ads_source_registry_merge
 
 CONF="${VWARD_DNS_GUARD_CONF:-$ADS_ETC/dns-guard.conf}"
 STATE="${VWARD_DNS_GUARD_STATE:-/tmp/vward-dns-guard.state}"
@@ -648,6 +647,13 @@ chain_take_out()
     ndm "system configuration save" || :
     rm -f "$CHAIN_DIR/fails" "$CHAIN_DIR/oks"
     echo out > "$CHAIN_DIR/state"; ads_epoch > "$CHAIN_DIR/since"; echo "$2" > "$CHAIN_DIR/reason"
+    # Scope a later opt-in/legacy restoration to this exact prior removal.
+    # This is not a proof of current socket ownership; recheck it at entry.
+    rm -f "$CHAIN_DIR/restore.endpoint"
+    if cto_restore=$(umask 077; mktemp "$CHAIN_DIR/.restore.XXXXXX"); then
+        (umask 077; printf '%s\n' "$1" > "$cto_restore") &&
+            mv -f "$cto_restore" "$CHAIN_DIR/restore.endpoint" || rm -f "$cto_restore"
+    fi
     # The take-outs of the last hour: each more waits longer before AdGuard Home goes back in.
     chain_out_mark
     ads_log "DNS_CHAIN_OUT|ns=$1|reason=$2|AdGuard Home taken out of the DNS chain: Keenetic uses the provider's DNS"
@@ -783,12 +789,57 @@ agh_upstream_loops()
         grep -Eq "^((udp|tcp)://)?($LAN|127\.0\.0\.1|localhost)(:53)?$"
 }
 
-# chain_put_in NS: Keenetic hands the queries to AdGuard Home again.
+# A positive DNS response / UDP listener is not enough to connect the old
+# backend again. Without an explicitly selected legacy mode or this guard's
+# exact previous removal, preserve the current resolver. The actual binary
+# and both socket owners must agree; on firmware without this readback, hold.
+legacy_restore_ready() (
+    lr_ns=$1
+    lr_mode_lib=${VWARD_DNS_MODE_LIB:-/opt/lib/vward/vward-dns-mode.sh}
+    [ -r "$lr_mode_lib" ] || lr_mode_lib="$SELF_DIR/../../runtime/lib/vward-dns-mode.sh"
+    [ -r "$lr_mode_lib" ] || return 1
+    . "$lr_mode_lib" || return 1
+    lr_mode=$(vward_dns_mode_get) || return 1
+    lr_tab=$(printf '\t')
+    case "$lr_mode" in
+        agh"$lr_tab"configured) ;;
+        agh"$lr_tab"default)
+            [ -f "$CHAIN_DIR/restore.endpoint" ] && [ ! -L "$CHAIN_DIR/restore.endpoint" ] &&
+                [ "$(cat "$CHAIN_DIR/restore.endpoint" 2>/dev/null)" = "$lr_ns" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    lr_pid=$("$PIDOF" AdGuardHome 2>/dev/null) || return 1
+    case "$lr_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$lr_pid" != 0 ] || return 1
+    lr_exe=$(readlink -f "${VWARD_ROOT_PREFIX:-}/proc/$lr_pid/exe" 2>/dev/null) || return 1
+    lr_found=0
+    for lr_path in "${VWARD_ROOT_PREFIX:-}/opt/sbin/AdGuardHome" "${VWARD_ROOT_PREFIX:-}/opt/bin/AdGuardHome"; do
+        [ -f "$lr_path" ] && [ -x "$lr_path" ] || continue
+        lr_expected=$(readlink -f "$lr_path" 2>/dev/null) || continue
+        [ "$lr_exe" != "$lr_expected" ] || lr_found=1
+    done
+    [ "$lr_found" = 1 ] || return 1
+    lr_port=${lr_ns##*:}
+    case "$lr_port" in ''|*[!0-9]*) return 1 ;; esac
+    lr_ports=$("$NETSTAT" -lnupt 2>/dev/null) || return 1
+    printf '%s\n' "$lr_ports" | awk -v exact="$lr_ns" -v any="0.0.0.0:$lr_port" -v owner="$lr_pid/" '
+        ($1 == "udp" || ($1 == "tcp" && $6 == "LISTEN")) && ($4 == exact || $4 == any) {
+            if (index($NF,owner) != 1 || length($NF) == length(owner)) bad=1
+            else if ($1 == "udp") udp=1; else tcp=1
+        }
+        END {exit !(udp && tcp && !bad)}'
+)
+
+# chain_put_in NS: guarded return of a previously selected legacy DNS backend.
 chain_put_in()
 {
+    if ! legacy_restore_ready "$1"; then
+        ads_log "DNS_CHAIN_RESTORE_HOLD|reason=legacy_ownership_unverified"
+        return 0
+    fi
     if ndm "ip name-server $1"; then
         ndm "system configuration save" || :
-        rm -f "$CHAIN_DIR/fails" "$CHAIN_DIR/oks" "$CHAIN_DIR/reason"
+        rm -f "$CHAIN_DIR/fails" "$CHAIN_DIR/oks" "$CHAIN_DIR/reason" "$CHAIN_DIR/restore.endpoint"
         echo in > "$CHAIN_DIR/state"; ads_epoch > "$CHAIN_DIR/since"
         ads_log "DNS_CHAIN_IN|ns=$1|AdGuard Home back in the DNS chain"
     fi
