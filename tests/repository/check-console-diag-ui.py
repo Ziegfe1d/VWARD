@@ -149,6 +149,31 @@ if "if (id === 'awg' && S.awg && !S.awg.installed) return [b('install', 'primary
 cc = js[js.index("function compCard("):js.index("const TUN_TYPE =")]
 if "f.installed ? [['Автопроверка обновлений'" not in cc or "mgmtNote(" not in cc or "(f.installed ? loadError(['status']) : '')" not in cc:
     fail("a not installed package: state, source, use and «Управление» only, no data warning")
-if "fix.3" in js[js.index("function soonPanel("):js.index("function soonPanel(") + 600] or "<span class=\"tag soon\">скоро</span>" not in js:
-    fail("«В разработке» shows «скоро», not a fix number")
+# Feature readiness is independent of the router's live health. One renderer,
+# no redundant “soon” chips, and no active send action for deferred telemetry.
+mark = re.search(r"^function maturityTag\(state\) \{.*?^\}\n", js, re.M | re.S)
+if not mark:
+    fail("shared feature maturity label missing")
+if "opts.beta" in js or "beta: true" in js or 'class="tag soon"' in js:
+    fail("legacy divergent maturity labels remain")
+start = js.index('const SOON = {')
+planned = js[start:js.index('// Observation mode', start)]
+report = re.search(r"^function localReportPanel\(\) \{.*?^\}\n", js, re.M | re.S).group()
+if "maturityTag('preview')" not in js[js.index('function portableBackups('):js.index('async function portableLoadLists(')]:
+    fail("read-only import preview must be labeled")
+r = subprocess.run(['node', '-e', "const assert=require('node:assert/strict'); const esc=String; " + mark.group() + planned + report + """
+const panel=(title,body,opt={})=>`<section><h2>${title}</h2>${maturityTag(opt.maturity)}${body}</section>`;
+const btn=(a,b,c)=>`<button>${c}</button>`;
+const LOCAL_REPORT_BUSY=false;
+for (const [k,v] of [['beta','Бета'],['development','В разработке'],['preview','Предпросмотр']]) {
+  const h=maturityTag(k); assert(h.includes('class="tag ') && h.includes('>'+v+'</span>'));
+}
+for(const k of ['ready','unknown','__proto__',undefined]) assert.equal(maturityTag(k),'');
+for(const key of ['system','vless']) { const h=soonPanel(key); assert(h && (h.match(/В разработке/g)||[]).length===1 && !h.includes('>скоро<')); }
+assert.equal(soonPanel('unused'),'');
+const h=localReportPanel(); assert(h.includes('Сохранить диагностику') && h.includes('Отправка диагностики') && h.includes('Сервер приёма отчётов пока не подключён'));
+assert.equal((h.match(/В разработке/g)||[]).length,1); assert.equal((h.match(/ disabled/g)||[]).length,3);
+"""],capture_output=True,text=True)
+if r.returncode:
+    fail('feature maturity render: ' + r.stderr[-1000:])
 print("CONSOLE_DIAG_UI=PASS")

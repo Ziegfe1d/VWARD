@@ -62,10 +62,69 @@ SHELL_ERRORS = re.compile(r"syntax error|unexpected|not found|bad number|integer
                           r"Segmentation|Illegal|parameter not set|bad substitution|unterminated", re.I)
 
 
+# The CGI transport on Linux cannot exec an individual environment string of
+# 128 KiB (MAX_ARG_STRLEN). Keep each GET query below 64 KiB, not by shortening
+# the hostile value but by exercising all parameters in deterministic batches.
+# POST still sends the entire original form on stdin, including oversize bodies.
+GET_QUERY_LIMIT = 64 * 1024
+
+
+def fuzz_requests(action, payload, params=PARAMS):
+    fields = {p: payload for p in params if p != "action"}
+    prefix = f"action={action}"
+    current = {}
+    def query(group):
+        return prefix + "&" + urllib.parse.urlencode(dict(group, action=action))
+    for key, value in fields.items():
+        candidate = dict(current, **{key: value})
+        if len(query(candidate).encode()) > GET_QUERY_LIMIT:
+            if not current:
+                raise ValueError(f"one fuzz parameter exceeds CGI transport limit: {key}")
+            yield "GET", query(current), b""
+            current = {key: value}
+        else:
+            current = candidate
+        if len(query(current).encode()) > GET_QUERY_LIMIT:
+            raise ValueError(f"one fuzz parameter exceeds CGI transport limit: {key}")
+    yield "GET", query(current), b""
+    yield "POST", prefix, urllib.parse.urlencode(dict(fields, action=action)).encode()
+
+
+def verify_fuzz_transport():
+    for action in ACTIONS:
+        for payload in PAYLOADS.values():
+            reqs = list(fuzz_requests(action, payload))
+            posts = [body for method, _, body in reqs if method == "POST"]
+            expected = {p: payload for p in PARAMS if p != "action"}
+            assert len(posts) == 1
+            post = urllib.parse.parse_qs(posts[0].decode(), keep_blank_values=True)
+            assert post == {k: [v] for k, v in dict(expected, action=action).items()}
+            got = {}
+            for method, query, body in reqs:
+                if method != "GET":
+                    continue
+                assert not body and len(query.encode()) <= GET_QUERY_LIMIT
+                parsed = urllib.parse.parse_qs(query, keep_blank_values=True)
+                assert parsed.pop("action") == [action, action]
+                assert not set(got).intersection(parsed)
+                got.update(parsed)
+            assert got == {k: [v] for k, v in expected.items()}
+    # Exercise execve itself with the formerly failing oversized case divided
+    # into complete GET batches (no emulator or privileged operations needed).
+    for method, query, _ in fuzz_requests("ping", PAYLOADS["long"]):
+        if method == "GET":
+            subprocess.run(["env", "-i", "QUERY_STRING=" + query, "/bin/true"], check=True)
+    print("API_FUZZ_TRANSPORT=PASS every parameter covered, full POST preserved")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--report")
+    ap.add_argument("--transport-only", action="store_true")
     args = ap.parse_args()
+    verify_fuzz_transport()
+    if args.transport_only:
+        return 0
     if os.geteuid() != 0:
         print("API_FUZZ=SKIP (needs root)")
         return 0
@@ -77,17 +136,12 @@ def main():
         changes = root / "emu/ndmc-changes.log"
         for action in ACTIONS:
             for pname, payload in PAYLOADS.items():
-                q = {p: payload for p in PARAMS}
-                q["action"] = action
-                enc = urllib.parse.urlencode(q)
-                for method in ("GET", "POST"):
-                    query = f"action={action}" + ("" if method == "POST" else "&" + enc)
-                    body = enc.encode() if method == "POST" else b""
+                for attempt, (method, query, body) in enumerate(fuzz_requests(action, payload), 1):
                     t0 = time.time()
                     status, headers, out, err = crawl.cgi(root, method, query, body, "")
                     n += 1
                     took = time.time() - t0
-                    what = f"{method} {action} [{pname}]"
+                    what = f"{method} {action} [{pname}/{attempt}]"
                     text = out.decode(errors="replace")
                     errt = err.decode(errors="replace")
                     if status >= 500:

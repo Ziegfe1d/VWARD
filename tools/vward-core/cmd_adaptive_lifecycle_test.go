@@ -88,6 +88,8 @@ type lifecycleFixture struct {
 	state, request, fault            string
 	collected                        time.Time
 	calls, applies, recovers         int
+	applyDelay                       time.Duration
+	stopAfterInventory               func()
 	unavailable, changed, changedDNS bool
 }
 
@@ -129,6 +131,9 @@ func lifeWriteJSON(t *testing.T, path string, value any) {
 
 func (f *lifecycleFixture) Inventory(_ context.Context) (lifecycleInventory, bool) {
 	f.calls++
+	if f.stopAfterInventory != nil {
+		f.stopAfterInventory()
+	}
 	if f.unavailable {
 		return lifecycleInventory{}, false
 	}
@@ -149,6 +154,7 @@ func (f *lifecycleFixture) Inventory(_ context.Context) (lifecycleInventory, boo
 }
 func (f *lifecycleFixture) ApplyFixture(_ context.Context, seal string) lc.Result {
 	f.applies++
+	time.Sleep(f.applyDelay) // emulate a busy fixture/runner during a verified save
 	args := []string{"apply", f.state, f.request, seal}
 	if f.fault != "" {
 		args = append(args, f.fault)
@@ -233,9 +239,31 @@ func lifeWorker(t *testing.T, x *lifecycleFixture, apply, legacy bool, refresh t
 		f.perDomainIf = filepath.Join(dir, "legacy")
 		lifeWriteJSON(t, f.perDomainIf, true)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 128*time.Millisecond)
+	// A deadline is a watchdog, not the condition for completing the test.
+	// The initial lifecycle finishes before capture opens. In the repeated case
+	// the third inventory proves the first two cycles have finished without
+	// cancelling the cycle whose idempotency is being tested.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := runAdaptiveWorker(ctx, f, func() (dnsCapture, error) { return lifecycleTestCapture{ctx}, nil }, x)
+	defer func() { x.stopAfterInventory = nil }()
+	repeat := refresh < time.Hour
+	startCalls := x.calls
+	if repeat {
+		x.stopAfterInventory = func() {
+			if x.calls >= startCalls+3 {
+				cancel()
+			}
+		}
+	}
+	err := runAdaptiveWorker(ctx, f, func() (dnsCapture, error) {
+		if !repeat {
+			cancel()
+		}
+		return lifecycleTestCapture{ctx}, nil
+	}, x)
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatal("lifecycle fixture watchdog expired")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,8 +353,9 @@ func TestAdaptiveLifecycleFixtureCycle(t *testing.T) {
 	})
 	t.Run("facebook_two_saves_no_duplicate", func(t *testing.T) {
 		x := lifeNew(t, lifecycleFixtureImage(), lifeMove)
+		x.applyDelay = 160 * time.Millisecond
 		log := lifeWorker(t, x, true, false, 30*time.Millisecond)
-		if !strings.Contains(log, "DOMAIN_LIST_LIFECYCLE_COMMITTED") || x.applies != 1 || x.calls < 2 || x.recovers != 0 {
+		if !strings.Contains(log, "DOMAIN_LIST_LIFECYCLE_COMMITTED") || x.applies != 1 || x.calls < 3 || x.recovers != 0 {
 			t.Fatalf("apply=%d calls=%d recover=%d %s", x.applies, x.calls, x.recovers, log)
 		}
 		assertLifecycleMove(t, x, true)

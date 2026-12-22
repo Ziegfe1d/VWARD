@@ -1525,7 +1525,7 @@ ads_profile_offer() (
   p=$(mktemp "${TMPDIR:-/tmp}/vward-filter-offer.XXXXXX") || { echo null; return; }; trap 'rm -f "$p"' EXIT
   if (ulimit -f 24 && exec timeout -s KILL 2 "$bin" filter-source-offer -dir "$dir") </dev/null >"$p" 2>/dev/null &&
     [ "$(wc -c <"$p")" -le 16384 ]; then
-    "$JQ" -cse 'select(length==1) | .[0] | select((.approval|type=="string" and test("^[0-9a-f]{64}$")) and (.sources|type=="array" and length>=1 and length<=16))
+    "$JQ" -cse 'select(length==1) | .[0] | select((.approval|type=="string" and length==64 and all(explode[]; (.>=48 and .<=57) or (.>=97 and .<=102))) and (.sources|type=="array" and length>=1 and length<=16))
       | {approval,sources:[.sources[] | {id,snapshot_date,bytes,url,license}]}' "$p" 2>/dev/null && exit 0
   fi
   echo null

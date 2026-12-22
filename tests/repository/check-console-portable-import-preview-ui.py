@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """The real portable preview UI sends an advisory request, never a write."""
 import subprocess
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / "web/assets/vward-console.js").read_text()
 start = source.index("// Portable settings v1 preview:")
 end = source.index("function backupPanel()", start)
+maturity = re.search(r"^function maturityTag\(state\) \{.*?^\}\n", source, re.M | re.S).group()
 fixtures = r"""
 const assert = require('node:assert/strict');
 const API = '/cgi-bin/api.cgi';
@@ -35,6 +37,7 @@ const correct = {ok:true,target:'manual',add:{include:['new.example'],exclude:[]
   await portablePreviewFile(file);
   assert.equal(requests.length, 0);
   assert.match(portableBackups(), /data-act="portable-plan-targets"/);
+  assert.match(portableBackups(), /<span class="tag preview">Предпросмотр<\/span>/);
   await portablePlanTargets();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].action, 'portable-list');
@@ -69,4 +72,4 @@ const correct = {ok:true,target:'manual',add:{include:['new.example'],exclude:[]
   console.log('PORTABLE_IMPORT_PREVIEW_UI=PASS');
 })().catch(e=>{console.error(e); process.exit(1);});
 """
-subprocess.run(["node", "-e", fixtures + source[start:end] + scenarios], check=True)
+subprocess.run(["node", "-e", fixtures + maturity + source[start:end] + scenarios], check=True)

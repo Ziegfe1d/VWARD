@@ -1488,9 +1488,14 @@ function aghVerdict() {
   return compStatus(f).concat(why);
 }
 const headIcon = t => { const m = HEAD_ICONS.find(x => x[0].test(t || '')); return m ? m[1] : 'info'; };
+// Feature readiness (not the live health of a component): a single label renderer.
+function maturityTag(state) {
+  const label = state === 'beta' ? 'Бета' : state === 'development' ? 'В разработке' : state === 'preview' ? 'Предпросмотр' : '';
+  return label ? '<span class="tag ' + state + '">' + label + '</span>' : '';
+}
 function panel(title, body, opts) {
   opts = opts || {};
-  const p = page(current), same = p && p.title === title, extra = opts.readonly || opts.right || opts.left;
+  const p = page(current), same = p && p.title === title, extra = opts.readonly || opts.right || opts.left || maturityTag(opts.maturity);
   // A block under its own title folds to that title (the page's main block and the address
   // check do not); the state on the right of the title stays visible.
   const foldable = !same && !opts.fixed && !!title, key = foldable ? foldKey(title) : '', folded = foldable && isFolded(key);
@@ -1499,7 +1504,7 @@ function panel(title, body, opts) {
   // A page's own block: its «?» goes next to the page title at the top (owner 2026-11-01:
   // the title and its «?» together, never apart); the explanation opens in the block.
   if (same && longDesc) PAGEQ = { k: dq, title: title, shown: true };
-  const head = same && !extra ? '' : '<div class="block-head' + (foldable ? ' foldable' : '') + '"' + (foldable ? ' data-fold="' + esc(key) + '"' : '') + '>' + (same ? (opts.left ? '<h2 class="head-left"><span>' + esc(opts.left) + '</span></h2>' : '') : '<h2>' + ico(opts.icon || headIcon(title), 'head-ico') + '<span>' + qGlue(title, longDesc && !folded ? qBtn(dq, title) : '') + '</span></h2>') + (opts.beta ? '<span class="tag beta">Бета</span>' : '') + (opts.readonly ? '<span class="note">' + ico('lock') + 'Только чтение</span>' : '') + (opts.right || '') + toggle + '</div>';
+  const head = same && !extra ? '' : '<div class="block-head' + (foldable ? ' foldable' : '') + '"' + (foldable ? ' data-fold="' + esc(key) + '"' : '') + '>' + (same ? (opts.left ? '<h2 class="head-left"><span>' + esc(opts.left) + '</span></h2>' : '') : '<h2>' + ico(opts.icon || headIcon(title), 'head-ico') + '<span>' + qGlue(title, longDesc && !folded ? qBtn(dq, title) : '') + '</span></h2>') + maturityTag(opts.maturity) + (opts.readonly ? '<span class="note">' + ico('lock') + 'Только чтение</span>' : '') + (opts.right || '') + toggle + '</div>';
   return '<section class="block' + (folded ? ' folded' : '') + '"' + (same ? ' aria-label="' + esc(title) + '"' : '') + '>' + head + (folded ? '' : (opts.desc && (!longDesc || same || qOpen(dq)) ? '<p class="block-desc">' + esc(opts.desc) + '</p>' : '') + (body ? '<div class="panel">' + body + '</div>' : '')) + '</section>';
 }
 /* A long explanation hides behind «?» next to its title and opens in place (owner 2026-10-17);
@@ -2322,7 +2327,7 @@ function agentsPanel() {
   ];
   // The mode and the proposed actions are on the same page below: no rows leading to it (owner 2026-10-18).
   return panel('Агенты', kv(rows.map(r => [r[0], r[2][1], r[2][0], r[3], '', r[2][2] ? r[1] + ' · ' + r[2][2] : r[1]])),
-    { beta: true, desc: 'Каждый агент следит за своей зоной; одно действие делает только один агент.' });
+    { maturity: 'beta', desc: 'Каждый агент следит за своей зоной; одно действие делает только один агент.' });
 }
 // The agents in one line for «Система»: how many work, the mode.
 function agentsRow() {
@@ -2585,7 +2590,7 @@ function aiPage() {
       { desc: 'Адрес DoH для выбранных сервисов. В штатном хранилище Keenetic до 8 строк. Привязки и их состояние показаны ниже.' }) +
     panel('Все ИИ-сервисы', aiSlider('all', allVia, 'Все ИИ-сервисы', !svc.length, sdDown, sdReason) + allConfirm + bulkResult +
       (SVC.busy && AIBUSY && AIBUSY !== 'all' ? '<p class="seg-note muted">Переключается «' + esc(aiName(AIBUSY)) + '»: остальные сервисы доступны после него</p>' : '') + resultBox('svc'),
-      { beta: true, desc: allVia ? 'Выбор применяется после подтверждения.' : 'Сейчас у сервисов разный путь.' }) +
+      { maturity: 'beta', desc: allVia ? 'Выбор применяется после подтверждения.' : 'Сейчас у сервисов разный путь.' }) +
     panel('Сервисы', !a ? empty('Загрузка…') : svc.length ? svc.map(row).join('') : empty('В каталоге нет ИИ-сервисов'),
       { desc: 'VPN - через туннель; Smart DNS - через DNS-сервер, который открывает сервис; Провайдер - напрямую.' });
 }
@@ -2855,12 +2860,12 @@ function controlPage() {
 const SOON = {
   // Release numbers as in ROADMAP; 12.11.2026 (owner, ROADMAP §8): certificates, the Panel's
   // languages and AmneziaWG Premium are not planned any more.
-  system: [['Полный сброс', 'fix.39', 'убрать из Keenetic всё, что добавил VWARD, с копией настроек']],
-  vless: [['Шапка подписки', 'fix.39', 'трафик, срок, поддержка провайдера'], ['Замер скорости серверов', 'fix.39', 'скорость каждого сервера по кнопке']],
+  system: [['Полный сброс', 'удалить только подтверждённые настройки VWARD, с резервной копией']],
+  vless: [['Шапка подписки', 'трафик, срок, поддержка провайдера'], ['Замер скорости серверов', 'скорость каждого сервера по кнопке']],
 };
 function soonPanel(key) {
   const l = SOON[key] || [];
-  return l.length ? panel('В разработке', '<dl class="kv soon">' + l.map(x => '<div class="kv-row" data-key="' + esc(x[0]) + '"><dt>' + esc(x[0]) + '<span class="hint">' + esc(x[2]) + '</span></dt><dd><span class="tag soon">скоро</span></dd></div>').join('') + '</dl>', { icon: 'clock' }) : '';
+  return l.length ? panel('В разработке', '<dl class="kv soon">' + l.map(x => '<div class="kv-row" data-key="' + esc(x[0]) + '"><dt>' + esc(x[0]) + '</dt><dd class="muted">' + esc(x[1]) + '</dd></div>').join('') + '</dl>', { icon: 'clock' }) : '';
 }
 // Observation mode (fix.28.2; watch by default since fix.28.6): an agent that only watches writes down what it would do.
 // The agents and their names: the parts' registry the router sends (one list of names, 12.11.2026).
@@ -3878,7 +3883,7 @@ const RENDER = {
     return panel('HTTPS-фильтр', kv(Object.keys(s).slice(0, 12).map(k => [k, s[k]])) +
       (confirmBox('https-start', 'Запустить HTTPS-фильтр? Устройства, использующие прокси, пойдут через него.', 'Запустить') || confirmBox('https-ca', 'Создать собственный сертификат для HTTPS-фильтра?', 'Создать') ||
         '<div class="panel-actions even">' + btn('https-op', 'check', 'Проверить настройки', '', ' data-op="validate"') + btn('ask', 'refresh', 'Запустить', '', ' data-confirm="https-start"') + btn('https-op', 'close', 'Остановить', '', ' data-op="stop"') + btn('ask', 'lock', 'Создать сертификат', '', ' data-confirm="https-ca"') + '</div>') + resultBox('https'),
-      { desc: 'Экспериментально, по умолчанию выключено.' });
+      { maturity: 'beta', desc: 'Экспериментальный режим, по умолчанию выключен.' });
   }
 };
 const HOURS = Array.from({ length: 24 }, (x, i) => { const h = (i < 10 ? '0' : '') + i + ':00'; return [h, h]; });
@@ -5362,7 +5367,7 @@ function vlessServersPanel(name) {
   }
   const currentNote = all.length && !d.current ? '<p class="result-note">Текущий сервер не удалось сопоставить со списком подписки.</p>' : '';
   return panel('Серверы', view + currentNote + body + head,
-    { beta: true, desc: 'Нажмите на сервер, чтобы подключиться. Выключенную страну VWARD сам не выбирает.' });
+    { maturity: 'beta', desc: 'Нажмите на сервер, чтобы подключиться. Выключенную страну VWARD сам не выбирает.' });
 }
 async function vlessCountry(name, code, on) {
   let r;
@@ -5484,7 +5489,7 @@ function portableBackups() {
   const options = x.names && x.names.length ?
     '<label>Список <select class="input" data-portable-list aria-label="Список для экспорта"><option value="">Выберите список</option>' +
       x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
-  return '<div class="field"><p class="panel-desc"><b>Перенос настроек (предпросмотр)</b>. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
+  return '<div class="field"><p class="panel-desc"><b>Перенос настроек</b> ' + maturityTag('preview') + '. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
     '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
     options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
     (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
@@ -6809,13 +6814,12 @@ function localReportPanel() {
   const local = '<p class="seg-note muted">Файл сохраняется на устройство. Сетевые проверки не запускаются.</p>' +
     '<div class="panel-actions">' + btn('diag-save-local', 'download', 'Сохранить диагностику', 'primary',
       LOCAL_REPORT_BUSY ? ' disabled aria-busy="true"' : '') + '</div>';
-  const sending = '<dl class="kv">' + ctrlRow('Состояние', '<span class="pill warn">В разработке</span>',
-    'Сервер приёма отчётов пока не подключён.') + '</dl>' +
+  const sending = '<p class="seg-note muted">Сервер приёма отчётов пока не подключён.</p>' +
     '<div class="seg-slider" role="group" aria-label="Режим отправки диагностики" data-i="0">' +
     '<i class="seg-thumb" aria-hidden="true"></i><button type="button" aria-pressed="true" disabled>Выкл</button>' +
     '<button type="button" aria-pressed="false" disabled>Вручную</button>' +
     '<button type="button" aria-pressed="false" disabled>Авто</button></div>';
-  return panel('Локальный отчёт', local) + panel('Отправка диагностики', sending);
+  return panel('Локальный отчёт', local) + panel('Отправка диагностики', sending, { maturity: 'development' });
 }
 async function saveLocalReport() {
   if (LOCAL_REPORT_BUSY) return;

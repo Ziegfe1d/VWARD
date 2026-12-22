@@ -34,8 +34,7 @@ func TestProductCGIObservation(t *testing.T) {
 	if _, e := exec.LookPath("jq"); e != nil {
 		t.Skip("CGI requires jq")
 	}
-	dir := t.TempDir()
-	_ = os.Chmod(dir, 0700)
+	dir := metricsTestDir(t)
 	nonce, _ := newReceiptToken()
 	rules, _ := dnsfilter.Parse(strings.NewReader("block exact ads.example.test\n"))
 	p, e := newProxyWithPolicySource(netip.MustParseAddr("127.0.0.2"), 0, []upstream.Upstream{&productAdUpstream{}}, []string{"example.test"}, "", func() *dnsfilter.Policy { return rules }, nil, nonce)

@@ -6,6 +6,7 @@ import (
 	"github.com/AdguardTeam/dnsproxy/upstream"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/dnsfilter"
 	"github.com/miekg/dns"
+	"golang.org/x/sys/unix"
 	"net/netip"
 	"os"
 	"strings"
@@ -13,9 +14,28 @@ import (
 	"time"
 )
 
+// Metrics receipts deliberately require a private, owned tmpfs. The ordinary
+// Go tempfile directory can be a disk filesystem on a GitHub runner.
+func metricsTestDir(t *testing.T) string {
+	t.Helper()
+	for _, base := range []string{os.TempDir(), "/dev/shm", "/run/shm", "/tmp"} {
+		var st unix.Statfs_t
+		if unix.Statfs(base, &st) != nil || st.Type != unix.TMPFS_MAGIC {
+			continue
+		}
+		dir, err := os.MkdirTemp(base, "vward-metrics-test-")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	t.Fatal("no writable tmpfs available for real metrics receipt test")
+	return ""
+}
+
 func TestProductReport(t *testing.T) {
-	dir := t.TempDir()
-	_ = os.Chmod(dir, 0700)
+	dir := metricsTestDir(t)
 	nonce, err := newReceiptToken()
 	if err != nil {
 		t.Fatal(err)
