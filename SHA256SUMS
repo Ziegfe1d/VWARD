@@ -826,10 +826,10 @@ d6e19fb6c9ae271b1a71b103d58c2fcee2031d19bc80f80dbc286f869e141ad0  tools/vward-co
 0be62ab1e0843c0c1da0f3764c9b742ad652083a7c0cfea276087c938fb4e1a8  tools/vward-dns/build-filter.sh
 d3f41254a7a15eb849720a0ee51dcc427a1a6d06bdcd1d56e8091fd624c8f114  tools/vward-dns/build.sh
 cadc2c537dba948472e8d2f44ccb6115b4a0575239f9917b04040eb8accb1d55  tools/vward-dns/cmd/vward-dns-filter/main.go
-c9b41951f32862c87cec033cac11a009c8d2941a43a3d5479d3184a5d1ab4013  tools/vward-dns/dist/vward-dns-linux-amd64
-e6d94aaef2e4b908ef88f97e85d6f60c226be2017f1d999357f615d5b202b541  tools/vward-dns/dist/vward-dns-linux-arm64
-7f184588907d540db91bf25ac5959b228b43fe8e30591e57e74c6b716d2eff62  tools/vward-dns/dist/vward-dns-linux-mips
-9918708f3adcdebbeb718883cd26e8e28289e085d454596f4b4d33f9e0069162  tools/vward-dns/dist/vward-dns-linux-mipsle
+cf6d4b44c5a8c8e1c7d46bb7e780b8931edd92917a845506385dfe22cccd2828  tools/vward-dns/dist/vward-dns-linux-amd64
+a972ed5823036db741b32c531fa6c0b65d38f1dceb6393ab6b6f8b28f77a59e5  tools/vward-dns/dist/vward-dns-linux-arm64
+2feaba4c51a16b2a4dbe73824f85f6379faf9fa79a5daec8391b81caab8de70c  tools/vward-dns/dist/vward-dns-linux-mips
+4adeeb14a67152ea0c298df962f17e504ab8ef90dc8b677774d886edfa412391  tools/vward-dns/dist/vward-dns-linux-mipsle
 9013304b5ebdb13224f706427998616e1a122e2ad48126d197306377fd917d14  tools/vward-dns/domains.txt
 96f9c58e0415b6bbacefbda8e2198a0398d64018d368802c68e535fe08ac49bb  tools/vward-dns/filter-bind-trial.sh
 2dd39141b42e3343a6a7dedafcb12b0e9f019133cd481b2cb9c8a5f22fef69b9  tools/vward-dns/go.mod
