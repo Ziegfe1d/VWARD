@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Keenetic trial and rollback against a local synthetic CLI."""
+"""Exercise release-default DNS preservation; retain the historical write-suite for archived source."""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -21,6 +21,8 @@ DOMAINS = ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com",
 OLD = sorted(f"ip name-server {ip} {d} on OpkgTun0" for ip in ("1.1.1.1", "8.8.8.8") for d in DOMAINS)
 BUSYBOX = shutil.which("busybox")
 SHELL = [BUSYBOX, "sh"] if BUSYBOX else ["sh"]
+if sys.argv[1:] == ["--legacy-write-suite"] and "# VWARD_LEGACY_DNS_PRESERVE_V1" in (HERE / "pilot.sh").read_text():
+    raise SystemExit("Historical mutation assertions require the matching archived controller and supervisor, not this release")
 
 def test_auto_proof_refresh():
     """Only time may refresh; both proof images have to be bounded, owned files."""
@@ -59,6 +61,31 @@ def test_auto_proof_refresh():
 
 subprocess.run([sys.executable, str(HERE / "test-effective-default.py")], check=True, timeout=30)
 test_auto_proof_refresh()
+# An opt-in marker alone only schedules the product's read-only supervisor;
+# absent marker never launches the new path.
+with tempfile.TemporaryDirectory() as fronttd:
+    frontroot=Path(fronttd)
+    marker=frontroot/"opt/var/lib/vward/dns-front/selection"
+    marker.parent.mkdir(parents=True)
+    log=frontroot/"invoked"
+    helper=frontroot/"helper"
+    helper.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$FRONT_LOG"\n'); helper.chmod(0o700)
+    src=(ROOT/"components/runtime/scripts/vward-cron-supervisor.sh").read_text()
+    fn=src[src.index("\ndns_front_tick()") : src.index("\nkeep_route_engine()")]
+    fenv=os.environ|{"VWARD_ROOT_PREFIX":fronttd,"DNS_MEDIA_BIN":str(helper),"FRONT_LOG":str(log)}
+    subprocess.run(SHELL+["-c",fn+"\ndns_front_tick; wait"],env=fenv,check=True,timeout=5)
+    assert not log.exists()
+    marker.write_text("explicit local opt-in")
+    subprocess.run(SHELL+["-c",fn+"\ndns_front_tick; wait"],env=fenv,check=True,timeout=5)
+    # The cron intentionally detaches the helper inside a subshell: the
+    # caller's "wait" cannot wait on that grandchild. Observe completion.
+    deadline=time.monotonic()+3
+    while time.monotonic()<deadline and (not log.exists() or not log.stat().st_size):
+        time.sleep(0.01)
+    assert log.exists() and log.read_text().strip()=="front-supervise", "detached helper did not record its invocation"
+print("DNS_FRONT_SUPERVISOR=PASS")
+subprocess.run([sys.executable, str(HERE / "test-pilot-doh-consent.py")], check=True, timeout=30)
+subprocess.run([sys.executable, str(HERE / "test-pilot-filter-consent.py")], check=True, timeout=30)
 if sys.argv[1:] == ["--proof-only"]:
     print("DNS_AUTO_PROOF_REFRESH=PASS")
     raise SystemExit(0)
@@ -124,8 +151,12 @@ if cmd in ('show running-config', 'show startup-config', 'more flash:startup-con
             print('interface Home\n!')
             sys.exit(1)
         saved = d / 'startup'
+        if os.environ.get('PILOT_STRICT_FRAME') == '1':
+            print('! $$$ Model: Fixture\nsystem\n!')
         print('interface Home\n!')
         print(saved.read_text() if saved.exists() else '')
+        if os.environ.get('PILOT_STRICT_FRAME') == '1':
+            print('!')
         sys.exit(0)
     failed_read = d / 'fail-next-running-read'
     if failed_read.exists():
@@ -190,6 +221,7 @@ if os.environ.get('PILOT_LOST_REPLY') == '1' and cmd == 'no ip name-server 1.1.1
     binary_script.write_text(f"""#!/bin/sh
 case "$1:$3" in
     domains:) printf '%s\n' {' '.join(DOMAINS)} ;;
+    doh-pilot-selection:*) [ -n "${{PILOT_DOH_SELECTION:-}}" ] || exit 1; printf '%s\\n' "$PILOT_DOH_SELECTION" ;;
     probe:53) [ "${{PILOT_BAD_PROBE:-0}}" != 1 ] || exit 1
               if [ "${{PILOT_CACHE_ONLY:-0}}" != 1 ]; then
                   n=$(cat "$PILOT_FIXTURE/forwarded" 2>/dev/null) || n=1
@@ -219,6 +251,7 @@ esac
 #include <unistd.h>
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "serve") == 0) {
+        char logpath[4096];snprintf(logpath,sizeof(logpath),"%s/dns-serve-args",getenv("PILOT_FIXTURE"));FILE *log=fopen(logpath,"w");if(log){for(int i=1;i<argc;i++)fprintf(log,"%s\n",argv[i]);fclose(log);}
         if (getenv("PILOT_IGNORE_TERM")) {
             signal(SIGTERM, SIG_IGN);
             puts("ready");
@@ -271,6 +304,172 @@ int main(int argc, char **argv) {
                         for _, _, server, name in map(str.split, live.read_text().splitlines()[1:]))
         assert active == expected, active
         assert not pending.exists()
+
+    # The current release uses the same real shell, native CLI fixture and
+    # executable/PID proof. Historical write-enabled assertions below are
+    # retained for a matching archived checkout, not the current release.
+    if sys.argv[1:] != ["--legacy-write-suite"]:
+        set_rules([])
+        plan = call("plan")
+        assert plan.returncode == 0 and "current_rules=0" in plan.stdout, plan
+        for action in ("trial", "media-enable"):
+            r = call(action)
+            assert r.returncode != 0 and "legacy_dns_migration_required" in r.stderr, r
+        assert call("auto-sync").returncode == 0
+        assert call("auto-status").stdout.strip() == "state=migration_required"
+        assert not (fake / "mutations").exists(), "new release wrote legacy DNS"
+        supervisor=(ROOT / "components/runtime/scripts/vward-cron-supervisor.sh").read_text()
+        tick_spy=fake / "tick-spy"
+        tick_spy.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\n');tick_spy.chmod(0o700)
+        off_flag=fake / "router-off"
+        def tick(name):
+            body=re.search(r"^"+name+r"\(\)\n\{\n.*?^\}",supervisor,re.M|re.S).group()
+            body=body.replace('( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )','"$DNS_MEDIA_BIN" "$DMT_ACTION"').replace('( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )','"$DNS_MEDIA_BIN" auto-sync')
+            return subprocess.run(SHELL+["-c",body+"\n"+name],env=env|{"DNS_MEDIA_STATE":str(pending.parent),"DNS_MEDIA_BIN":str(tick_spy),"OFF_FLAG":str(off_flag)},text=True,capture_output=True,check=True).stdout.strip()
+        (fake / "tmp/vward-dns-auto.targets").write_text("new discovered targets\n")
+        assert tick("dns_media_tick")=="" and tick("dns_auto_tick")==""
+        net = fake / "sys/class/net/opkgtun0"
+        net.mkdir(parents=True)
+        (net / "ifindex").write_text("13\n")
+        (net / "flags").write_text("0x11\n")
+        media = sorted(f"ip name-server 192.168.1.1:65153 {d}" for d in DOMAINS)
+        scope_hash = hashlib.sha256((HERE / "domains.txt").read_bytes()).hexdigest()
+        record = f"pilot_address=192.168.1.1\ntunnel=OpkgTun0\nscope_sha256={scope_hash}\n"
+        pending.parent.mkdir(parents=True, mode=0o700)
+        owned = pending.with_name("media-owned")
+        enabled = pending.with_name("media-enabled")
+        for path in (owned, enabled):
+            path.write_text(record)
+            path.chmod(0o600)
+        assert tick("dns_media_tick")=="media-reconcile"
+        off_flag.touch();assert tick("dns_media_tick")=="media-reconcile";off_flag.unlink()
+        pidfile = fake / "tmp/vward-dns-media/pid"
+        auto_pid = fake / "tmp/vward-dns-auto/pid"
+        def no_writes():
+            assert not (fake / "mutations").exists(), "routine legacy DNS mutation"
+        def preserve():
+            assert owned.read_text() == enabled.read_text() == record
+            assert pidfile.exists()
+        try:
+            set_rules(media)
+            r=call("media-reconcile")
+            assert r.returncode == 0 and "legacy_dns_preserved" in r.stdout, r
+            assert call("media-status").stdout.strip() == "state=preserved"
+            listener=pidfile.read_text()
+            for action in ("media-enable", "media-disable", "trial"):
+                r=call(action)
+                assert r.returncode != 0 and "legacy_dns_migration_required" in r.stderr, r
+                preserve(); assert pidfile.read_text()==listener
+            no_writes()
+            # Loss/restoration of the tunnel, including cached answer without
+            # a real forwarding counter increment, must not fabricate readiness.
+            (net / "flags").write_text("0x10\n")
+            r=call("media-reconcile")
+            assert r.returncode==0 and "waiting_vpn" in r.stdout, r
+            assert call("media-status").stdout.strip()=="state=waiting_vpn"
+            preserve(); assert pidfile.read_text()==listener
+            (net / "flags").write_text("0x11\n")
+            for knobs,reason in (({"PILOT_BAD_PROBE":"1"}, "keenetic_probe_failed"),
+                                 ({"PILOT_CACHE_ONLY":"1"}, "queries_not_seen_by_vward_dns")):
+                r=call("media-reconcile",**knobs)
+                assert r.returncode and reason in r.stderr,r
+                assert call("media-status").stdout.strip()=="state=resolver_unavailable"
+                assert not (pidfile.parent / "interface").exists()
+                preserve();assert pidfile.read_text()==listener
+            r=call("media-reconcile")
+            assert r.returncode==0 and call("media-status").stdout.strip()=="state=preserved",r
+            # No reattachment or reapply on partial, stale or foreign native rows.
+            for rules in (media[:-1], media+["ip name-server 9.9.9.9 www.youtube.com"]):
+                set_rules(rules)
+                r=call("media-reconcile")
+                assert r.returncode and "legacy_dns_migration_required" in r.stderr,r
+                assert sorted(state.read_text().splitlines())==sorted(rules)
+                preserve();assert pidfile.read_text()==listener
+            set_rules(media[:-1])
+            old_partial_pid=int(listener.split()[0]);os.kill(old_partial_pid,signal.SIGTERM)
+            for _ in range(50):
+                try: os.readlink(f"/proc/{old_partial_pid}/exe")
+                except FileNotFoundError: break
+                time.sleep(.02)
+            r=call("media-reconcile")
+            assert r.returncode and "legacy_dns_migration_required" in r.stderr,r
+            listener=pidfile.read_text()
+            assert int(listener.split()[0])!=old_partial_pid and sorted(state.read_text().splitlines())==media[:-1]
+            set_rules(media)
+            r=call("media-reconcile")
+            assert r.returncode==0 and call("media-status").stdout.strip()=="state=preserved",r
+            # Old executable may still be healthy after atomic package update.
+            replacement=binary.with_suffix(".new")
+            shutil.copy2(binary,replacement);replacement.replace(binary)
+            assert os.readlink(f"/proc/{listener.split()[0]}/exe").endswith(" (deleted)")
+            r=call("media-reconcile")
+            assert r.returncode==0 and "legacy_dns_preserved" in r.stdout,r
+            assert pidfile.read_text()==listener
+            no_writes()
+            # Auto scope retains its own existing journal, regardless of new
+            # target snapshots, disabled toggle, supervisor or updater requests.
+            auto_dir=pending.parent / "auto"
+            auto_dir.mkdir(mode=0o700)
+            scope="probe=auto.example.edu\nauto.example.edu\n"
+            auto_record=f"pilot_address=192.168.1.1\ntunnel=OpkgTun0\nscope_sha256={hashlib.sha256(scope.encode()).hexdigest()}\n"+scope
+            for path in (auto_dir / "media-owned",auto_dir / "media-enabled"):
+                path.write_text(auto_record);path.chmod(0o600)
+            assert tick("dns_auto_tick")=="auto-sync"
+            auto_rule="ip name-server 192.168.1.1:65154 auto.example.edu"
+            set_rules(media+[auto_rule])
+            core=fake / "core-fixture"
+            # Run the real core DNS scope verifier as on prior CI, not an ACK
+            # substitute. It verifies configuration only, not client egress.
+            subprocess.run(["go","build","-o",str(core),"."],cwd=ROOT / "tools/vward-core",check=True)
+            env["VWARD_CORE_BIN"]=str(core)
+            result=call("auto-sync")
+            assert result.returncode==0 and "legacy_dns_preserved" in result.stdout,result
+            assert call("auto-status").stdout.strip()=="state=preserved"
+            old_auto=auto_pid.read_text()
+            etc=fake / "opt/etc/vward/route-engine";etc.mkdir(parents=True)
+            (etc / "dns-auto.off").touch()
+            targets=fake / "tmp/vward-dns-auto.targets";targets.write_text("invalid changed targets\n")
+            r=call("auto-sync")
+            assert r.returncode==0 and auto_pid.read_text()==old_auto,r
+            assert call("auto-suspend").returncode!=0
+            assert all((auto_dir/n).read_text()==auto_record for n in ("media-owned","media-enabled"))
+            no_writes()
+            # Proved old non-empty saved baseline, explicit trial recovery only.
+            # An empty or partial baseline, even with journal, is never cleanup authority.
+            pending.write_text("pilot_address=192.168.1.1\n")
+            pending.chmod(0o600)
+            r=call("restore")
+            assert r.returncode and "legacy_dns_migration_required" in r.stderr and pending.exists(),r
+            no_writes()
+            pending.write_text("pilot_address=192.168.1.1\n"+"\n".join(OLD)+"\n")
+            (fake / "startup").write_text("\n".join(OLD)+"\n")
+            trial_row="ip name-server 192.168.1.1:65153 cdninstagram.com"
+            set_rules(OLD+[trial_row])
+            r=call("restore")
+            assert r.returncode and "legacy_dns_migration_required" in r.stderr and pending.exists(),r
+            no_writes()
+            # Never operate on a trial while active permanent ownership exists.
+            # Only isolated acknowledged baseline can be restored.
+            owned.unlink();enabled.unlink()
+            for name in ("media-owned","media-enabled"):(auto_dir/name).unlink()
+            r=call("restore")
+            assert r.returncode and "dns_restore_unverified" in r.stderr and pending.exists(),r
+            no_writes()
+            r=call("restore",PILOT_STRICT_FRAME="1")
+            assert r.returncode==0 and "original_dns_configuration_restored" in r.stdout,r
+            assert not pending.exists() and sorted(state.read_text().splitlines())==OLD
+            assert (fake/"mutations").read_text().splitlines()==["no "+trial_row]
+        finally:
+            for p in (pidfile,auto_pid):
+                if p.exists():
+                    pid=int(p.read_text().split()[0])
+                    try:
+                        executable=os.readlink(f"/proc/{pid}/exe")
+                        if executable.removesuffix(" (deleted)")==str(binary):os.kill(pid,signal.SIGTERM)
+                    except ProcessLookupError:pass
+                    except FileNotFoundError:pass
+        print("PILOT_LEGACY_PRESERVATION=PASS")
+        raise SystemExit(0)
 
     set_rules([])
     result = call("plan")
@@ -644,8 +843,15 @@ int main(int argc, char **argv) {
             assert (fake / "mutations").read_text() == before and not auto_owned.exists()
             assert call("auto-status").stdout.strip() == "state=snapshot_changed"
         targets.write_text(target_snapshot)
-        r = call("auto-sync", PILOT_REFRESH_AUTO_SNAPSHOT="timestamp")
+        selection = "a" * 64
+        r = call("auto-sync", PILOT_REFRESH_AUTO_SNAPSHOT="timestamp", PILOT_DOH_SELECTION=selection)
         assert r.returncode == 0 and "result=media_dns_enabled" in r.stdout, r
+        run_dir = fake / "tmp/vward-dns-auto"
+        args = (fake / "dns-serve-args").read_text().splitlines()
+        for flag, value in (("-service-intents",fake/"opt/etc/vward/doh-service-intents.private"),("-service-catalog",fake/"opt/etc/vward/doh-catalog.private"),("-service-inventory",fake/"opt/share/vward/console/services-catalog.json"),("-service-approval-dir",run_dir)):
+            assert args[args.index(flag)+1] == str(value), args
+        approval=(run_dir/"doh-approved").read_text().split()
+        assert approval[:2] == (run_dir/"pid").read_text().split() and approval[-1]==selection, approval
         assert sorted(state.read_text().splitlines()) == sorted([unrelated, custom_rule, auto_rule])
         assert call("auto-status").stdout.strip() == "state=ready"
         (net / "flags").write_text("0x10\n")

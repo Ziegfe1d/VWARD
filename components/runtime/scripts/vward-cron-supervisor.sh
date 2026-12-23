@@ -494,25 +494,32 @@ DNS_MEDIA_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
 DNS_MEDIA_BIN=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
 dns_media_tick()
 {
-    [ -e "$DNS_MEDIA_STATE/media-owned" ] || [ -e "$DNS_MEDIA_STATE/media-enabled" ] || return 0
+    [ -e "$DNS_MEDIA_STATE/media-owned" ] || [ -L "$DNS_MEDIA_STATE/media-owned" ] ||
+        [ -e "$DNS_MEDIA_STATE/media-enabled" ] || [ -L "$DNS_MEDIA_STATE/media-enabled" ] || return 0
     [ -x "$DNS_MEDIA_BIN" ] || return 0
-    # The helper shares the existing route lock. When VWARD is switched off,
-    # finish removing any owned bindings left by an interrupted operation.
+    # Existing DNS rows can still point here even when VWARD is switched off.
+    # Keep the legacy listener until a verified replacement is admitted.
     DMT_ACTION=media-reconcile
-    [ ! -e "$OFF_FLAG" ] || DMT_ACTION=media-disable
     ( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )
 }
 
 dns_auto_tick()
 {
     [ -x "$DNS_MEDIA_BIN" ] || return 0
-    if [ ! -e "$DNS_MEDIA_STATE/auto/media-owned" ] && [ ! -e "$DNS_MEDIA_STATE/auto/media-enabled" ]; then
-        [ ! -e "$OFF_FLAG" ] && [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}/dns-auto.off" ] || return 0
-        [ -r "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" ] || return 0
-        { IFS= read -r DMT_HEADER && IFS= read -r DMT_OWNER && IFS= read -r DMT_OBSERVED && IFS= read -r DMT_NAME; } < "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" || return 0
-        [ -n "$DMT_NAME" ] || return 0
-    fi
+    # Newly detected targets cannot attach legacy DNS rows. Avoid spawning a
+    # no-op helper every minute when there is no previous ownership to keep.
+    [ -e "$DNS_MEDIA_STATE/auto/media-owned" ] || [ -L "$DNS_MEDIA_STATE/auto/media-owned" ] ||
+        [ -e "$DNS_MEDIA_STATE/auto/media-enabled" ] || [ -L "$DNS_MEDIA_STATE/auto/media-enabled" ] || return 0
     ( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )
+}
+
+dns_front_tick()
+{
+    # Only an explicitly opted-in, owner-selected existing native profile.
+    # The binary revalidates the profile and all protected paths before serving.
+    [ -e "${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/dns-front/selection" ] || return 0
+    [ -x "$DNS_MEDIA_BIN" ] || return 0
+    ( $UNNICE "$DNS_MEDIA_BIN" front-supervise </dev/null >/dev/null 2>&1 & )
 }
 
 keep_route_engine()
@@ -1010,6 +1017,7 @@ while :; do
     if [ $((TICK % WATCH_EVERY)) -eq 0 ]; then
         dns_media_tick
         dns_auto_tick
+        dns_front_tick
     fi
 
     # Until the next round; what another agent asks is done at once, the rounds keep their time.

@@ -20,11 +20,12 @@ import (
 type Journal struct{ Dir string }
 
 type Pending struct {
-	Op       string            `json:"op"`
-	Commands []string          `json:"commands"`
-	Undo     []string          `json:"undo"`
-	Pre      map[string]string `json:"pre"`  // area -> fingerprint before
-	Post     map[string]string `json:"post"` // area -> expected fingerprint after
+	Op               string            `json:"op"`
+	Commands         []string          `json:"commands"`
+	Undo             []string          `json:"undo"`
+	Pre              map[string]string `json:"pre"`                          // area -> fingerprint before
+	Post             map[string]string `json:"post"`                         // area -> expected fingerprint after
+	RequireSaveProof bool              `json:"require_save_proof,omitempty"` // do not infer a persisted result from the running config
 }
 
 type Outcome struct {
@@ -143,7 +144,26 @@ func (j *Journal) Begin(p Pending) error {
 		return err
 	}
 	b, _ := json.MarshalIndent(p, "", " ")
-	return writeAtomic(filepath.Join(j.dir(p.Op), "pending"), b)
+	if err := writeAtomic(filepath.Join(j.dir(p.Op), "pending"), b); err != nil {
+		return err
+	}
+	if p.RequireSaveProof {
+		// The operation directory itself must survive a restart, not only
+		// the bytes of its pending record. Refuse before any router write
+		// if the filesystem could not persist the new directory entries.
+		for _, path := range []string{j.dir(p.Op), j.Dir, filepath.Dir(j.Dir)} {
+			dir, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			err = dir.Sync()
+			dir.Close()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Finish: the outcome record (done, failed or unknown).

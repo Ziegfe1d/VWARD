@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,6 +105,16 @@ with tempfile.TemporaryDirectory() as t:
         p.unlink(missing_ok=True)
         return out
 
+    # A failed mandatory pre-list backup must refuse to invoke the core or
+    # issue a router write. The default snapshot path stays in the test root.
+    blocked = tmp / "blocked-snapshot"
+    blocked.write_text("not a directory")
+    env["VWARD_SNAPSHOT_DIR"] = str(blocked / "child")
+    rc, out = run("list", "clear", "domain-list2")
+    if rc == 0 or "error=backup_failed" not in out or calls() or writes() or cfg.read_text() != RUNNING:
+        fail(f"backup failure not held: rc={rc} out={out}")
+    del env["VWARD_SNAPSHOT_DIR"]
+
     # Through the core: the right call, nothing written through ndmc, the core's answer.
     cases = [
         (("list-domain", "add", "domain-list1", "ytimg.com"), "list add domain-list1 ytimg.com"),
@@ -124,6 +135,16 @@ with tempfile.TemporaryDirectory() as t:
         got = calls()
         if rc != 0 or "result=changed" not in out or got != [want] or writes():
             fail(f"{args}: rc={rc} out={out} core={got}")
+    # Verify a real private archive, rather than a success stub. The native
+    # transaction's independent persistence tests live in the Go/RCI suite.
+    snapshots = tmp / "root/opt/var/backups/vward/snapshots"
+    archives = list(snapshots.glob("vward-*-prelist.tar.gz"))
+    if len(archives) != 1 or archives[0].stat().st_mode & 0o777 != 0o600:
+        fail(f"prelist snapshot missing or insecure: {archives}")
+    with tarfile.open(archives[0]) as backup:
+        actual = backup.extractfile("./router-running-config.txt").read().decode()
+        if actual != RUNNING or "kind=prelist" not in backup.extractfile("./backup.meta").read().decode():
+            fail("prelist snapshot content differs")
     (tmp / "core.result").write_text("unchanged")
     rc, out = run("list-domain", "add", "domain-list1", "new.example.com")
     if rc != 0 or "result=unchanged" not in out:

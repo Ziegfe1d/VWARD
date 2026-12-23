@@ -172,7 +172,17 @@ run_one()
     trap 'ads_lock_release "$LOCK"' EXIT
     trap 'exit 1' HUP INT TERM
     recover_jobs || ads_die "cannot recover job spool"
-    jw_job="$(find "$QUEUED" -type f -name '*.job' 2>/dev/null | LC_ALL=C sort | sed -n '1p')"
+    if [ "${1:-}" = native ]; then
+        # The same spool lock protects both modes. Never claim a legacy job
+        # merely because a user requested a native rule snapshot.
+        jw_job="$(for jf in "$QUEUED"/*.job; do
+            [ -f "$jf" ] && [ ! -L "$jf" ] || continue
+            IFS='|' read -r jn_id jn_type jn_arg jn_created < "$jf"
+            [ "$jn_type" = filter-sources-update ] && printf '%s\n' "$jf"
+        done | LC_ALL=C sort | sed -n '1p')"
+    else
+        jw_job="$(find "$QUEUED" -type f -name '*.job' 2>/dev/null | LC_ALL=C sort | sed -n '1p')"
+    fi
     [ -n "$jw_job" ] || { echo "JOB_WORKER=IDLE"; return 0; }
     jw_base="$(basename "$jw_job")"; jw_running="$RUNNING/$jw_base"
     mv "$jw_job" "$jw_running" || ads_die "cannot claim queued job"
@@ -228,7 +238,7 @@ drain()
 {
     jd_n=0
     while [ "$jd_n" -lt 20 ]; do
-        jd_out=$("$0" worker 2>/dev/null)
+        jd_out=$("$0" worker "${1:-}" 2>/dev/null)
         case "$jd_out" in *JOB_WORKER=IDLE*|*JOB_WORKER=BUSY*|'') break ;; esac
         jd_n=$((jd_n + 1))
     done
@@ -237,9 +247,10 @@ drain()
 
 case "${1:-status}" in
     enqueue) [ -n "${2:-}" ] || ads_die "job type required"; enqueue "$2" "${3:-}" ;;
-    worker) run_one ;;
+    worker) run_one "${2:-}" ;;
     cancel) cancel "${2:-}" ;;
     drain) drain ;;
+    drain-native) drain native ;;
     status)
         echo "JOB_QUEUE=$(find "$QUEUED" -type f -name '*.job' 2>/dev/null | wc -l | tr -d ' ')"
         # The queue itself, oldest first: id|type|arg|queued epoch (at most 20).

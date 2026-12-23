@@ -30,7 +30,7 @@ m = re.search(r"^vward_isp_control\(\) \{\n.*?^\}\n", lib, re.S | re.M)
 if not m:
     fail("missing vward_isp_control")
 fn = m.group(0)
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)

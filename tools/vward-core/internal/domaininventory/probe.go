@@ -238,3 +238,46 @@ func summarize(raw []byte, group string) (observed, error) {
 	x.image = sha256.Sum256(b)
 	return x, nil
 }
+
+// NativeConfigurationPair reads two complete RCI running frames bracketing
+// an independent native flash read. No retained raw config or credentials.
+// Strict frame equality is intentional: unknown formatting or truncation is a hold.
+func NativeConfigurationPair(ctx context.Context, full func() (string, error)) (string, error) {
+	return nativeConfigurationPair(ctx, full, execReader("/bin/ndmc"))
+}
+func nativeConfigurationPair(ctx context.Context, full func() (string, error), read reader) (string, error) {
+	get := func() (string, error) {
+		raw, e := full()
+		if e != nil {
+			return "", e
+		}
+		return validNativeFrame([]byte(raw))
+	}
+	a, e := get()
+	if e != nil {
+		return "", e
+	}
+	saved, e := read(ctx, startup)
+	if e != nil {
+		return "", e
+	}
+	b, e := validNativeFrame(saved)
+	if e != nil {
+		return "", e
+	}
+	c, e := get()
+	if e != nil {
+		return "", e
+	}
+	if a != b || b != c {
+		return "", errShape
+	}
+	return a, nil
+}
+func validNativeFrame(raw []byte) (string, error) {
+	b := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	if _, e := summarize(b, "VwardNativeInventorySentinel"); e != nil {
+		return "", e
+	}
+	return string(b), nil
+}

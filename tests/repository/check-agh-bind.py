@@ -35,7 +35,7 @@ def fail(msg):
 
 fns = ENGINE[ENGINE.index("valid_fqdn()\n"):ENGINE.index("restore_adaptive_from_persist()\n")] + \
     ENGINE[ENGINE.index("AGH_BIND=\"${VWARD_AGH_BINDINGS"):ENGINE.index("handle_host()\n")]
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:

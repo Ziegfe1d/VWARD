@@ -9,6 +9,8 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filterprofile"
 	"github.com/miekg/dns"
 	"io"
+	"sort"
+	"strings"
 )
 
 const filterStatsName = "filter-stats.vward-dns.invalid."
@@ -51,4 +53,38 @@ func reviewFilterProfile(args []string, r io.Reader, w io.Writer) error {
 	}
 	_, err = fmt.Fprintf(w, "source=%s format=%s sha256=%s rules=%d policy_bytes=%d activation=none\n", *id, format, c.Source().Digest, c.Unique(), c.PolicyBytes())
 	return err
+}
+
+// The device list is returned only through the private loopback receipt
+// challenge; it contains opaque IDs and counters, never names, IPs or domains.
+func directStatsAnswer(req *dns.Msg, m *filtermeter.Meter, enabled bool) *dns.Msg {
+	s := m.Snapshot()
+	state := 0
+	if enabled {
+		state = 1
+	}
+	chunks := []string{fmt.Sprintf("v2 enabled=%d total=%d blocked=%d unknown_total=%d unknown_blocked=%d", state, s.Total.Total, s.Total.Blocked, s.Unattributed.Total, s.Unattributed.Blocked)}
+	ids := make([]filtermeter.ID, 0, len(s.Devices))
+	for id := range s.Devices {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		c := s.Devices[id]
+		chunks = append(chunks, fmt.Sprintf("%d %d %d", id, c.Total, c.Blocked))
+	}
+	q := new(dns.Msg).SetReply(req)
+	q.Answer = []dns.RR{&dns.TXT{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: chunks}}
+	return q
+}
+
+func globalStatsAnswer(req *dns.Msg, m *filtermeter.Meter, enabled, direct bool, generation string) *dns.Msg {
+	r := directStatsAnswer(req, m, enabled)
+	rr := r.Answer[0].(*dns.TXT)
+	kind := 0
+	if direct {
+		kind = 1
+	}
+	rr.Txt[0] = fmt.Sprintf("v3 direct=%d generation=%s %s", kind, generation, strings.TrimPrefix(rr.Txt[0], "v2 "))
+	return r
 }

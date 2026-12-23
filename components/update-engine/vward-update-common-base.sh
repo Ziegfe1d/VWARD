@@ -53,12 +53,17 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.14
+VU_ENGINE_VERSION=2.0.15
+# Signed releases with the legacy-DNS migration require this engine floor.
+VU_DNS_MIGRATION_ENGINE_FLOOR=2.0.15
 minimum_updater_version=$VU_ENGINE_VERSION
 manifest_v2_url=
 
 VU_REQUEST_MARKER=${VU_ROOT_PREFIX}/tmp/vward-update-requested
 VU_BARRIER_LOCK=${VU_ROOT_PREFIX}/tmp/vward-update.lock
+VU_DNS_PRESERVE_DIR=
+VU_DNS_PRESERVE_MANIFEST=
+VU_DNS_RECOVERY=0
 VU_REQUEST_OWNED=0
 VU_BARRIER_OWNED=0
 VU_LOCK_OWNED=0
@@ -983,7 +988,7 @@ vu_safe_target() {
     case "$target" in
         /opt/bin/vward-dns-media.sh|/opt/share/vward/dns-media/domains.txt) return 0 ;;
         /opt/share/vward/dns-media/vward-dns-linux-mipsle|/opt/share/vward/dns-media/vward-dns-linux-mips|/opt/share/vward/dns-media/vward-dns-linux-arm64|/opt/share/vward/dns-media/vward-dns-linux-amd64) return 0 ;;
-        /opt/bin/vward-route-test.sh|/opt/bin/vward-route-reconciler.sh|/opt/bin/vward-route-hints-update.sh|/opt/bin/vward-housekeeping.sh|/opt/bin/vward-route-resolve4.sh|/opt/bin/vward-route.sh|/opt/bin/vward-route-engine.sh|/opt/bin/vward-route-discovery.sh|/opt/bin/vward-cron-supervisor.sh|/opt/bin/vward-sentinel.sh|/opt/bin/vward-sentinel-act.sh|/opt/bin/vward-off.sh|/opt/bin/vward-policy-chain.sh|/opt/bin/vward-policy-audit.sh|/opt/bin/vward-policy-reconcile.sh|/opt/bin/vward-policy-sync.sh|/opt/bin/vward-wan-guard.sh|/opt/bin/vward-wan-recovery.sh|/opt/bin/vward-tunnel-guard.sh|/opt/bin/vward-tunnel-health.sh|/opt/bin/vward-awg-engine.sh|/opt/bin/vward-vless-engine.sh|/opt/bin/vward-tunnel-quality.sh|/opt/lib/vward/vward-device-profile.sh|/opt/lib/vward/vward-runtime-admission.sh|/opt/lib/vward/vward-entware-pkg.sh|/opt/lib/vward/vward-dns-mode.sh|/opt/lib/vward/vward-vpn-engines.sh|/opt/lib/vward/vward-components-status.sh|/opt/etc/init.d/S89vward-update-recovery|/opt/etc/init.d/S90crond|/opt/etc/init.d/S91vward-route-engine|/opt/etc/init.d/S92vward-runtime|/opt/etc/init.d/S93vward-console|/opt/share/vward/console/lighttpd.conf|/opt/share/vward/console/www/index.html|/opt/share/vward/console/www/assets/vward-console.css|/opt/share/vward/console/www/assets/vward-console.js|/opt/share/vward/console/www/cgi-bin/api.cgi|/opt/bin/vward-console-config.sh|/opt/share/vward/settings-registry.json|/opt/share/vward/console/services-catalog.json|/opt/share/vward/package-map.tsv|/opt/share/vward/VERSION) return 0 ;;
+        /opt/bin/vward-route-test.sh|/opt/bin/vward-route-reconciler.sh|/opt/bin/vward-route-hints-update.sh|/opt/bin/vward-housekeeping.sh|/opt/bin/vward-route-resolve4.sh|/opt/bin/vward-route.sh|/opt/bin/vward-route-engine.sh|/opt/bin/vward-route-discovery.sh|/opt/bin/vward-busybox-recover.sh|/opt/bin/vward-cron-supervisor.sh|/opt/bin/vward-sentinel.sh|/opt/bin/vward-sentinel-act.sh|/opt/bin/vward-off.sh|/opt/bin/vward-policy-chain.sh|/opt/bin/vward-policy-audit.sh|/opt/bin/vward-policy-reconcile.sh|/opt/bin/vward-policy-sync.sh|/opt/bin/vward-wan-guard.sh|/opt/bin/vward-wan-recovery.sh|/opt/bin/vward-tunnel-guard.sh|/opt/bin/vward-tunnel-health.sh|/opt/bin/vward-awg-engine.sh|/opt/bin/vward-vless-engine.sh|/opt/bin/vward-tunnel-quality.sh|/opt/lib/vward/vward-device-profile.sh|/opt/lib/vward/vward-runtime-admission.sh|/opt/lib/vward/vward-entware-pkg.sh|/opt/lib/vward/vward-dns-mode.sh|/opt/lib/vward/vward-vpn-engines.sh|/opt/lib/vward/vward-components-status.sh|/opt/etc/init.d/S89vward-update-recovery|/opt/etc/init.d/S90crond|/opt/etc/init.d/S91vward-route-engine|/opt/etc/init.d/S92vward-runtime|/opt/etc/init.d/S93vward-console|/opt/share/vward/console/lighttpd.conf|/opt/share/vward/console/www/index.html|/opt/share/vward/console/www/assets/vward-console.css|/opt/share/vward/console/www/assets/vward-console.js|/opt/share/vward/console/www/cgi-bin/api.cgi|/opt/bin/vward-console-config.sh|/opt/share/vward/settings-registry.json|/opt/share/vward/console/services-catalog.json|/opt/share/vward/package-map.tsv|/opt/share/vward/VERSION) return 0 ;;
         /opt/bin/vward-wifi-client-monitor.sh|/opt/bin/vward-wifi-client-analyze.sh|/opt/bin/vward-wifi-client-control.sh|/opt/bin/vward-wifi-client-scheduler.sh) return 0 ;;
         /opt/bin/vward-ads-privacy-guard.sh|/opt/bin/vward-ads-privacy-sources-update.sh|/opt/bin/vward-ads-privacy-publish.sh|/opt/bin/vward-ads-privacy-probe.sh|/opt/bin/vward-ads-privacy-control.sh|/opt/bin/vward-ads-privacy-scheduler.sh|/opt/bin/vward-ads-privacy-settings.sh|/opt/bin/vward-ads-privacy-source-control.sh|/opt/bin/vward-ads-privacy-query-read.sh|/opt/bin/vward-ads-privacy-view.sh|/opt/bin/vward-ads-privacy-clients.sh|/opt/bin/vward-ads-privacy-dns-guard.sh|/opt/bin/vward-ads-privacy-route-dns.sh|/opt/bin/vward-ads-privacy-rules-rebuild.sh|/opt/bin/vward-ads-privacy-job.sh|/opt/bin/vward-ads-privacy-health.sh|/opt/bin/vward-ads-privacy-https.sh) return 0 ;;
         /opt/bin/vward-domain-classifier.sh|/opt/bin/vward-domain-migrate-dry-run.sh|/opt/lib/vward/vward-domain-classifier-lib.sh) return 0 ;;
@@ -1253,6 +1258,16 @@ vu_routing_request_thaw() {
 # survived its coordinator and made incomplete state visible after the first
 # EDIT check. A request marker freezes new admission, not an already issued IO.
 vu_routing_quiet_check() {
+    # A staged exclusive service may have a durable native route but no
+    # published selection. Do not replace its controller while unresolved.
+    for vu_sb_pending in "$VU_ROOT_PREFIX/opt/var/lib/vward/core-journal"/service-bootstrap-*/pending; do
+        [ -e "$vu_sb_pending" ] || [ -L "$vu_sb_pending" ] || continue
+        vu_sb_dir=${vu_sb_pending%/pending}
+        if [ -f "$vu_sb_dir/done" ] && [ ! -L "$vu_sb_dir/done" ] &&
+            jq -e '.state == "done" and .saved == true' "$vu_sb_dir/done" >/dev/null 2>&1; then continue; fi
+        VU_QUIESCE_WHY=service-bootstrap-pending
+        return 1
+    done
     vu_rq_root=$VU_ROOT_PREFIX/opt/var/lib/vward/routing
     [ -e "$vu_rq_root" ] || [ -L "$vu_rq_root" ] || return 0
     VU_QUIESCE_WHY=routing-admission
@@ -1322,29 +1337,228 @@ vu_barrier_request_publish() {
     return "$vu_rr_publish_rc"
 }
 
-vu_dns_auto_quiesce() {
-    VU_DNS_QUIESCE_WHY=
-    vu_da_state=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}/auto
-    for vu_da_file in "$vu_da_state/media-owned" "$vu_da_state/media-enabled"; do
-        if [ -e "$vu_da_file" ] || [ -L "$vu_da_file" ]; then
-            vu_da_controller=$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh
-            [ -x "$vu_da_controller" ] || { VU_DNS_QUIESCE_WHY=controller_missing; return 1; }
-            if ! vu_da_output=$(VWARD_DNS_AUTO_UPDATE_TOKEN="$VU_LOCK_TOKEN" "$vu_da_controller" auto-suspend 2>&1); then
-                # The controller may also print device diagnostics. Only known
-                # error codes may leave this call and reach persistent logs.
-                VU_DNS_QUIESCE_WHY=$(printf '%s\n' "$vu_da_output" | awk '
-                    /^error=(dns_auto_sync_busy|route_change_busy|updater_busy|prior_trial_requires_restore|routing_journal_present|admission_library_missing|work_directory|profile_missing|profile_unavailable|unsafe_state_directory|missing_recovery_record|invalid_recovery_record|invalid_media_dns_state|cannot_disable_media_dns|dns_restore_unverified|resolver_stop_unverified|cannot_clear_recovery_record)$/ {
-                        print substr($0, 7); exit
-                    }')
-                VU_DNS_QUIESCE_WHY=${VU_DNS_QUIESCE_WHY:-controller_failed}
-                return 1
-            fi
-            [ ! -e "$vu_da_state/media-owned" ] && [ ! -L "$vu_da_state/media-owned" ] &&
-                [ ! -e "$vu_da_state/media-enabled" ] && [ ! -L "$vu_da_state/media-enabled" ] ||
-                { VU_DNS_QUIESCE_WHY=ownership_still_present; return 1; }
-            break
+# An old installed pilot would remove its active per-domain DNS rows on
+# auto-suspend. Do not execute it during a release migration. Only a verified
+# candidate that declares preservation may be installed over legacy ownership.
+vu_dns_preserve_candidate() {
+    vu_dp_dir=${VU_DNS_PRESERVE_DIR:-}
+    vu_dp_manifest=${VU_DNS_PRESERVE_MANIFEST:-}
+    [ -n "$vu_dp_dir" ] && [ -f "$vu_dp_manifest" ] && [ -f "$vu_dp_dir/package-manifest.json" ] || return 1
+    vu_dp_target=/opt/bin/vward-dns-media.sh
+    vu_dp_schema=$(vu_manifest_schema "$vu_dp_manifest") || return 1
+    vu_dp_rows=$(jq -er --arg t "$vu_dp_target" '[.files[]|select(.target==$t)] | if length==1 then .[0] | [.source,.sha256] | @tsv elif length==0 then "unchanged" else error("duplicate") end' "$vu_dp_dir/package-manifest.json") || return 1
+    if [ "$vu_dp_schema" = 2 ]; then
+        vu_dp_signed=$(jq -er --arg t "$vu_dp_target" '[.signed.files[]|select(.target==$t)] | if length==1 then .[0].sha256 else error("missing or duplicate") end' "$vu_dp_manifest") || return 1
+    else
+        # Schema-1 package index came from the already digest/signature-checked
+        # archive; unchanged installed files are not separately signed here.
+        [ "$vu_dp_schema" = 1 ] && [ "$vu_dp_rows" != unchanged ] || return 1
+        vu_dp_signed=
+    fi
+    if [ "$vu_dp_rows" = unchanged ]; then
+        vu_dp_file=$VU_ROOT_PREFIX$vu_dp_target
+        vu_dp_expected=$vu_dp_signed
+    else
+        vu_dp_source=$(printf '%s\n' "$vu_dp_rows" | cut -f1)
+        vu_dp_expected=$(printf '%s\n' "$vu_dp_rows" | cut -f2)
+        case "$vu_dp_source" in ''|..|/*|*../*|../*|*/..) return 1 ;; esac
+        [ -z "$vu_dp_signed" ] || [ "$vu_dp_signed" = "$vu_dp_expected" ] || return 1
+        vu_dp_file=$vu_dp_dir/$vu_dp_source
+    fi
+    [ "${#vu_dp_expected}" -eq 64 ] || return 1
+    case "$vu_dp_expected" in *[!0-9a-f]*) return 1 ;; esac
+    [ -f "$vu_dp_file" ] && [ ! -L "$vu_dp_file" ] || return 1
+    vu_dp_hash=$(sha256sum "$vu_dp_file") || return 1
+    [ "${vu_dp_hash%% *}" = "$vu_dp_expected" ] &&
+        grep -qxF '# VWARD_LEGACY_DNS_PRESERVE_V1' "$vu_dp_file"
+}
+
+# Retaining native rows is not enough if a rollback would revive the old
+# writing controller. A legacy installation requires a separately committed
+# preserving baseline before a program transaction can safely start.
+vu_dns_legacy_present() {
+    vu_dl_root=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}
+    for vu_dl_record in "$vu_dl_root/pending" "$vu_dl_root/media-owned" "$vu_dl_root/media-enabled" "$vu_dl_root/auto/media-owned" "$vu_dl_root/auto/media-enabled"; do
+        if [ -e "$vu_dl_record" ] || [ -L "$vu_dl_record" ]; then return 0; fi
+    done
+    return 1
+}
+vu_dns_preserving_helper() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] &&
+        grep -qxF '# VWARD_LEGACY_DNS_PRESERVE_V1' "$1"
+}
+
+# The only admitted old rollback baseline is the exact published 39.31 helper.
+# Its signed candidate must be verified by the new adopted engine BEFORE this
+# bridge is run. V1 uses the same release's signed v2 receipt for target digest.
+VU_DNS_3931_HELPER_SHA=6a0454ff7546e9da0ae1bf46d755110ff2efc3a50c4fc7af856f81f5e6b6028f
+vu_dns_baseline_eligible() {
+    [ "$(vu_installed_version)" = 0.2.0-rc.2.fix.39.31 ] || return 1
+    vu_db_old=$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh
+    [ -f "$vu_db_old" ] && [ ! -L "$vu_db_old" ] && [ -O "$vu_db_old" ] &&
+        [ "$(vu_file_mode "$vu_db_old")" = 755 ] &&
+        [ "$(sha256sum "$vu_db_old" | awk '{print $1}')" = "$VU_DNS_3931_HELPER_SHA" ] || return 1
+    vu_db_arch=$(vu_dns_arch) || return 1
+    case "$vu_db_arch" in
+      amd64) vu_db_oldbin_sha=d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b ;;
+      arm64) vu_db_oldbin_sha=b6b20717909952a6de63d395f687f3be5b9e8f970971b04bdafd14832c51c93f ;;
+      mips) vu_db_oldbin_sha=41fe202efd31508677bdb41e6072c5bc01255e54f177925e695624305b42705e ;;
+      mipsle) vu_db_oldbin_sha=eba9339a829785bba1915a6841c510b61bf63d2d2ec37e11085808783e5ff63f ;;
+      *) return 1 ;;
+    esac
+    vu_db_oldbin=$VU_ROOT_PREFIX/opt/share/vward/dns-media/vward-dns-linux-$vu_db_arch
+    [ -x "$vu_db_oldbin" ] && [ -f "$vu_db_oldbin" ] && [ ! -L "$vu_db_oldbin" ] && [ -O "$vu_db_oldbin" ] &&
+      [ "$(sha256sum "$vu_db_oldbin" | awk '{print $1}')" = "$vu_db_oldbin_sha" ] || return 1
+    vu_manifest_requires_dns_migration "$VU_DNS_PRESERVE_MANIFEST" &&
+        vu_dns_migration_engine_admit "$VU_DNS_PRESERVE_MANIFEST" || return 1
+    # The candidate was independently verified by the adopted engine. For v1,
+    # require the same target SHA in the signed v2 whole-release receipt.
+    if [ "$(vu_manifest_schema "$VU_DNS_PRESERVE_MANIFEST")" = 2 ]; then
+        vu_db_manifest=$VU_DNS_PRESERVE_MANIFEST
+    else
+        vu_db_manifest=$SELF_DIR/engine-release-manifest.json
+    fi
+    [ "$(jq -er '[.signed.files[]|select(.target=="/opt/bin/vward-dns-media.sh")]|if length==1 and .[0].mode=="0755" then .[0].sha256 else error("target") end' "$vu_db_manifest")" = "$vu_dp_expected" ] || return 1
+    grep -qxF '# VWARD_LEGACY_DNS_PRESERVE_V1' "$vu_dp_file"
+}
+vu_dns_baseline_scope() {
+    # Never export domains/client data. Bind the exact immutable ownership
+    # record bytes in both scopes, including absence, and recheck under lock.
+    vu_bs_root=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}
+    for vu_bs_file in "$vu_bs_root/media-owned" "$vu_bs_root/media-enabled" "$vu_bs_root/auto/media-owned" "$vu_bs_root/auto/media-enabled"; do
+        if [ -e "$vu_bs_file" ] || [ -L "$vu_bs_file" ]; then
+            [ -f "$vu_bs_file" ] && [ ! -L "$vu_bs_file" ] && [ -O "$vu_bs_file" ] || return 1
+            vu_bs_sha=$(sha256sum "$vu_bs_file") || return 1
+            printf '%s\n' "${vu_bs_sha%% *}"
+        else printf '%s\n' absent
         fi
     done
+}
+
+# One small monotonic compatibility transaction, separate from program backup.
+# The receipt and old before-image are durable BEFORE atomic helper rename.
+# No old native writer is ever restored by a subsequent program rollback.
+vu_dns_baseline_migrate() (
+    vu_dns_legacy_present || exit 0
+    vu_dns_preserving_helper "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" && exit 0
+    vu_dns_preserve_candidate && vu_dns_baseline_eligible || exit 1
+    vu_bm_dir=$VU_STATE_DIR/legacy-dns-baseline
+    vu_bm_scope=$(vu_dns_baseline_scope) || exit 1
+    vu_bm_sig=$(vu_signed_hash "$vu_db_manifest") || exit 1
+    vu_bm_expected=$vu_dp_expected
+    vu_bm_payload=$vu_dp_file
+    vu_bm_temp=$(umask 077; mktemp "$vu_db_old.compat.XXXXXX") || exit 1
+    trap 'rm -f "$vu_bm_temp"' EXIT
+    (cp "$vu_bm_payload" "$vu_bm_temp" && chmod 0755 "$vu_bm_temp" &&
+      [ "$(sha256sum "$vu_bm_temp" | awk '{print $1}')" = "$vu_bm_expected" ]) || exit 1
+    if [ ! -e "$vu_bm_dir" ] && [ ! -L "$vu_bm_dir" ]; then
+        vu_bm_stage=$(umask 077; mktemp -d "$VU_STATE_DIR/legacy-dns-baseline.XXXXXX") || exit 1
+        (umask 077
+         cp "$vu_db_old" "$vu_bm_stage/before.sh" &&
+         cp "$vu_db_manifest" "$vu_bm_stage/signed-manifest.json" &&
+         printf '%s\n' "$vu_bm_scope" > "$vu_bm_stage/scope.sha256" &&
+         printf 'old_version=0.2.0-rc.2.fix.39.31\nold_sha=%s\nnew_sha=%s\nsigned_hash=%s\n' "$VU_DNS_3931_HELPER_SHA" "$vu_bm_expected" "$vu_bm_sig" > "$vu_bm_stage/receipt") || exit 1
+        sync && mv -T "$vu_bm_stage" "$vu_bm_dir" && sync || exit 1
+    fi
+    [ -d "$vu_bm_dir" ] && [ ! -L "$vu_bm_dir" ] && [ -O "$vu_bm_dir" ] || exit 1
+    for vu_bm_file in before.sh signed-manifest.json scope.sha256 receipt; do
+        [ -f "$vu_bm_dir/$vu_bm_file" ] && [ ! -L "$vu_bm_dir/$vu_bm_file" ] && [ -O "$vu_bm_dir/$vu_bm_file" ] || exit 1
+    done
+    [ "$(sha256sum "$vu_bm_dir/before.sh" | awk '{print $1}')" = "$VU_DNS_3931_HELPER_SHA" ] &&
+      [ "$(vu_state_get new_sha "$vu_bm_dir/receipt")" = "$vu_bm_expected" ] &&
+      [ "$(vu_state_get signed_hash "$vu_bm_dir/receipt")" = "$vu_bm_sig" ] &&
+      cmp -s "$vu_db_manifest" "$vu_bm_dir/signed-manifest.json" &&
+      [ "$(cat "$vu_bm_dir/scope.sha256")" = "$vu_bm_scope" ] &&
+      [ "$(vu_dns_baseline_scope)" = "$vu_bm_scope" ] &&
+      [ "$(sha256sum "$vu_db_old" | awk '{print $1}')" = "$VU_DNS_3931_HELPER_SHA" ] &&
+      [ "$(sha256sum "$vu_db_oldbin" | awk '{print $1}')" = "$vu_db_oldbin_sha" ] || exit 1
+    sync
+    if [ -n "$VU_ROOT_PREFIX" ] && [ "${VWARD_TEST_DNS_BASELINE_FAIL:-}" = before ]; then exit 1; fi
+    mv -f "$vu_bm_temp" "$vu_db_old" && sync || exit 1
+    [ "$(sha256sum "$vu_db_old" | awk '{print $1}')" = "$vu_bm_expected" ] || exit 1
+    if [ -n "$VU_ROOT_PREFIX" ] && [ "${VWARD_TEST_DNS_BASELINE_FAIL:-}" = after ]; then exit 1; fi
+    vu_log INFO "Legacy DNS compatibility baseline prepared independently of program release"
+)
+vu_dns_baseline_status() {
+    vu_ds_dir=$VU_STATE_DIR/legacy-dns-baseline
+    [ -e "$vu_ds_dir" ] || [ -L "$vu_ds_dir" ] || return 0
+    vu_ds_sha=$(vu_state_get new_sha "$vu_ds_dir/receipt" 2>/dev/null) || vu_ds_sha=
+    vu_ds_current=$(sha256sum "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" 2>/dev/null | awk '{print $1}')
+    if [ "$vu_ds_sha" = "$vu_ds_current" ] && [ -n "$vu_ds_sha" ] &&
+       vu_dns_preserving_helper "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh"; then
+        printf '%s\n' 'legacy_dns_compatibility=preserving_baseline'
+    elif [ "$vu_ds_current" = "$VU_DNS_3931_HELPER_SHA" ]; then
+        printf '%s\n' 'legacy_dns_compatibility=prepared_not_applied'
+    else printf '%s\n' 'legacy_dns_compatibility=historical_or_unverified'
+    fi
+    printf 'legacy_dns_program_version=%s\n' "$(vu_installed_version 2>/dev/null || printf unknown)"
+}
+
+# No interruption or native-profile mutation is permitted while a stock
+# foreground listener owns the endpoint. Metadata and cosmetic-only updates
+# can proceed; mixed/unknown packages and recovery must wait.
+vu_front_update_compatible() {
+    vu_fu_dir=$VU_ROOT_PREFIX/tmp/vward-dns-front
+    [ -e "$vu_fu_dir" ] || [ -L "$vu_fu_dir" ] || return 0
+    vu_fu_controller=$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh
+    if [ -x "$vu_fu_controller" ] && "$vu_fu_controller" front-update-check >/dev/null 2>&1; then
+        return 0
+    fi
+    [ "$#" = 1 ] && [ -r "$1/package-manifest.json" ] || return 1
+    # Compare exact signed package files with installed bytes/modes, just as
+    # install_package does. Permit only immutable visual assets/version.
+    vu_fu_rows=$(jq -er '.files[] | [.target,.mode,.sha256] | @tsv' "$1/package-manifest.json") || return 1
+    printf '%s\n' "$vu_fu_rows" | (
+        while IFS="$(printf '\t')" read -r vu_fu_target vu_fu_mode vu_fu_sha; do
+            vu_fu_file=$VU_ROOT_PREFIX$vu_fu_target
+            if [ -f "$vu_fu_file" ] && [ ! -L "$vu_fu_file" ] &&
+                [ "$(sha256sum "$vu_fu_file" | awk '{print $1}')" = "$vu_fu_sha" ] &&
+                [ "$(vu_file_mode "$vu_fu_file")" = "${vu_fu_mode#0}" ]; then
+                continue
+            fi
+            case "$vu_fu_target" in
+                /opt/share/vward/VERSION|/opt/share/vward/console/www/index.html|/opt/share/vward/console/www/assets/vward-console.css|/opt/share/vward/console/www/assets/vward-console.js) ;;
+                *) exit 1 ;;
+            esac
+        done
+    )
+}
+
+
+vu_dns_auto_quiesce() {
+    VU_DNS_QUIESCE_WHY=
+    vu_da_root=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}
+    if [ -e "$vu_da_root/pending" ] || [ -L "$vu_da_root/pending" ]; then
+        VU_DNS_QUIESCE_WHY=prior_trial_requires_restore; return 1
+    fi
+    vu_da_present=0
+    for vu_da_state in "$vu_da_root" "$vu_da_root/auto"; do
+        vu_da_owned=$vu_da_state/media-owned
+        vu_da_enabled=$vu_da_state/media-enabled
+        if [ ! -e "$vu_da_owned" ] && [ ! -L "$vu_da_owned" ] && [ ! -e "$vu_da_enabled" ] && [ ! -L "$vu_da_enabled" ]; then continue; fi
+        vu_da_present=1
+        [ ! -L "$vu_da_root" ] && [ ! -L "$vu_da_state" ] &&
+            [ -f "$vu_da_owned" ] && [ ! -L "$vu_da_owned" ] && [ -O "$vu_da_owned" ] &&
+            [ -f "$vu_da_enabled" ] && [ ! -L "$vu_da_enabled" ] && [ -O "$vu_da_enabled" ] &&
+            [ "$(wc -c < "$vu_da_owned")" -gt 0 ] && [ "$(wc -c < "$vu_da_owned")" -lt 20000 ] &&
+            cmp -s "$vu_da_owned" "$vu_da_enabled" || { VU_DNS_QUIESCE_WHY=legacy_ownership_unverified; return 1; }
+    done
+    [ "$vu_da_present" = 1 ] || return 0
+    if [ "$VU_DNS_RECOVERY" = 1 ]; then
+        # Recovery is only reachable from an explicit updater command. The
+        # rollback code independently checks the exact hash-verified backup
+        # before running replacement, including the preserving helper.
+        vu_dns_preserving_helper "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" ||
+            { VU_DNS_QUIESCE_WHY=legacy_rollback_controller_unverified; return 1; }
+        vu_log INFO "Legacy DNS retained during guarded program recovery"
+        return 0
+    fi
+    vu_dns_preserve_candidate || { VU_DNS_QUIESCE_WHY=legacy_dns_migration_required; return 1; }
+    vu_dns_preserving_helper "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" || vu_dns_baseline_eligible || { VU_DNS_QUIESCE_WHY=legacy_rollback_controller_unverified; return 1; }
+    # The update barrier already excludes runtime writers. Retain all records,
+    # native bindings and listener PID; no old controller call is necessary.
+    vu_log INFO "Legacy DNS ownership retained for preserving candidate"
+    return 0
 }
 
 vu_barrier_enter() {
@@ -1366,9 +1580,12 @@ vu_barrier_enter() {
     vu_activity_clear || return 1
     vu_routing_quiet_check || return 1
     if ! vu_dns_auto_quiesce; then
-        vu_log ERROR "Could not remove automatic DNS bindings before changing package files: $VU_DNS_QUIESCE_WHY"
+        vu_log ERROR "Could not preserve legacy DNS before changing package files: $VU_DNS_QUIESCE_WHY"
         case "$VU_DNS_QUIESCE_WHY" in
             dns_auto_sync_busy|route_change_busy) vu_da_message='В этот момент менялись правила DNS или маршруты' ;;
+            legacy_dns_migration_required) vu_da_message='Новые файлы не подтверждают сохранение действующего DNS' ;;
+            legacy_rollback_controller_unverified) vu_da_message='Требуется безопасная миграция прежнего контроллера DNS перед обновлением (откат вернул бы запись DNS)' ;;
+            legacy_ownership_unverified) vu_da_message='Не подтверждены записи существующего DNS' ;;
             dns_restore_unverified) vu_da_message='Не удалось подтвердить восстановление исходных правил DNS' ;;
             resolver_stop_unverified) vu_da_message='Не удалось подтвердить остановку авто-DNS' ;;
             prior_trial_requires_restore) vu_da_message='Сначала требуется восстановить DNS после диагностической пробы' ;;

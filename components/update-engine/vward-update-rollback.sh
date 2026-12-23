@@ -53,7 +53,9 @@ if [ "$rollback_internal" != 1 ]; then
     vu_barrier_recover_stale || vu_die "$VU_SAFETY_ERROR" "Stale or foreign update barrier cannot be recovered safely"
     vu_staging_cleanup_orphans || vu_die "$VU_SAFETY_ERROR" "Cannot clean stale updater staging"
     [ "$barrier_integration_ready" = 1 ] || vu_die "$VU_SAFETY_ERROR" "Rollback barrier integration is disabled"
+    VU_DNS_RECOVERY=1
     vu_barrier_request || vu_die "$VU_SAFETY_ERROR" "Cannot publish rollback request"
+    vu_front_update_compatible || vu_die "$VU_DEFERRED" "Active DNS frontend: rollback deferred"
     vu_runtime_quiesce || vu_die "$VU_SAFETY_ERROR" "Cannot quiesce runtime for rollback"
     vu_barrier_enter || vu_die "$VU_SAFETY_ERROR" "Cannot enter rollback barrier"
 fi
@@ -98,6 +100,24 @@ while IFS="$(printf '\t')" read -r target existed mode original_sha backup_sha; 
             rollback_fail "Backup payload hash mismatch for $target"
     fi
 done < "$backup/files.tsv"
+
+# Defense in depth: validate exactly the backup payload (already hash-checked
+# above), not a candidate marker. Never restore an old DNS writer while legacy
+# rows still depend on the listener.
+if vu_dns_legacy_present; then
+    dns_rollback_target=/opt/bin/vward-dns-media.sh
+    dns_rollback_row=$(awk -F '\t' -v t="$dns_rollback_target" '$1==t{print $2}' "$backup/files.tsv")
+    case "$dns_rollback_row" in
+        1) dns_rollback_helper=$backup/files$dns_rollback_target ;;
+        '') dns_rollback_helper=$VU_ROOT_PREFIX$dns_rollback_target ;;
+        *) rollback_fail "Legacy DNS rollback controller is missing or ambiguous" ;;
+    esac
+    dns_rollback_expected=$(vu_state_get legacy_dns_preserving_sha "$backup/backup.meta" 2>/dev/null || :)
+    [ "${#dns_rollback_expected}" = 64 ] &&
+        vu_dns_preserving_helper "$dns_rollback_helper" &&
+        [ "$(sha256sum "$dns_rollback_helper" | awk '{print $1}')" = "$dns_rollback_expected" ] ||
+        rollback_fail "Legacy DNS rollback controller not preserving or baseline provenance missing"
+fi
 
 count=0
 while IFS="$(printf '\t')" read -r target existed mode original_sha backup_sha; do
@@ -162,6 +182,9 @@ if [ -n "$rollback_failure_class" ] && [ -r "$VU_PENDING_DIR/manifest.json" ]; t
         rollback_fail "Cannot persist failed-update quarantine"
 fi
 
+if [ -r "$VU_STATE_DIR/legacy-dns-baseline/receipt" ]; then
+    vu_log INFO "Program rollback retains independently committed DNS compatibility baseline; not a full prior runtime restoration"
+fi
 vu_transition ROLLED_BACK
 vu_log INFO "Rollback completed from $backup"
 exit "$VU_OK"

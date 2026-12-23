@@ -289,7 +289,7 @@ const API_ERRORS = {
   route_change_busy: 'маршруты сейчас меняет другая задача, повторите', profile_unavailable: 'профиль устройства не определён',
   policy_group_unavailable: 'группа маршрутизации не найдена', list_full: 'список заполнен', backup_failed: 'не удалось сделать резервную копию',
   conf_not_awg3: 'в файле нет настроек AmneziaWG 3.x - это другой файл', conf_other_tunnel: 'файл от другого туннеля: ключ сервера не совпадает', adopt_move_failed: 'туннель поднят в модуле, но списки не перенеслись - перенесите их на странице туннеля', engine_replace_unsupported: 'туннель модуля не заменяется - добавьте новый и удалите этот', engine_full: 'в модуле уже 5 туннелей', speed_busy: 'замер скорости уже идёт', subscription_expired: 'подписка истекла: провайдер присылает заглушки вместо серверов - продлите её у провайдера', subscription_unavailable: 'адрес подписки не ответил', checksum_mismatch: 'скачанная программа не совпала с контрольной суммой', arch_unsupported: 'процессор роутера не поддерживается контуром',
-  services_unavailable: 'каталог сервисов недоступен', invalid_service: 'неверное имя сервиса', unknown_service: 'такого сервиса нет в каталоге', service_too_big: 'у сервиса больше 300 доменов - Keenetic столько не примет в один список', service_not_enabled: 'сервис не включён', service_reference_only: 'список создан или изменён пользователем; автоматическое изменение запрещено', service_recovery_required: 'предыдущее действие не удалось подтвердить; проверь результат ниже и выбери, что сохранить', service_recovery_unverified: 'состояние не совпало с тем, что было до операции: она оставлена незавершённой', service_recovery_restore_failed: 'не удалось вернуть списки как до операции: она оставлена незавершённой, данные сохранены', smartdns_domain_other_server: 'домен уже направлен на другой сервер Smart DNS: он не перезаписан - уберите прежний сервер или выберите его', service_recovery_running: 'операция ещё выполняется', service_recovery_absent: 'операция уже завершена', list_limit: 'Keenetic не принял домены: достигнут предел списка', no_free_list: 'в Keenetic нет свободного номера доменного списка', catalog_invalid: 'каталог скачался повреждённым - работает прежний',
+  services_unavailable: 'каталог сервисов недоступен', invalid_service: 'неверное имя сервиса', unknown_service: 'такого сервиса нет в каталоге', service_too_big: 'у сервиса больше 300 доменов - Keenetic столько не примет в один список', service_not_enabled: 'сервис не включён', service_bootstrap_held: 'назначение VPN не подтверждено; существующие правила сохранены. Повторите выбор после проверки', service_reference_only: 'список создан или изменён пользователем; автоматическое изменение запрещено', service_recovery_required: 'предыдущее действие не удалось подтвердить; проверь результат ниже и выбери, что сохранить', service_recovery_unverified: 'состояние не совпало с тем, что было до операции: она оставлена незавершённой', service_recovery_restore_failed: 'не удалось вернуть списки как до операции: она оставлена незавершённой, данные сохранены', smartdns_domain_other_server: 'домен уже направлен на другой сервер Smart DNS: он не перезаписан - уберите прежний сервер или выберите его', service_recovery_running: 'операция ещё выполняется', service_recovery_absent: 'операция уже завершена', list_limit: 'Keenetic не принял домены: достигнут предел списка', no_free_list: 'в Keenetic нет свободного номера доменного списка', catalog_invalid: 'каталог скачался повреждённым - работает прежний',
   write_failed: 'не удалось записать файл', custom_manifest_url: 'адрес манифеста задан вручную - канал меняется в update.conf', invalid_tunnel: 'недопустимое имя туннеля', tunnel_no_handshake: 'сервер не ответил на рукопожатие за 30 секунд - туннель не изменён', conf_no_address: 'в файле нет адреса IPv4 (строка Address)', engine_failed: 'программа модуля не ответила', engine_start_failed: 'программа модуля не запустилась', engine_unavailable: 'модуль туннеля не установлен', main_tunnel: 'это туннель по умолчанию: сначала назначьте по умолчанию другой туннель', tunnel_off: 'туннель выключен: сначала включите его на его странице', tunnel_address_taken: 'такой адрес в туннеле уже занят другим туннелем: у двух туннелей он должен быть разным', invalid_subnet: 'нужна подсеть IPv4, например 149.154.160.0/20 (не шире /8)', private_subnet: 'это адреса домашней сети, провайдера или служебные - в VPN они не отправляются', invalid_description: 'название: до 64 символов, без кавычек', no_free_tunnel: 'на роутере нет свободного номера туннеля',
   conf_empty: 'файл пустой', conf_syntax: 'это не файл WireGuard', conf_peer_count: 'в файле должен быть ровно один [Peer]', conf_key_private: 'неверный PrivateKey', conf_public_key: 'неверный PublicKey', conf_preshared_key: 'неверный PresharedKey', conf_address: 'нет адреса IPv4 в Address', conf_endpoint: 'неверный Endpoint (нужно сервер:порт)', conf_mtu: 'MTU вне 1280-1500', conf_keepalive: 'неверный PersistentKeepalive', conf_allowed_ips: 'неверный AllowedIPs', conf_awg: 'неверные параметры AmneziaWG', conf_unknown_setting: 'в файле настройки, которых не знают ни Keenetic, ни модуль AmneziaWG VWARD (новая версия AmneziaWG - нужно обновление модуля); без них туннель работал бы не так, как в файле', tunnel_device_missing: 'туннель не поднят на роутере', unknown_tunnel: 'туннель не найден',
   failopen_active: 'туннель недоступен, списки VPN идут напрямую: дождитесь восстановления', policy_sync_busy: 'идёт обновление IP-категорий, повторите позже',
@@ -654,7 +654,7 @@ const LOADERS = {
   security: () => apiGet('security-data'), diag: () => apiGet('diagnostics'), wifi: () => apiGet('wifi-data'),
   filterProfiles: () => apiGet('ads-data', { view: 'filter-profiles' }),
   adsOverview: () => apiGet('ads-data', { view: 'summary' }),
-  ads: () => apiGet('ads-data'), https: () => apiGet('ads-https-data'), config: () => apiGet('config-data'),
+  ads: () => apiGet('ads-data', legacyAdsDNS() === 'legacy' ? {} : {view:'native'}), https: () => apiGet('ads-https-data'), config: () => apiGet('config-data'),
   adsstats: () => apiGet('ads-view', { view: 'stats' }), agh: () => apiGet('ads-view', { view: 'agh' }), backups: () => apiGet('backup-data'), ext: () => apiGet('ext-update-data'),
   wanhist: () => apiText('log', { name: 'recovery', count: 100 }).then(t => ({ ok: true, text: t })),
   awg: () => apiGet('awg-data'), tq: () => apiGet('tunnel-quality'), stab: () => apiGet('stability'), services: () => apiGet('services-data'), svcd: () => current.startsWith('s-') ? apiGet('services-data', { id: current.slice(2) }) : Promise.resolve(null),
@@ -694,7 +694,7 @@ const inflight = {};
 // How long an answer stays fresh (seconds) before the page's refresh asks again. What changes
 // by the second (status, jobs) follows every tick; settings and catalogs rarely change, and
 // asking them every 15 seconds only loaded the router. An action reloads what it changed.
-const KEY_TTL = { componentVersions: 290, dohScope: 60, off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
+const KEY_TTL = { componentVersions: 290, dohScope: 10, off: 10, notes: 25, status: 5, ads: 10, adsOverview: 10, tq: 55, route: 55, awg: 25, wifi: 55, diag: 55, stab: 55, lists: 110, config: 110, adspub: 55, adsstats: 110, agh: 110,
   https: 290, security: 290, services: 290, update: 110, ext: 590, backups: 290, cron: 110, listsOverview: 110, awgOverview: 25 };
 // «Запустить проверку»: the progress, the result or the error stay on the page (the bell is only
 // an extra channel). load() keeps errors in S.errors, so a failed run is not reported as done.
@@ -717,7 +717,7 @@ const diagRunNote = () => {
   return r.error ? '<p class="result-note warn" role="status">Проверка не выполнена в ' + at + ': ' + esc(r.error) + '</p>'
                  : '<p class="result-note" role="status">Проверка выполнена в ' + at + ': в норме ' + r.ok + ' из ' + r.n + '.</p>';
 };
-const scopedResources = new Set(['listd', 'laddr', 'svcd', 'files', 'qlog', 'blocked', 'allowed']);
+const scopedResources = new Set(['listd', 'laddr', 'svcd', 'files', 'qlog', 'blocked', 'allowed', 'ads']);
 const resourceTargets = {};
 const resourceRetries = {};
 const resourceArrays = { cron: 'jobs', files: 'entries', laddr: 'entries', qlog: 'entries', review: 'entries', blocked: 'entries', allowed: 'entries', svcd: 'domains' };
@@ -731,6 +731,7 @@ function resourceError(key, value) {
   return '';
 }
 function resourceRequestKey(key) {
+  if (key === 'ads') return 'ads:' + (legacyAdsDNS() === 'legacy' ? 'legacy' : 'native');
   if (key === 'files') return JSON.stringify([key, FILES.root, FILES.path]);
   if (key === 'qlog') return JSON.stringify([key, ADSV.filter, ADSV.search]);
   if (key === 'blocked') return JSON.stringify([key, ADSV.blockedSearch]);
@@ -854,7 +855,7 @@ const compsOffUnexpected = () => compsOff().filter(x => x.off_with !== 'install'
 const compOn = id => { const p = (st().parts && st().parts.list || []).find(x => x.id === id); if (p && p.enabled != null) return p.enabled; const g = graphOf(id); return !g || g.enabled !== false; };
 let adsStatsAsked = false;
 // Ads switched off as a component: its page's own answer, or the registry when that is loaded.
-const adsOff = (a = S.ads) => (a && a.component_enabled === false) || !compOn('ads-privacy-guard');
+const adsOff = (a = S.ads) => legacyAdsDNS() !== 'legacy' && a && typeof a.native_filter_enabled === 'boolean' ? !a.native_filter_enabled : (a && a.component_enabled === false) || !compOn('ads-privacy-guard');
 /* Что включится или выключится вместе с компонентом - как в vward-console-config.sh. */
 function compCascade(id, off) {
   const g = cfg().components || [];
@@ -944,6 +945,7 @@ const LOG_CODES = {
   START_DEFERRED: 'При запуске Entware автоподбор передан агенту компонентов',
   PERSIST_RESTORE_OK: 'AdaptiveAuto восстановлен', PERSIST_RESTORE_PARTIAL: 'AdaptiveAuto восстановлен не полностью', PERSIST_RESTORE_LOCK_FAIL: 'Восстановление AdaptiveAuto отложено: изменения заняты',
   PERSIST_RESTORE_FAIL: 'Keenetic отклонил команду восстановления', PERSIST_RESTORE_SKIP_INVALID: 'Имя пропущено: Keenetic его не примет', PERSIST_MISSING_START: 'Сохранённого AdaptiveAuto нет',
+  NATIVE_ROUTE_OBSERVATION: 'Нативные маршруты: состояние настроек, путь трафика не подтверждён',
   ADAPTIVE_RU_OUT: 'Российские домены выведены из VPN', AUTO_VPN: 'Через VPN (автоподбор)', AUTO_DIRECT_MAINT: 'Снова напрямую', VPN_OK: 'Открывается через VPN', VPN_OK_RETRY: 'Открывается через VPN',
   DIRECT_OK: 'Открывается напрямую', DIRECT_UNSTABLE: 'Напрямую нестабильно', NO_IPV4: 'Нет IPv4-адреса', ADAPTIVE_NO_IPV4: 'Нет IPv4-адреса', RECHECK_ADAPTIVE: 'Повторная проверка',
   BROKEN_ISP_AND_VPN: 'Не открывается ни напрямую, ни через VPN', MAINT_BROKEN: 'Не открывается ни напрямую, ни через VPN', MAINT_VPN_OK: 'Открывается через VPN',
@@ -1585,9 +1587,9 @@ function filterSourcePanel() {
   }
   const sources=offered?'<ul class="rows">'+offer.sources.map(z=>'<li class="row"><div class="row-main"><b>'+esc(Object.hasOwn(FILTER_TITLES,z.id)?FILTER_TITLES[z.id]:z.id)+'</b><small>'+esc(z.snapshot_date)+' · '+esc(fmtInt(z.bytes))+' Б</small><small>'+filterSourceLink(z.url,'Источник')+' · '+filterSourceLink(z.license,'Лицензия')+'</small></div></li>').join('')+'</ul>':'';
   return panel('Профиль VWARD DNS',(rows.length?kv(rows):'')+
-     (x && !p?'<p class="seg-note muted">Данные для подбора недоступны.</p>':'')+sources+filterIntentActions(filterIntentModel(x))+
+     (x && !p?'<p class="seg-note muted">Данные для подбора недоступны.</p>':'')+sources+(x && x.native_filter_enabled===false ? '<p class="field-warn">Компонент выключен.</p>' : filterIntentActions(filterIntentModel(x)))+
      '<div class="panel-actions">'+btn('filter-profile-read','search',x?'Обновить подбор':'Подобрать фильтры')+
-     (offered?btn('filter-profile-queue','download','Подготовить обновление','primary'):'')+'</div>'+
+     (offered && (!x || x.native_filter_enabled!==false)?btn('filter-profile-queue','download','Подготовить обновление','primary'):'')+'</div>'+
      confirmBox('filter-profile-queue','Загрузить и проверить указанный снимок? Действующие настройки DNS не изменятся.','В очередь')+resultBox('filter-profile-queue'));
 }
 function confirmBox(id, text, yesLabel, danger) {
@@ -2052,6 +2054,8 @@ async function listBulk(fields, names, what) {
   await Promise.all(['config', 'lists'].map(k => load(k, true))); render();
 }
 async function listModeWrite(group, mode) {
+  const l = ((S.lists && S.lists.lists) || []).find(x => x.name === group);
+  if (!l || dohManagedList(l)) return { ok:false, error:'Маршрут настраивается в DNS' };
   const job = await bgJob({ op: 'list-mode', id: group, tunnel: mode });
   return job.done ? job.x : { ok: false, error: 'operation_still_running' };
 }
@@ -2150,6 +2154,7 @@ const exampleDomain = inc => (inc && inc[0] ? String(inc[0]).replace(/^\*\./, ''
 // «В обход VPN» and «Следить». A list made outside VWARD is taken under management first (the
 // owner confirms), then gets the chosen way. A catalog service's list goes with its service.
 function listWayRows(l, tuns, title) {
+  if (dohManagedList(l)) return ctrlRow('Маршрут', choiceSlider('list-mode:' + l.name, LIST_MODES.map(o => [o[0],o[1],true]), 'dns', 'Маршрут списка ' + title), 'Настраивается в DNS');
   const x = svcOf(l.name);
   if (x) return ctrlRow('Маршрут', '<button class="btn small" type="button" data-go="s-' + esc(x.id) + '">Сервис</button>', 'задаётся на странице сервиса');
   const mode = listMode(l), hint = mode === 'auto' ? 'по проверке доступности, сейчас ' + (viaIs(l, 'vpn') ? 'VPN' : 'провайдер')
@@ -2173,14 +2178,27 @@ function listAdoptBox(l) {
 // Always through VPN; added and removed through route-domain, a pin keeps a domain in VPN.
 function ownListPage(l) {
   const r = cfgRoute(), list = myDomains(), forced = myForced(), title = l.description || l.name;
-  const fixed = choiceSlider('list-own', [['auto', 'Авто', true], ['vpn', 'VPN'], ['bypass', 'Провайдер', true]], 'vpn', 'Маршрут списка ' + title);
+  const dnsControlled = dohManagedList(l);
+  const fixed = dnsControlled ? choiceSlider('list-own', LIST_MODES.map(o => [o[0],o[1],true]), 'dns', 'Маршрут списка ' + title)
+    : choiceSlider('list-own', [['auto', 'Авто', true], ['vpn', 'VPN'], ['bypass', 'Провайдер', true]], 'vpn', 'Маршрут списка ' + title);
+  const readOnly = dnsControlled ? '<p class="panel-desc">Настраивается в DNS.</p>' + (l.domains.length ? '<ul class="rows">'+l.domains.map(v=>'<li class="row"><div class="row-main"><b>'+dom(v)+'</b></div></li>').join('')+'</ul>' : empty('Список пуст')) : '';
   return cfgNote() +
-    panel(title, '<dl class="kv">' + ctrlRow('Маршрут', fixed, 'фиксированный: ' + listRoute(l) + '; список VWARD - в него добавляют домены автоподбор и «Проверка адреса»') + (policyGroupRow() || '') + '</dl>' +
+    panel(title, '<dl class="kv">' + ctrlRow('Маршрут', fixed, dnsControlled ? 'Настраивается в DNS' : 'фиксированный: ' + listRoute(l) + '; список VWARD - в него добавляют домены автоподбор и «Проверка адреса»') + (dnsControlled ? '' : policyGroupRow() || '') + '</dl>' +
       kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов списка']])) +
-    panel('Домены', addForm('route-domain', 'например, claude.ai') +
+    panel('Домены', dnsControlled ? readOnly : addForm('route-domain', 'например, claude.ai') +
       (S.config && !r.router_available ? empty('Не удалось прочитать конфигурацию роутера') : myRows(list, forced) || empty('Список пуст')) + myListClear((r.domains || []).length),
-      { desc: 'Правило действует на домен и его поддомены; маршрут - ' + (prof().tunnel_interface ? tunLabel(prof().tunnel_interface) : 'VPN') + '. Булавка: автоподбор и сверка маршрутов не снимают домен с VPN.' });
+      { desc: dnsControlled ? 'Показано наблюдаемое DNS-состояние; настройки маршрута не изменены.' : 'Правило действует на домен и его поддомены; маршрут - ' + (prof().tunnel_interface ? tunLabel(prof().tunnel_interface) : 'VPN') + '. Булавка: автоподбор и сверка маршрутов не снимают домен с VPN.' });
 }
+function detachedMovePanel(l,inc,editOk){
+  const name=l.name;
+  const detached = x => x && viaIs(x,'none') && !dohManagedList(x) && !x.dns_mode && !x.managed && !listOwn(x) && !svcOf(x.name) && x.name !== 'AdaptiveAuto';
+  const targets = ((S.lists && S.lists.lists) || []).filter(x => detached(x) && x.name !== name);
+  return editOk && detached(l) && inc.length && targets.length ?
+    panel('Перенос домена', confirmBox('list-move', confirm ? 'Перенести ' + confirm.domain + ' в список «' + confirm.what + '»? Маршруты не изменятся.' : '', 'Перенести', true) ||
+      '<form class="inline-form multi" data-form="list-move">' + formLabel('Домен и целевой список') +
+      sel('name="domain"','Домен',inc.map(v=>[v,v]),inc[0]) + sel('name="destination"','Целевой список',targets.map(x=>[x.name,x.description||x.name]),targets[0].name) +
+      '<button class="btn primary" type="submit">' + ico('list') + 'Перенести</button></form>') : '';
+ }
 function listPage(name) {
   const l = ((S.lists && S.lists.lists) || []).find(x => x.name === name), d = resourceData('listd'), ok = cfgOk();
   const tuns = (st().wg && st().wg.interfaces) || [];
@@ -2189,22 +2207,23 @@ function listPage(name) {
   if (listOwn(l)) return ownListPage(l);
   const fresh = d && d.name === name, title = l.description || l.name, can = ok && (viaIs(l, 'vpn') || viaIs(l, 'bypass'));
   const scopedDNS = dohScopeList(l.domains);
-  const editOk = ok && !l.dns_mode;
+  const dnsControlled = dohManagedList(l), editOk = ok && !l.dns_mode && !dnsControlled;
   const rm = (act, v, label) => '<button class="icon-btn" type="button" data-list-dom="' + act + '" data-dom="' + esc(v) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"' + (editOk ? '' : ' disabled') + '>' + ico('close') + '</button>';
   const addF = (kind, ph, label) => inputBar({ form: 'list-add', attrs: ' data-kind="' + kind + '"', label: label, name: 'domain', placeholder: ph, aria: 'Домен', off: !editOk, icon: 'plus', btn: 'Добавить' });
   const inc = fresh ? d.include : [], exc = fresh ? d.exclude : [];
+  const moveForm = fresh ? detachedMovePanel(l,inc,editOk) : '';
   return cfgNote() + loadError(['listd']) +
     panel(title, '<dl class="kv">' +
-      listWayRows(l, tuns, title) + (scopedDNS ? ctrlRow(dohPending() ? 'Выбор DoH' : 'Режим стенда', esc(scopedDNS)) : '') + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
+      listWayRows(l, tuns, title) + (scopedDNS ? ctrlRow(dohPending() ? 'Выбор DoH' : 'Режим стенда', esc(scopedDNS)) : '') + '</dl>' + (dnsControlled ? '' : listAdoptBox(l)) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
       kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов списка']]) +
       (l.smartdns_conflict ? '<p class="field-warn">В списке есть домены Smart DNS: их общий адрес уйдёт в VPN, и Smart DNS перестанет работать для всех сервисов. Переведите список в обход VPN или уберите эти домены.</p>' : '') +
       (l.auto && viaIs(l, 'vpn') ? '<p class="field-warn">Переведён на VPN автоматически ' + esc(l.auto.at) + ': не открылся ' + esc(l.auto.host) + '</p>' : '')) +
-    panel('Домены', (l.dns_mode ? '<p class="panel-desc">Чтобы изменить домены или удалить список, сначала выберите другой путь.</p>' : '') + addF('add', 'example.com', 'Добавить домен в список') +
+    panel('Домены', (dnsControlled ? '<p class="panel-desc">Настраивается в DNS.</p>' : l.dns_mode ? '<p class="panel-desc">Чтобы изменить домены или удалить список, сначала выберите другой путь.</p>' : '') + addF('add', 'example.com', 'Добавить домен в список') +
       (fresh ? '<p class="panel-desc">' + fmtInt(inc.length) + ' ' + plural(inc.length, 'домен', 'домена', 'доменов') + '</p>' : '') + (inc.length > 8 ? '<label class="search-field list-filter">' + ico('search') + '<input class="input" type="search" data-list-filter placeholder="Найти в списке" aria-label="Найти домен в списке" autocomplete="off"></label>' : '') +
       (!fresh ? empty('Загрузка…') : inc.length ? '<ul class="rows" data-list-rows>' + inc.map(v => '<li class="row dom-row" data-d="' + esc(v) + '"><div class="row-main"><b>' + dom(v) + '</b></div><span class="row-acts">' + rm('remove', v, 'Убрать ' + v + ' из списка') + '</span></li>').join('') + '</ul>' : empty('В списке нет доменов')),
-      { desc: fmtInt(inc.length || l.count) + ' ' + plural(inc.length || l.count, 'домен', 'домена', 'доменов') + '. Домен действует вместе с поддоменами. Изменения сразу сохраняются в Keenetic.' }) +
+      { desc: fmtInt(inc.length || l.count) + ' ' + plural(inc.length || l.count, 'домен', 'домена', 'доменов') + '. Домен действует вместе с поддоменами. Изменения сразу сохраняются в Keenetic.' }) + moveForm +
     // «Управление» of a list (owner 02.11): the list's actions in their own section, as on AdGuard Home.
-    (l.name === 'AdaptiveAuto' ? '' : panel('Управление', listConfirm(l) || '<div class="panel-actions even">' +
+    (l.name === 'AdaptiveAuto' ? '' : panel('Управление', (editOk ? listConfirm(l) : '') || '<div class="panel-actions even">' +
         btn('ask', 'broom', 'Очистить список', '', ' data-confirm="list-clear" data-name="' + esc(l.name) + '"' + (editOk && l.count ? '' : ' disabled')) +
         (listOwn(l) ? '' : btn('ask', 'trash', 'Удалить список', 'danger', ' data-confirm="list-del" data-name="' + esc(l.name) + '"' + (editOk ? '' : ' disabled'))) + '</div>' +
         '',
@@ -2469,12 +2488,47 @@ function dohDesiredBinding(id) {
   const v = (dohScope() || {}).bindings || {};
   return Object.prototype.hasOwnProperty.call(v, id) ? v[id] : null;
 }
+// Observation is local to the already bound DNS VPN scope. It must not
+// change an ordinary routing slider or make a desired assignment look active.
+function dohObservedDNS(id) {
+  const x = dohScope(), o = x && x.dns_observation, b = dohDesiredBinding(id);
+  if (!o || !b || !o.observed || !['existing_bound_vpn_dns_only','existing_bound_front_dns_only'].includes(o.scope) || o.native_route_changed !== false ||
+      !Number.isInteger(o.ttl_seconds) || o.ttl_seconds <= 0 || o.ttl_seconds > 90 || !S.loadedAt.dohScope ||
+      Date.now() - S.loadedAt.dohScope >= o.ttl_seconds * 1000 || !o.states || !Object.prototype.hasOwnProperty.call(o.states,id)) return '';
+  if (o.scope === 'existing_bound_vpn_dns_only') return b.mode === 'auto' || b.mode === 'vpn' ? (o.states[id] === 'vpn_dns' ? 'DNS · VPN (резерв)' : o.states[id] === 'doh' ? 'DNS · DoH' : '') : '';
+  if (!['isp','vpn'].includes(o.scope_exit)) return '';
+  if (o.states[id] === 'doh') return 'DNS · DoH';
+  if (o.states[id] === 'wait' && b.mode === 'wait') return 'DNS · Ожидание';
+  if (b.mode !== 'auto' && b.mode !== o.scope_exit) return '';
+  return o.scope_exit === 'isp' && o.states[id] === 'provider_dns' ? 'DNS · Провайдер (резерв)' : o.scope_exit === 'vpn' && o.states[id] === 'vpn_dns' ? 'DNS · VPN (резерв)' : '';
+}
+// Only a complete, unambiguous list with a fresh observed assignment has
+// a DNS-controlled selector. Never lock a partially displayed or mixed list.
+function dohManagedList(l) {
+  const x = dohScope(), ds = l && l.domains;
+  if (!dohPending() || !x || !Array.isArray(ds) || !ds.length || Number(l.count) !== ds.length) return false;
+  return ds.every(d => {
+    if (typeof d !== 'string' || !d) return false;
+    const ids = Object.keys(x.domains || {}).filter(id => (x.domains[id] || []).some(r => d === r || d.endsWith('.' + r)));
+    return ids.length === 1 && !!dohObservedDNS(ids[0]);
+  });
+}
 function dohScopeList(domains) {
   const x = dohScope();
   if (!x || !Array.isArray(domains) || !domains.length) return '';
   const roots = [].concat(...Object.values(x.domains || {}));
   const count = domains.filter(d => typeof d === 'string' && roots.some(r => d === r || d.endsWith('.' + r))).length;
-  if (dohPending()) return count ? 'DoH ожидает применения · ' + count + ' из ' + domains.length : '';
+  if (dohPending()) {
+    const labels = new Map();
+    domains.forEach(d => {
+      if (typeof d !== 'string') return;
+      const ids = Object.keys(x.domains || {}).filter(id => (x.domains[id] || []).some(r => d === r || d.endsWith('.' + r)));
+      if (!ids.length) return;
+      const label = ids.length === 1 ? dohObservedDNS(ids[0]) || ((dohDesiredBinding(ids[0]) || {}).mode === 'wait' ? 'Ожидание · состояние DNS не подтверждено' : 'DoH ожидает применения') : 'Состояние DNS не подтверждено';
+      labels.set(label,(labels.get(label) || 0)+1);
+    });
+    return Array.from(labels, ([label,n]) => label + ' · ' + n + ' из ' + domains.length).join('; ');
+  }
   return count ? (count === domains.length ? 'DNS · стенд VWARD' : 'Домены DoH на стенде: ' + count + ' из ' + domains.length) : '';
 }
 function dohScopeSummary(id) {
@@ -2485,7 +2539,7 @@ function dohScopeSummary(id) {
 function dohIntentNote(id) {
   const v = dohPending() && dohDesiredBinding(id);
   const x = dohScope(), ep = v && (x.endpoints || []).find(r => r.id === v.server);
-  return v ? 'DoH ожидает применения' + (ep ? ' · ' + ep.host + ' №' + v.server.slice(1) : '') : '';
+  return v ? (dohObservedDNS(id) || (v.mode === 'wait' ? 'Ожидание · состояние DNS не подтверждено' : 'DoH ожидает применения')) + (ep ? ' · ' + ep.host + ' №' + v.server.slice(1) : '') : '';
 }
 function dohScopeEditor(id, title, sd) {
   const x = dohScope(), bulk = id === 'all', pending = dohPending(), bound = dohDesiredBinding(id);
@@ -2593,7 +2647,7 @@ function aiPage() {
   const row = s => '<div class="ai-row"><div class="ai-head"><div class="row-main">' + aiServiceTitle(s) + '</div>' +
       btn('ai-check', 'refresh', 'Проверить', 'small' + (busyBtn(s) ? ' spinning' : ''), ' data-ai="' + esc(s.id) + '" data-dom="' + esc(s.domain) + '"' + (busyBtn(s) ? ' disabled' : '')) +
       '<small class="ai-status">' + status(s) + (dohIntentNote(s.id) ? '<br>' + esc(dohIntentNote(s.id)) : '') + '</small></div>' +
-      aiSlider(s.id, dohScopeBinding(s.id) ? 'dns' : s.selected === null ? '' : s.via, s.title, !!dohScopeBinding(s.id), sdDown, sdReason) + dohScopeEditor(s.id, s.title, sd) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + aiRouteSources(s.paths) + detail(s) + routingOutcomeNote(s.routing_outcome) +
+      aiSlider(s.id, (dohScopeBinding(s.id) || dohObservedDNS(s.id)) ? 'dns' : s.selected === null ? '' : s.via, s.title, !!(dohScopeBinding(s.id) || dohObservedDNS(s.id)), sdDown, sdReason) + dohScopeEditor(s.id, s.title, sd) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + aiRouteSources(s.paths) + detail(s) + routingOutcomeNote(s.routing_outcome) +
       (s.tunnel && tuns.length > 1 ? '<dl class="kv">' + ctrlRow('Туннель', sel('data-ai-tunnel="' + esc(s.id) + '"', 'Туннель для ' + s.title, tuns.map(t => [t.name, tunLabel(t.name)]), s.tunnel || prof().tunnel_interface)) + '</dl>' : '') + '</div>';
   // Smart DNS first: the services «через Smart DNS» open only while it works (owner 2026-10-17).
   // The server does not answer (01.11.2026: the subscription ended): its domains do not resolve.
@@ -3073,6 +3127,7 @@ const RENDER = {
     const autoDns = (r.auto_dns || {}).state;
     const autoDnsLabel = {
       off: 'Выключен', idle: 'Ожидает подтверждённых доменов', ready: 'Пересылка подтверждена',
+      preserved: 'Прежняя пересылка сохранена', migration_required: 'Ожидает перехода на единый DNS',
       waiting_vpn: 'Ожидает VPN', recovering: 'Проверяется', recovery_required: 'Требуется восстановление',
       route_unverified: 'Маршрут через VPN не подтверждён', snapshot_changed: 'Ожидает сверки целей',
       resolver_unavailable: 'Нет подтверждённого DNS-ответа', unverified: 'Состояние не подтверждено'
@@ -3082,7 +3137,8 @@ const RENDER = {
       core.installed === 'outdated' ? 'Ожидает загрузки новой сборки' : core.installed === 'missing' ? 'Не установлен' :
       core.running === 'current' ? 'Актуальная сборка запущена' : core.running === 'not_running' ? 'Не запущено' : 'Состояние не подтверждено');
     const mediaDnsLabel = {
-      ready: 'Подключён',
+      ready: 'Подключён', preserved: 'Прежняя пересылка сохранена', migration_required: 'Ожидает перехода на единый DNS',
+      off: 'Выключено', route_unverified: 'Маршрут не подтверждён', snapshot_changed: 'Ожидает сверки настроек', resolver_unavailable: 'Нет подтверждённого DNS-ответа',
       waiting_vpn: 'Ожидает VPN',
       recovering: 'Проверяется',
       recovery_required: 'Требуется восстановление',
@@ -3091,7 +3147,7 @@ const RENDER = {
     return loadError(['route']) + sitePanel() +
       panel('DNS через VPN', '<dl class="kv">' + ctrlRow('Авторежим DNS', sw('data-cfg-rt="adaptive-dns-auto"',
         cfgRoute().adaptive_dns_auto !== false, 'Авторежим DNS через VPN', !cfgOk()),
-        'подключает DNS через туннель после подтверждённой блокировки имени') + '</dl>' + kv([
+        'Новые записи DNS в профили роутера не добавляются; прежние сохраняются до проверенной миграции') + '</dl>' + kv([
           autoDnsLabel ? ['Состояние авторежима', autoDnsLabel, /^(ready|off|idle)$/.test(autoDns) ? '' : 'warn'] : null,
           coreLabel ? ['Ядро маршрутизации', coreLabel, core.running === 'current' ? '' : 'warn'] : null,
           ['DNS в Chrome', 'Безопасный DNS', '', null, '', 'Если сайт открывается в других приложениях, а Chrome показывает NXDOMAIN, проверь «Безопасный DNS» в Chrome. Этот режим может отправлять DNS-запросы мимо Keenetic.']
@@ -3165,9 +3221,15 @@ const RENDER = {
     // are different things; green only for a check that finished recently, never for the wait.
     const where = !pub.ok ? '—' : pub.mode === 'staged' ? 'не отправляются' : isTrue(s.AUTO_PUBLISH) ? 'автоматически' : 'после подтверждения';
     const recent = a.recent || [], fm = a.filter_metrics;
-    const observed = fm && fm.enabled === true && fm.scope === 'scoped_listener' && fm.identity === 'unverified' &&
-      Number.isSafeInteger(fm.total) && Number.isSafeInteger(fm.blocked) && fm.total >= fm.blocked && fm.blocked >= 0 &&
-      fm.unknown_total === fm.total && fm.unknown_blocked === fm.blocked;
+    const countOk = n => Number.isSafeInteger(n) && n >= 0;
+    const basicObserved = fm && fm.enabled === true && countOk(fm.total) && countOk(fm.blocked) && fm.blocked <= fm.total &&
+      countOk(fm.unknown_total) && countOk(fm.unknown_blocked) && fm.unknown_total <= fm.total && fm.unknown_blocked <= fm.unknown_total && fm.unknown_blocked <= fm.blocked;
+    const generalObserved = basicObserved && fm.scope === 'global_listener' && /^[a-f0-9]{64}$/.test(fm.generation || '');
+    const devices = basicObserved && (fm.scope === 'direct_scoped_listener' || generalObserved) && fm.identity === 'direct_binding_partial' && Array.isArray(fm.devices) ? fm.devices : [];
+    const directObserved = basicObserved && (fm.scope === 'direct_scoped_listener' || generalObserved) && fm.identity === 'direct_binding_partial' && Array.isArray(fm.devices) && devices.length <= 64 &&
+      devices.every(d => d && countOk(d.id) && d.id > 0 && d.id <= 4294967295 && countOk(d.total) && d.total > 0 && countOk(d.blocked) && d.blocked <= d.total) &&
+      new Set(devices.map(d => d.id)).size === devices.length && devices.reduce((n,d)=>n+d.total,0) === fm.total-fm.unknown_total && devices.reduce((n,d)=>n+d.blocked,0) === fm.blocked-fm.unknown_blocked;
+    const observed = basicObserved && (directObserved || ((fm.scope === 'scoped_listener' || generalObserved) && fm.identity === 'unverified' && fm.unknown_total === fm.total && fm.unknown_blocked === fm.blocked));
     const now = legacy ? adsNow(a, s, j, sc, off, runMode) :
       ['', off ? 'Компонент выключен' : observed ? 'VWARD DNS отвечает' : 'Работа фильтра не подтверждена'];
     // Order (owner 2026-11-01): VWARD's own check first, then lists and rules, then the blocking
@@ -3179,7 +3241,8 @@ const RENDER = {
           ['Последняя проверка', sc.last_run ? fmtStamp(String(sc.last_run).replace(' ', 'T')) : 'ещё не было', '', 'a-ads', '',
             sc.last_run && sc.unique_allowed != null ? fmtInt(sc.unique_allowed) + ' ' + plural(num(sc.unique_allowed) || 0, 'домен', 'домена', 'доменов') + ' из ' + fmtInt(sc.allowed_records) + ' ' + plural(num(sc.allowed_records) || 0, 'запроса', 'запросов', 'запросов') + ', новых ' + fmtInt(sc.candidates) : ''],
           ['Домены в списке блокировки', fmtInt(c.blocked), '', 'd-blocked', '', 'признаны рекламой или трекерами'],
-          observed ? ['Устройство не определено', fmtInt(fm.blocked) + ' из ' + fmtInt(fm.total) + blockedShare(fm.blocked, fm.total), '', null, '', 'DNS-запросы, заблокированные этим VWARD DNS с момента его запуска'] : null,
+          observed ? ['Устройство не определено', fmtInt(fm.unknown_blocked) + ' из ' + fmtInt(fm.unknown_total) + blockedShare(fm.unknown_blocked, fm.unknown_total), '', null, '', 'DNS-запросы, заблокированные этим VWARD DNS с момента его запуска'] : null,
+          ...(directObserved ? devices.slice().sort((x,y)=>x.id-y.id).map(d=>['Устройство №'+d.id,fmtInt(d.blocked)+' из '+fmtInt(d.total)+blockedShare(d.blocked,d.total),'',null,'','Подтверждённое прямое TCP-подключение в пределах локального DNS']) : []),
           !observed && !legacy && !off ? ['Статистика по устройствам', 'Источник запроса не подтверждён'] : null,
           ['На проверке', fmtInt(c.review), num(c.review) ? 'warn' : '', 'd-review', '', 'спорные: решение за вами'],
           ['Разрешено', fmtInt(c.allow), '', 'd-allowed', '', 'признаны безопасными'],
@@ -3655,21 +3718,20 @@ const RENDER = {
     // (no «авто», «мои» badges), one search over every list's domains; «Мои домены» is the list
     // VWARD adds found domains to; the path is chosen on a list's own page.
     // fix.38.1 (owner 12.11.2026): technical words - «маршрут: VPN», «список VWARD», «не под управлением VWARD».
-    const words = l => fmtInt(l.count) + ' ' + plural(l.count, 'домен', 'домена', 'доменов') + ' · маршрут: ' + listRoute(l) +
+    const words = l => fmtInt(l.count) + ' ' + plural(l.count, 'домен', 'домена', 'доменов') + ' · маршрут: ' + (dohManagedList(l) ? 'DNS' : listRoute(l)) +
       (dohScopeList(l.domains) ? ' · ' + dohScopeList(l.domains) : '') +
       (l.name === own ? ' · список VWARD' : !l.managed ? ' · не под управлением VWARD' : '');
     const row = l => '<li class="row link" role="button" tabindex="0" data-go="l-' + esc(l.name) + '" data-find="' + esc((l.domains || []).join(' ').toLowerCase()) + '">' +
       '<div class="row-main"><b>' + esc(l.description || l.name) + '</b><small>' + esc(words(l)) + '</small>' +
       (l.smartdns_conflict || (l.auto && viaIs(l, 'vpn')) ? '<small class="st warn">' + (l.smartdns_conflict ? 'конфликт со Smart DNS' : 'переведён на VPN автоматически') + '</small>' : '') + '</div>' +
       ico('chevron', 'chev') + '</li>';
-    if (!items.length) return cfgNote() + panel('Доменные списки', empty('Доменных списков пока нет') +
-      '<p class="panel-desc">VWARD сам чужих списков не переносит. Список появляется, когда вы включаете сервис или отправляете домен через VPN в «Проверке адреса».</p>' +
-      '<div class="panel-actions"><button class="btn small" type="button" data-go="d-services">' + ico('plus') + 'Сервисы</button></div>') + soonPanel('lists');
-    const mine = items.filter(l => l.managed && l.name !== own), modes = mine.map(listMode), common = modes.length && modes.every(m => m === modes[0]) ? modes[0] : '';
+    const createList = inputBar({form:'list-create',label:'Новый список',name:'name',placeholder:'Имя списка',maxlength:64,off:!cfgOk()||!!LISTBULK.busy,icon:'plus',btn:'Создать'});
+    if (!items.length) return cfgNote() + panel('Доменные списки', createList + empty('Доменных списков пока нет')) + soonPanel('lists');
+    const mine = items.filter(l => l.managed && l.name !== own && !dohManagedList(l)), modes = mine.map(listMode), common = modes.length && modes.every(m => m === modes[0]) ? modes[0] : '';
     const ordered = items.filter(l => l.name === own).concat(items.filter(l => l.name !== own));
     const pick = !cfgRoute().group && policyGroupRow();
     return cfgNote() + listDupPanel(items) + listEmptyPanel(items) + (pick ? panel('Список VWARD', '<dl class="kv">' + pick + '</dl>', { desc: 'Список Keenetic, в который VWARD добавляет найденные домены.' }) : '') +
-      panel('Доменные списки', '<label class="search-field list-filter">' + ico('search') + '<input class="input" type="search" data-list-filter placeholder="Найти домен" aria-label="Найти домен во всех списках" autocomplete="off"></label>' +
+      panel('Доменные списки', createList + '<label class="search-field list-filter">' + ico('search') + '<input class="input" type="search" data-list-filter placeholder="Найти домен" aria-label="Найти домен во всех списках" autocomplete="off"></label>' +
         '<ul class="rows" data-list-rows>' + ordered.map(row).join('') + '</ul>' +
         (mine.length > 1 ? '<dl class="kv">' + ctrlRow('Все списки VWARD', choiceSlider('list-mode-all', listAllModes(mine), common, 'Маршрут всех списков VWARD'), common ? '' : 'у списков разные маршруты', 'stack') + '</dl>' : '') +
         (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists'),
@@ -3715,9 +3777,9 @@ const RENDER = {
     const shown = all.filter(x => SVC.cat === 'on' ? !!dohDesiredBinding(x.id) || on.some(e => e.id === x.id) : !SVC.cat || x.category === SVC.cat);
     const chips = [['on', 'Включённые']].concat(cats.map(c => [c.id, c.title]));
     const row = x => {
-      const e = on.find(v => v.id === x.id), scoped = dohScopeSummary(x.id), pending = dohIntentNote(x.id), n = x.count + ' ' + plural(x.count, 'домен', 'домена', 'доменов');
+      const e = on.find(v => v.id === x.id), scoped = dohScopeSummary(x.id), managed = !!scoped || !!dohObservedDNS(x.id), pending = dohIntentNote(x.id), n = x.count + ' ' + plural(x.count, 'домен', 'домена', 'доменов');
       return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + (scoped ? esc(scoped) + ' · ' : e ? esc(svcVia(e)) + ' · ' : '') + (pending ? esc(pending) + ' · ' : '') + esc(x.too_big ? 'слишком много доменов для Keenetic' : n) + '</small></div>' +
-        '<span class="row-acts">' + sw('data-svc="' + esc(x.id) + '"', !!e || !!scoped, (e || scoped ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || !!scoped) +
+        '<span class="row-acts">' + sw('data-svc="' + esc(x.id) + '"', !!e || managed, (e || managed ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || managed) +
         ((e || scoped || (dohPending() && (dohScope().endpoints || []).length)) ? '<button class="icon-btn" type="button" data-go="s-' + esc(x.id) + '" aria-label="Настройки ' + esc(x.title) + '" title="Настройки">' + ico('chevron') + '</button>' : '') + '</span></li>';
     };
     const tuns = (st().wg && st().wg.interfaces) || [], catObj = cats.find(c => c.id === SVC.cat);
@@ -4470,11 +4532,13 @@ function segPick(key, v) {
   else if (key === 'upd-method') cfgSet({ op: 'update', target: 'update_method', value: v }, v === 'files' ? 'Способ: изменённые файлы' : 'Способ: целиком', ['status']);
   else if (key === 'tq-speed') cfgSet({ op: 'tunnel-auto', target: 'speed', value: v }, 'Замер скорости: ' + (TQ_SPEED.find(o => o[0] === v) || [, v])[1], ['tq']);
   else if (key === 'upd-feed') feedPick(v);
-  else if (key === 'list-mode-all') { const ls = ((S.lists && S.lists.lists) || []).filter(l => l.managed && !svcOf(l.name) && l.name !== (cfgRoute().group || prof().policy_group) && listMode(l) !== v);
+  else if (key === 'list-mode-all') { const ls = ((S.lists && S.lists.lists) || []).filter(l => l.managed && !svcOf(l.name) && l.name !== (cfgRoute().group || prof().policy_group) && !dohManagedList(l) && listMode(l) !== v);
     if (ls.length) listBulk({ op: 'list-mode', value: v }, ls.map(l => l.name), 'Все списки: ' + LIST_MODES.find(m => m[0] === v)[1]); }
   else if (key.startsWith('list-mode:')) { const g = key.slice(10), l = ((S.lists && S.lists.lists) || []).find(x => x.name === g);
+    if (!l || dohManagedList(l)) return;
     if (l && !l.managed && !l.dns_mode) { confirm = { id: 'list-adopt', name: g, then: v }; render(); } else listModeSet(g, v); }
-  else if (key.startsWith('list-tun:')) cfgSet({ op: 'domain-list', target: key.slice(9), value: v }, 'Маршрут списка: ' + tunLabel(v), ['lists']);
+  else if (key.startsWith('list-tun:')) { const name=key.slice(9), l=((S.lists && S.lists.lists) || []).find(x=>x.name===name);
+    if (l && !dohManagedList(l)) cfgSet({ op: 'domain-list', target: name, value: v }, 'Маршрут списка: ' + tunLabel(v), ['lists']); }
   else if (key.startsWith('svc-tun:')) { if (!SVC.busy) serviceJob({ op: 'tunnel', id: key.slice(8), tunnel: v }, v === 'auto' ? 'Туннель выбирается автоматически' : 'Закреплён за ' + tunLabel(v)); }
 }
 // Update channels (owner 2026-11-01): «Стабильная» = branch main, «Разработка» = branch dev.
@@ -4605,7 +4669,7 @@ function bandText(b) { return b === '5' ? '5 ГГц' : b === '2.4' ? '2.4 ГГц
 const listKey = n => String(n || '').toLowerCase().replace(/[^a-z0-9а-яё]/g, '');
 function listDups(items) {
   const own = cfgRoute().group || prof().policy_group, by = {};
-  items.filter(l => l.name !== 'AdaptiveAuto' && l.name !== own).forEach(l => { const k = listKey(l.name); if (k) (by[k] = by[k] || []).push(l); });
+  items.filter(l => l.name !== 'AdaptiveAuto' && l.name !== own && !dohManagedList(l)).forEach(l => { const k = listKey(l.name); if (k) (by[k] = by[k] || []).push(l); });
   return Object.values(by).filter(g => g.length > 1).map(g => g.sort((a, b) => num(b.count) - num(a.count)));
 }
 // fix.38.1 (owner 12.11.2026, «пустые списки можешь удалять, наводи порядок»): lists with no domain
@@ -4949,10 +5013,10 @@ function servicePage(id) {
   if (!x) return loadError(['services']) + panel('Сервис', empty(V ? 'Такого сервиса нет в каталоге' : 'Загрузка…'));
   const tuns = (st().wg && st().wg.interfaces) || [], ok = cfgOk() && !SVC.busy;
   const l = e && ((S.lists && S.lists.lists) || []).find(v => v.name === e.group);
-  const doms = d && d.ok && d.id === id ? d.domains : null, scoped = dohScopeSummary(id);
+  const doms = d && d.ok && d.id === id ? d.domains : null, scoped = dohScopeSummary(id), liveDNS = dohObservedDNS(id), managed = !!scoped || !!liveDNS;
   return cfgNote() + loadError(['svcd']) + panel(x.title, '<dl class="kv">' +
-      ctrlRow('Через VPN', sw('data-svc="' + esc(id) + '"', !!e || !!scoped, (e || scoped ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || !!scoped), scoped || (e ? svcVia(e) : 'выключен - идёт напрямую')) +
-      (e && !scoped ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
+      ctrlRow(liveDNS ? 'Сервис' : 'Через VPN', sw('data-svc="' + esc(id) + '"', !!e || managed, (e || managed ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || managed), scoped || liveDNS || (e ? svcVia(e) : 'выключен - идёт напрямую')) +
+      (e && !managed ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
         : sel('data-svc-tun="' + esc(id) + '"' + (ok ? '' : ' disabled'), 'Туннель для ' + x.title, [['auto', 'Автоматически']].concat(tuns.map(t => [t.name, tunLabel(t.name)])), e.tunnel), e.tunnel === 'auto' ? 'автовыбор по проверке туннелей' : 'туннель закреплён') : '') + '</dl>' +
       (dohPending() ? dohScopeEditor(id,x.title,{}) + (dohIntentNote(id) ? '<p class="seg-note muted">' + esc(dohIntentNote(id)) + '</p>' : '') + resultBox('doh-scope') : '') +
       (l ? kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов сервиса']]) : '') + resultBox('svc'),
@@ -5523,13 +5587,15 @@ function portableBackups() {
   const options = x.names && x.names.length ?
     '<label>Список <select class="input" data-portable-list aria-label="Список для экспорта"><option value="">Выберите список</option>' +
       x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
-  return '<div class="field"><p class="panel-desc"><b>Перенос настроек</b> ' + maturityTag('preview') + '. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Маршруты и настройки не изменяются.</p>' +
+  return '<div class="field"><p class="panel-desc"><b>Перенос настроек</b> ' + maturityTag('preview') + '. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Импорт добавляет правила только после подтверждения. Маршрут не меняется.</p>' +
     '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
     options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
     (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
     (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
       ' · доменов: ' + x.preview.list.include.length + ' · исключений: ' + x.preview.list.exclude.length +
-      '. Список и маршрут не изменены.</p>' + portablePlanPanel(x) + '<button class="btn" type="button" disabled>Применить</button>' : '') +
+      '.</p>' + portablePlanPanel(x) + (x.plan && !x.busy && x.plan.add.include.length + x.plan.add.exclude.length ?
+        (x.plan.token ? btn('portable-confirm-import', 'save', 'Подтвердить и применить', '') : btn('portable-prepare-import', 'save', 'Сверить перед импортом', '')) :
+        '<button class="btn" type="button" disabled>Применить</button>') : '') +
     '</div>';
 }
 async function portableLoadLists() {
@@ -5630,6 +5696,33 @@ async function portablePlanTarget(name) {
   }
   render();
 }
+async function portablePrepareOrApply(apply) {
+  const x = portableState;
+  if (!x || x.busy || !x.preview || !x.plan || !x.targetNames.includes(x.planTarget)) return;
+  if (apply && !/^[a-f0-9]{64}$/.test(x.plan.token || '')) return;
+  const target=x.planTarget, ticket=++portableEpoch, confirm=apply ? x.plan.token : '';
+  const state={preview:x.preview,targetNames:x.targetNames,planTarget:target};
+  portableState={...state,busy:true,info:apply ? 'Сохранение списка…' : 'Сверка с роутером…'}; render();
+  try {
+    const r=await apiJson(await apiFetch(API+'?action=portable-import',{
+      method:'POST',headers:{'Content-Type':'application/json','X-VWARD-Request':'console'},
+      body:JSON.stringify({confirm,source:JSON.stringify(x.preview),target})
+    }));
+    if(ticket!==portableEpoch) return;
+    if(!r || r.ok!==true) throw Error();
+    if(apply && (r.result==='changed' || r.result==='unchanged')) {
+      portableState={...state,info:r.result==='changed' ? 'Список сохранён.' : 'Список не изменился.'};
+    } else if(!apply && r.result==='preview' && /^[a-f0-9]{64}$/.test(r.token) &&
+      portableKeys(r.add,['include','exclude']) && ['include','exclude'].every(k=>Array.isArray(r.add[k]) &&
+      r.add[k].length === x.plan.add[k].length && r.add[k].every((v,i)=>v===x.plan.add[k][i]))) {
+      portableState={...state,plan:{add:r.add,token:r.token},info:'Состав сверен. Подтвердите добавление.'};
+    } else throw Error();
+  } catch(e) {
+    if(ticket!==portableEpoch) return;
+    portableState={...state,info:apply ? 'Сохранение не подтверждено. Проверьте состояние списка перед повтором.' : 'Состояние списка не подтверждено. Импорт недоступен.'};
+  }
+  render();
+}
 async function portablePreviewFile(file) {
   const ticket = ++portableEpoch;
   portableState = null;
@@ -5638,7 +5731,7 @@ async function portablePreviewFile(file) {
     if (file.size > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
     const preview = portableParse(await file.text());
     if (ticket !== portableEpoch) return;
-    portableState = { preview, info: 'Файл проверен. Применение в этой версии недоступно.' };
+    portableState = { preview, info: 'Файл проверен. Выберите список назначения.' };
   } catch (e) {
     if (ticket !== portableEpoch) return;
     portableState = { info: e.message || 'Не удалось прочитать файл.' };
@@ -6529,6 +6622,7 @@ const CONFIRMED = {
   'doh-drop': c => { const [, id, revision] = c.id.split(':'); return dohCatalogWrite('remove', id, Number(revision), ''); },
   'svrec-accept': c => svRecover(c.id.slice(13), 'accept'),
   'svrec-restore': c => svRecover(c.id.slice(14), 'restore'),
+  'list-move': c => cfgSet({op:'list',action:'move',target:c.name+':'+c.what,value:c.domain,confirm:'LIST_MOVE'},'Домен перенесён',['lists','listd']),
   'list-merge': c => cfgSet({ op: 'list', action: 'merge', target: c.name, value: c.what, confirm: 'LIST_MERGE' }, 'Списки объединены', ['lists']),
   'list-clear': c => cfgSet({ op: 'list', action: 'clear', target: c.name, confirm: 'LIST_CLEAR' }, 'Список очищен', ['lists', 'listd']),
   'lists-del': () => { const ns = [...LISTPICK]; LISTPICK.clear(); return listBulk({ op: 'list', action: 'delete', confirm: 'LIST_DELETE' }, ns, 'Удаление списков'); },
@@ -7042,6 +7136,8 @@ document.addEventListener('click', e => {
     apiGet('tunnel-probe', { name: n, method: opts.method, timeout: opts.timeout }).then(r => r, e => ({ ok: false, error: e.message }))
       .then(r => { S.tprobe[n] = Object.assign(r, { at: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }); render(); });
   }
+  else if (a === 'portable-prepare-import') portablePrepareOrApply(false);
+  else if (a === 'portable-confirm-import') portablePrepareOrApply(true);
   else if (a === 'portable-list-load') portableLoadLists();
   else if (a === 'portable-plan-targets') portablePlanTargets();
   else if (a === 'backup-delete-all') { confirm = { id: 'backup-delete-all', name: '' }; render(); }
@@ -7325,6 +7421,18 @@ async function onSubmit(e, f) {
     const v = hostOf($('probeInput').value);
     if (!IPV4.test(v) && !DOMAIN.test(v)) { RPROBE = { error: 'Требуется домен (например, youtube.com), ссылка или IPv4-адрес.' }; render(); return; }
     await siteCheck(v);
+  }
+  if (f === 'list-create') {
+    const v=e.target.querySelector('input').value.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v)) {fieldErr(e.target,'Имя: латиница, цифры, точка, дефис или подчёркивание');return;}
+    const x=await cfgSet({op:'list',action:'create',target:v},'Список создан',['lists']);
+    if (x && x.ok) go('l-'+v);
+    return;
+  }
+  if (f === 'list-move') {
+    const domain=e.target.querySelector('[name=domain]').value, dest=e.target.querySelector('[name=destination]').value;
+    if (!DOMAIN.test(domain)||!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(dest)) return;
+    confirm={id:'list-move',name:current.slice(2),what:dest,domain};render();return;
   }
   if (f === 'list-add') {
     const input = e.target.querySelector('input'), v = input.value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').replace(/^\*\./, '');

@@ -76,7 +76,9 @@ func loadServiceInputs(catalogPath, bindingsPath string) (*serviceInputs, error)
 			return nil, fmt.Errorf("invalid, duplicate or excessive service binding %q", service.ID)
 		}
 		input := adaptive.ServicePolicyInput{Service: service.ID, Dependencies: service.Dependencies}
-		input.Policy = adaptive.ServiceTrustedVPN
+		// Validate the full explicitly selectable scope, while auto mode still
+		// holds RU dependencies. This does not select or enable a service.
+		input.Policy = adaptive.ServiceManualVPN
 		decision, err := index.Decide(input)
 		if err != nil {
 			return nil, err
@@ -173,6 +175,7 @@ func (s *serviceInputs) selectionPlan(paths own.Paths, model *ndm.Model, tunnel 
 		if target == "auto" {
 			target = tunnel
 		}
+		req.Tunnel = target
 		if len(routes) != 1 {
 			plan.refused[id] = fmt.Errorf("group %s has %d routes, expected one via %s", selection.group, len(routes), target)
 			continue
@@ -182,9 +185,17 @@ func (s *serviceInputs) selectionPlan(paths own.Paths, model *ndm.Model, tunnel 
 			plan.refused[id] = fmt.Errorf("group %s routes via %s, expected VPN %s", selection.group, route.Target, target)
 			continue
 		}
+		completeNeeded := true
 		if selection.pin == "auto" && route.Options == "auto" {
 			req.Kind = "complete"
-			plan.operations[id] = req
+			mandatory := input
+			mandatory.Policy = adaptive.ServiceTrustedVPN
+			mandatory.Dependencies = slices.DeleteFunc(slices.Clone(input.Dependencies), func(d adaptive.ServiceDependency) bool { return !d.Required && !d.Excluded })
+			decision, e := s.catalog.Decide(mandatory)
+			completeNeeded = e != nil || !selectedMembershipCovered(model.Groups[selection.group], decision)
+			if completeNeeded {
+				plan.operations[id] = req
+			}
 		}
 		if !selectedServiceCanExtend(paths, model, id, selection, target) {
 			if req.Kind != "complete" {
@@ -201,9 +212,43 @@ func (s *serviceInputs) selectionPlan(paths own.Paths, model *ndm.Model, tunnel 
 			return selectionPlan{}, err
 		}
 		plan.trusted[id] = decision
-		plan.operations[id] = req
+		if req.Kind == "complete" {
+			if completeNeeded {
+				plan.operations[id] = req
+			}
+		} else if !selectedMembershipCovered(model.Groups[selection.group], decision) {
+			plan.operations[id] = req
+		}
 	}
 	return plan, nil
+}
+
+// A narrow snapshot can establish that no membership insertion is needed.
+// This only suppresses periodic writer dispatch; it cannot establish saved
+// state, path readiness, or permit a change on the router.
+func selectedMembershipCovered(g *ndm.Group, d adaptive.ServicePolicyDecision) bool {
+	if g == nil || len(g.Other) != 0 || d.Incomplete || len(d.Domains) == 0 {
+		return false
+	}
+	under := func(host string, parents []string) bool {
+		for _, p := range parents {
+			if host == p || strings.HasSuffix(host, "."+p) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, h := range d.Domains {
+		if !under(h, g.Include) || under(h, g.Exclude) {
+			return false
+		}
+	}
+	for _, h := range d.Exclude {
+		if under(h, g.Include) && !under(h, g.Exclude) {
+			return false
+		}
+	}
+	return true
 }
 
 func selectedServiceCanExtend(paths own.Paths, model *ndm.Model, id string, selection serviceSelection, target string) bool {

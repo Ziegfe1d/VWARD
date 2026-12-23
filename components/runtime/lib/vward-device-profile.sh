@@ -826,6 +826,46 @@ _vward_kpart_lines()
          else if (p == "iproutes" && l ~ /^ip route /) print l}' | LC_ALL=C sort -u
 }
 
+# For writes, a boot parity marker alone is insufficient if today's RCI
+# reply silently drops malformed rows in the presentation converter. Admit
+# only known, unambiguous row shapes; anything else falls back to fresh NDMC.
+# Entware jq may have no Oniguruma: use code-point checks, not regex builtins.
+_vward_kpart_strict_jq()
+{
+    case "$1" in
+        groups) printf '%s' '
+            def alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+            def basechar: alnum or .==46 or .==95 or .==45;
+            def token: type=="string" and length>0 and length<=64 and all(explode[];basechar);
+            def name: type=="string" and length>0 and length<=253 and all(explode[];basechar or .==42);
+            def member: if type=="string" then name else
+                type=="object" and (keys|length)==1 and (keys[0]|IN("address","fqdn","name","domain")) and (.[]|name) end;
+            def members: if type=="array" then all(.[];member) else member end;
+            (if type=="object" and (keys|length)==1 and has("fqdn") then .fqdn else . end) as $g
+            | (if ($g|type)=="object" then [$g|to_entries[]|{n:.key,b:.value}]
+               elif ($g|type)=="array" then [$g[]|{n:.name,b:.}] else error("shape") end) as $r
+            | ($r|length)<=256 and ($r|map(.n|ascii_downcase)|unique|length)==($r|length)
+              and all($r[]; (.n|token) and (.b|type)=="object" and
+                (.b|keys|all(.[];IN("name","description","include","exclude"))) and
+                ((.b|has("name")|not) or .b.name==.n) and
+                ((.b|has("description")|not) or (.b.description|type)=="string" and (.b.description|all(explode[]; .!=13 and .!=10))) and
+                ((.b|has("include")|not) or (.b.include|members)) and
+                ((.b|has("exclude")|not) or (.b.exclude|members)))' ;;
+        dnsproxy) printf '%s' '
+            def alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+            def token: type=="string" and length>0 and length<=64 and all(explode[];alnum or .==46 or .==95 or .==58 or .==45);
+            type=="object" and has("route") and (has("error")|not) and (has("message")|not) and (has("status")|not) and
+            (.["route"] | (if type=="array" then . elif type=="object" then [.] else error("shape") end)
+              | length<=256 and all(.[]; type=="object" and
+                (keys|all(.[];IN("object-group","group","name","interface","target","gateway","auto","reject"))) and
+                ([. as $x | ["object-group","group","name"][] | select(. as $key | $x|has($key))]|length)==1 and
+                ([. as $x | ["interface","target","gateway"][] | select(. as $key | $x|has($key))]|length)==1 and
+                (.["object-group"] // .group // .name | token) and (.interface // .target // .gateway | token) and
+                ((has("auto")|not) or (.auto|type)=="boolean") and ((has("reject")|not) or (.reject|type)=="boolean")))' ;;
+        *) return 1 ;;
+    esac
+}
+
 # _vward_kpart_narrow PART: the part through its RCI subtree (lines as running-config), or 1.
 _vward_kpart_narrow()
 {
@@ -834,7 +874,14 @@ _vward_kpart_narrow()
     case "$1" in groups) _vkn_p=object-group/fqdn ;; dnsproxy) _vkn_p=dns-proxy ;; nameservers) _vkn_p=ip/name-server ;; iproutes) _vkn_p=ip/route ;; *) return 1 ;; esac
     # The answer first: a failed or empty read is no part (never an empty part with success).
     _vkn_raw=$(vward_rci_get "$_vkn_p" 15) && [ -n "$_vkn_raw" ] || { _vkn_raw=; return 1; }
-    _vkn_out=$(printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -r "$(_vward_kpart_jq "$1")" 2>/dev/null) || { _vkn_raw=; return 1; }
+    if [ "${2:-}" = strict ]; then
+        printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -e "$(_vward_kpart_strict_jq "$1")" >/dev/null 2>&1 || { _vkn_raw=; return 1; }
+    fi
+    _vkn_filter=$(_vward_kpart_jq "$1") || return 1
+    # The strict route proof contains routes only. Unrelated HTTPS/DoH fields
+    # must not inject text into the route parser or influence its verdict.
+    if [ "${2:-}" = strict ] && [ "$1" = dnsproxy ]; then _vkn_filter="del(.https) | $_vkn_filter"; fi
+    _vkn_out=$(printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -r "$_vkn_filter" 2>/dev/null) || { _vkn_raw=; return 1; }
     _vkn_raw=
     printf '%s\n' "$_vkn_out"
     _vkn_out=
@@ -847,10 +894,11 @@ vward_keenetic_part()
     case "$1" in groups|dnsproxy|nameservers|iproutes) ;; *) return 2 ;; esac
     [ "${VWARD_KEENETIC_NARROW:-1}" = 1 ] && [ ! -e "$VWARD_KPART/$1.bad" ] || return 3
     if [ -e "$VWARD_KPART/$1.ok" ]; then
-        _vward_kpart_narrow "$1" && return 0
+        if [ "${2:-}" = verified-strict ]; then _vward_kpart_narrow "$1" strict && return 0
+        else _vward_kpart_narrow "$1" && return 0; fi
         return 3
     fi
-    [ "${2:-}" != verified ] || return 3
+    case ${2:-} in verified|verified-strict) return 3 ;; esac
     # First use this boot: proven against the whole configuration (the shared copy).
     mkdir -p "$VWARD_KPART" 2>/dev/null
     _vkp_n=$(_vward_kpart_narrow "$1") || return 3

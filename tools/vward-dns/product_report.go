@@ -22,14 +22,21 @@ type metricsReceipt struct {
 	PID                    int
 	Start, Endpoint, Token string
 }
+type deviceMetrics struct {
+	ID      uint32 `json:"id"`
+	Total   uint64 `json:"total"`
+	Blocked uint64 `json:"blocked"`
+}
 type metricsReport struct {
-	Scope          string `json:"scope"`
-	Enabled        bool   `json:"enabled"`
-	Identity       string `json:"identity"`
-	Total          uint64 `json:"total"`
-	Blocked        uint64 `json:"blocked"`
-	UnknownTotal   uint64 `json:"unknown_total"`
-	UnknownBlocked uint64 `json:"unknown_blocked"`
+	Scope          string          `json:"scope"`
+	Enabled        bool            `json:"enabled"`
+	Identity       string          `json:"identity"`
+	Total          uint64          `json:"total"`
+	Blocked        uint64          `json:"blocked"`
+	UnknownTotal   uint64          `json:"unknown_total"`
+	UnknownBlocked uint64          `json:"unknown_blocked"`
+	Devices        []deviceMetrics `json:"devices,omitempty"`
+	Generation     string          `json:"generation,omitempty"`
 }
 
 func newReceiptToken() (string, error) {
@@ -123,12 +130,29 @@ func readReport(dir string) (metricsReport, error) {
 		return m, no
 	}
 	q := new(dns.Msg).SetQuestion(r.Token+"."+filterStatsName, dns.TypeTXT)
-	reply, _, e := (&dns.Client{Net: "udp", Timeout: 450 * time.Millisecond}).Exchange(q, r.Endpoint)
+	reply, _, e := (&dns.Client{Net: "udp", Timeout: 450 * time.Millisecond, Dialer: &net.Dialer{LocalAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}}}).Exchange(q, r.Endpoint)
+	if e == nil && reply != nil && reply.Truncated {
+		reply, _, e = (&dns.Client{Net: "tcp", Timeout: 450 * time.Millisecond, Dialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}}).Exchange(q, r.Endpoint)
+	}
 	if e != nil || reply == nil || !matchesQuestion(reply, q.Question[0]) || reply.Truncated || reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1 {
 		return m, no
 	}
 	rr, ok := reply.Answer[0].(*dns.TXT)
-	if !ok || len(rr.Txt) != 1 || !strings.EqualFold(rr.Hdr.Name, q.Question[0].Name) {
+	if !ok || len(rr.Txt) < 1 || !strings.EqualFold(rr.Hdr.Name, q.Question[0].Name) {
+		return m, no
+	}
+	if strings.HasPrefix(rr.Txt[0], "v2 ") || strings.HasPrefix(rr.Txt[0], "v3 ") {
+		m, e = parseScopedOrGlobalStats(rr.Txt)
+		if e != nil {
+			return metricsReport{}, no
+		}
+		st, e = processIdentity(r.PID)
+		if e != nil || st != r.Start {
+			return metricsReport{}, no
+		}
+		return m, nil
+	}
+	if len(rr.Txt) != 1 {
 		return m, no
 	}
 	var enabled int
@@ -144,7 +168,76 @@ func readReport(dir string) (metricsReport, error) {
 	if e != nil || st != r.Start {
 		return m, no
 	}
-	return metricsReport{"scoped_listener", enabled == 1, "unverified", total, blocked, ut, ub}, nil
+	return metricsReport{Scope: "scoped_listener", Enabled: enabled == 1, Identity: "unverified", Total: total, Blocked: blocked, UnknownTotal: ut, UnknownBlocked: ub}, nil
 }
 
 func printReport(r metricsReport) error { return json.NewEncoder(os.Stdout).Encode(r) }
+
+func parseDirectStats(chunks []string) (metricsReport, error) {
+	no := errors.New("invalid direct metric counters")
+	if len(chunks) < 1 || len(chunks) > 65 {
+		return metricsReport{}, no
+	}
+	var enabled int
+	var total, blocked, ut, ub uint64
+	if _, e := fmt.Sscanf(chunks[0], "v2 enabled=%d total=%d blocked=%d unknown_total=%d unknown_blocked=%d", &enabled, &total, &blocked, &ut, &ub); e != nil {
+		return metricsReport{}, no
+	}
+	if chunks[0] != fmt.Sprintf("v2 enabled=%d total=%d blocked=%d unknown_total=%d unknown_blocked=%d", enabled, total, blocked, ut, ub) || enabled < 0 || enabled > 1 || total > 1<<53-1 || blocked > total || ut > total || ub > ut || ub > blocked {
+		return metricsReport{}, no
+	}
+	m := metricsReport{Scope: "direct_scoped_listener", Enabled: enabled == 1, Identity: "direct_binding_partial", Total: total, Blocked: blocked, UnknownTotal: ut, UnknownBlocked: ub, Devices: []deviceMetrics{}}
+	prev := uint32(0)
+	sum, sumB := ut, ub
+	for _, line := range chunks[1:] {
+		var id uint32
+		var t, b uint64
+		if _, e := fmt.Sscanf(line, "%d %d %d", &id, &t, &b); e != nil || line != fmt.Sprintf("%d %d %d", id, t, b) || id <= prev || t == 0 || b > t || t > total-sum || b > blocked-sumB {
+			return metricsReport{}, no
+		}
+		prev = id
+		sum += t
+		sumB += b
+		m.Devices = append(m.Devices, deviceMetrics{id, t, b})
+	}
+	if sum != total || sumB != blocked {
+		return metricsReport{}, no
+	}
+	return m, nil
+}
+
+func parseScopedOrGlobalStats(chunks []string) (metricsReport, error) {
+	no := errors.New("invalid global metrics")
+	if len(chunks) == 0 {
+		return metricsReport{}, no
+	}
+	if !strings.HasPrefix(chunks[0], "v3 ") {
+		return parseDirectStats(chunks)
+	}
+	fields := strings.SplitN(chunks[0], " ", 4)
+	if len(fields) != 4 || fields[0] != "v3" {
+		return metricsReport{}, no
+	}
+	mode := ""
+	if fields[1] == "direct=0" {
+		mode = "unverified"
+	} else if fields[1] == "direct=1" {
+		mode = "direct_binding_partial"
+	} else {
+		return metricsReport{}, no
+	}
+	gen, ok := strings.CutPrefix(fields[2], "generation=")
+	if !ok || gen != "manual" && gen != "off" && !digestOK(gen) {
+		return metricsReport{}, no
+	}
+	copyChunks := append([]string(nil), chunks...)
+	copyChunks[0] = "v2 " + fields[3]
+	m, e := parseDirectStats(copyChunks)
+	if e != nil || mode == "unverified" && len(m.Devices) != 0 || m.Enabled == (gen == "off") {
+		return metricsReport{}, no
+	}
+	m.Scope = "global_listener"
+	m.Identity = mode
+	m.Generation = gen
+	return m, nil
+}

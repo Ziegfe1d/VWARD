@@ -68,9 +68,10 @@ func equal(a, b map[string]string) bool {
 // Options of one run. NoSave: no «system configuration save» after a proven batch (a caller
 // that writes often, Autopodbor, saves on its own schedule).
 type Options struct {
-	NoSave          bool
-	BeforeWrite     func(*ndm.Model) error // read-only recheck of policy inputs beyond the areas changed
-	BeforeWriteRead []string               // additional router areas needed by BeforeWrite
+	RequireSaveProof bool // keep an interrupted write blocked unless its final save was acknowledged
+	NoSave           bool
+	BeforeWrite      func(*ndm.Model) error // read-only recheck of policy inputs beyond the areas changed
+	BeforeWriteRead  []string               // additional router areas needed by BeforeWrite
 	// Compensate limits a shared-object transaction to its own changes. It
 	// returns the expected fingerprint after applying the inverse commands.
 	Compensate func(*ndm.Model) ([]string, *ndm.Model)
@@ -86,6 +87,9 @@ func Run(r Router, j *journal.Journal, op string, planned *ndm.Model, p *plan.Pl
 // RunWith: Run with options.
 func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *plan.Plan, opt Options) (*Result, error) {
 	res := &Result{}
+	if opt.RequireSaveProof && (opt.NoSave || opt.Compensate == nil) {
+		return nil, errors.New("exec: durable writes require save and scoped compensation")
+	}
 	if len(p.Steps) == 0 {
 		// A converged repeat: nothing read again, nothing written, no journal.
 		res.Outcome = journal.Outcome{State: "done", Reason: "unchanged"}
@@ -123,7 +127,7 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 			return res, err
 		}
 	}
-	if err := j.Begin(journal.Pending{Op: op, Commands: p.Commands(), Undo: p.Undo(len(p.Steps)), Pre: pre, Post: post}); err != nil {
+	if err := j.Begin(journal.Pending{Op: op, Commands: p.Commands(), Undo: p.Undo(len(p.Steps)), Pre: pre, Post: post, RequireSaveProof: opt.RequireSaveProof}); err != nil {
 		return nil, err
 	}
 	results, sendErr := r.Send(p.Commands())
@@ -163,6 +167,11 @@ func RunWith(r Router, j *journal.Journal, op string, planned *ndm.Model, p *pla
 				o.Saved = true
 			}
 			res.Batches++
+		}
+		if opt.RequireSaveProof && !o.Saved {
+			// An unacknowledged save may have committed; never repeat or undo blindly.
+			res.Outcome = journal.Outcome{State: "unknown", Reason: "durable save unverified", Results: notes}
+			return res, j.Finish(op, res.Outcome)
 		}
 		if opt.Compensate != nil && !o.Saved && !opt.NoSave {
 			return compensate(r, j, op, res, planned, after, areas, p, opt, "configuration save not confirmed", notes)

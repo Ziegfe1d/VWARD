@@ -54,7 +54,8 @@ const correct = {ok:true,target:'manual',add:{include:['new.example'],exclude:[]
   assert.equal(requests[1].args.headers['Content-Type'],'application/json');
   assert.deepEqual(JSON.parse(requests[1].args.body), {target:'manual',source:JSON.stringify(input)});
   assert.match(portableBackups(), /new\.example/);
-  assert.match(portableBackups(), /disabled>Применить/);
+  assert.match(portableBackups(), /portable-prepare-import/);
+  assert.doesNotMatch(portableBackups(), /portable-confirm-import/);
   nextReply = {...correct,write_authorized:true};
   await portablePlanTarget('manual');
   assert(!portableState.plan);
@@ -69,6 +70,20 @@ const correct = {ok:true,target:'manual',add:{include:['new.example'],exclude:[]
   await old;
   assert(!portableState.plan && portableState.preview.list.name==='two');
   assert(requests.every(r=>r.action==='portable-list' || r.url.endsWith('action=portable-list-plan')));
+  pending=null;await portablePlanTargets();nextReply=correct;await portablePlanTarget('manual');
+  nextReply={ok:true,result:'preview',token:'a'.repeat(64),add:correct.add};
+  await portablePrepareOrApply(false);
+  assert.match(portableBackups(),/portable-confirm-import/);
+  assert.equal(JSON.parse(requests.at(-1).args.body).confirm,'');
+  nextReply={ok:true,result:'changed'};await portablePrepareOrApply(true);
+  assert.equal(JSON.parse(requests.at(-1).args.body).confirm,'a'.repeat(64));
+  assert.match(portableBackups(),/Список сохранён/);
+  assert.doesNotMatch(portableBackups(),/Список и маршрут не изменены/);
+  const consumed=requests.length;await portablePrepareOrApply(true);assert.equal(requests.length,consumed);
+  nextReply=correct;await portablePlanTarget('manual');
+  nextReply={ok:true,result:'preview',token:'b'.repeat(64),add:{include:['different.example'],exclude:[]}};
+  await portablePrepareOrApply(false);assert(!portableState.plan);
+
   console.log('PORTABLE_IMPORT_PREVIEW_UI=PASS');
 })().catch(e=>{console.error(e); process.exit(1);});
 """

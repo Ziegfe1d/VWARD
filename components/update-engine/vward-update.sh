@@ -2,7 +2,7 @@
 
 set -u
 
-SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$SELF_DIR/vward-update-common.sh"
 # «This run is the new engine VERSION, started by the old one»: for this process only, and only
 # for that version. Left exported as «1», it went on to every program the run restarted (crond
@@ -57,9 +57,9 @@ fetch_and_verify_manifest() {
         # The per-file (v2) feed first, as the hourly watch reads it: a check
         # from the Panel must not put the full-package manifest in its place.
         # The v1 feed only for a channel without a v2 one.
-        # A first install takes the whole package (v1): there is nothing to compare files with.
-        feed_v2=
-        [ "${VU_FIRST_INSTALL:-0}" = 1 ] || feed_v2=$(vu_v2_url 2>/dev/null || :)
+        # Cold installation also needs the independently signed engine digest
+        # list. Prefer v2; its matching v1 archive remains the full payload.
+        feed_v2=$(vu_v2_url 2>/dev/null || :)
         feed_rc=44
         [ -z "$feed_v2" ] || { vu_fetch_feed "$feed_v2" "$manifest" "$max_manifest_size"; feed_rc=$?; }
         case "$feed_rc" in
@@ -232,6 +232,15 @@ create_backup() {
     if [ -r "$backup/committed.state" ]; then committed_sha=$(sha256sum "$backup/committed.state" | awk '{print $1}'); else committed_sha=-; fi
     if [ -r "$backup/components.json" ]; then components_sha=$(sha256sum "$backup/components.json" | awk '{print $1}'); else components_sha=-; fi
     printf 'index_sha=%s\ncommitted_sha=%s\ncomponents_sha=%s\n' "$index_sha" "$committed_sha" "$components_sha" > "$backup/backup.meta" || vu_die "$VU_INSTALL_ERROR" "Cannot write backup metadata"
+    if vu_dns_legacy_present; then
+        vu_dns_preserving_helper "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" ||
+            vu_die "$VU_INSTALL_ERROR" "Backup DNS compatibility baseline unverified"
+        vu_db_backup_sha=$(sha256sum "$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh" | awk '{print $1}')
+        [ "${#vu_db_backup_sha}" = 64 ] || vu_die "$VU_INSTALL_ERROR" "Cannot hash DNS rollback baseline"
+        printf 'legacy_dns_preserving_sha=%s\n' "$vu_db_backup_sha" >> "$backup/backup.meta" ||
+            vu_die "$VU_INSTALL_ERROR" "Cannot record DNS rollback baseline"
+        sync
+    fi
     vu_journal_set active_backup "$backup" || vu_die "$VU_INSTALL_ERROR" "Cannot record backup"
     VU_BACKUP=$backup
 }
@@ -312,16 +321,28 @@ feed_blocked() {
 apply_update() {
     manifest=$1
     package_dir=$2
+    # Private in-process pointers to the already verified manifest/package.
+    # A new updater must never ask an older installed pilot to remove DNS rows.
+    VU_DNS_PRESERVE_DIR=$package_dir
+    VU_DNS_PRESERVE_MANIFEST=$manifest
+    if vu_manifest_requires_dns_migration "$manifest"; then
+        vu_dns_migration_engine_admit "$manifest" || vu_die "$VU_SAFETY_ERROR" "DNS migration engine identity changed"
+    fi
     vu_barrier_request || vu_die "$VU_SAFETY_ERROR" "Could not publish the update request"
+    vu_front_update_compatible "$package_dir" || vu_die "$VU_DEFERRED" "Active DNS frontend: incompatible update deferred without stopping DNS"
     vu_runtime_quiesce || vu_die "$VU_SAFETY_ERROR" "Could not quiesce VWARD runtime${VU_QUIESCE_WHY:+: $VU_QUIESCE_WHY}"
     vu_hard_safety_check "$package_dir" || vu_die "$VU_SAFETY_ERROR" "Pre-barrier safety, space or activity check failed"
     vu_barrier_enter || vu_die "$VU_SAFETY_ERROR" "Could not enter the update barrier"
+    vu_front_update_compatible "$package_dir" || vu_die "$VU_DEFERRED" "Active DNS frontend: incompatible update deferred"
     vu_hard_safety_check "$package_dir" || vu_die "$VU_SAFETY_ERROR" "Post-barrier safety recheck failed"
     # Last check before anything is written: inside the barrier the Panel cannot change the
     # channel any more (its helper is refused while an update holds the barrier), so a change
     # made during the download is seen here and nothing after it can slip in.
     [ "${VU_FIRST_INSTALL:-0}" = 1 ] || vu_feed_bound || feed_blocked
 
+    # Establish a safe rollback baseline before regular backup/install.
+    # This migration is monotonic and separate from the program transaction.
+    vu_dns_baseline_migrate || vu_die "$VU_SAFETY_ERROR" "Legacy DNS compatibility baseline requires recovery or retry"
     manifest_hash=$(vu_signed_hash "$manifest")
     update_id=$(jq -r '.signed.update_id' "$manifest")
     if [ "${VU_FIRST_INSTALL:-0}" = 1 ]; then
@@ -402,6 +423,8 @@ apply_update() {
 }
 
 command=${1:-}
+# Only the explicit verified empty-root install branch may set this.
+VU_FIRST_INSTALL=0
 dry_run_staging=
 if [ "$command" = --dry-run ]; then
     VWARD_NO_PERSIST_LOG=1
@@ -437,6 +460,7 @@ case "$command" in
         vu_manifest_validate_any "$2" || vu_die "$VU_VERIFY_ERROR" "Self-test: manifest does not validate"
         vu_manifest_verify_signature "$2" || vu_die "$VU_VERIFY_ERROR" "Self-test: signature does not verify"
         printf 'engine_version=%s\n' "$VU_ENGINE_VERSION"
+        vu_dns_baseline_status
         exit "$VU_OK" ;;
     --engine-adopt)
         # The move from an older engine: this engine, unpacked in DIR by the
@@ -466,12 +490,20 @@ case "$command" in
         previous=$(vu_state_get engine_previous_slot "$VU_JOURNAL_FILE" 2>/dev/null || :)
         [ "$previous" = "$VU_NEXT_SLOT" ] && [ -r "$previous/vward-update.sh" ] && sh -n "$previous/vward-update.sh" ||
             vu_die "$VU_CONFIG_ERROR" "No previous engine to return to"
-        ln -sfn "$previous" "$(vu_updater_root)/current" || vu_die "$VU_INSTALL_ERROR" "Cannot switch the engine slot"
+        previous_version=$(sed -n 's/^VU_ENGINE_VERSION=//p' "$previous/vward-update-common-base.sh")
+        if vu_dns_migration_revert_floor_active; then
+            vu_semver_valid "$previous_version" && ! vu_version_lt "$previous_version" "$VU_DNS_MIGRATION_ENGINE_FLOOR" ||
+                vu_die "$VU_SAFETY_ERROR" "Cannot return to engine predating DNS preservation"
+            vu_dns_migration_revert_receipt "$previous" "$previous_version" ||
+                vu_die "$VU_SAFETY_ERROR" "Previous preserving engine identity unverified"
+        fi
+        vu_engine_switch_slot "$previous" || vu_die "$VU_INSTALL_ERROR" "Cannot switch the engine slot"
         vu_journal_set engine_previous_slot "$VU_ACTIVE_SLOT" || :
         vu_log WARN "Update engine returned to slot ${previous##*/}"
         exit "$VU_OK" ;;
     --status)
         printf 'engine_version=%s\n' "$VU_ENGINE_VERSION"
+        vu_dns_baseline_status
         printf 'enabled=%s\nauto_apply=%s\nbarrier_integration_ready=%s\nphase=%s\nlast_sequence=%s\nhighest_seen_sequence=%s\n' \
             "$update_enabled" "$auto_apply" "$barrier_integration_ready" \
             "$(vu_state_get phase "$VU_JOURNAL_FILE" 2>/dev/null || printf IDLE)" \
@@ -510,7 +542,9 @@ case "$command" in
         vu_barrier_recover_stale || vu_die "$VU_SAFETY_ERROR" "Stale or foreign update barrier cannot be recovered safely"
         vu_staging_cleanup_orphans || vu_die "$VU_SAFETY_ERROR" "Cannot clean stale updater staging"
         [ "$barrier_integration_ready" = 1 ] || vu_die "$VU_SAFETY_ERROR" "Recovery barrier integration is disabled"
+        VU_DNS_RECOVERY=1
         vu_barrier_request || vu_die "$VU_SAFETY_ERROR" "Cannot publish recovery request"
+        vu_front_update_compatible || vu_die "$VU_DEFERRED" "Active DNS frontend: recovery deferred"
         vu_runtime_quiesce || vu_die "$VU_SAFETY_ERROR" "Cannot quiesce runtime for recovery"
         vu_barrier_enter || vu_die "$VU_SAFETY_ERROR" "Cannot enter recovery barrier"
         phase=$(vu_state_get phase "$VU_JOURNAL_FILE" 2>/dev/null || printf IDLE)
@@ -534,8 +568,11 @@ case "$command" in
         # First install on a router without VWARD (install.sh): the same signed
         # package, checks and rollback as an update, with no installed version
         # to compare with.  Never over an existing installation.
-        [ ! -e "$VU_COMMITTED_FILE" ] && [ ! -e "$VU_ROOT_PREFIX/opt/etc/init.d/S91vward-route-engine" ] &&
-            [ ! -e "$current_version_file" ] ||
+        [ ! -e "$VU_COMMITTED_FILE" ] && [ ! -L "$VU_COMMITTED_FILE" ] &&
+            [ ! -e "$VU_ROOT_PREFIX/opt/etc/init.d/S91vward-route-engine" ] &&
+            [ ! -L "$VU_ROOT_PREFIX/opt/etc/init.d/S91vward-route-engine" ] &&
+            [ ! -e "$current_version_file" ] && [ ! -L "$current_version_file" ] &&
+            ! vu_dns_legacy_present ||
             vu_die "$VU_COMPAT_ERROR" "VWARD is already installed; updates come by themselves"
         VU_FIRST_INSTALL=1 ;;
     *) usage >&2; exit "$VU_CONFIG_ERROR" ;;
@@ -605,14 +642,25 @@ fi
 schema=$(vu_manifest_schema "$manifest")
 # A newer signed engine, or the same one with a newer registry, is installed
 # first; the rest of this run is done by it.
-if [ "$schema" = 2 ] && [ "$command" != --dry-run ] && [ "$VU_ENGINE_SWITCHED" != "$VU_ENGINE_VERSION" ] && vu_engine_outdated "$manifest"; then
-    if vu_engine_update "$manifest"; then
+if [ "$schema" = 2 ] && [ "$command" != --dry-run ] && vu_engine_outdated "$manifest"; then
+    if [ "$VU_ENGINE_SWITCHED" = "$VU_ENGINE_VERSION" ]; then
+        ! vu_manifest_requires_dns_migration "$manifest" || vu_die "$VU_SAFETY_ERROR" "Switched engine differs from signed release"
+    elif vu_engine_update "$manifest"; then
         trap - EXIT
         trap - HUP INT TERM
         cleanup
         VWARD_ENGINE_SWITCHED=$(jq -r '.signed.engine.version' "$manifest") exec "$(vu_updater_root)/current/vward-update.sh" "$command"
+    else
+        ! vu_manifest_requires_dns_migration "$manifest" || vu_die "$VU_VERIFY_ERROR" "New signed update engine not installed; runtime unchanged"
+        vu_log WARN "New update engine not installed; this one continues"
     fi
-    vu_log WARN "New update engine not installed; this one continues"
+fi
+# Direct schema 1 has no engine digest list: require the independently verified
+# v2 adoption receipt for this release. Schema 2 must match the running slot.
+# Only historic manifests below the migration floor keep the old path.
+# Cold floor-bearing releases must also establish that exact signed receipt.
+if [ "$command" != --dry-run ] && vu_manifest_requires_dns_migration "$manifest"; then
+    vu_dns_migration_engine_admit "$manifest" || vu_die "$VU_SAFETY_ERROR" "DNS migration engine identity unverified"
 fi
 if [ "$schema" = 2 ]; then
     # How (owner 2026-10-12): the whole package of the same release by default (its files all,

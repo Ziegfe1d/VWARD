@@ -209,7 +209,12 @@ vu_whole_manifest() {
     (vu_manifest_validate_any "$VU_WHOLE_MANIFEST" && vu_manifest_verify_signature "$VU_WHOLE_MANIFEST") || return 1
     [ "$(vu_manifest_schema "$VU_WHOLE_MANIFEST")" = 1 ] || return 1
     [ "$(jq -r '.signed.update_id' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.update_id' "$whole_v2")" ] &&
-        [ "$(jq -r '.signed.sequence' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.sequence' "$whole_v2")" ]
+        [ "$(jq -r '.signed.sequence' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.sequence' "$whole_v2")" ] || return 1
+    if vu_manifest_requires_dns_migration "$whole_v2"; then
+        [ "$(jq -r '.signed.min_updater_version' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.min_updater_version' "$whole_v2")" ] &&
+        [ "$(jq -r '.signed.version' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.version' "$whole_v2")" ] &&
+        [ "$(jq -r '.signed.channel' "$VU_WHOLE_MANIFEST")" = "$(jq -r '.signed.channel' "$whole_v2")" ] || return 1
+    fi
 }
 
 # vu_method_note METHOD: how the last update came (full or files), for the Panel.
@@ -348,6 +353,23 @@ vu_engine_outdated() {
     ! vu_engine_check_dir "$SELF_DIR" "$1" 2>/dev/null
 }
 
+# Construct the new symlink beside current, flush the fully prepared slot,
+# then replace the name with a single rename. -T prevents mv following the
+# destination symlink into its directory. No unlink+symlink fallback on a
+# BusyBox which lacks -T: old current must remain intact.
+vu_engine_switch_slot() (
+    ess_root=$(CDPATH= cd -- "$(vu_updater_root)" 2>/dev/null && pwd -P) || exit 1
+    ess_to=$1
+    [ -L "$ess_root/current" ] && [ -d "$ess_to" ] || exit 1
+    case "$ess_to" in "$ess_root/slots/A"|"$ess_root/slots/B") ;; *) exit 1 ;; esac
+    ess_tmp=$ess_root/.current.next.$$
+    [ ! -e "$ess_tmp" ] && [ ! -L "$ess_tmp" ] || exit 1
+    ln -s "$ess_to" "$ess_tmp" || exit 1
+    sync && mv -fT "$ess_tmp" "$ess_root/current" || { rm -f "$ess_tmp"; exit 1; }
+    [ "$(CDPATH= cd -- "$ess_root/current" 2>/dev/null && pwd -P)" = "$ess_to" ] || exit 1
+    sync
+)
+
 # vu_engine_install_from DIR MANIFEST: DIR holds the engine files of MANIFEST,
 # already checked.  Syntax, a self-test of the new engine against the same signed
 # manifest, then the inactive slot and an atomic switch of "current".
@@ -377,6 +399,7 @@ vu_engine_install_from() {
             cmp -s "$dir/$name" "$VU_ACTIVE_SLOT/$name" && continue
             cp -p "$dir/$name" "$VU_ACTIVE_SLOT/.$name.new.$$" && mv -f "$VU_ACTIVE_SLOT/.$name.new.$$" "$VU_ACTIVE_SLOT/$name" || exit 1
         done || { rm -f "$VU_ACTIVE_SLOT"/.*.new.$$; return 1; }
+        vu_engine_store_receipt "$VU_ACTIVE_SLOT" "$manifest" || return 1
         vu_log INFO "Update engine $want: data files refreshed (slot ${VU_ACTIVE_SLOT##*/})"
         return 0
     fi
@@ -386,11 +409,10 @@ vu_engine_install_from() {
     jq -r '.signed.engine.files[].name' "$manifest" | while IFS= read -r name; do
         cp -p "$dir/$name" "$next_new/$name" || exit 1
     done || { rm -rf "${next_new:?}"; return 1; }
+    vu_engine_store_receipt "$next_new" "$manifest" || { rm -rf "${next_new:?}"; return 1; }
     rm -rf "${VU_NEXT_SLOT:?}" && mv "$next_new" "$VU_NEXT_SLOT" || return 1
     vu_journal_set engine_previous_slot "$VU_ACTIVE_SLOT" || return 1
-    # BusyBox mv would move a new link into the target directory: ln -sfn replaces it.
-    ln -sfn "$VU_NEXT_SLOT" "$(vu_updater_root)/current" || return 1
-    [ "$(CDPATH= cd -- "$(vu_updater_root)/current" 2>/dev/null && pwd -P)" = "$VU_NEXT_SLOT" ] || return 1
+    vu_engine_switch_slot "$VU_NEXT_SLOT" || return 1
     vu_journal_set engine_version "$want" || :
     vu_log INFO "Update engine $VU_ENGINE_VERSION -> $want (slot ${VU_NEXT_SLOT##*/})"
 }
@@ -429,3 +451,80 @@ vu_engine_check_dir() {
         [ "$(sha256sum "$1/$name" | awk '{print $1}')" = "$sha" ] || exit 1
     done
 }
+
+# A receipt is the original signed schema-2 manifest, never a self-asserted
+# version string. Stage it in the inactive slot before changing current.
+vu_engine_store_receipt() (
+    er_dir=$1 er_manifest=$2
+    vu_engine_check_dir "$er_dir" "$er_manifest" || exit 1
+    er_tmp=$er_dir/.engine-receipt.$$
+    (umask 077; cp "$er_manifest" "$er_tmp" && chmod 0600 "$er_tmp") &&
+        mv -f "$er_tmp" "$er_dir/engine-release-manifest.json" || { rm -f "$er_tmp"; exit 1; }
+    sync
+)
+
+vu_manifest_requires_dns_migration() {
+    dm_required=$(jq -r '.signed.min_updater_version' "$1") || return 1
+    vu_semver_valid "$dm_required" && ! vu_version_lt "$dm_required" "$VU_DNS_MIGRATION_ENGINE_FLOOR"
+}
+
+# Validate the actual active physical slot, all signed engine files, and the
+# same release's signed v2 receipt if installing its schema-1 archive.
+vu_dns_migration_engine_admit() (
+    dm_manifest=$1
+    vu_engine_slots || exit 1
+    [ "$(CDPATH= cd -- "$SELF_DIR" 2>/dev/null && pwd -P)" = "$VU_ACTIVE_SLOT" ] || exit 1
+    dm_schema=$(vu_manifest_schema "$dm_manifest")
+    if [ "$dm_schema" = 2 ]; then
+        dm_engine_manifest=$dm_manifest
+    elif [ "$dm_schema" = 1 ]; then
+        dm_engine_manifest=$VU_ACTIVE_SLOT/engine-release-manifest.json
+        [ -f "$dm_engine_manifest" ] && [ ! -L "$dm_engine_manifest" ] && [ -O "$dm_engine_manifest" ] &&
+            [ "$(wc -c < "$dm_engine_manifest" | tr -d ' ')" -le "$max_manifest_size" ] || exit 1
+        vu_manifest_validate_v2 "$dm_engine_manifest" && vu_manifest_verify_signature "$dm_engine_manifest" || exit 1
+        for field in update_id sequence version channel min_updater_version; do
+            [ "$(jq -r ".signed.$field" "$dm_manifest")" = "$(jq -r ".signed.$field" "$dm_engine_manifest")" ] || exit 1
+        done
+    else exit 1; fi
+    jq -e '(.signed.engine.files | map(.name) | sort) == ["component-registry.json","vward-update-bootstrap.sh","vward-update-common-base.sh","vward-update-common.sh","vward-update-delta.sh","vward-update-hardening.sh","vward-update-health.sh","vward-update-rollback.sh","vward-update-watch.sh","vward-update.sh"]' "$dm_engine_manifest" >/dev/null || exit 1
+    [ "$(jq -r '.signed.engine.version' "$dm_engine_manifest")" = "$VU_ENGINE_VERSION" ] || exit 1
+    ! vu_version_lt "$VU_ENGINE_VERSION" "$VU_DNS_MIGRATION_ENGINE_FLOOR" || exit 1
+    vu_engine_check_dir "$VU_ACTIVE_SLOT" "$dm_engine_manifest" || exit 1
+    # Adoption sets the signed modes. Check these independently at execution.
+    jq -r '.signed.engine.files[] | [.name,.mode] | @tsv' "$dm_engine_manifest" | while IFS="$(printf '\t')" read -r n m; do
+        [ "$(vu_file_mode "$VU_ACTIVE_SLOT/$n")" = "${m#0}" ] || exit 1
+    done || exit 1
+    [ "$dm_schema" != 2 ] || vu_engine_store_receipt "$VU_ACTIVE_SLOT" "$dm_engine_manifest"
+)
+
+# The unsafe 2.0.14 engine may still be a legitimate pre-migration slot;
+# prevent crossing the floor only once preservation is required/committed.
+# A signed low-floor historic receipt alone is not a migration commitment.
+vu_dns_migration_revert_floor_active() (
+    vu_version_lt "$VU_ENGINE_VERSION" "$VU_DNS_MIGRATION_ENGINE_FLOOR" && exit 1
+    rf_legacy=${VWARD_DNS_PILOT_STATE:-$VU_ROOT_PREFIX/opt/var/lib/vward/dns-pilot}/auto
+    for rf_file in "$rf_legacy/media-owned" "$rf_legacy/media-enabled"; do
+        [ ! -e "$rf_file" ] && [ ! -L "$rf_file" ] || exit 0
+    done
+    rf_version=$(vu_installed_version) || exit 0
+    vu_semver_valid "$rf_version" || exit 0
+    ! vu_version_lt "$rf_version" '0.2.0-rc.2.fix.40' && exit 0
+    rf_receipt=$VU_ACTIVE_SLOT/engine-release-manifest.json
+    [ -e "$rf_receipt" ] || [ -L "$rf_receipt" ] || exit 1
+    [ -f "$rf_receipt" ] && [ ! -L "$rf_receipt" ] && [ -O "$rf_receipt" ] &&
+        vu_manifest_validate_v2 "$rf_receipt" && vu_manifest_verify_signature "$rf_receipt" || exit 0
+    vu_manifest_requires_dns_migration "$rf_receipt"
+)
+
+vu_dns_migration_revert_receipt() (
+    rr_dir=$1 rr_version=$2 rr_receipt=$1/engine-release-manifest.json
+    [ -f "$rr_receipt" ] && [ ! -L "$rr_receipt" ] && [ -O "$rr_receipt" ] &&
+        [ "$(wc -c < "$rr_receipt" | tr -d ' ')" -le "$max_manifest_size" ] || exit 1
+    vu_manifest_validate_v2 "$rr_receipt" && vu_manifest_verify_signature "$rr_receipt" || exit 1
+    [ "$(jq -r '.signed.engine.version' "$rr_receipt")" = "$rr_version" ] &&
+        [ "$(jq -r '.signed.channel' "$rr_receipt")" = "$channel" ] &&
+        vu_engine_check_dir "$rr_dir" "$rr_receipt" || exit 1
+    jq -r '.signed.engine.files[] | [.name,.mode] | @tsv' "$rr_receipt" | while IFS="$(printf '\t')" read -r n m; do
+        [ "$(vu_file_mode "$rr_dir/$n")" = "${m#0}" ] || exit 1
+    done
+)

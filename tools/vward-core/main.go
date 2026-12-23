@@ -45,6 +45,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/plan"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/rci"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/routeobserve"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
 
@@ -81,6 +82,30 @@ func main() {
 		const maxConfig = 2 << 20
 		config, err := io.ReadAll(io.LimitReader(os.Stdin, maxConfig))
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
+			os.Exit(1)
+		}
+	case "dns-front-plan":
+		if len(os.Args) != 4 {
+			usage()
+		}
+		p := domaininventory.ExistingFrontPlan(context.Background(), os.Args[2], os.Args[3])
+		if json.NewEncoder(os.Stdout).Encode(p) != nil || p.State != "observed" {
+			os.Exit(1)
+		}
+	case "dns-front-observe":
+		if len(os.Args) != 4 {
+			usage()
+		}
+		seen := domaininventory.ExistingFrontProfile(context.Background(), os.Args[2], os.Args[3])
+		if json.NewEncoder(os.Stdout).Encode(seen) != nil || seen.State != "assigned" {
+			os.Exit(1)
+		}
+	case "native-route-observe":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		result := routeobserve.Read(context.Background(), os.Args[2], os.Args[3], os.Args[4])
+		if json.NewEncoder(os.Stdout).Encode(result) != nil || result.State != "observed" {
 			os.Exit(1)
 		}
 	case "ru-wan-preview":
@@ -127,6 +152,27 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "service-bootstrap-off":
+		if len(os.Args) != 7 {
+			usage()
+		}
+		if err := serviceBootstrapOffCLI(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "service-bootstrap":
+		if len(os.Args) != 8 {
+			usage()
+		}
+		if err := serviceBootstrapCLI(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "portable-import":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		portableImportCLI(os.Args[2], os.Args[3], os.Args[4])
 	case "list":
 		listCmd(os.Args[2:])
 	default:
@@ -139,6 +185,7 @@ func usage() {
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
+		"       | native-route-observe DEST SOURCE DEV (read-only lookup; not client-path proof)\n"+
 		"       | ru-wan-preview WAN (saved running-config on stdin; no writes)\n"+
 		"       | ru-wan-legacy-preview WAN (offline fixture JSON on stdin; no writes)\n"+
 		"       | service-route-plan-fresh CATALOG (read-only running-config, JSON on stdin)\n"+

@@ -444,9 +444,19 @@ func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Up
 	return newProxyWithPolicySource(address, port, servers, zones, probeName, func() *dnsfilter.Policy { return rules }, plan, "")
 }
 func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, policy func() *dnsfilter.Policy, plan *filtercmd.ServicePlan, receipt string, observed ...string) (*proxy.Proxy, error) {
+	return newProxyWithDirectPolicySource(address, port, servers, zones, probeName, policy, plan, receipt, nil, observed...)
+}
+func newProxyWithDirectPolicySource(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, policy func() *dnsfilter.Policy, plan *filtercmd.ServicePlan, receipt string, direct directPeerGate, observed ...string) (*proxy.Proxy, error) {
+	return newProxyWithPeerPolicySource(address, port, servers, zones, probeName, func(filtermeter.ID) *dnsfilter.Policy { return policy() }, plan, receipt, direct, observed...)
+}
+func newProxyWithPeerPolicySource(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, policy func(filtermeter.ID) *dnsfilter.Policy, plan *filtercmd.ServicePlan, receipt string, direct directPeerGate, observed ...string) (*proxy.Proxy, error) {
 	stats := &pilotStats{}
 	// This listener sees the forwarder only. Never attribute it to a LAN client.
-	meter := filtermeter.New(0)
+	limit := 0
+	if direct != nil {
+		limit = 64
+	}
+	meter := filtermeter.New(limit)
 	faults := &dnsFaults{}
 	splitGate := new(splitHealthGate)
 	localState := ""
@@ -467,9 +477,25 @@ func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.U
 		MaxGoroutines: maxDNSQueries,
 		Logger:        slog.New(slog.DiscardHandler),
 		RequestHandler: func(p *proxy.Proxy, request *proxy.DNSContext) error {
+			releasePlan := plan.Hold()
+			defer releasePlan()
 			questions := request.Req.Question
 			peer := request.Addr.Addr().Unmap()
-			if (peer != address && peer != routerLoopback) ||
+			local := peer == address || peer == routerLoopback
+			allowed, id := local, filtermeter.ID(0)
+			if !local && direct != nil {
+				tcp := false
+				if request.Proto == proxy.ProtoTCP && request.Conn != nil {
+					if a, e := netip.ParseAddrPort(request.Conn.RemoteAddr().String()); e == nil && a == request.Addr {
+						tcp = true
+					}
+				}
+				allowed, id = direct(peer, tcp)
+				if !tcp {
+					id = 0
+				}
+			}
+			if !allowed ||
 				request.Req.Opcode != dns.OpcodeQuery || len(questions) != 1 ||
 				questions[0].Qclass != dns.ClassINET {
 				request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeRefused)
@@ -480,18 +506,30 @@ func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.U
 				return nil
 			}
 			name := strings.ToLower(questions[0].Name)
+			if !local && (name == healthName || name == forwardingName || name == faultsName || name == filterStatsName || strings.HasSuffix(name, "."+filterStatsName) || name == pairZone || strings.HasSuffix(name, "."+pairZone) || name == splitZone || strings.HasSuffix(name, "."+splitZone)) {
+				request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeRefused)
+				return nil
+			}
 			if name == pairZone || strings.HasSuffix(name, "."+pairZone) {
 				request.Res = pairAnswer(request.Req, peer, receipt, localState)
 				return nil
 			}
-			rules := policy()
+			rules := policy(id)
 			if strings.HasSuffix(name, "."+splitZone) || name == splitZone {
 				request.Res = answerSplit(questions[0], request.Req, peer, receipt, probeName, zones, rules, plan, servers, splitGate)
 				return nil
 			}
 
 			if (name == filterStatsName || (receipt != "" && name == receipt+"."+filterStatsName)) && questions[0].Qtype == dns.TypeTXT {
-				request.Res = filterStatsAnswer(request.Req, meter, rules != nil)
+				if direct != nil {
+					if peer != routerLoopback || receipt == "" || name != receipt+"."+filterStatsName {
+						request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeRefused)
+						return nil
+					}
+					request.Res = directStatsAnswer(request.Req, meter, rules != nil)
+				} else {
+					request.Res = filterStatsAnswer(request.Req, meter, rules != nil)
+				}
 				return nil
 			}
 			if (name == healthName || name == forwardingName) && questions[0].Qtype == dns.TypeTXT {
@@ -521,16 +559,21 @@ func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.U
 			// scoped listener's existing peer, health and domain admission.
 			blocked := false
 			if rules != nil {
-				defer func() { meter.Record(0, blocked) }()
+				defer func() { meter.Record(id, blocked) }()
 			}
 			if rules.BlocksQuery(name) {
 				blocked = true
 				request.Res = filteredNameError(request.Req)
 				return nil
 			}
+			if plan.Suspended() {
+				request.Res = new(dns.Msg).SetRcode(request.Req, dns.RcodeServerFailure)
+				return nil
+			}
 			start := time.Now()
-			// A selected service has exactly its own upstream. There is no
-			// alternate DoH server, DNS fallback, or grant to change routes.
+			// A selected service uses its exact DoH endpoint, or a separately
+			// admitted DNS-only fallback inside this same existing VPN scope.
+			// No native route change or alternate DoH server.
 			request.CustomUpstreamConfig = plan.Select(name)
 			err := p.Resolve(request)
 			if err == nil && rules.BlocksAnswer(name, request.Res) {
@@ -556,7 +599,7 @@ func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.U
 	})
 }
 
-func serve(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, planPath, catalogPath, packDir, statsDir, expectedGeneration string) error {
+func serve(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, planPath, catalogPath, packDir, statsDir, expectedGeneration string, intentPath, inventoryPath, dohApproval string, dohHold bool, direct directPeerGate, directDigest string) error {
 	dial, err := tunnelDialer(device)
 	if err != nil {
 		return err
@@ -567,22 +610,65 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 	}
 
 	var plan *filtercmd.ServicePlan
-	if planPath != "" {
+	var dohRuntime *dohPilotRuntime
+	if dohApproval != "" {
+		plan = &filtercmd.ServicePlan{}
+		if dohHold {
+			plan = filtercmd.NewSuspendedServicePlan()
+		}
+		defer plan.Close()
+		iface, e := net.InterfaceByName(device)
+		if e != nil {
+			return e
+		}
+		index := iface.Index
+		scope := scopedCanonicalHash(zones, probeName)
+		dohRuntime = &dohPilotRuntime{dir: dohApproval, scopeDigest: scope, live: plan, ordinary: strictOrdinary(device, index, dial), lease: func(selection string) time.Time {
+			cur, e := net.InterfaceByName(device)
+			if e != nil || cur.Index != index || cur.Flags&net.FlagPointToPoint == 0 || cur.Flags&net.FlagLoopback != 0 || cur.Flags&net.FlagUp == 0 {
+				return time.Time{}
+			}
+			return pilotVPNLease(dohApproval, selection, device, scope, index)
+		}, build: func() (*filtercmd.ServicePlan, error) {
+			p, _, e := openScopedIntent(intentPath, catalogPath, inventoryPath, zones, dial)
+			return p, e
+		}, selection: func() (string, error) {
+			return filtercmd.CurrentIntentDigest(intentPath, catalogPath, inventoryPath)
+		}}
+	} else if intentPath != "" {
+		plan, _, err = openScopedIntent(intentPath, catalogPath, inventoryPath, zones, dial)
+		if err != nil {
+			return err
+		}
+		defer plan.Close()
+	} else if planPath != "" {
 		plan, _, err = openScopedDoH(planPath, catalogPath, zones, filtercmd.DialContext(dial), &tls.Config{MinVersion: tls.VersionTLS12})
 		if err != nil {
 			return err
 		}
 		defer plan.Close()
 	}
-	return serveScoped(device, address, port, zones, probeName, rules, plan, packDir, statsDir, expectedGeneration, servers)
+	return serveScoped(device, address, port, zones, probeName, rules, plan, packDir, statsDir, expectedGeneration, servers, scopedRuntimeOptions{Direct: direct, DoH: dohRuntime, InventoryDigest: directDigest})
 }
 
 // Shared product lifecycle. Only serve() constructs upstreams in a shipped binary;
 // tests may substitute a loopback upstream without weakening tunnel admission.
-func serveScoped(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, plan *filtercmd.ServicePlan, packDir, statsDir, expectedGeneration string, servers []upstream.Upstream) error {
+type scopedRuntimeOptions struct {
+	Direct          directPeerGate
+	DoH             *dohPilotRuntime
+	InventoryDigest string
+}
+
+func serveScoped(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, plan *filtercmd.ServicePlan, packDir, statsDir, expectedGeneration string, servers []upstream.Upstream, options ...scopedRuntimeOptions) error {
 	var err error
 	var live filterRuntime
-	live.now.Store(rules)
+	if len(options) == 1 {
+		live.inventoryDigest = options[0].InventoryDigest
+	}
+	live.store = packDir
+	live.componentMarker = nativeMarkerForStore(packDir)
+	live.refreshComponentGate()
+	live.setManual(rules)
 	var reload chan os.Signal
 	if packDir != "" {
 		b, e := localFilterBudget(packDir, 0)
@@ -609,7 +695,14 @@ func serveScoped(device string, address netip.Addr, port int, zones []string, pr
 	} else if packDir == "" {
 		observed = "off"
 	}
-	server, err := newProxyWithPolicySource(address, port, servers, zones, probeName, live.policy, plan, token, observed)
+	var gate directPeerGate
+	if len(options) > 1 {
+		return errors.New("invalid listener settings")
+	}
+	if len(options) == 1 {
+		gate = options[0].Direct
+	}
+	server, err := newProxyWithPeerPolicySource(address, port, servers, zones, probeName, live.policyFor, plan, token, gate, observed)
 	if err != nil {
 		return err
 	}
@@ -627,11 +720,31 @@ func serveScoped(device string, address netip.Addr, port int, zones []string, pr
 		defer release()
 	}
 	fmt.Printf("vward-dns listening on %s:%d, tunnel=%s\n", address, port, device)
+	var dohTick <-chan time.Time
+	var dohRuntime *dohPilotRuntime
+	if len(options) == 1 && options[0].DoH != nil {
+		dohRuntime = options[0].DoH
+		dohRuntime.allowed = func(name string) bool { return !live.policy().BlocksQuery(name) }
+		tick := time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		dohTick = tick.C
+	}
+	var bindingTick <-chan time.Time
+	if (digestOK(live.inventoryDigest) || live.componentMarker != "") && packDir != "" {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		bindingTick = ticker.C
+	}
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
+		case <-dohTick:
+			dohRuntime.poll()
+		case <-bindingTick:
+			live.refreshComponentGate()
+			live.refreshDeviceBindings()
 		case <-reload:
 			b, e := localFilterBudget(packDir, 0)
 			if e == nil {
@@ -762,10 +875,35 @@ func printFaults(address string) error {
 const componentVersion = "0.1.0"
 
 func run(args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "front-opt-in":
+			return frontOptIn(args[1:])
+		case "serve-front":
+			return serveStockFront(args[1:])
+		case "front-supervise":
+			return frontSupervise(args[1:])
+		case "front-update-check":
+			return frontUpdateCheck(args[1:])
+		case "front-status":
+			return frontStatus(args[1:])
+		case "front-doh-status":
+			return frontDoHStatus(args[1:])
+		}
+	}
+	if len(args) > 0 && args[0] == "filter-device-profile" {
+		return deviceProfileCLI(args[1:])
+	}
+	if len(args) > 0 && args[0] == "serve-global" {
+		return globalServeCLI(args[1:])
+	}
+	if len(args) > 0 && args[0] == "global-proof" {
+		return globalProofCLI(args[1:])
+	}
 	if len(args) > 0 && args[0] == "scope-pair-check" {
 		return pairCLI(args[1:])
 	}
-	if len(args) > 0 && (args[0] == "filter-intent-show" || args[0] == "filter-intent-set") {
+	if len(args) > 0 && (args[0] == "filter-intent-show" || args[0] == "filter-intent-set" || args[0] == "filter-pilot-selection") {
 		return filterIntentCLI(args)
 	}
 	if handled, err := filtercmd.DispatchLab(args); handled {
@@ -773,6 +911,15 @@ func run(args []string) error {
 	}
 	if len(args) != 0 && args[0] == "prepare-service-plan" {
 		return filtercmd.PrepareServicePlan(args[1:])
+	}
+	if len(args) != 0 && args[0] == "doh-fallback-status" {
+		return fallbackStatus(args[1:])
+	}
+	if len(args) != 0 && args[0] == "doh-pilot-selection" {
+		return pilotDoHSelection(args[1:])
+	}
+	if len(args) != 0 && args[0] == "doh-scope-health" {
+		return scopedDoHHealth(args[1:])
 	}
 	if len(args) != 0 && args[0] == "doh-plan-check" {
 		return checkScopedDoH(args[1:])
@@ -831,9 +978,15 @@ func run(args []string) error {
 	scopePath := cmd.String("scope", "", "validated DNS scope file")
 	filterRules := cmd.String("filter-rules", "", "explicit private VWARD rules for this scoped listener only")
 	statsDir := cmd.String("filter-stats-dir", "", "explicit private tmpfs directory for live scoped metrics")
+	directInventory := cmd.String("direct-client-inventory", "", "explicit private direct LAN transport bindings; no DHCP or route writes")
 	selected := cmd.String("filter-generation", "", "exact owner-approved generation for this explicit filter store")
+	pilotConsent := cmd.Bool("filter-pilot-consent", false, "require stored owner consent for the exact generation")
 	packDir := cmd.String("filter-store", "", "explicit private compiled filter directory")
 	planPath, catalogPath := scopedDoHFlags(cmd)
+	intentPath := cmd.String("service-intents", "", "current private owner DoH assignments")
+	inventoryPath := cmd.String("service-inventory", "", "trusted service catalog snapshot")
+	dohApproval := cmd.String("service-approval-dir", "", "approved scoped supervisor runtime directory")
+	dohHold := cmd.Bool("service-hold-until-approval", false, "hold previously active scoped DNS until reapproved")
 	var forwarding bool
 	if args[0] == "health" {
 		cmd.BoolVar(&forwarding, "forwarding", false, "include upstream forwarding failures")
@@ -844,8 +997,32 @@ func run(args []string) error {
 	if cmd.NArg() != 0 || *port < 1 || *port > 65535 {
 		return errors.New("invalid port or extra arguments")
 	}
-	if err := validateScopedDoHFlags(cmd, *planPath, *catalogPath, args[0] == "serve"); err != nil {
+	intentRequested, planRequested := false, false
+	cmd.Visit(func(f *flag.Flag) {
+		if f.Name == "service-plan" {
+			planRequested = true
+		}
+		if f.Name == "service-intents" || f.Name == "service-inventory" {
+			intentRequested = true
+		}
+	})
+	if *dohHold && *dohApproval == "" {
+		return errors.New("DoH hold requires supervisor approval directory")
+	}
+	if *dohApproval != "" && !intentRequested {
+		return errors.New("DoH approval requires current intent paths")
+	}
+	if intentRequested {
+		if args[0] != "serve" || *intentPath == "" || *inventoryPath == "" || *catalogPath == "" || planRequested {
+			return errors.New("current intents, service inventory and catalog required for scoped serve")
+		}
+	} else if err := validateScopedDoHFlags(cmd, *planPath, *catalogPath, args[0] == "serve"); err != nil {
 		return err
+	}
+	directFlag := false
+	cmd.Visit(func(f *flag.Flag) { directFlag = directFlag || f.Name == "direct-client-inventory" })
+	if directFlag && (args[0] != "serve" || *directInventory == "" || *statsDir == "") {
+		return errors.New("direct inventory requires explicit scoped filtered serve and metrics")
 	}
 	statsFlag := false
 	cmd.Visit(func(f *flag.Flag) { statsFlag = statsFlag || f.Name == "filter-stats-dir" })
@@ -862,6 +1039,19 @@ func run(args []string) error {
 	if selectedFlag {
 		if args[0] != "serve" || *packDir == "" || len(*selected) != 64 || strings.Trim(*selected, "0123456789abcdef") != "" {
 			return errors.New("filter generation requires serve, an explicit store, and a lowercase SHA-256")
+		}
+	}
+	if *pilotConsent {
+		if args[0] != "serve" || !selectedFlag || !storeFlag {
+			return errors.New("pilot consent requires serve and an explicit generation")
+		}
+		b, e := localFilterBudget(*packDir, 0)
+		if e != nil {
+			return e
+		}
+		g, e := pilotFilterGeneration(*packDir, b)
+		if e != nil || g != *selected {
+			return errors.New("pilot filter consent changed")
 		}
 	}
 	filterRequested := false
@@ -910,7 +1100,18 @@ func run(args []string) error {
 			return err
 		}
 	}
-	return serve(*device, address, *port, zones, probeName, rules, *planPath, *catalogPath, *packDir, *statsDir, *selected)
+	var gate directPeerGate
+	var directDigest string
+	if *directInventory != "" {
+		if args[0] != "serve" || *statsDir == "" || (rules == nil && *selected == "") {
+			return errors.New("direct inventory requires explicit scoped filtered serve and metrics")
+		}
+		gate, directDigest, err = loadDirectInventoryPinned(*directInventory, address)
+		if err != nil {
+			return err
+		}
+	}
+	return serve(*device, address, *port, zones, probeName, rules, *planPath, *catalogPath, *packDir, *statsDir, *selected, *intentPath, *inventoryPath, *dohApproval, *dohHold, gate, directDigest)
 }
 
 func main() {

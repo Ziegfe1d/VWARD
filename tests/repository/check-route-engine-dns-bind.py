@@ -11,7 +11,7 @@ def fn(name):
     m = re.search(r'^'+name+r'\(\)\n\{\n.*?^\}\n', SRC, re.M | re.S)
     return m.group(0) if m else ''
 functions = ''.join(fn(n) for n in ['agh_bound', 'agh_bind_record', 'agh_bind_one'])
-shells = [['sh']] + ([['busybox','sh']] if shutil.which('busybox') else [])
+shells = [['sh']] + ([[str(Path(busybox).absolute()),'sh']] if (busybox := shutil.which('busybox')) else [])
 for shell in shells:
     with tempfile.TemporaryDirectory() as td:
         p=Path(td)

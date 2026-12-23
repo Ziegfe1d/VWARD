@@ -459,33 +459,110 @@ make_manifest wrongid 0.2.0-rc.2 10 "$CUR_ENGINE"
 runw --apply; rc=$?
 check 'a valid signature on a different whole release does not authorize its package' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-wrongid ]' sh "$rc" "$ROOT"
 
-# Programs stay installed and a second attempt can proceed after automatic DNS quiesces.
+# A candidate with the new preservation policy can replace the old helper,
+# without invoking its destructive auto-suspend or deleting ownership.
 new_root dns-quiesce
 make_manifest dns-quiesce 0.2.0-rc.2 10 "$CUR_ENGINE"
 dns_state=$ROOT/opt/var/lib/vward/dns-pilot/auto
 mkdir -p "$dns_state"
-touch "$dns_state/media-owned" "$dns_state/media-enabled"
+printf '%s\n' 'pilot_address=192.168.1.1' 'tunnel=OpkgTun0' 'scope_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' 'probe=auto.example.com' 'auto.example.com' > "$dns_state/media-owned"
+cp "$dns_state/media-owned" "$dns_state/media-enabled"
 cat > "$ROOT/opt/bin/vward-dns-media.sh" <<'EOF'
 #!/bin/sh
-[ "$1" = auto-suspend ] && [ -n "$VWARD_DNS_AUTO_UPDATE_TOKEN" ] || exit 99
-dns_state=$VWARD_ROOT_PREFIX/opt/var/lib/vward/dns-pilot/auto
-if [ ! -e "$dns_state/can-restore" ]; then
-    echo 'error=dns_restore_unverified' >&2
-    echo 'fixture-private-dns-configuration' >&2
-    exit 1
-fi
-rm -f "$dns_state/media-owned" "$dns_state/media-enabled"
+# An old runtime would remove ownership here. Never execute it for migration.
+touch "$VWARD_ROOT_PREFIX/old-controller-called"
+rm -f "$VWARD_ROOT_PREFIX/opt/var/lib/vward/dns-pilot/auto/media-owned" "$VWARD_ROOT_PREFIX/opt/var/lib/vward/dns-pilot/auto/media-enabled"
 EOF
 chmod +x "$ROOT/opt/bin/vward-dns-media.sh"
 run --apply; rc=$?
-check 'unverified DNS restore blocks the update before installing' sh -c '[ "$1" -eq 33 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ ! -e "$2/opt/var/lib/vward/updater/committed.state" ]' sh "$rc" "$ROOT"
-check 'the barrier records the DNS controller reason' grep -q 'Could not remove automatic DNS bindings.*dns_restore_unverified' "$WORK/last.out"
-check 'the Panel notes say what could not be verified' grep -q 'Не удалось подтвердить восстановление исходных правил DNS' "$ROOT/opt/var/lib/vward/console/notes.tsv"
-check 'the barrier excludes arbitrary controller output from the log' sh -c '! grep -q fixture-private-dns-configuration "$1"' sh "$WORK/last.out"
-check 'the refusal releases update admission and leaves DNS ownership intact' sh -c '[ ! -e "$1/tmp/vward-update.lock" ] && [ ! -e "$1/tmp/vward-update-requested" ] && [ -f "$2/media-owned" ]' sh "$ROOT" "$dns_state"
-touch "$dns_state/can-restore"
+check 'a release without a signed preserving controller is held before installation' sh -c '[ "$1" -eq 33 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ ! -e "$2/opt/var/lib/vward/updater/committed.state" ]' sh "$rc" "$ROOT"
+check 'barrier explicitly reports preserving candidate required' grep -q 'Could not preserve legacy DNS.*legacy_dns_migration_required' "$WORK/last.out"
+check 'refusal leaves ownership and does not execute old controller' sh -c '[ ! -e "$1/old-controller-called" ] && [ -f "$2/media-owned" ] && cmp -s "$2/media-owned" "$2/media-enabled" && [ ! -e "$1/tmp/vward-update.lock" ]' sh "$ROOT" "$dns_state"
+# Add the actual v2 signed pilot content to the staged release.
+set -- $(blob "$REPO/tools/vward-dns/pilot.sh"); preserve_sha=$1 preserve_size=$2
+signed=$WORK/signed-dns-quiesce.json
+jq --arg sha "$preserve_sha" --argjson size "$preserve_size" '.files += [{target:"/opt/bin/vward-dns-media.sh",sha256:$sha,size:$size,mode:"0755",component:"runtime"}] | .affected_components += ["runtime"]' "$signed" > "$signed.new" && mv "$signed.new" "$signed"
+jq -cS . "$signed" > "$signed.c"
+openssl pkeyutl -sign -inkey "$WORK/private.pem" -rawin -in "$signed.c" -out "$signed.sig"
+jq -n --slurpfile s "$signed" --arg sig "$(openssl base64 -A -in "$signed.sig")" '{signed:$s[0],signature:$sig}' > "$MANIFEST"
+touch "$dns_state/../pending"
+run --apply;rc=$?
+check 'an unresolved old trial is held even for preserving release' sh -c '[ "$1" -eq 33 ] && [ ! -e "$2/old-controller-called" ] && [ -f "$3/media-owned" ]' sh "$rc" "$ROOT" "$dns_state"
+rm -f "$dns_state/../pending"
 run --apply; rc=$?
-check 'a retry after a confirmed DNS restore can install and commit' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-dns-quiesce ] && [ ! -e "$3/media-owned" ]' sh "$rc" "$ROOT" "$dns_state"
+check 'old writer rollback baseline refuses before mutation even with signed preserving candidate' sh -c '[ "$1" -eq 33 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ -f "$3/media-owned" ] && ! grep -qxF "# VWARD_LEGACY_DNS_PRESERVE_V1" "$2/opt/bin/vward-dns-media.sh"' sh "$rc" "$ROOT" "$dns_state"
+check 'reason identifies rollback rather than generic candidate rejection' grep -q 'legacy_rollback_controller_unverified' "$WORK/last.out"
+# Model a separately established preserving baseline, not a way to migrate a
+# live old installation. Inject health failure, then verify exact rollback.
+cp "$REPO/tools/vward-dns/pilot.sh" "$ROOT/opt/bin/vward-dns-media.sh"
+chmod +x "$ROOT/opt/bin/vward-dns-media.sh"
+VWARD_TEST_FORCE_HEALTH_FAIL=1 run --apply; rc=$?
+check 'automatic health rollback preserves legacy controller and ownership' sh -c '[ "$1" -ne 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ -f "$3/media-owned" ] && cmp -s "$3/media-owned" "$3/media-enabled" && grep -qxF "# VWARD_LEGACY_DNS_PRESERVE_V1" "$2/opt/bin/vward-dns-media.sh"' sh "$rc" "$ROOT" "$dns_state"
+# Quarantine is expected on failed update; use independent successful case
+# based on the same baseline after clearing only the fixture quarantine.
+rm -f "$ROOT/opt/var/lib/vward/updater/quarantine.state"
+run --apply; rc=$?
+check 'signed preserving release installs while legacy ownership remains untouched' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-dns-quiesce ] && [ -f "$3/media-owned" ] && cmp -s "$3/media-owned" "$3/media-enabled" && [ ! -e "$2/old-controller-called" ] && grep -qxF "# VWARD_LEGACY_DNS_PRESERVE_V1" "$2/opt/bin/vward-dns-media.sh"' sh "$rc" "$ROOT" "$dns_state"
+check 'preservation outcome is logged without private configuration' grep -q 'Legacy DNS ownership retained for preserving candidate' "$WORK/last.out"
+
+# Exact published old controller, independently signed monotonic baseline.
+# No live router calls, and no fabricated package rollback to the old writer.
+new_root dns-3931-baseline 2.0.15
+printf '%s\n' '0.2.0-rc.2.fix.39.31' > "$ROOT/opt/share/vward/VERSION"
+safe_engine=$(engine_dir preserving-215 2.0.15)
+make_manifest dns-3931-baseline 0.2.0-rc.2.fix.40 11 "$safe_engine"
+dns_state=$ROOT/opt/var/lib/vward/dns-pilot/auto
+mkdir -p "$dns_state"
+printf '%s\n' 'pilot_address=192.168.1.1' 'tunnel=OpkgTun0' 'scope_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' 'probe=auto.example.com' 'auto.example.com' > "$dns_state/media-owned"
+cp "$dns_state/media-owned" "$dns_state/media-enabled"
+old_sha=6a0454ff7546e9da0ae1bf46d755110ff2efc3a50c4fc7af856f81f5e6b6028f
+cp "$REPO/updates/dev/v2/files/$old_sha" "$ROOT/opt/bin/vward-dns-media.sh"
+chmod 0755 "$ROOT/opt/bin/vward-dns-media.sh"
+case "$(uname -m)" in
+  x86_64) old_arch=amd64; old_binary_sha=d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b ;;
+  aarch64) old_arch=arm64; old_binary_sha=b6b20717909952a6de63d395f687f3be5b9e8f970971b04bdafd14832c51c93f ;;
+  *) exit 1 ;;
+esac
+old_binary=$ROOT/opt/share/vward/dns-media/vward-dns-linux-$old_arch
+mkdir -p "$(dirname "$old_binary")"
+cp "$REPO/updates/dev/v2/files/$old_binary_sha" "$old_binary"; chmod 0755 "$old_binary"
+set -- $(blob "$REPO/tools/vward-dns/pilot.sh"); preserve_sha=$1 preserve_size=$2
+signed=$WORK/signed-dns-3931-baseline.json
+jq --arg sha "$preserve_sha" --argjson size "$preserve_size" '.min_updater_version="2.0.15" | .files += [{target:"/opt/bin/vward-dns-media.sh",sha256:$sha,size:$size,mode:"0755",component:"runtime"}] | .affected_components += ["runtime"]' "$signed" > "$signed.new" && mv "$signed.new" "$signed"
+jq -cS . "$signed" > "$signed.c"
+openssl pkeyutl -sign -inkey "$WORK/private.pem" -rawin -in "$signed.c" -out "$signed.sig"
+jq -n --slurpfile s "$signed" --arg sig "$(openssl base64 -A -in "$signed.sig")" '{signed:$s[0],signature:$sig}' > "$MANIFEST"
+receipt=$ROOT/opt/var/lib/vward/updater/legacy-dns-baseline
+printf '%s\n' corrupt >> "$old_binary"
+run --apply; rc=$?
+check 'modified 39.31 native resolver refuses baseline migration before receipt' sh -c '[ "$1" -eq 33 ] && [ ! -e "$2" ]' sh "$rc" "$receipt"
+cp "$REPO/updates/dev/v2/files/$old_binary_sha" "$old_binary"; chmod 0755 "$old_binary"
+VWARD_TEST_DNS_BASELINE_FAIL=before run --apply; rc=$?
+check 'exact 39.31 crash-before-swap keeps old helper byte-exact and durable beforeimage' sh -c '[ "$1" -eq 33 ] && [ "$(sha256sum "$2/opt/bin/vward-dns-media.sh"|cut -d " " -f1)" = "$3" ] && [ "$(sha256sum "$4/before.sh"|cut -d " " -f1)" = "$3" ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ]' sh "$rc" "$ROOT" "$old_sha" "$receipt"
+run --status
+check 'before-swap status is explicit' grep -q '^legacy_dns_compatibility=prepared_not_applied$' "$WORK/last.out"
+cp "$dns_state/media-owned" "$WORK/original-owner"
+printf '%s\n' 'altered.example.com' >> "$dns_state/media-owned"
+cp "$dns_state/media-owned" "$dns_state/media-enabled"
+run --apply; rc=$?
+check 'changed ownership scope refuses prepared transition before swapping helper' sh -c '[ "$1" -eq 33 ] && [ "$(sha256sum "$2/opt/bin/vward-dns-media.sh"|cut -d " " -f1)" = "$3" ]' sh "$rc" "$ROOT" "$old_sha"
+cp "$WORK/original-owner" "$dns_state/media-owned"
+cp "$WORK/original-owner" "$dns_state/media-enabled"
+
+VWARD_TEST_DNS_BASELINE_FAIL=after run --apply; rc=$?
+check 'crash-after-swap retains signed preserving helper but old program is not upgraded' sh -c '[ "$1" -eq 33 ] && [ "$(sha256sum "$2/opt/bin/vward-dns-media.sh"|cut -d " " -f1)" = "$3" ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ "$(cat "$2/opt/share/vward/VERSION")" = 0.2.0-rc.2.fix.39.31 ] && cmp -s "$4/media-owned" "$4/media-enabled"' sh "$rc" "$ROOT" "$preserve_sha" "$dns_state"
+run --status
+check 'after-swap status distinguishes preserving baseline from complete fix40' grep -q '^legacy_dns_compatibility=preserving_baseline$' "$WORK/last.out"
+VWARD_TEST_FORCE_HEALTH_FAIL=1 run --apply; rc=$?
+check 'program health failure rolls back only to preserving baseline, not original unsafe helper' sh -c '[ "$1" -ne 0 ] && [ "$(sha256sum "$2/opt/bin/vward-dns-media.sh"|cut -d " " -f1)" = "$3" ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && [ "$(cat "$2/opt/share/vward/VERSION")" = 0.2.0-rc.2.fix.39.31 ] && cmp -s "$4/media-owned" "$4/media-enabled"' sh "$rc" "$ROOT" "$preserve_sha" "$dns_state"
+rm -f "$ROOT/opt/var/lib/vward/updater/quarantine.state"
+VWARD_TEST_FORCE_HEALTH_FAIL=1 VWARD_TEST_FAIL_ROLLBACK_AT=1 run --apply; rc=$?
+check 'interrupted rollback reports recovery required and retains preserving controller' sh -c '[ "$1" -eq 42 ] && [ "$(sha256sum "$2/opt/bin/vward-dns-media.sh"|cut -d " " -f1)" = "$3" ]' sh "$rc" "$ROOT" "$preserve_sha"
+run --recover; rc=$?
+check 'explicit recovery completes guarded rollback without old writer' sh -c '[ "$1" -eq 0 ] && [ "$(sha256sum "$2/opt/bin/vward-dns-media.sh"|cut -d " " -f1)" = "$3" ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-old ] && cmp -s "$4/media-owned" "$4/media-enabled"' sh "$rc" "$ROOT" "$preserve_sha" "$dns_state"
+rm -f "$ROOT/opt/var/lib/vward/updater/quarantine.state"
+run --apply; rc=$?
+check 'retry installs signed program from preserving baseline and retains ownership' sh -c '[ "$1" -eq 0 ] && [ "$(cat "$2/opt/bin/vward-route.sh")" = route-dns-3931-baseline ] && cmp -s "$3/media-owned" "$3/media-enabled"' sh "$rc" "$ROOT" "$dns_state"
 
 # Component-card confirmation selects one exactly verified release.
 if [ "$(uname -m)" = x86_64 ]; then

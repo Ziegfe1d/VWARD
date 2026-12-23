@@ -309,6 +309,14 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 	reloadHints()
 	var checkEmptyMemberGroup func(*ndm.Model)
 	var refreshMu sync.Mutex
+	var lastNativeRouteSummary string
+	observeNativeRoutes := func(m *ndm.Model) {
+		summary := adaptive.NativeRouteSummary(m)
+		if summary != lastNativeRouteSummary {
+			log.put("NATIVE_ROUTE_OBSERVATION", "-", summary)
+			lastNativeRouteSummary = summary
+		}
+	}
 	refresh := func() *ndm.Model {
 		refreshMu.Lock()
 		defer refreshMu.Unlock()
@@ -318,9 +326,11 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 				_ = os.Remove(f.dnsAutoPath)
 			}
 			log.put("ROUTER_UNREAD", "-", err.Error())
+			observeNativeRoutes(nil)
 			return nil
 		}
 		e.SetConfig(m)
+		observeNativeRoutes(m)
 		omu.Lock()
 		if gone := owned.Forget(inGroup(m), time.Now()); len(gone) > 0 {
 			for _, h := range gone {
@@ -514,6 +524,21 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 		// for mutations. Reuse it for an origin-neutral observation, with no network
 		// work under the writer lock and no way to promote the result to Apply.
 		if source == nil {
+			if f.apply && !perDomain() && serviceInputs != nil {
+				omu.Lock()
+				syncMode()
+				result := nativeLifecycleMove(ctx, r, j, f, serviceInputs, model, func() bool { syncMode(); return applyOn.Load() && !perDomain() })
+				if j.Gate() != nil {
+					blocked = true
+					syncMode()
+				}
+				omu.Unlock()
+				if result.State == "destination_saved" {
+					log.put("DOMAIN_LIST_DESTINATION_SAVED", "-", result.Reason)
+					refresh() // invalidate the worker model after the native write
+					return
+				}
+			}
 			reason := "running_inventory_unverified"
 			var classify func(string) (string, string)
 			if memberCatalog != nil {

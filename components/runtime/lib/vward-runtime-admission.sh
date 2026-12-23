@@ -1165,3 +1165,92 @@ vward_agent_ask() {
     while vward_agent_request_pending "$1" && [ "$_va_n" -lt "$_va_w" ]; do sleep 1; _va_n=$((_va_n + 1)); done
     [ "$_va_w" = 0 ] || ! vward_agent_request_pending "$1"
 }
+
+# Return 0 for an exact valid saved selection, 1 for verified absent/unselected,
+# 75 for an unreadable or malformed selection. Do not treat unknown as absent.
+vward_doh_intent_presence() (
+    [ "$#" = 2 ] || return 75
+    [ -e "$1" ] || [ -L "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && [ -r "$1" ] || return 75
+    [ "$(LC_ALL=C ls -ld "$1" | cut -c1-10)" = -rw------- ] || return 75
+    dpi_size=$(wc -c < "$1") && [ "$dpi_size" -gt 0 ] && [ "$dpi_size" -le 49152 ] || return 75
+    dpi_raw=$(cat "$1") && [ "$(printf '%s\n' "$dpi_raw" | wc -c)" -eq "$dpi_size" ] || return 75
+    printf '%s\n' "$dpi_raw" | LC_ALL=C awk -F '\t' -v id="$2" '
+      NR==1{if(NF!=2||$1!="VWARD_DOH_INTENT_V1"||$2!~/^[1-9][0-9]*$/||length($2)>8)bad=1; next}
+      NF!=3||NR>513||length($1)>63||$1!~/^[a-z0-9][a-z0-9.@_-]*$/||seen[$1]++||
+      length($2)>9||$2!~/^s[1-9][0-9]*$/||$3!~/^(auto|vpn|isp|wait)$/{bad=1}
+      $1==id{found=1}
+      END{if(bad||!NR)exit 75;exit found?0:1}'
+)
+
+# A registry binding is not inferred from a group name. Validate the entire
+# bounded owner record, including case collisions and duplicate service/group
+# assignments. Verified absent/unbound does not need a native observation.
+vward_doh_registry_service() (
+    [ "$#" = 2 ] || return 75
+    [ -e "$1" ] || [ -L "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && [ -r "$1" ] &&
+      [ "$(wc -c < "$1")" -le 49152 ] || return 75
+    drm=$(LC_ALL=C ls -ld "$1" | cut -c1-10) || return 75
+    case "$drm" in -rw-------|-r--------|-rw-r--r--|-r--r--r--) ;; *) return 75;; esac
+    LC_ALL=C awk -F '\t' -v g="$2" '
+      NF!=3||NR>512||$1!~/^[a-z0-9][a-z0-9.@_-]*$/||length($1)>63||
+      $2!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/||length($2)>64||
+      $3!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/||length($3)>64{bad=1}
+      {if(ids[$1]++||groups[tolower($2)]++)bad=1}
+      tolower($2)==tolower(g){if($2!=g)bad=1;found=$1}
+      END{if(bad)exit 75;if(found=="")exit 1;print found}' "$1"
+)
+
+# A saved selection protects its exact service, NOT proof of traffic. This
+# is the same redacted, validated selection parser used by the Panel.
+vward_doh_selected_service() (
+    [ "$#" = 2 ] || return 1
+    printf '%s\n' "$2" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' || return 1
+    printf '%s\n' "$1" | "${JQ:-jq}" -e --arg id "$2" '
+      .ok==true and .scope=="product_intent_only" and .active==false and
+      .client_path_verified==false and .fallback_applied==false and
+      (.token|type=="string" and length==64 and
+        (explode|all(.[]; (.>=48 and .<=57) or (.>=97 and .<=102)))) and
+      ([.services[]|select(.==$id)]|length==1) and
+      (.bindings[$id] as $b | $b!=null and
+        (["auto","vpn","isp","wait"]|index($b.mode)!=null) and
+        ([.endpoints[]|select(.id==$b.server)]|length==1)) and
+      (.domains[$id]|type=="array" and length>0 and length<=300 and all(.[];type=="string"))
+    ' >/dev/null 2>&1
+)
+
+# A valid identity with a known foreign exact member or explicit exclusion is
+# not the selected service's authoritative list. Partial/missing/unknown
+# membership is HOLD. No suffix alone grants ownership.
+vward_doh_selected_group_image() (
+    [ "$#" = 4 ] || return 75
+    ddg_id=$2; ddg_group=$3; ddg_cfg=$4
+    vward_doh_selected_service "$1" "$ddg_id" || return 75
+    [ -f "$ddg_cfg" ] && [ -r "$ddg_cfg" ] && [ "$(wc -c < "$ddg_cfg")" -le 524288 ] || return 75
+    ddg_have=$(LC_ALL=C awk -v g="$ddg_group" '
+      function domain(h, a,n,i){if(length(h)<1||length(h)>253)return 0;n=split(h,a,".");for(i=1;i<=n;i++)if(length(a[i])>63||a[i]!~/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/)return 0;return 1}
+      length($0)>8192||NR>16384{bad=1}
+      /^object-group fqdn / {if(active)bad=1;active=0;if(tolower($3)==tolower(g)){n++;if(NF!=3||$3!=g)bad=1;active=1};next}
+      /^!/ {if(active)closed++;active=0;next}
+      active && /^[^ \t]/ {bad=1;active=0}
+      active && $1=="description"{if(desc++)bad=1;next}
+      active && ($1=="include"||$1=="exclude")&&NF==2&&domain($2){h=tolower($2);if(seen[$1,h]++)bad=1; print $1 " " h;next}
+      active {bad=1}
+      END{if(bad||n!=1||closed!=1)exit 75}
+    ' "$ddg_cfg") || return 75
+    ddg_want=$(printf '%s\n' "$1" | "${JQ:-jq}" -er --arg id "$ddg_id" '.domains[$id][]' 2>/dev/null) || return 75
+    [ -n "$ddg_want" ] || return 75
+    # Compare exact DNS names. Confirmed explicit exclusions/foreign entries
+    # are an independently observed non-authoritative group, not a suffix guess.
+    if printf '%s\n' "$ddg_have" | grep -q '^exclude '; then return 1; fi
+    ddg_members=$(printf '%s\n' "$ddg_have" | sed -n 's/^include //p')
+    ddg_rc=0
+    printf '%s\n' "$ddg_members" | LC_ALL=C awk -v wanted="$ddg_want" '
+      BEGIN{n=split(wanted,a,"\n");for(i=1;i<=n;i++)want[a[i]]=1}
+      NF&&!( $0 in want ){foreign=1}
+      END{exit foreign?0:1}' || ddg_rc=$?
+    [ "$ddg_rc" != 0 ] || return 1
+    [ -n "$ddg_members" ] && [ "$(printf '%s\n' "$ddg_members" | LC_ALL=C sort)" = "$(printf '%s\n' "$ddg_want" | LC_ALL=C sort -u)" ] || return 75
+    return 0
+)

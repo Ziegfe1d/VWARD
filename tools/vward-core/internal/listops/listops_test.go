@@ -225,3 +225,29 @@ func TestRetarget(t *testing.T) {
 		t.Fatalf("routed elsewhere: %+v", res)
 	}
 }
+
+type routeVanishing struct {
+	*router
+	reads int
+}
+
+func (f *routeVanishing) Read(a []string) (*ndm.Model, error) {
+	f.reads++
+	if f.reads == 2 {
+		_ = f.m.Apply("dns-proxy no route object-group domain-list0 OpkgTun4 auto")
+	}
+	return f.router.Read(a)
+}
+func TestRoutedWriterNeverMutatesDetachedList(t *testing.T) {
+	for _, vanish := range []bool{false, true} {
+		r := &router{m: ndm.ParseRunning(cfg)}
+		if !vanish {
+			_ = r.m.Apply("dns-proxy no route object-group domain-list0 OpkgTun4 auto")
+		}
+		backend := &routeVanishing{router: r}
+		res, err := RunRouted(backend, &journal.Journal{Dir: t.TempDir()}, Op{Kind: "add", Group: "domain-list0", Domain: "new.example.org"}, time.Now())
+		if len(r.batches) != 0 || err == nil && (res == nil || res.State == "changed") {
+			t.Fatalf("vanish=%v res=%+v err=%v batches=%v", vanish, res, err, r.batches)
+		}
+	}
+}

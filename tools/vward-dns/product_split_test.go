@@ -228,7 +228,7 @@ func TestSplitSelectedDoHNeverFallsBack(t *testing.T) {
 	u := new(splitFixture)
 	m := answerSplit(q.Question[0], q, routerLoopback, key, "one.ab.test.", []string{"ab.test"}, nil, plan, []upstream.Upstream{u}, new(splitHealthGate))
 	s, e := verifySplitAnswer(key, n, 0, q, m)
-	if e != nil || s != "unverified;fresh_upstream=no" || u.n.Load() != 0 || dials.Load() != 0 {
+	if e != nil || s != "unverified;fresh_upstream=no" || u.n.Load() != 0 || dials.Load() != 1 {
 		t.Fatal("selected DoH bypassed/fell back", s, e, u.n.Load(), dials.Load())
 	}
 	m = answerSplit(q.Question[0], q, netip.MustParseAddr("192.0.2.7"), key, "one.ab.test.", []string{"ab.test"}, nil, nil, []upstream.Upstream{u}, new(splitHealthGate))

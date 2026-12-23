@@ -25,7 +25,7 @@ def fail(m):
 
 fns = AUDIT[AUDIT.index("AUDIT_PORTION="):AUDIT.index("RUNCFG=")]
 summary = AUDIT[AUDIT.index("REASON_SUM=$("):AUDIT.index('echo "Reasons:')]
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 for shell in shells:
     with tempfile.TemporaryDirectory() as t:
         def run(body, **env):

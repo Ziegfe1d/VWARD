@@ -185,6 +185,42 @@ func serviceRouteApply(catalog, etc, lock string) error {
 	if inputs == nil {
 		return fmt.Errorf("service route: functional bindings are missing")
 	}
+	// Extending an already selected native route needs no fabricated
+	// firmware-wide Exclusive receipt: the writer can only add exact members
+	// to that existing group and independently verify running + flash.
+	if request.Kind == "selected" || request.Kind == "complete" {
+		paths := own.Default()
+		selections, err := readServiceSelections(paths)
+		sel, found := selections[request.Service]
+		if err != nil || !found || (request.Group != "" && request.Group != sel.group) {
+			return fmt.Errorf("service route: selected group changed")
+		}
+		tunnel := sel.pin
+		if tunnel == "auto" {
+			tunnel = request.Tunnel
+		}
+		if !strings.EqualFold(tunnel, request.Tunnel) {
+			return fmt.Errorf("service route: selected tunnel changed")
+		}
+		options := ndm.GlobalDNSRouteExclusiveOptions
+		if request.Kind == "complete" {
+			options = "auto"
+		}
+		request.Group = sel.group
+		member := newNativeServiceMemberRouter(r, sel.group, request.Tunnel, options)
+		if err := applyServiceOperation(member, j, "service-"+id, inputs, paths, etc, request, true); err != nil {
+			return err
+		}
+		saved, link := "not_checked", "down_or_unavailable"
+		if member.savedVerified {
+			saved = "verified"
+		}
+		if member.linkReady() {
+			link = "up"
+		}
+		fmt.Printf("state=native_membership_checked existing_route=unchanged saved=%s local_link=%s client_path=unverified\n", saved, link)
+		return nil
+	}
 	exclusive := request.Kind == "return" || request.Kind == "withdraw" ||
 		serviceExclusiveVerified(func() ([]byte, error) { return client.Get("show/version") }, filepath.Join(etc, "service-exclusive.sha256"), request.Tunnel)
 	return applyServiceOperation(r, j, "service-"+id, inputs, own.Default(), etc, request, exclusive)

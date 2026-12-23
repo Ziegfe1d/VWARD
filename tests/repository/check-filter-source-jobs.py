@@ -56,6 +56,16 @@ with tempfile.TemporaryDirectory() as tmp:
     job("worker")
     assert ran.read_text().splitlines() == ["filter-sources-update", "-dir", str(approval), "-approval", pin, "-store", str(store)]
     assert "LAST_state=DONE" in job("status")
+    # Native-only draining must leave queued legacy publish and scanner untouched.
+    ran.unlink()
+    job("enqueue", "publish")
+    job("enqueue", "filter-sources-update", pin)
+    job("drain-native")
+    assert ran.read_text().splitlines() == ["filter-sources-update", "-dir", str(approval), "-approval", pin, "-store", str(store)]
+    status=job("status")
+    assert "JOB_QUEUE=1" in status and "|publish|" in status and "LAST_state=DONE" in status
+    queued_id=next(line.split("=",1)[1].split("|",1)[0] for line in status.splitlines() if "|publish|" in line)
+    job("cancel",queued_id)
     binary = os.environ.get("VWARD_TEST_FILTER_DNS")
     if binary:
         # This second fixture uses the compiled product binary, not a worker

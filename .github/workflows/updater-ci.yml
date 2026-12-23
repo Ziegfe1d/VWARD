@@ -191,6 +191,10 @@ jobs:
 
       - name: Update Engine 2 per-file and self-update simulations
         run: tests/updater/run-v2-simulations.sh
+      - name: Published 39.31 updater migration to DNS-preserving engine
+        run: python3 tests/updater/check-fix40-engine-migration.py
+      - name: Cold install signed engine and payload admission
+        run: python3 tests/updater/check-fix40-cold-install.py
 
       - name: Release rehearsal over beta
         run: |

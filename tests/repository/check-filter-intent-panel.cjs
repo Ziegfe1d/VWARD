@@ -1,8 +1,8 @@
 // Genuine panel renderer, only local request/response fixtures. No router calls.
-const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),assert=require('assert');
+const {withPanelBrowser}=require('./test-chromium.cjs'),fs=require('fs'),path=require('path'),assert=require('assert');
 const root=path.resolve(__dirname,'../..');
-(async()=>{const browser=await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',headless:true});
-try{for(const width of [320,390,1280]){
+withPanelBrowser(async browser=>{
+for(const width of [320,390,1280]){
  const page=await browser.newPage({viewport:{width,height:820}}), writes=[],errors=[],digest='1'.repeat(64);let reads=0,mode='off',revision='none';
  page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/*',async r=>{const u=new URL(r.request().url());if(u.hostname!=='vward.fixture')return r.abort();
@@ -25,4 +25,4 @@ try{for(const width of [320,390,1280]){
  await page.getByRole('button',{name:'Отменить включение',exact:true}).click();await page.getByRole('button',{name:'Подтвердить',exact:true}).click();await on.waitFor();assert.equal(writes.length,2);
  post=new URLSearchParams(writes[1]);assert.equal(post.get('generation'),'none');assert.equal(post.get('confirm'),'FILTER_INTENT_OFF');assert.equal(post.get('revision'),'2'.repeat(64));
  assert.deepEqual(errors,[]);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.close();console.log(width+'px explicit shared intent, cancel, CAS and truthful pending state PASS');
-}}finally{await browser.close()}})().catch(e=>{console.error(e.message);process.exit(1)});
+}}).catch(e=>{console.error(e.message);process.exit(1)});

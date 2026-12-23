@@ -45,9 +45,11 @@ func NewServiceCatalog(services []CatalogService) (*ServiceCatalog, error) {
 
 // ServiceForHost maps a captured DNS name to at most one service. A catalog
 // match establishes scope eligibility, independently of probes and policy.
-func (c *ServiceCatalog) ServiceForHost(raw string) string {
+func (c *ServiceCatalog) ServiceForHost(raw string) string { return c.serviceForHost(raw, false) }
+
+func (c *ServiceCatalog) serviceForHost(raw string, explicitVPN bool) string {
 	host := normalizeName(raw)
-	if host == "" || routerOwn(host) || ruZone(host) || AdName(host) != "" || SharedCDN(host) != "" {
+	if host == "" || routerOwn(host) || (!explicitVPN && ruZone(host)) || AdName(host) != "" || SharedCDN(host) != "" {
 		return ""
 	}
 	for domain := host; domain != ""; {
@@ -305,7 +307,7 @@ func (c *ServiceCatalog) Decide(in ServicePolicyInput) (ServicePolicyDecision, e
 		}
 		switch {
 		case coveredBy(host, excluded) != "":
-		case coveredBy(host, catalog) == "", routerOwn(host), ruZone(host), suffixOf(host, sharedCDN) != "",
+		case coveredBy(host, catalog) == "", routerOwn(host), (in.Policy != ServiceManualVPN && ruZone(host)), suffixOf(host, sharedCDN) != "",
 			foreign, c.conflicts(in.Service, host):
 			out.Unresolved = append(out.Unresolved, host)
 		default:

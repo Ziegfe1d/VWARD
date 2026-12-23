@@ -32,6 +32,20 @@ with tempfile.TemporaryDirectory() as w:
     req={'op':'filter-intent','mode':'on','confirm':'FILTER_INTENT_ON','generation':g,'revision':'none'}
     for denied in [req|{'confirm':'FILTER_SOURCES_PREPARE'},req|{'url':'x'},req|{'revision':'a'*64},req|{'generation':'b'*64},urlencode(req)+'&mode=on']:
         ans=cgi(denied);assert not ans['ok'],(denied,ans);assert not (store/'SCOPED-INTENT').exists()
+    cs=d/'components';cs.mkdir(mode=0o700)
+    marker=cs/'ads-privacy-guard.disabled'
+    # Existing owner disable and malformed/symlink markers fail closed.
+    write(marker,'disabled from VWARD Panel 2026-12-23T12:15:00+0300\n',0o600)
+    assert cgi()['native_filter_enabled'] is False
+    assert cgi(req)['error']=='component_disabled'
+    marker.unlink();marker.symlink_to(d/'missing')
+    assert cgi(req)['error']=='component_disabled';marker.unlink()
+    write(marker,'disabled by install.sh 2026-12-20T12:15:00+0300: AdGuard Home not found\nextra\n',0o600)
+    assert cgi(req)['error']=='component_disabled'
+    for legacy in ('AdGuard Home not found','legacy AdGuard Home not found'):
+        write(marker,'disabled by install.sh 2026-12-20T12:15:00+0300: '+legacy+'\n',0o600)
+        assert cgi()['native_filter_enabled'] is True
+        assert cgi({'op':'pause'})['error']=='component_disabled'
     s=cgi(req);assert s['ok'],s;v=cgi()['intent'];assert v['mode']=='on' and v['requested_generation']==g and v['effective_state']=='not_admitted' and not v['write_authorized']
     assert not cgi(req)['ok']
     g2=prepare('other.test\n',g);v=cgi()['intent'];assert v['requested_generation']==g and v['prepared_generation']==g2
@@ -39,5 +53,7 @@ with tempfile.TemporaryDirectory() as w:
     v2=cgi(req|{'revision':v['revision'],'generation':g2});assert v2['ok'],v2
     v=cgi()['intent'];(store/('gen-'+g2)).write_bytes(b'torn')
     off=req|{'revision':v['revision'],'generation':'none','mode':'off','confirm':'FILTER_INTENT_OFF'}
+    # Old installer bootstrap remains permissive; new installer bootstrap too.
+    write(marker,'disabled by install.sh 2026-12-20T12:15:00+0300: AdGuard Home not found\n',0o600)
     assert cgi(off)['ok']; assert cgi()['intent']['mode']=='off' and not calls.exists()
     print('FILTER_INTENT_CGI=PASS none/off by default; wrong/stale/extra/duplicate rejected; explicitly requested only, no DNS changes; replacement, torn image, disable; no queue/adapter called.')

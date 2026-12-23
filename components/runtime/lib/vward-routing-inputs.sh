@@ -105,6 +105,22 @@ vrl_inputs_refresh() {
     # Direct call inside the SAME admitted EDIT/CHANGE owner. No nested CLI or
     # second lock acquisition; the accepted owner choice remains a later J2.
     : "${vrb_op:?}" "${vrb_j:?}" "${vrb_e:?}"
+    # Already inside the coordinator's EDIT/CHANGE envelope, after the
+    # idempotent OFF path. Use the same read-only authenticated CLI parser,
+    # never the browser observation or an independently guessed root.
+    vrl_di_presence=0
+    vward_doh_intent_presence "$vrl_etc/doh-service-intents.private" "$1" || vrl_di_presence=$?
+    case "$vrl_di_presence" in
+      0)
+        vrl_di_helper=${VWARD_ROOT_PREFIX:-}/opt/bin/vward-console-config.sh
+        [ -x "$vrl_di_helper" ] && [ ! -L "$vrl_di_helper" ] && [ -O "$vrl_di_helper" ] || { printf 'scope_unverified\n';return 75; }
+        vrl_di_json=$("$vrl_di_helper" doh-intent show 2>/dev/null) || { printf 'scope_unverified\n';return 75; }
+        vward_doh_selected_service "$vrl_di_json" "$1" || { printf 'scope_unverified\n';return 75; }
+        printf 'outcome\tblocked\tdesired-only\tunknown\tfalse\tnative\n'
+        return 75 ;;
+      1) ;;
+      *) printf 'scope_unverified\n';return 75 ;;
+    esac
     vrl_map_prepare || return 75
     vrl_if_parent=$vrb_op
     vrl_if_hash=$(printf '%s' "$vrb_op" | sha256sum);vrl_if_hash=${vrl_if_hash%% *}

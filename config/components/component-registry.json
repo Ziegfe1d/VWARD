@@ -195,6 +195,7 @@
       "runtime_targets": [
         "/opt/etc/init.d/S89vward-update-recovery",
         "/opt/bin/vward-housekeeping.sh",
+        "/opt/bin/vward-busybox-recover.sh",
         "/opt/bin/vward-cron-supervisor.sh",
         "/opt/bin/vward-dns-media.sh",
         "/opt/share/vward/dns-media/domains.txt",

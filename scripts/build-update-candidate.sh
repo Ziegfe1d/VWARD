@@ -44,11 +44,15 @@ expected="$(awk -F '\t' '!/^#/ && NF {n++} END {print n+0}' "$MAP")"
 actual="$(jq '.files | length' "$PKGDIR/package-manifest.json")"
 [ "$actual" = "$expected" ] || fail "package target count mismatch: $actual/$expected"
 unpacked_size="$(find "$PKGDIR" -type f -exec wc -c {} \; | awk '{sum+=$1} END{print sum+0}')"
-tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner -czf "$ARTIFACT" -C "$PKGDIR" .
+tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner -I 'gzip -9n' -cf "$ARTIFACT" -C "$PKGDIR" .
 declared_size="$(tar -tvzf "$ARTIFACT" | awk '$1 ~ /^-/ {sum+=$3} END{print sum+0}')"
 [ "$declared_size" = "$unpacked_size" ] || fail "unpacked size mismatch"
 package_sha="$(sha256sum "$ARTIFACT" | awk '{print $1}')"
 package_size="$(wc -c < "$ARTIFACT" | tr -d ' ')"
+# Respect the stock cap before handing any archive to signing; this change adds
+# no codec, RAM budget or dependencies to any router or installed updater.
+stock_package_cap=$(awk -F= '$1=="max_package_size" {n++; if($2 !~ /^[1-9][0-9]*$/) exit 1; cap=$2} END {if(n!=1)exit 1;print cap}' "$ROOT/config/updater/update.conf.production") || fail "invalid stock package cap"
+[ "$package_size" -le "$stock_package_cap" ] || fail "v1 archive exceeds stock updater cap: $package_size/$stock_package_cap"
 jq -n --arg version "$VERSION" --arg package_file "$(basename "$ARTIFACT")" --arg sha256 "$package_sha" \
   --argjson size "$package_size" --argjson unpacked_size "$unpacked_size" --argjson files "$actual" \
   '{candidate:true,signed:false,publication_state:"SIGNING_REQUIRED",version:$version,package_file:$package_file,package_sha256:$sha256,package_size:$size,unpacked_size:$unpacked_size,file_count:$files}' > "$OUT/candidate-metadata.json"

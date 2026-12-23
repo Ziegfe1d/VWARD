@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/dnsfilter"
+	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtermeter"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filterpack"
 	"golang.org/x/sys/unix"
 	"io"
@@ -17,17 +18,96 @@ import (
 	"sync/atomic"
 )
 
+type filterPolicyState struct {
+	shared     *dnsfilter.Policy
+	manual     *dnsfilter.Policy
+	packed     *filterpack.Packed
+	generation string
+	revision   string
+	devices    map[filtermeter.ID]*dnsfilter.Policy
+}
 type filterRuntime struct {
-	now atomic.Pointer[dnsfilter.Policy]
+	now             atomic.Pointer[filterPolicyState]
+	componentMarker string
+	componentOff    atomic.Bool
+	store           string
+	inventoryDigest string
 }
 
-func (f *filterRuntime) policy() *dnsfilter.Policy { return f.now.Load() }
+func (f *filterRuntime) policy() *dnsfilter.Policy { return f.policyFor(0) }
+func (f *filterRuntime) policyFor(id filtermeter.ID) *dnsfilter.Policy {
+	if f.componentOff.Load() {
+		return nil
+	}
+	s := f.now.Load()
+	if s == nil {
+		return nil
+	}
+	if id != 0 && s.devices[id] != nil {
+		return s.devices[id]
+	}
+	return s.shared
+}
+func (f *filterRuntime) refreshComponentGate() {
+	f.componentOff.Store(!nativeComponentAllowed(f.componentMarker))
+}
+func (f *filterRuntime) setManual(p *dnsfilter.Policy) {
+	f.now.Store(&filterPolicyState{shared: p, manual: p})
+}
+func (f *filterRuntime) setPackedBase(p *filterpack.Packed, manual *dnsfilter.Policy, gen string) {
+	f.now.Store(&filterPolicyState{shared: manual.WithExternal(p.Shared()), manual: manual, packed: p, generation: gen})
+}
+func (f *filterRuntime) setPacked(p *filterpack.Packed, manual *dnsfilter.Policy, gen string) {
+	f.setPackedBase(p, manual, gen)
+	f.refreshDeviceBindings()
+}
+
+// Binding updates rebuild only tiny policy wrappers. The same verified Packed
+// storage and immutable manual exception maps are shared. Revocation, stale
+// generation or stale inventory clears the vendor map, never the base policy.
+func (f *filterRuntime) refreshDeviceBindings() {
+	old := f.now.Load()
+	if old == nil || old.packed == nil || !digestOK(old.generation) || !digestOK(f.inventoryDigest) || f.store == "" {
+		return
+	}
+	e := filterpack.WithEligibleDeviceProfiles(f.store, old.generation, f.inventoryDigest, func(prof filterpack.DeviceProfiles) {
+		if old.revision == prof.Revision {
+			return
+		}
+		next := *old
+		next.devices = map[filtermeter.ID]*dnsfilter.Policy{}
+		next.revision = prof.Revision
+		byVendor := map[string]*dnsfilter.Policy{}
+		for id, vendor := range prof.Bindings {
+			if id == 0 {
+				continue
+			}
+			p := byVendor[vendor]
+			if p == nil {
+				sel, ok := old.packed.Vendor(vendor)
+				if !ok {
+					continue
+				}
+				p = old.manual.WithExternal(sel)
+				byVendor[vendor] = p
+			}
+			next.devices[filtermeter.ID(id)] = p
+		}
+		f.now.CompareAndSwap(old, &next)
+	})
+	if e != nil && (len(old.devices) > 0 || old.revision != "") {
+		next := *old
+		next.devices = nil
+		next.revision = ""
+		f.now.CompareAndSwap(old, &next)
+	}
+}
 func (f *filterRuntime) reload(dir string, b filterpack.Budget, manual *dnsfilter.Policy) error {
 	p, _, e := filterpack.Load(dir, b)
 	if e != nil {
 		return e
 	}
-	f.now.Store(manual.WithExternal(p.Shared()))
+	f.setPacked(p, manual, "")
 	return nil
 }
 
@@ -37,7 +117,7 @@ func (f *filterRuntime) reloadPinned(dir string, b filterpack.Budget, manual *dn
 	if e != nil {
 		return e
 	}
-	f.now.Store(manual.WithExternal(p.Shared()))
+	f.setPacked(p, manual, digest)
 	return nil
 }
 func (f *filterRuntime) reloadConfigured(dir string, b filterpack.Budget, manual *dnsfilter.Policy, digest string) error {

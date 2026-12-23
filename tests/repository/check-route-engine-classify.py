@@ -16,7 +16,7 @@ def fail(msg):
 
 
 fn = ENGINE[ENGINE.index("classify_host()\n"):ENGINE.index("# HINT / PRELOAD V5")].rsplit("# ----", 1)[0]
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)

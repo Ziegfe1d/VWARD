@@ -49,7 +49,7 @@ case "$2" in 'show running-config') cat '{cfg}' ;; *) exit 99;; esac
         # Only the test contributes a scoped on-demand plan and bootstrap IPs.
         # The production CGI must never infer those from resolution or do this.
         for i,v in enumerate(("one","two")):
-            assert api("smartdns-server",op="catalog-add",revision=i,url=f"https://example.com/{v}-private/dns-query")["ok"]
+            assert api("smartdns-server",op="catalog-add",revision=i,url=f"https://{v}.example.com/{v}-private/dns-query")["ok"]
         a=bind(api(),"first","s1","auto"); assert a.get("ok"),a
         a=bind(a,"second","s2","wait"); assert a.get("ok"),a
         actual=api(); assert actual["token"]==a["token"] and not actual["client_path_verified"] and not actual["active"]
@@ -57,7 +57,7 @@ case "$2" in 'show running-config') cat '{cfg}' ;; *) exit 99;; esac
         plan={"schema":1,"revision":actual["catalog_revision"],
               "upstreams":[{"id":r["id"],"bootstrap":"192.0.2."+r["id"][1:]} for r in actual["endpoints"]],
               "bindings":[{"id":id_,"server":v["server"],"domains":actual["domains"][id_]} for id_,v in actual["bindings"].items()]}
-        for n,b in (("catalog",(etc/"doh-catalog.private").read_bytes()),("request",json.dumps(plan).encode())):
+        for n,b in (("catalog",(etc/"doh-catalog.private").read_bytes()),("request",json.dumps(plan).encode()),("intent",(etc/"doh-service-intents.private").read_bytes()),("inventory",catalog.read_bytes())):
             path=Path(sys.argv[2])/n
             with path.open("xb") as f: f.write(b)
             path.chmod(0o600)
@@ -87,6 +87,39 @@ case "$2" in 'show running-config') cat '{cfg}' ;; *) exit 99;; esac
     assert clear(q,"netflix.com")["token"]==q["token"]
     assert not q["client_path_verified"] and not q["active"] and not q["fallback_applied"]
     assert "claude.ai" in q["domains"]["claude.ai"] and "googleapis.com" not in q["domains"]["chatgpt.com"]
+    # Adapter contract only: a stub supplies the already-validated read-only
+    # binary response, not a native lease. The Go tests exercise live DNS.
+    runtime=t/"tmp/vward-dns-auto"; runtime.mkdir()
+    marker=runtime/"doh-dns-fallback"; marker.touch()
+    binary=t/"dns-status"; querylog=t/"dns-status-log"
+    binary.write_text(f"""#!/bin/sh
+[ "$1" = doh-fallback-status ] || exit 99
+printf '%s\\n' "$*" >> '{querylog}'
+printf '%s\\n' '{{"observed":true,"scope":"existing_bound_vpn_dns_only","native_route_changed":false,"ttl_seconds":24,"states":{{"chatgpt.com":"vpn_dns"}}}}'
+"""); binary.chmod(0o755)
+    e["VWARD_DNS_BIN"]=str(binary)
+    live=api(); assert live["dns_observation"]["states"]=={"chatgpt.com":"vpn_dns"} and not live["active"] and not live["client_path_verified"],live
+    assert "doh-fallback-status -approval-dir" in querylog.read_text() and "-service-intents" in querylog.read_text()
+    marker.unlink(); assert "dns_observation" not in api()
+    assert len(querylog.read_text().splitlines())==1 and not (t/"ndmc-log").exists()
+    front=t/"tmp/vward-dns-front"; front.mkdir(); fm=front/"doh-observation"; fm.touch()
+    # Front and pilot mock only validated local command results. The actual
+    # source reader is tested in Go; conflict must never resolve by ordering.
+    binary.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> '{querylog}'
+case "$1" in
+front-doh-status) printf '%s\\n' '{{"observed":true,"scope":"existing_bound_front_dns_only","scope_exit":"isp","native_route_changed":false,"ttl_seconds":24,"states":{{"chatgpt.com":"provider_dns"}}}}' ;;
+doh-fallback-status)
+    if [ -f '{runtime}/stale' ]; then printf '%s\\n' '{{"observed":false,"scope":"existing_bound_vpn_dns_only","native_route_changed":false}}'
+    else printf '%s\\n' '{{"observed":true,"scope":"existing_bound_vpn_dns_only","native_route_changed":false,"ttl_seconds":24,"states":{{"chatgpt.com":"vpn_dns"}}}}'; fi ;;
+*) exit 99;; esac
+""")
+    assert api()["dns_observation"]["states"]=={"chatgpt.com":"provider_dns"}
+    marker.touch(); assert "dns_observation" not in api()
+    (runtime/"stale").touch(); assert api()["dns_observation"]["scope_exit"]=="isp"
+    fm.unlink(); assert "dns_observation" not in api()
+    assert not (t/"ndmc-log").exists()
+    del e["VWARD_DNS_BIN"]
     print("independent servers, same host, stale CAS, no edits/deletes in use")
     with concurrent.futures.ThreadPoolExecutor(2) as ex:
         rows=[f.result() for f in [ex.submit(bind,q,"youtube.com","s1","vpn"),ex.submit(bind,q,"netflix.com","s2","isp")]]

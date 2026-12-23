@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 API = (ROOT / "web/cgi-bin/api.cgi").read_text()
 m = re.search(r"^ndm_cached\(\)\n\{\n.*?^\}\n", API, re.S | re.M)
-SHELLS = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+SHELLS = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 
 def fail(message: str) -> None:

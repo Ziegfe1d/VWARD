@@ -162,9 +162,15 @@ func answerSplit(question dns.Question, q *dns.Msg, peer netip.Addr, key, probe 
 	verdict := "unverified;fresh_upstream=no"
 	if rules.BlocksQuery(host) {
 		verdict = "policy_blocked_qname;fresh_upstream=no"
-	} else if plan.Select(host) == nil && len(servers) > 0 { // Never fall back from a selected service's DoH to the tunnel's default DNS.
+	} else if !plan.Suspended() && (plan.Select(host) != nil || len(servers) > 0) {
 		query := new(dns.Msg).SetQuestion(host, dns.TypeA)
-		reply, e := servers[0].Exchange(query)
+		var reply *dns.Msg
+		var e error
+		if plan.Select(host) != nil {
+			reply, e = plan.ExchangeEffective(query)
+		} else {
+			reply, e = servers[0].Exchange(query)
+		}
 		if e == nil && scopedPositive(reply, query) {
 			if rules.BlocksAnswer(host, reply) {
 				verdict = "policy_blocked_cname;fresh_upstream=yes"

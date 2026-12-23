@@ -14,7 +14,8 @@ const rows=[{id:'chatgpt.com',title:'ChatGPT',category:'ai',domain:'chatgpt.com'
 S.ai={ok:true,services:rows.slice(0,1),smartdns:{catalog:{ok:true,revision:2,servers:[]}}};
 S.services={ok:true,services:rows,enabled:[{id:'netflix.com',group:'legacy',tunnel:'auto'}],categories:[]};
 S.lists={ok:true,lists:[{name:'manualx',description:'Мои домены',count:2,domains:['a.chatgpt.com','other.example']}]};
-globalThis.set=(state)=>{S.dohScope=state};globalThis.views=()=>[aiPage(),RENDER['d-services'](),RENDER.lists(), servicePage('netflix.com')];
+globalThis.set=(state,age=0)=>{S.dohScope=state;S.loadedAt.dohScope=Date.now()-age};globalThis.views=()=>[aiPage(),RENDER['d-services'](),RENDER.lists(), servicePage('netflix.com')];
+globalThis.listControl=(ds,n=ds.length)=>listWayRows({name:'manualx',domains:ds,count:n},[],'Проверка'); globalThis.detail=()=>servicePage('chatgpt.com');
 globalThis.sent=[];globalThis.ret=null;globalThis.wire=null;globalThis.msg=()=>actionResult&&actionResult.text;
 apiPost=async(a,b)=>{sent.push({a,b}); return wire};load=async()=>S.dohScope=ret;
 globalThis.submit=()=>dohScopeApply('bind','netflix.com',{server:'s2',mode:'wait'});
@@ -28,6 +29,28 @@ assert.match(v[0],/DoH ожидает применения/);assert.match(v[1],/
 assert.match(v[3],/data-doh-scope-server="netflix.com"/);assert.match(v[3],/same.example · 1/);assert.match(v[3],/same.example · 2/);
 for(const label of ['Авто','VPN','Провайдер','Ожидание'])assert.match(v[3],new RegExp('>'+label+'<'));
 assert.doesNotMatch(v.join(''),/DNS · стенд VWARD|data-svc="chatgpt.com"[^>]+(?:disabled|checked)/);
+const observed={...base,dns_observation:{observed:true,scope:'existing_bound_vpn_dns_only',native_route_changed:false,ttl_seconds:30,states:{'chatgpt.com':'vpn_dns'}}};
+cx.set(observed);const actual=cx.views();for(const i of [0,1,2])assert.match(actual[i],/DNS · VPN/);
+assert.doesNotMatch(actual[1],/Netflix[^<]*<\/b><small>DNS · VPN/);
+cx.set({...observed,dns_observation:{...observed.dns_observation,states:{'chatgpt.com':'doh'}}});assert.match(cx.views()[0],/DNS · DoH/);
+cx.set(observed,31000);assert.doesNotMatch(cx.views().slice(0,3).join(''),/DNS · VPN/);
+cx.set({...base,bindings:{'chatgpt.com':{server:'s1',mode:'wait'}}});assert.match(cx.views()[0],/Ожидание · состояние DNS не подтверждено/);
+const front={...observed,dns_observation:{...observed.dns_observation,scope:'existing_bound_front_dns_only',scope_exit:'isp',states:{'chatgpt.com':'provider_dns'}}};
+cx.set(front);for(const i of [0,1,2])assert.match(cx.views()[i],/DNS · Провайдер/);
+assert.match(cx.views()[1],/data-svc="chatgpt.com" checked disabled/);
+assert.match(cx.views()[0],/data-ai-via="dns" data-ai="chatgpt.com" aria-checked="true" disabled/);
+assert.match(cx.detail(),/data-svc="chatgpt.com" checked disabled/);
+assert.doesNotMatch(cx.detail(),/Через VPN/);
+assert.match(cx.listControl(['a.chatgpt.com']),/data-v="dns" aria-checked="true" disabled/);
+assert.doesNotMatch(cx.listControl(['a.chatgpt.com','other.test']),/data-v="dns" aria-checked="true" disabled/);
+assert.doesNotMatch(cx.listControl(['a.chatgpt.com'],3),/data-v="dns" aria-checked="true" disabled/);
+cx.set(front,31000);assert.doesNotMatch(cx.views()[1],/data-svc="chatgpt.com" checked disabled/);cx.set(front);
+
+cx.set({...front,dns_observation:{...front.dns_observation,scope_exit:'vpn',states:{'chatgpt.com':'vpn_dns'}}});for(const i of [0,1,2])assert.match(cx.views()[i],/DNS · VPN/);
+cx.set({...front,bindings:{'chatgpt.com':{server:'s1',mode:'vpn'}}});assert.doesNotMatch(cx.views().slice(0,3).join(''),/DNS · Провайдер/);
+cx.set({...front,bindings:{'chatgpt.com':{server:'s1',mode:'wait'}},dns_observation:{...front.dns_observation,states:{'chatgpt.com':'wait'}}});assert.match(cx.views()[0],/DNS · Ожидание/);
+cx.set(front,31000);assert.doesNotMatch(cx.views().slice(0,3).join(''),/DNS · Провайдер/);
+cx.set(base);
 cx.stale();assert.match(cx.msg(),/изменил/);assert.equal(cx.sent.length,0);
 const next={...base,generation:2,token:'b'.repeat(64),bindings:{...base.bindings,'netflix.com':{server:'s2',mode:'wait'}}};
 cx.wire=next;cx.ret=null;await cx.submit();assert.match(cx.msg(),/не подтверждена/);

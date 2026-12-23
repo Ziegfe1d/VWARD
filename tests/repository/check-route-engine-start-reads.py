@@ -32,7 +32,7 @@ def func(name):
 
 restore = ENGINE[ENGINE.index("valid_fqdn()\n"):ENGINE.index("# ADD TO VPN")]
 code = func("shared_config") + func("refresh_sets") + restore
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 CFG = "dns-proxy\n    route object-group AdaptiveAuto OpkgTun4 auto\n!\nobject-group fqdn AdaptiveAuto\n{inc}!\n"
 
 for shell in shells:

@@ -419,7 +419,9 @@ profile_name() {
 replace_private() (
     umask 077
     rp_tmp=$(mktemp "$2.XXXXXX") || return 1
-    if [ ! -d "$2" ] && cat "$1" > "$rp_tmp" && mv -f "$rp_tmp" "$2"; then return 0; fi
+    if [ ! -d "$2" ] && cat "$1" > "$rp_tmp" &&
+       { [ -z "${3:-}" ] || switch_matches "$2" "$3"; } &&
+       mv -f "$rp_tmp" "$2"; then return 0; fi
     rm -f "$rp_tmp"
     return 1
 )
@@ -853,6 +855,7 @@ op_add() {
     n=$(free_slot) || die engine_full
     k=$(free_opkgtun) || die no_free_tunnel
     name="OpkgTun$k"
+    slot_operation_lock "$n" "$name" || die engine_busy 75
     (umask 077; config "$link" "$(adapter_of "$name")" "$ENGINE_ETC/v$n.json") || { rm -f "$ENGINE_ETC/v$n.json"; die vless_unsupported 64; }
     "$BIN" run -test -c "$ENGINE_ETC/v$n.json" >/dev/null 2>&1 || { rm -f "$ENGINE_ETC/v$n.json"; die conf_rejected; }
     host=$(parse "$link" | awk -F '\t' '$1 == "host" {print $2; exit}')
@@ -897,6 +900,7 @@ op_remove() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     ndm "no interface $1" && ndm "system configuration save" || die router_rejected
     rm -f "$ENGINE_ETC/v$n.json" "$ENGINE_ETC/v$n.off" "$ENGINE_RUN/v$n.err" "$ENGINE_ETC/v$n.src" "$ENGINE_ETC/v$n.links" \
@@ -940,11 +944,14 @@ op_supervise() {
         [ ! -e "$ENGINE_ETC/v$n.off" ] || continue
         # A failover at work starts and stops the program itself.
         ! failover_busy "$n" || continue
-        if [ -z "$(pid_of "$n")" ]; then
+        sup_pid=$(pid_of "$n")
+        if [ -z "$sup_pid" ]; then
             restart_due "$n" "$name" || continue
-            supervise_start "$n" && started=$((started + 1)) && log "restart_attempted $name"
+            ( slot_operation_lock "$n" "$name" && [ ! -e "$ENGINE_ETC/v$n.off" ] && [ -z "$(pid_of "$n")" ] && supervise_start "$n" ) && started=$((started + 1)) && log "restart_attempted $name"
             continue
         fi
+        sup_sha=$(sha256_of "$ENGINE_ETC/v$n.json" 2>/dev/null) || continue
+        [ -n "$sup_sha" ] || continue
         adapter=$(adapter_of "$name")
         link_up "$adapter"
         case $? in
@@ -1022,9 +1029,11 @@ op_supervise() {
             continue
         fi
         restart_due "$n" "$name" || continue
-        echo $((fails + 1)) > "$ENGINE_RUN/v$n.fails"
-        stop_one "$n"
-        supervise_start "$n" && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
+        ( slot_operation_lock "$n" "$name" && [ ! -e "$ENGINE_ETC/v$n.off" ] &&
+          [ "$(pid_of "$n")" = "$sup_pid" ] && [ "$(sha256_of "$ENGINE_ETC/v$n.json" 2>/dev/null)" = "$sup_sha" ] || exit 1
+          echo $((fails + 1)) > "$ENGINE_RUN/v$n.fails"
+          stop_one "$n"
+          supervise_start "$n" ) && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
     done < "$TUNNELS"
     [ "$started" = 0 ] && echo "result=unchanged" || echo "result=changed"
 }
@@ -1075,22 +1084,70 @@ op_kick() {
 failover_busy() {
     fp_dir="$ENGINE_RUN/v$1.failover"
     [ -d "$fp_dir" ] || return 1
+    # An unacknowledged rollback is not an abandoned ordinary lock. Its
+    # before image remains private until an explicit recovery resolves it.
+    [ ! -e "$fp_dir/rollback.pending" ] || return 0
     fp=$(cat "$fp_dir/pid" 2>/dev/null)
-    # mkdir precedes writing the pid. A competing process must not reap a new lock.
-    case "$fp" in
-        ''|*[!0-9]*) [ -n "$(find "$fp_dir" -mmin +1 2>/dev/null)" ] || return 0; fp= ;;
-    esac
-    [ -z "$fp" ] || ! kill -0 "$fp" 2>/dev/null || return 0
-    rm -rf "$fp_dir"
+    # mkdir precedes writing the pid. An incomplete lock is not authority
+    # to delete another creator's directory. Serialize reaping a dead owner.
+    case "$fp" in ''|*[!0-9]*) return 0 ;; esac
+    ! kill -0 "$fp" 2>/dev/null && [ ! -d "/proc/$fp" ] || return 0
+    mkdir "$fp_dir/reap" 2>/dev/null || return 0
+    if [ -e "$fp_dir/rollback.pending" ] || [ "$(cat "$fp_dir/pid" 2>/dev/null)" != "$fp" ] ||
+       kill -0 "$fp" 2>/dev/null || [ -d "/proc/$fp" ]; then
+        rmdir "$fp_dir/reap" 2>/dev/null || :; return 0
+    fi
+    rm -f "$fp_dir/pid"
+    rmdir "$fp_dir/reap" && rmdir "$fp_dir" 2>/dev/null || return 0
     return 1
+}
+
+# Exact byte images, never a foreign or symlinked destination. All engine
+# mutators of the slot use the same lock; the conditional comparison in
+# replace_private is immediately before rename, not merely at plan time.
+switch_matches() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] && cmp -s "$1" "$2"
+}
+
+slot_operation_lock() {
+    failover_busy "$1" && return 1
+    mkdir -p "$ENGINE_RUN" && (umask 077; mkdir "$ENGINE_RUN/v$1.failover") 2>/dev/null || return 1
+    switch_slot=$1 switch_name=$2
+    trap switch_cleanup EXIT
+    trap 'exit 130' HUP INT TERM
+    printf '%s\n' "$$" > "$ENGINE_RUN/v$1.failover/pid" || die write_failed
+}
+
+switch_owns() {
+    so_lock="$ENGINE_RUN/v$1.failover"
+    [ -d "$so_lock" ] && [ ! -L "$so_lock" ] && [ -f "$so_lock/pid" ] && [ ! -L "$so_lock/pid" ] &&
+        [ "$(cat "$so_lock/pid" 2>/dev/null)" = "$$" ]
+}
+
+switch_committed() {
+    [ "${TS_COMMIT_READY:-0}" = 1 ] &&
+        switch_matches "$ENGINE_ETC/v$1.json" "$TMPD/c.json" &&
+        switch_matches "$ENGINE_ETC/v$1.applied" "$TMPD/commit.applied"
 }
 
 switch_cleanup() {
     trap '' HUP INT TERM
-    if [ "${TS_TRIAL:-0}" = 1 ] && ! restore_server "$n"; then
-        log "server $switch_name: interrupted switch could not restore the previous server"
+    sw_slot=${switch_slot:-$n}
+    if ! switch_owns "$sw_slot"; then
+        # No proven ownership, no writes or recursive deletion of a lock.
+        TMPD=; cleanup; return
     fi
-    rm -rf "${ENGINE_RUN:?}/v$n.failover"
+    if [ "${TS_TRIAL:-0}" = 1 ] && ! switch_committed "$sw_slot" && ! restore_server "$sw_slot"; then
+        log "server $switch_name: interrupted switch could not restore the previous server; rollback held"
+        # Do not let cleanup delete the original image, or allow the next
+        # supervisor/selection to treat the unresolved operation as unlocked.
+        TMPD=
+        cleanup
+        echo "error=rollback_failed"
+        exit 1
+    fi
+    rm -f "${ENGINE_RUN:?}/v$sw_slot.failover/pid" "$ENGINE_RUN/v$sw_slot.failover/rollback.pending"
+    rmdir "$ENGINE_RUN/v$sw_slot.failover" 2>/dev/null || :
     cleanup
 }
 
@@ -1114,8 +1171,18 @@ try_server() {
     config "$ts_l" "$(adapter_of "$2")" "$TMPD/c.json" 2>/dev/null || return 1
     [ "${4:-}" != auto ] || ! cmp -s "$TMPD/c.json" "$TMPD/old.json" || return 1
     "$BIN" run -test -c "$TMPD/c.json" >/dev/null 2>&1 || return 1
-    replace_private "$TMPD/c.json" "$ENGINE_ETC/v$1.json" || return 2
-    TS_TRIAL=1
+    ts_live="$ENGINE_ETC/v$1.json"
+    ts_before="$TMPD/old.json"
+    [ ! -f "$TMPD/last.json" ] || ts_before="$TMPD/last.json"
+    switch_owns "$1" && switch_matches "$ts_live" "$ts_before" || return 2
+    # Record the private rollback location before any staged rename. A
+    # TERM after rename, but before the next shell statement, is recoverable.
+    printf '%s\n' "$TMPD" > "$ENGINE_RUN/v$1.failover/rollback.pending" || return 2
+    TS_TRIAL=1 TS_STAGE=1 TS_COMMIT_READY=0
+    replace_private "$TMPD/c.json" "$ts_live" "$ts_before" || return 2
+    switch_matches "$ts_live" "$TMPD/c.json" || return 2
+    cp "$TMPD/c.json" "$TMPD/last.json" || return 2
+    TS_STAGE=0 TS_RESTARTED=1
     stop_one "$1"
     start_one "$1" || return 1
     ts_w=0 ts_ok=0
@@ -1127,8 +1194,16 @@ try_server() {
     [ "$ts_ok" = 1 ] || return 1
     TS_HOST=$(parse "$ts_l" | awk -F '\t' '$1 == "host" {print $2; exit}')
     TS_PORT=$(parse "$ts_l" | awk -F '\t' '$1 == "port" {print $2; exit}')
-    save_applied "$1" "$(sha256_of "$TMPD/c.json")" "$TS_HOST:$TS_PORT" "$(profile_name "$ts_l")" || return 2
-    TS_TRIAL=0
+    ts_digest=$(sha256_of "$TMPD/c.json") || return 2
+    ts_profile=$(profile_name "$ts_l") || return 2
+    [ -n "$ts_digest" ] && [ -n "$TS_HOST:$TS_PORT" ] || return 2
+    printf '%s\n' "$ts_digest" "$TS_HOST:$TS_PORT" "$ts_profile" > "$TMPD/commit.applied" || return 2
+    TS_COMMIT_READY=1
+    # The applied metadata is the commit marker. If TERM arrives after its
+    # atomic rename, it must not roll the already committed config backward.
+    save_applied "$1" "$ts_digest" "$TS_HOST:$TS_PORT" "$ts_profile" || switch_committed "$1" || return 2
+    switch_committed "$1" || return 2
+    TS_TRIAL=0 TS_STAGE=0 TS_COMMIT_READY=0
     # Keep the legacy fields for downgrade. New readers use the config and applied metadata.
     if ! { printf '%s\n' "$3" > "$TMPD/index" && replace_private "$TMPD/index" "$ENGINE_ETC/v$1.idx" &&
         awk -F '\t' -v OFS='\t' -v p="$2" -v s="$TS_HOST:$TS_PORT" '$2 == p {$3 = s} {print}' "$TUNNELS" > "$TUNNELS.new" &&
@@ -1140,11 +1215,34 @@ try_server() {
 }
 
 restore_server() {
-    [ "$TS_TRIAL" = 1 ] || return 0
-    TS_TRIAL=0
-    replace_private "$TMPD/old.json" "$ENGINE_ETC/v$1.json" || return 1
-    stop_one "$1"
-    start_one "$1"
+    [ "${TS_TRIAL:-0}" = 1 ] || return 0
+    switch_owns "$1" || return 1
+    switch_committed "$1" && { TS_TRIAL=0; return 0; }
+    rs_live="$ENGINE_ETC/v$1.json"
+    if ! switch_matches "$rs_live" "$TMPD/old.json"; then
+        rs_expected=
+        if [ "${TS_STAGE:-0}" = 1 ] && switch_matches "$rs_live" "$TMPD/c.json"; then rs_expected="$TMPD/c.json"
+        elif switch_matches "$rs_live" "$TMPD/last.json"; then rs_expected="$TMPD/last.json"; fi
+        [ -n "$rs_expected" ] || return 1
+        replace_private "$TMPD/old.json" "$rs_live" "$rs_expected" || return 1
+        switch_matches "$rs_live" "$TMPD/old.json" || return 1
+    fi
+    # A failed/early stage which never touched the process must not restart
+    # the working tunnel. A restarted slot requires a live identity ACK.
+    if [ "${TS_RESTARTED:-0}" = 1 ]; then
+        rs_prev=$(pid_of "$1")
+        stop_one "$1"
+        [ -z "$(pid_of "$1")" ] || return 1
+        start_one "$1" || return 1
+        rs_i=0
+        while :; do
+            rs_pid=$(pid_of "$1")
+            [ -z "$rs_pid" ] || [ "$rs_pid" = "$rs_prev" ] || break
+            rs_i=$((rs_i + 1)); [ "$rs_i" -lt 5 ] || return 1; sleep 1
+        done
+        switch_matches "$rs_live" "$TMPD/old.json" || return 1
+    fi
+    TS_TRIAL=0 TS_STAGE=0 TS_COMMIT_READY=0 TS_RESTARTED=0
 }
 
 # bell SEV TITLE TEXT NAME: a notification in the Panel's bell (the device profile's vward_note).
@@ -1257,12 +1355,7 @@ op_select() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    failover_busy "$n" && die engine_busy 75
-    mkdir -p "$ENGINE_RUN" && mkdir "$ENGINE_RUN/v$n.failover" 2>/dev/null || die engine_busy 75
-    switch_name=$1
-    trap switch_cleanup EXIT
-    trap 'exit 130' HUP INT TERM
-    printf '%s\n' "$$" > "$ENGINE_RUN/v$n.failover/pid" || die write_failed
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     sel_rev=$(snapshot_links "$n" "$TMPD/links" 2>/dev/null) || die subscription_unavailable
     [ -z "${3:-}" ] || [ "$3" = "$sel_rev" ] || die server_list_changed
@@ -1326,13 +1419,7 @@ op_failover() {
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
     [ -s "$ENGINE_ETC/v$n.src" ] || { echo "info.failover=no_source"; echo "result=unchanged"; return 0; }
-    mkdir -p "$ENGINE_RUN" || die write_failed
-    failover_busy "$n" && { echo "result=unchanged"; return 0; }
-    mkdir "$ENGINE_RUN/v$n.failover" 2>/dev/null || { echo "result=unchanged"; return 0; }
-    switch_name=$1
-    trap switch_cleanup EXIT
-    trap 'exit 130' HUP INT TERM
-    printf '%s\n' "$$" > "$ENGINE_RUN/v$n.failover/pid" || die write_failed
+    slot_operation_lock "$n" "$1" || { echo "result=unchanged"; return 0; }
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     links "$ENGINE_ETC/v$n.src" "$TMPD/links"; fo_rc=$?
     sub_state "$n" "$1" "$fo_rc"
@@ -1396,6 +1483,7 @@ op_restart() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     step program
     start_one "$n" || die engine_start_failed
@@ -1416,6 +1504,7 @@ op_start() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     start_one "$n" || die engine_start_failed
     # A successful fork only means an attempt. Do not tell the Panel that the
@@ -1428,7 +1517,9 @@ op_start() {
 
 op_stop() {
     [ -f "$TUNNELS" ] || { echo "result=unchanged"; return 0; }
-    while IFS="$(printf '\t')" read -r n name server desc; do stop_one "$n"; done < "$TUNNELS"
+    while IFS="$(printf '\t')" read -r n name server desc; do
+        ( slot_operation_lock "$n" "$name" || die engine_busy 75; stop_one "$n" ) || return $?
+    done < "$TUNNELS"
     echo "result=changed"
 }
 
@@ -1468,6 +1559,7 @@ op_disable() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     : > "$ENGINE_ETC/v$n.off" || die write_failed
     log "disabled $1"
@@ -1478,6 +1570,7 @@ op_enable() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     [ -e "$ENGINE_ETC/v$n.off" ] || { echo "result=unchanged"; return 0; }
     rm -f "$ENGINE_ETC/v$n.off" || die write_failed
     log "enabled $1"

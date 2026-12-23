@@ -218,6 +218,7 @@ audit() {
 CORE_BIN=${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}
 CORE_PANEL_OFF=${VWARD_CORE_PANEL_OFF:-$ETC/route-engine/core.panel.off}
 CORE_JOURNAL=${VWARD_CORE_JOURNAL:-/opt/var/lib/vward/core-journal}
+SV_BOOTSTRAP_PREFIX=
 # core_list ARGS (vward-core list ...): 0 changed, 1 unchanged, 2 not used (the shell writes);
 # anything else ends the operation with the core's reason.
 core_list() {
@@ -391,8 +392,111 @@ change_lock() {
     dir_lock "$CHANGE_LOCK" || die route_change_busy 75
     LOCKED=1
     routing_recovery_check
+    # Core imports may have reached running-config without a proven save.
+    # Do not let a shell fallback write over an unresolved import.
+    for pi_open in "$CORE_JOURNAL"/portable-import-*/pending; do
+        [ -e "$pi_open" ] || [ -L "$pi_open" ] || continue
+        pi_dir=${pi_open%/pending}
+        [ ! -e "$pi_dir/unknown" ] && [ ! -L "$pi_dir/unknown" ] ||
+            die core_journal_blocked 75
+        if [ -f "$pi_dir/done" ] && [ ! -L "$pi_dir/done" ] &&
+            "$JQ" -e '.state == "done" and .saved == true' "$pi_dir/done" >/dev/null 2>&1; then continue; fi
+        if [ -f "$pi_dir/failed" ] && [ ! -L "$pi_dir/failed" ] &&
+            "$JQ" -e '.state == "failed"' "$pi_dir/failed" >/dev/null 2>&1; then continue; fi
+        die core_journal_blocked 75
+    done
+    # A staged service bootstrap has its own durable native save journal.
+    # Only the exact repeated explicit service request may resume it.
+    for sb_open in "$CORE_JOURNAL"/service-bootstrap-*/pending; do
+        [ -e "$sb_open" ] || [ -L "$sb_open" ] || continue
+        sb_dir=${sb_open%/pending}
+        if [ -f "$sb_dir/done" ] && [ ! -L "$sb_dir/done" ] &&
+            "$JQ" -e '.state == "done" and .saved == true' "$sb_dir/done" >/dev/null 2>&1; then continue; fi
+        case "${sb_dir##*/}" in
+            "$SV_BOOTSTRAP_PREFIX"*) [ -n "$SV_BOOTSTRAP_PREFIX" ] || die core_journal_blocked 75 ;;
+            *) die core_journal_blocked 75 ;;
+        esac
+    done
     _crg_root=${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/routing
     if [ -e "$_crg_root" ] || [ -L "$_crg_root" ]; then routing_operation_check;fi
+    doh_selected_route_guard
+}
+
+# This routine is called after CHANGE acquisition. It protects the owner's
+# explicit saved selection (even if its DNS health is down), not a status
+# receipt or a name-based inference about an unrelated manual group.
+doh_selected_scope_image() (
+    # Called only for a verified registry ID with a saved selected endpoint.
+    # No parity establishment or shared cache fallback in this write path.
+    ds_dir=$(umask 077; mktemp -d /tmp/vward-doh-scope.XXXXXX) || return 75
+    trap 'rm -rf "${ds_dir:?}"' EXIT
+    ds_reg=$(sha256sum < "$SERVICES_STATE") &&
+        [ "$2" = "$(vward_doh_registry_service "$SERVICES_STATE" "$3")" ] || return 75
+    if ! command -v vward_keenetic_part >/dev/null 2>&1; then
+        ds_lib=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
+        if [ -f "$ds_lib" ] && [ ! -L "$ds_lib" ] && [ -O "$ds_lib" ]; then
+            case "$(LC_ALL=C ls -ld "$ds_lib" | cut -c1-10)" in -rw-------|-r--------|-rw-r--r--|-r--r--r--|-rwx------|-r-x------|-rwxr-xr-x|-r-xr-xr-x) . "$ds_lib" || return 75;; *) return 75;; esac
+        fi
+    fi
+    if command -v vward_keenetic_part >/dev/null 2>&1 &&
+       vward_keenetic_part groups verified-strict > "$ds_dir/current" 2>/dev/null; then
+        [ -s "$ds_dir/current" ] || return 75
+    else
+        # A single bounded full read; the real Viva may need more than four
+        # seconds. Unknown or truncated reads must NOT grant write admission.
+        (ulimit -f 1024 && timeout -s KILL 15 "$NDMC" -c 'show running-config') > "$ds_dir/raw" 2>"$ds_dir/err" || return 75
+        [ ! -s "$ds_dir/err" ] && [ "$(wc -c < "$ds_dir/raw")" -lt 524288 ] || return 75
+        sed 's/\r$//' "$ds_dir/raw" > "$ds_dir/current" || return 75
+        config_snapshot_valid "$ds_dir/current" || return 75
+        awk '
+          length($0)>8192||NR>16384{bad=1}
+          /^! [$][$][$] Model: / {model++}
+          /^system([[:space:]]|$)/ {sys++}
+          /^interface[[:space:]]/ {iface++}
+          NF{last=$0; low=tolower($0)}
+          low~/^[[:space:]]*(([a-z0-9_]+::)+[a-z0-9_]+[[:space:]]+(error|warning|failed)|error:|unknown command|access denied|--more--|[.][.][.])/ {bad=1}
+          END{exit !(model==1 && sys==1 && iface>0 && last=="!" && !bad)}
+        ' "$ds_dir/current" || return 75
+    fi
+    [ "$1" = "$(dint_context && dint_show)" ] &&
+        [ "$ds_reg" = "$(sha256sum < "$SERVICES_STATE")" ] &&
+        [ "$2" = "$(vward_doh_registry_service "$SERVICES_STATE" "$3")" ] || return 75
+    vward_doh_selected_group_image "$1" "$2" "$3" "$ds_dir/current"
+)
+
+doh_selected_service_guard() {
+    ds_presence=0
+    vward_doh_intent_presence "$ETC/doh-service-intents.private" "$1" || ds_presence=$?
+    case "$ds_presence" in 1) return 0;; 0) ;; *) die scope_unverified 75;; esac
+    ds_json=$(dint_context && dint_show) || die scope_unverified 75
+    vward_doh_selected_service "$ds_json" "$1" || die scope_unverified 75
+    die list_dns_active 75
+}
+
+doh_selected_route_guard() {
+    [ -e "$ETC/doh-service-intents.private" ] || [ -L "$ETC/doh-service-intents.private" ] || return 0
+    case "${OP:-}" in
+      service) doh_selected_service_guard "${ARG2:-}"; return 0 ;;
+      domain-list|domain-list-watch|list-mode|list-adopt) ds_groups=${ARG1:-} ;;
+      list-domain) ds_groups=${ARG2:-} ;;
+      list) case "${ARG1:-}" in move|merge) ds_groups="${ARG2:-} ${ARG3:-}" ;; clear|delete) ds_groups=${ARG2:-} ;; *) return 0 ;; esac ;;
+      *) return 0 ;;
+    esac
+    for ds_group in $ds_groups; do
+        valid_group "$ds_group" || continue
+        ds_reg_rc=0
+        ds_id=$(vward_doh_registry_service "$SERVICES_STATE" "$ds_group") || ds_reg_rc=$?
+        case "$ds_reg_rc" in 1) continue;; 0) ;; *) die scope_unverified 75;; esac
+        ds_presence=0
+        vward_doh_intent_presence "$ETC/doh-service-intents.private" "$ds_id" || ds_presence=$?
+        case "$ds_presence" in 1) continue;; 0) ;; *) die scope_unverified 75;; esac
+        ds_json=$(dint_context && dint_show) || die scope_unverified 75
+        vward_doh_selected_service "$ds_json" "$ds_id" || die scope_unverified 75
+        ds_rc=0
+        doh_selected_scope_image "$ds_json" "$ds_id" "$ds_group" || ds_rc=$?
+        case "$ds_rc" in 0) die list_dns_active 75;; 1) ;; *) die scope_unverified 75;; esac
+    done
+    return 0
 }
 
 # Quick edits of VWARD's own files (read, change, write back) go one at a time: two tabs
@@ -490,7 +594,7 @@ routing_operation_check() {
         list-domain)
             routing_scope_check group "${ARG1:-}"
             routing_scope_check domain "${ARG3:-}" ;;
-        list|domain-category|service|service-category|services-refresh|service-recover|ai|policy-group|ip-category|\
+        portable-import|list|domain-category|service|service-category|services-refresh|service-recover|ai|policy-group|ip-category|\
         smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|adaptive-mode|classifier|\
         tunnel|tunnel-delete|tunnel-subnet|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|\
         tunnel-return|tunnel-fallback|backup-restore|reset|cleanup|agh-component|module-component|\
@@ -627,6 +731,54 @@ snapshot_groups() {
     snapshot
 }
 
+# Selection proof only: the Go transaction still performs its own authoritative
+# native reads, ownership, journal and saved-state checks. A partial response
+# must never change which legacy writer is permitted. On the full path, only
+# one exact target group and an unambiguous syntactically valid route count.
+list_domain_route_mode() {
+    LC_ALL=C awk -v g="$1" '
+        function token(x) {return length(x)>0 && length(x)<=64 && x~/^[A-Za-z0-9._:-]+$/}
+        /^[^ \t!]/ {
+            if (ctx!="" && (ctx=="target"||ctx=="dns")) bad=1
+            ctx=""
+            if ($1=="object-group"&&$2=="fqdn"&&tolower($3)==tolower(g)) {
+                if (NF!=3||$3!=g||++ng!=1) bad=1
+                ctx="target"
+            } else if ($1=="dns-proxy"&&NF==1) {if(++nd!=1)bad=1;ctx="dns"}
+            next
+        }
+        /^!/ {ctx="";next}
+        ctx=="target" && NF {
+            if($1=="include"||$1=="exclude") {
+                if(NF!=2||length($2)>253||$2!~/^[A-Za-z0-9.*_-]+$/||seen[$1 SUBSEP tolower($2)]++)bad=1
+            } else if($1!="description"||NF<2)bad=1
+        }
+        ctx=="dns" && $1=="route" && $2=="object-group" {
+            if(NF<4||!token($3)||!token($4))bad=1
+            if(tolower($3)!=tolower(g))next
+            if($3!=g||++nr!=1||NF>6)bad=1
+            a=r=0; for(i=5;i<=NF;i++)if($i=="auto")a++;else if($i=="reject")r++;else bad=1
+            if(a>1||r>1)bad=1
+        }
+        END {if(ctx=="target"||ctx=="dns")bad=1;if(bad)exit 75;if(ng!=1)exit 3;print nr?"routed":"detached"}' "$RUNCFG"
+}
+
+snapshot_groups_for_domain_edit() {
+    [ -n "$RUNCFG" ] || RUNCFG=$(mktemp /tmp/vward-console-config.XXXXXX 2>/dev/null) || die temporary_file_unavailable
+    LD_SNAPSHOT=full
+    if [ -x "$CORE_BIN" ] && [ ! -e "$CORE_PANEL_OFF" ] && command -v vward_keenetic_part >/dev/null 2>&1 &&
+       vward_keenetic_part groups verified-strict > "$RUNCFG" 2>/dev/null &&
+       vward_keenetic_part dnsproxy verified-strict >> "$RUNCFG" 2>/dev/null &&
+       LD_ROUTE_MODE=$(list_domain_route_mode "$1"); then
+        LD_SNAPSHOT=narrow
+        return 0
+    fi
+    # No parity establishment or shared cached full read in the write path.
+    snapshot
+    LD_ROUTE_MODE=$(list_domain_route_mode "$1")
+    case $? in 0) ;; 3) die list_not_found ;; *) die router_config_unavailable ;; esac
+}
+
 in_group() {
     awk -v g="$1" -v d="$2" '
         /^object-group fqdn / {cur=$3; next}
@@ -741,6 +893,59 @@ portable_list_plan_json() {
     ' 2>/dev/null
 }
 
+# Import is an explicit owner edit of an existing adopted, unreferenced
+# manual list. Use the same admission and locks for preview and confirmation.
+op_portable_import() {
+    pi_target=$1 pi_confirm=$2
+    printf '%s\n' "$pi_target" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' || die invalid_group 64
+    edit_lock
+    change_lock
+    load_profile
+    [ "$pi_target" != "$VWARD_POLICY_GROUP" ] && [ "$(printf '%s' "$pi_target" | tr 'A-Z' 'a-z')" != adaptiveauto ] ||
+        die portable_list_not_manual 64
+    [ -x "$CORE_BIN" ] && [ ! -e "$CORE_PANEL_OFF" ] || die action_unavailable
+    # A pending writer blocks this operation; preview never invokes recovery.
+    for pi_pending in "$BACKUP_DIR"/service-transactions/*/pending; do
+        [ ! -e "$pi_pending" ] && [ ! -L "$pi_pending" ] || die service_recovery_required 75
+    done
+    list_dns_inactive "$pi_target"
+    [ ! -e "$SERVICES_ETC/owned/$pi_target" ] && [ ! -L "$SERVICES_ETC/owned/$pi_target" ] ||
+        die portable_list_not_manual 64
+    [ -f "$LISTS_CONF" ] && [ ! -L "$LISTS_CONF" ] &&
+      awk -F= -v key="managed.$pi_target" '$1==key {n++; if (NF!=2 || $2!="1") bad=1} END {exit bad || n!=1}' "$LISTS_CONF" ||
+        die portable_list_not_manual 64
+    if [ -e "$SERVICES_STATE" ] || [ -L "$SERVICES_STATE" ]; then
+        [ -f "$SERVICES_STATE" ] && [ ! -L "$SERVICES_STATE" ] &&
+          awk -F '\t' -v g="$pi_target" 'NF && (NF<3 || $2=="" || tolower($2)==tolower(g)) {bad=1} END {exit bad}' "$SERVICES_STATE" ||
+            die portable_list_not_manual 64
+    fi
+    pi_managed_sum=$(sha256sum "$LISTS_CONF") || die portable_provenance_unavailable 64
+    pi_service_sum=absent
+    if [ -f "$SERVICES_STATE" ]; then pi_service_sum=$(sha256sum "$SERVICES_STATE") || die portable_provenance_unavailable 64; fi
+    pi_owner=$(printf '%s\n' "$pi_managed_sum" "$pi_service_sum" "$VWARD_POLICY_GROUP" | sha256sum) ||
+        die portable_provenance_unavailable 64
+    pi_owner=${pi_owner%% *}
+    snapshot
+    [ -z "$(group_routes "$pi_target")" ] || die portable_list_routed 64
+    # Strictly parse this group's supported rules only. The core independently
+    # requires a complete reference-free read before planning and before writing.
+    pi_rows=$(awk -v g="$pi_target" '
+        /^object-group fqdn / {on=($0=="object-group fqdn "g); if (on) n++; next}
+        /^!/ {on=0; next}
+        on && ($1=="include" || $1=="exclude") {if (NF!=2) bad=1; else print $1"\t"$2; next}
+        on && NF && $1!="description" {bad=1}
+        END {exit bad || n!=1}' "$RUNCFG") || die portable_rule_unsupported 64
+    pi_state=$(printf '%s\n' "$pi_rows" | "$JQ" -Rs --arg name "$pi_target" '
+        [split("\n")[] | select(length>0) | split("\t")] |
+        {name:$name, eligible:true, route:"",
+         include:[.[]|select(.[0]=="include")|.[1]],
+         exclude:[.[]|select(.[0]=="exclude")|.[1]]}') || die helper_failed
+    pi_plan=$("$JQ" -Rs --argjson target "$pi_state" '{source:.,target:$target}' |
+        portable_list_plan_json) || die portable_plan_invalid 64
+    printf '%s\n' "$pi_plan" | "$CORE_BIN" portable-import "$pi_confirm" "$pi_owner" "$CORE_JOURNAL" ||
+        die helper_failed
+}
+
 # ---------- Operations ----------
 
 # op_list_domain add|remove|exclude|unexclude GROUP DOMAIN: edit a Keenetic
@@ -762,8 +967,7 @@ op_list_domain() {
     [ "$2" != "$ADAPTIVE_GROUP" ] && [ "$2" != "${VWARD_POLICY_GROUP:-}" ] || die invalid_group 64
     change_lock
     list_dns_inactive "$2"
-    snapshot_groups
-    grep -q "^object-group fqdn $2\$" "$RUNCFG" || die list_not_found
+    snapshot_groups_for_domain_edit "$2"
     ld_has() {
         awk -v g="$2" -v d="$3" -v k="$ld_kind" '
             /^object-group fqdn / {cur=$3; next}
@@ -775,12 +979,30 @@ op_list_domain() {
     [ "$ld_want" != "$ld_have" ] || done_ok "list-domain $1 $2 $3" unchanged
     if [ "$ld_kind" = include ] || [ "$ld_kind" = exclude ]; then
         case "$ld_kind:$ld_want" in include:1) ld_op=add ;; include:0) ld_op=remove ;; exclude:1) ld_op=exclude ;; *) ld_op=unexclude ;; esac
-        core_list "$ld_op" "$2" "$3"
+        # Select the guarded mode explicitly too, so an older core cannot
+        # silently accept an unreferenced-list mutation during an update.
+        if [ "$LD_ROUTE_MODE" = detached ]; then
+            core_list --detached "$ld_op" "$2" "$3"
+        else
+            core_list "$ld_op" "$2" "$3"
+        fi
         case $? in
             0) done_ok "list-domain $1 $2 $3 by=core" changed ;;
             1) done_ok "list-domain $1 $2 $3 by=core" unchanged ;;
         esac
     fi
+    # The legacy writer cannot prove the saved state of a detached list.
+    # A missing/disabled Go core may only fall back for an actually routed list.
+    # core_list only returns 2 here if it did not run. If it disappeared
+    # after narrow admission, read the full router now; no cached routing
+    # fact grants legacy permission. Otherwise full proof was already fresh.
+    if [ "$LD_SNAPSHOT" = narrow ]; then
+        snapshot_groups_for_domain_edit "$2"
+        [ "$LD_SNAPSHOT" = full ] || die core_failed
+        ld_have=0; ld_has "$@" && ld_have=1
+        [ "$ld_want" != "$ld_have" ] || done_ok "list-domain $1 $2 $3" unchanged
+    fi
+    [ "$LD_ROUTE_MODE" = routed ] || die core_failed
     if [ "$ld_want" = 1 ]; then ld_cmd="object-group fqdn $2 $ld_kind $3"; ld_undo="no $ld_cmd"
     else ld_cmd="no object-group fqdn $2 $ld_kind $3"; ld_undo="object-group fqdn $2 $ld_kind $3"; fi
     ndm "$ld_cmd" || die router_rejected
@@ -1738,6 +1960,7 @@ op_domain_list_watch() {
     if [ "$2" = 1 ] && [ -f "$LISTS_STATE.dns/$1" ]; then
         list_dns_dispatch "$1" auto
     fi
+    change_lock
     set_kv "$LISTS_CONF" "watch.$1" "$2" 0644 || done_ok "domain-list-watch $1 $2" unchanged
     # The route engine rebuilds its watch map on the next group refresh.
     mkdir -p "$ROUTE_STATE" 2>/dev/null && echo 0 > "$REFRESH_TS" 2>/dev/null
@@ -1772,6 +1995,7 @@ list_steerable() {
 op_list_adopt() {
     list_steerable "$1"
     case "$2" in 0|1) ;; *) die invalid_value 64 ;; esac
+    change_lock
     [ "$2" != 0 ] || list_dns_inactive "$1"
     if [ "$2" = 1 ]; then
         snapshot
@@ -3213,9 +3437,22 @@ op_service() {
     SV_CAT=$(services_catalog) || die services_unavailable
     # Off for a service that is not on: nothing to do, and nothing of the router is needed (fix.39.2:
     # a Panel showing an old state sent «off» again and got «профиль устройства не определён»).
-    if [ "$sv_op" = off ] && [ -z "$(service_row "$sv_id")" ]; then
-        done_ok "service off $sv_id" unchanged
+    sb_off_pending=0
+    if [ "$sv_op" = off ]; then
+        sb_off_hash=$(printf '%s' "$sv_id" | sha256sum | cut -c1-16)
+        sb_off_prefix="service-bootstrap-$sb_off_hash-off-"
+        for sb_file in "$CORE_JOURNAL"/"$sb_off_prefix"*/pending; do
+            [ -e "$sb_file" ] || [ -L "$sb_file" ] || continue
+            sb_pdir=${sb_file%/pending}
+            if [ -f "$sb_pdir/done" ] && [ ! -L "$sb_pdir/done" ] &&
+                "$JQ" -e '.state == "done" and .saved == true' "$sb_pdir/done" >/dev/null 2>&1; then continue; fi
+            sb_off_pending=1
+        done
+        if [ "$sb_off_pending" = 0 ] && [ -z "$(service_row "$sv_id")" ]; then
+            done_ok "service off $sv_id" unchanged
+        fi
     fi
+    doh_selected_service_guard "$sv_id"
     load_profile_base
     [ "$sv_to" = auto ] || [ "$sv_op" = off ] || [ "$sv_op" = reference ] || is_tunnel "$sv_to" || die unknown_tunnel 64
     service_pending_check
@@ -3233,6 +3470,66 @@ op_service() {
     fi
     row=$(service_row "$sv_id")
     G=$(printf '%s' "$row" | cut -f2)
+    # The bootstrap-created marker has a matching guarded native OFF path.
+    # Do not let the old domain-list helper insert a provider fallback or undo
+    # an exclusive route as plain auto. Resume exact pending removal even if
+    # the prior run already removed its local selection.
+    if [ "$sv_op" = off ]; then
+        sb_native_off=$sb_off_pending
+        if [ -n "$row" ] && [ "$G" = "VwardService-$sb_off_hash" ]; then
+            snapshot
+            if service_signature "$G" | grep -q '^description VWARD-service-bootstrap-'; then sb_native_off=1; fi
+        fi
+        if [ "$sb_native_off" = 1 ]; then
+            [ -x "$CORE_BIN" ] && [ ! -e "$CORE_PANEL_OFF" ] || die core_unavailable
+            SV_BOOTSTRAP_PREFIX=$sb_off_prefix
+            change_lock
+            sb_pin=$(printf '%s' "$row" | cut -f3)
+            sb_out=$(mktemp /tmp/vward-service-bootstrap-off.XXXXXX) || die temporary_file_unavailable
+            if "$CORE_BIN" service-bootstrap-off "$ETC/route-engine" "$CHANGE_LOCK" "$CORE_JOURNAL" "$sv_id" "$sb_pin" > "$sb_out" 2>&1; then
+                audit "service exclusive off $sv_id: $(tail -n1 "$sb_out")"
+                rm -f "$sb_out"
+                done_ok "service off $sv_id native exclusive removal saved" changed
+            fi
+            RELAY_REASON=$(tail -n1 "$sb_out" | cut -c1-200)
+            rm -f "$sb_out"
+            die service_bootstrap_held 75
+        fi
+    fi
+    # New explicitly pinned VWARD VPN service: stage the private empty group,
+    # exclusive route and members in the native transaction, never the older
+    # shell path (which populated members before binding and edited DNS).
+    if [ "$sv_op" = on ] && [ "$sv_to" != auto ]; then
+        case "$sv_to" in OpkgTun[0-9]) sb_explicit=1 ;; *) sb_explicit=0 ;; esac
+        if [ "$sb_explicit" = 1 ]; then
+            sb_hash=$(printf '%s' "$sv_id" | sha256sum | cut -c1-16)
+            [ "${#sb_hash}" -eq 16 ] || die config_unavailable
+            sb_prefix="service-bootstrap-$sb_hash-"
+            sb_pending=0
+            for sb_file in "$CORE_JOURNAL"/"$sb_prefix"*/pending; do
+                [ -e "$sb_file" ] || [ -L "$sb_file" ] || continue
+                sb_pdir=${sb_file%/pending}
+                if [ -f "$sb_pdir/done" ] && [ ! -L "$sb_pdir/done" ] &&
+                    "$JQ" -e '.state == "done" and .saved == true' "$sb_pdir/done" >/dev/null 2>&1; then continue; fi
+                sb_pending=1
+            done
+            if [ -z "$row" ] || [ "$sb_pending" = 1 ]; then
+                [ -x "$CORE_BIN" ] && [ ! -e "$CORE_PANEL_OFF" ] || die core_unavailable
+                SV_BOOTSTRAP_PREFIX=$sb_prefix
+                change_lock
+                sb_out=$(mktemp /tmp/vward-service-bootstrap.XXXXXX) || die temporary_file_unavailable
+                # Direct child of the lock owner (not a command substitution).
+                if "$CORE_BIN" service-bootstrap "$SERVICES_BUNDLED" "$ETC/route-engine" "$CHANGE_LOCK" "$CORE_JOURNAL" "$sv_id" "$sv_to" > "$sb_out" 2>&1; then
+                    audit "service bootstrap $sv_id: $(tail -n1 "$sb_out")"
+                    rm -f "$sb_out"
+                    done_ok "service on $sv_id native exclusive configuration saved; client path unverified" changed
+                fi
+                RELAY_REASON=$(tail -n1 "$sb_out" | cut -c1-200)
+                rm -f "$sb_out"
+                die service_bootstrap_held 75
+            fi
+        fi
+    fi
     if [ -n "$row" ]; then
         [ "$sv_op" != on ] || [ -z "${4:-}" ] || die reference_preview_changed 75
         if [ -s "$sc_receipt" ]; then
@@ -3271,6 +3568,15 @@ op_service() {
         fi
     fi
 
+    if [ -n "$row" ] && [ "${G#VwardService-}" != "$G" ] && service_signature "$G" | grep -q '^description VWARD-service-bootstrap-'; then
+        # A selected exclusive bootstrap route must not be silently changed
+        # into the old fallback-capable auto route by another Panel click.
+        sb_pin=$(printf '%s\n' "$row" | cut -f3)
+        [ "$sv_op" != off ] || die service_bootstrap_held 75
+        [ "$sv_to" = "$sb_pin" ] && [ "$(group_routes "$G")" = "$sb_pin$(printf '\t')auto reject" ] ||
+            die service_bootstrap_held 75
+        done_ok "service $sv_id existing exclusive configuration; client path unverified" unchanged
+    fi
     if [ "$sv_op" = tunnel ]; then
         [ -n "$row" ] || die service_not_enabled 64
         service_txn_begin
@@ -3431,6 +3737,15 @@ op_services_refresh() {
     : > "$JOURNAL.owned"
     if [ -s "$SERVICES_STATE" ]; then
         while IFS="$sv_tab" read -r id grp pin; do
+            ds_refresh_rc=0
+            vward_doh_intent_presence "$ETC/doh-service-intents.private" "$id" || ds_refresh_rc=$?
+            case "$ds_refresh_rc" in
+                0) ds_refresh=$(dint_context && dint_show) || die scope_unverified 75
+                   vward_doh_selected_service "$ds_refresh" "$id" || die scope_unverified 75
+                   continue ;;
+                1) ;;
+                *) die scope_unverified 75 ;;
+            esac
             service_owned "$grp" || continue
             # The grouped writer owns functional coverage on an exclusive
             # tunnel route. A downloaded membership catalog can omit its
@@ -4284,7 +4599,7 @@ op_tunnel_subnet() {
 # VWARD files back (after a snapshot of the current state); the router
 # configuration is never applied automatically.
 
-SNAPSHOT_DIR=${VWARD_SNAPSHOT_DIR:-/opt/var/backups/vward/snapshots}
+SNAPSHOT_DIR=${VWARD_SNAPSHOT_DIR:-${VWARD_ROOT_PREFIX:-}/opt/var/backups/vward/snapshots}
 SNAPSHOT_KEEP=7
 # The period of the copies by schedule (owner 16.11.2026, «Периодичность»): auto (each hour the
 # settings changed), 6, 12 or 24 hours; «Выкл» is the extra «backup» off. No period written: 24.
@@ -4323,7 +4638,7 @@ op_backup_create() {
         [ "$bc_age" -ge "$bc_min" ] || done_ok "backup-create $1" unchanged
         [ "$1" != auto ] || [ -z "$bc_fp" ] || [ "$bc_fp" != "$(cat "$BACKUP_FP" 2>/dev/null)" ] || done_ok "backup-create auto: settings unchanged" unchanged
     fi
-    bc_stage=$(mktemp -d /tmp/vward-backup.XXXXXX 2>/dev/null) || die temporary_file_unavailable
+    bc_stage=$(mktemp -d "${VWARD_ROOT_PREFIX:-}/tmp/vward-backup.XXXXXX" 2>/dev/null) || die temporary_file_unavailable
     TMPFILE=$bc_stage.tar.gz
     mkdir -p "$bc_stage/etc" "$bc_stage/state" || die write_failed
     ( cd "$ETC" && tar -cf - . ) | ( cd "$bc_stage/etc" && tar -xf - ) || { rm -rf "${bc_stage:?}"; die backup_failed; }
@@ -4332,7 +4647,7 @@ op_backup_create() {
     [ ! -f "$PERSIST" ] || cp "$PERSIST" "$bc_stage/state/adaptive-persist.txt"
     "$NDMC" -c "show running-config" > "$bc_stage/router-running-config.txt" 2>/dev/null || rm -f "$bc_stage/router-running-config.txt"
     { echo "created=$(date '+%Y-%m-%dT%H:%M:%S%z')"; echo "kind=$1"
-      echo "version=$(sed -n 1p "${VWARD_VERSION_FILE:-/opt/share/vward/VERSION}" 2>/dev/null)"; } > "$bc_stage/backup.meta"
+      echo "version=$(sed -n 1p "${VWARD_VERSION_FILE:-${VWARD_ROOT_PREFIX:-}/opt/share/vward/VERSION}" 2>/dev/null)"; } > "$bc_stage/backup.meta"
     bc_name="vward-$(date '+%Y%m%d-%H%M%S')"
     [ "$1" = manual ] || bc_name="$bc_name-$1"
     ( umask 077; cd "$bc_stage" && tar -czf "$TMPFILE" . ) || { rm -rf "${bc_stage:?}"; die backup_failed; }
@@ -4382,6 +4697,40 @@ op_backup_period() {
 # AdaptiveAuto belongs to the route engine and a catalog service's list goes with the service
 # («Сервисы»); VWARD's own list («Мои домены») is only cleared.
 op_list() {
+    if [ "$1" = move ]; then
+        for lm_name in "$2" "$3"; do printf '%s\n' "$lm_name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' || die invalid_group 64; done
+        [ "$2" != "$3" ] && valid_domain "$4" || die invalid_value 64
+        load_profile_base
+        for lm_name in "$2" "$3"; do [ "$lm_name" != "$ADAPTIVE_GROUP" ] && [ "$lm_name" != "${VWARD_POLICY_GROUP:-}" ] || die invalid_group 64; done
+        change_lock
+        service_pending_check
+        list_dns_inactive "$2"
+        list_dns_inactive "$3"
+        # Two complete independent native/flash transactions are performed by
+        # the Go writer. Never fall back to a merge or shell deletion.
+        core_list --detached move "$2" "$3" "$4"
+        case $? in
+            0) done_ok "list move $4 from $2 to $3 by=core" changed ;;
+            1) done_ok "list move $4 from $2 to $3 by=core" unchanged ;;
+            *) die core_failed ;;
+        esac
+    fi
+    if [ "$1" = create ]; then
+        printf '%s\n' "$2" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' || die invalid_group 64
+        [ -z "$3" ] || valid_domain "$3" || die invalid_domain 64
+        load_profile_base
+        [ "$2" != "$ADAPTIVE_GROUP" ] && [ "$2" != "${VWARD_POLICY_GROUP:-}" ] || die invalid_group 64
+        change_lock
+        service_pending_check
+        # No shell fallback: creation must prove the name is free in the
+        # complete running/saved configuration, and verify persisted identity.
+        core_list create "$2" "$3"
+        case $? in
+            0) done_ok "list create $2 by=core" changed ;;
+            1) done_ok "list create $2 by=core" unchanged ;;
+            *) die core_failed ;;
+        esac
+    fi
     case "$1" in clear|delete) ;; merge) op_list_merge "$2" "$3" ;; *) die invalid_operation 64 ;; esac
     printf '%s\n' "$2" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || die invalid_group 64
     load_profile_base
@@ -4393,10 +4742,17 @@ op_list() {
     snapshot
     grep -qx "object-group fqdn $2" "$RUNCFG" || die list_not_found
     ( op_backup_create prelist ) >/dev/null || die backup_failed
-    core_list "$1" "$2"; LC_RC=$?
+    if [ -z "$(group_routes "$2")" ]; then
+        core_list --detached "$1" "$2"; LC_RC=$?
+    else
+        core_list "$1" "$2"; LC_RC=$?
+    fi
     if [ "$LC_RC" = 1 ]; then done_ok "list $1 $2 by=core" unchanged; fi
     if [ "$LC_RC" = 0 ]; then :
     else
+    # The native Go path verifies all detached membership/list edits. Never
+    # bypass that proof gate with the older shell path when the core is absent.
+    [ -n "$(group_routes "$2")" ] || die core_failed
     JOURNAL=$(mktemp /tmp/vward-console-list.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     TXN=1
     if [ "$1" = clear ]; then
@@ -4447,6 +4803,7 @@ op_list_merge() {
     list_dns_inactive "$2"
     snapshot
     grep -qx "object-group fqdn $1" "$RUNCFG" && grep -qx "object-group fqdn $2" "$RUNCFG" || die list_not_found
+    [ -n "$(group_routes "$1")" ] && [ -n "$(group_routes "$2")" ] || die core_failed
     ( op_backup_create prelist ) >/dev/null || die backup_failed
     core_list merge "$1" "$2"
     case $? in
@@ -4718,6 +5075,7 @@ dint_show() {
     ' "$DI_CAT"
 }
 dint_op() {
+    [ "$1" = show ] || change_lock
     dint_context || die doh_intent_unverified 75
     if [ "$1" = show ]; then dint_show;return;fi
     # Mutations share the ordinary settings edit lock with dcat_edit and
@@ -5788,6 +6146,8 @@ ext_lock() {
     [ "$EXT_LOCKED" = 1 ] && return 0
     mkdir -p "$EXT_STATE" && vward_lock_take "$EXT_STATE/lock" || die ext_update_busy 75
     EXT_LOCKED=1
+    [ ! -e "${EXT_R:-}/opt/var/lib/vward/entware/busybox.pending" ] &&
+        [ ! -L "${EXT_R:-}/opt/var/lib/vward/entware/busybox.pending" ] || die busybox_recovery_pending 75
 }
 
 ext_critical() { case "$EXT_CRITICAL" in *" $1 "*) return 0 ;; esac; return 1; }
@@ -6692,7 +7052,7 @@ case "$OP" in
     service) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && { [ "$1" = reference ] || [ "$1" = on ]; }; } || die usage 64 ;;
     ai) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     wifi-host) [ "$#" -eq 3 ] || die usage 64 ;;
-    list) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
+    list) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$1" = move ]; } || die usage 64 ;;
     agh-component|module-component) [ "$#" -ge 1 ] && [ "$#" -le 3 ] || die usage 64 ;;
     doh-intent) case "$1:$#" in show:1|bind:4|clear:4) ;; *) die usage 64;; esac ;;
     doh-catalog) [ "$#" -eq 3 ] || { [ "$#" -eq 1 ] && [ "$1" = show ]; } || die usage 64 ;;
@@ -6703,7 +7063,7 @@ case "$OP" in
 esac
 ARG1=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
 ARG2=${2:-}
-case "$OP" in wifi|update|wan-param|tunnel|policy-group|domain-list|domain-list-watch|list-adopt|list-mode|tunnel-conf|tunnel-delete|tunnel-subnet|backup-restore|wifi-host|service-recover) ARG1=$1 ;; esac
+case "$OP" in portable-import|wifi|update|wan-param|tunnel|policy-group|domain-list|domain-list-watch|list-adopt|list-mode|tunnel-conf|tunnel-delete|tunnel-subnet|backup-restore|wifi-host|service-recover) ARG1=$1 ;; esac
 case "$OP" in ext-upgrade|ext-auto|firmware) ARG2=$(printf '%s' "$ARG2" | tr 'A-Z' 'a-z') ;; esac
 ARG3=${3:-}
 ARG4=${4:-}
@@ -6825,7 +7185,7 @@ case "$OP" in
     doh-catalog) dcat_edit "$ARG1" "$ARG2" "$ARG3" ;;
     smartdns-feature) op_smartdns_feature "$ARG1" ;;
     ai) op_ai "$ARG1" "$ARG2" "$ARG3" ;;
-    list) op_list "$ARG1" "$ARG2" "$ARG3" ;;
+    list) op_list "$ARG1" "$ARG2" "$ARG3" "$ARG4" ;;
     agh-component) op_agh_component "$ARG1" "$ARG2" ;;
     module-component) op_module_component "$ARG1" "$ARG2" "$ARG3" ;;
     smartdns-keenetic) op_smartdns_keenetic "$ARG1" "$ARG2" ;;
@@ -6837,6 +7197,7 @@ case "$OP" in
     tunnel-state) op_tunnel_state "$ARG1" "$ARG2" ;;
     tunnel-subnet) op_tunnel_subnet "$ARG1" "$ARG2" "$ARG3" ;;
     list-domain) op_list_domain "$ARG1" "$ARG2" "$ARG3" ;;
+    portable-import) op_portable_import "$ARG1" "$ARG2" ;;
     service) op_service "$ARG1" "$ARG2" "$ARG3" "$ARG4" ;;
     service-category) op_service_category "$ARG1" "$ARG2" ;;
     services-refresh) op_services_refresh ;;

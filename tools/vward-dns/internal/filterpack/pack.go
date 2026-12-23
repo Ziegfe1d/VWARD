@@ -371,3 +371,25 @@ func (p *Packed) Shared() dnsfilter.External {
 	}
 	return scoped{p, m}
 }
+
+// Vendor shares this exact immutable packed object and selects the base bits
+// plus one explicitly chosen, present vendor source. No rule copies per peer.
+func (p *Packed) Vendor(id string) (dnsfilter.External, bool) {
+	if p == nil || !strings.HasPrefix(id, "native.") {
+		return nil, false
+	}
+	var mask uint16
+	found := false
+	for i, s := range p.specs {
+		if !strings.HasPrefix(s.ID, "native.") || s.ID == id {
+			mask |= 1 << i
+		}
+		if s.ID == id {
+			found = true
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	return scoped{p, mask}, true
+}

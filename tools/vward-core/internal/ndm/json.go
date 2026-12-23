@@ -1,8 +1,10 @@
 package ndm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 )
@@ -10,20 +12,59 @@ import (
 // RunningFromRCI: «show running-config» through RCI answers {"message": ["line", ...]}
 // (or a bare array of lines, or plain text). Lines are returned as running-config text.
 func RunningFromRCI(b []byte) (string, error) {
-	var obj struct {
-		Message []string `json:"message"`
-	}
-	if json.Unmarshal(b, &obj) == nil && len(obj.Message) > 0 {
-		return strings.Join(obj.Message, "\n") + "\n", nil
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 {
+		return "", fmt.Errorf("running-config: empty response")
 	}
 	var arr []string
-	if json.Unmarshal(b, &arr) == nil && len(arr) > 0 {
-		return strings.Join(arr, "\n") + "\n", nil
+	switch b[0] {
+	case '{':
+		var o map[string]any
+		if err := uniqueObject(b, &o); err != nil {
+			return "", err
+		}
+		// The documented configuration body is a message array, not an RCI
+		// status/error record. Reject unexpected framing instead of treating it as config.
+		if len(o) != 1 {
+			return "", fmt.Errorf("running-config: unknown envelope")
+		}
+		values, ok := o["message"].([]any)
+		if !ok {
+			return "", fmt.Errorf("running-config: unknown answer shape")
+		}
+		for _, v := range values {
+			line, ok := v.(string)
+			if !ok {
+				return "", fmt.Errorf("running-config: invalid line")
+			}
+			arr = append(arr, line)
+		}
+	case '[':
+		if err := json.Unmarshal(b, &arr); err != nil {
+			return "", err
+		}
+	default:
+		if json.Valid(b) {
+			return "", fmt.Errorf("running-config: invalid scalar response")
+		}
+		arr = strings.Split(string(b), "\n")
 	}
-	if len(b) > 0 && b[0] != '{' && b[0] != '[' {
-		return string(b), nil
+	text := strings.Join(arr, "\n")
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("running-config: empty response")
 	}
-	return "", fmt.Errorf("running-config: unknown answer shape")
+	for _, r := range text {
+		if r < 32 && r != '\t' && r != '\n' && r != '\r' {
+			return "", fmt.Errorf("running-config: control character")
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		l := strings.ToLower(strings.TrimSpace(line))
+		if strings.HasPrefix(l, "error:") || strings.HasPrefix(l, "unknown command") || strings.HasPrefix(l, "access denied") || strings.HasPrefix(l, "--more--") || (strings.Contains(strings.SplitN(l, " ", 2)[0], "::") && strings.Contains(l, " error[")) {
+			return "", fmt.Errorf("running-config: command error")
+		}
+	}
+	return strings.TrimRight(text, "\n") + "\n", nil
 }
 
 // GroupsFromRCI: GET /rci/object-group/fqdn, the configuration subtree of FQDN groups.
@@ -107,9 +148,28 @@ func GroupsFromRCI(b []byte, m *Model) error {
 //	{"route": [{"object-group": "G", "interface": "T", "auto": true}, ...],
 //	 "https": {"upstream": [{"url": "...", "format": "dnsm", "on": "ISP", "domain": "x"}]}}
 func DNSProxyFromRCI(b []byte, m *Model) error {
+	delete(m.Read, "routes")
+	delete(m.Read, "doh")
 	var o map[string]any
-	if err := json.Unmarshal(b, &o); err != nil {
+	if err := uniqueObject(b, &o); err != nil {
 		return err
+	}
+	for _, key := range []string{"status", "error", "message", "code"} {
+		if _, ok := o[key]; ok {
+			return fmt.Errorf("dns-proxy status/error envelope")
+		}
+	}
+	if raw, ok := o["route"]; ok && raw == nil {
+		return fmt.Errorf("dns-proxy route: unavailable")
+	}
+	if raw, ok := o["https"]; ok {
+		h, valid := raw.(map[string]any)
+		if !valid {
+			return fmt.Errorf("dns-proxy https: unavailable")
+		}
+		if v, present := h["upstream"]; present && v == nil {
+			return fmt.Errorf("dns-proxy https: upstream unavailable")
+		}
 	}
 	if raw := o["filter"]; raw != nil {
 		filter, ok := raw.(map[string]any)
@@ -120,6 +180,31 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 	m.Routes, m.DoH = []Route{}, []DoH{}
 	for _, x := range list(o["route"]) {
 		r, _ := x.(map[string]any)
+		for k, v := range r {
+			switch k {
+			case "object-group", "group", "name", "interface", "target", "gateway":
+				if str, ok := v.(string); !ok || str == "" {
+					return fmt.Errorf("dns-proxy route: invalid %s", k)
+				}
+			case "auto", "reject":
+				if _, ok := v.(bool); !ok {
+					return fmt.Errorf("dns-proxy route: invalid %s", k)
+				}
+			default:
+				return fmt.Errorf("dns-proxy route: unsupported field %s", k)
+			}
+		}
+		for _, keys := range [][]string{{"object-group", "group", "name"}, {"interface", "target", "gateway"}} {
+			n := 0
+			for _, k := range keys {
+				if _, ok := r[k]; ok {
+					n++
+				}
+			}
+			if n != 1 {
+				return fmt.Errorf("dns-proxy route: ambiguous identity")
+			}
+		}
 		g := str(r, "object-group", "group", "name")
 		t := str(r, "interface", "target", "gateway")
 		if g == "" || t == "" {
@@ -157,6 +242,68 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 		m.DoH = append(m.DoH, parseDoH(raw))
 	}
 	m.Read["routes"], m.Read["doh"] = true, true
+	return nil
+}
+
+// uniqueObject rejects duplicate keys, trailing objects, and non-object envelopes:
+// json.Unmarshal alone silently prefers the last duplicate, including route data.
+func uniqueObject(b []byte, result *map[string]any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	var walk func(int) error
+	walk = func(depth int) error {
+		if depth > 64 {
+			return fmt.Errorf("dns-proxy response exceeds nesting limit")
+		}
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch t {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for dec.More() {
+				key, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				k, ok := key.(string)
+				if !ok || seen[k] {
+					return fmt.Errorf("dns-proxy duplicate or invalid field")
+				}
+				seen[k] = true
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil || end != json.Delim('}') {
+				return fmt.Errorf("dns-proxy incomplete object")
+			}
+		case json.Delim('['):
+			for dec.More() {
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil || end != json.Delim(']') {
+				return fmt.Errorf("dns-proxy incomplete array")
+			}
+		}
+		return nil
+	}
+	if err := walk(0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("dns-proxy trailing response")
+	}
+	if err := json.Unmarshal(b, result); err != nil {
+		return err
+	}
+	if *result == nil {
+		return fmt.Errorf("dns-proxy response unavailable")
+	}
 	return nil
 }
 

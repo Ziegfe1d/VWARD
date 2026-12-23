@@ -1,8 +1,8 @@
 // Genuine panel renderer, only local request/response fixtures. No router calls.
-const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),assert=require('assert');
+const {withPanelBrowser}=require('./test-chromium.cjs'),fs=require('fs'),path=require('path'),assert=require('assert');
 const root=path.resolve(__dirname,'../..');
-(async()=>{const browser=await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',headless:true});
-try{for(const width of [320,390,1280]){
+withPanelBrowser(async browser=>{
+for(const width of [320,390,1280]){
  const page=await browser.newPage({viewport:{width,height:820}}), writes=[],errors=[],digest='1'.repeat(64);let reads=0;
  page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/*',async r=>{const u=new URL(r.request().url());if(u.hostname!=='vward.fixture')return r.abort();
@@ -23,4 +23,4 @@ try{for(const width of [320,390,1280]){
  await page.getByRole('button',{name:'Подготовить обновление',exact:true}).click();await page.getByRole('button',{name:'В очередь',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('[data-act="confirm-yes"]'),null,{timeout:4000});
  assert.equal(writes.length,1);const post=new URLSearchParams(writes[0]);assert.equal(post.get('approval'),digest);assert.equal(post.get('confirm'),'FILTER_SOURCES_PREPARE');assert.equal(post.get('job'),'filter-sources-update');
  assert.deepEqual(errors,[]);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);await page.close();console.log(width+'px profile + dry confirmation PASS');
-}}finally{await browser.close()}})().catch(e=>{console.error(e.message);process.exit(1)});
+}}).catch(e=>{console.error(e.message);process.exit(1)});

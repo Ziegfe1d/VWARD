@@ -29,7 +29,7 @@ def fail(msg):
 start = ENGINE.index("# Keenetic takes at most 300 names in a group")
 end = ENGINE.index("\n}\n", ENGINE.index("add_adaptive()\n")) + 3
 fn = ENGINE[start:end]
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:

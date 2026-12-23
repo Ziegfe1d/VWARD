@@ -192,3 +192,36 @@ func TestReadOnlyNDMCProcessBoundary(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeConfigurationPairRequiresIndependentStableFlash(t *testing.T) {
+	for _, tc := range []struct {
+		name, second, saved string
+		ok                  bool
+	}{
+		{"stable", config, config, true},
+		{"changed", strings.Replace(config, "www.example.org", "other.example.org", 1), config, false},
+		{"unsaved", config, strings.Replace(config, "www.example.org", "other.example.org", 1), false},
+		{"truncated", config, strings.TrimSuffix(config, "!\n"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			flash := 0
+			got, err := nativeConfigurationPair(context.Background(), func() (string, error) {
+				calls++
+				if calls == 1 {
+					return config, nil
+				}
+				return tc.second, nil
+			}, func(_ context.Context, v view) ([]byte, error) {
+				if v != startup {
+					t.Fatal(v)
+				}
+				flash++
+				return []byte(tc.saved), nil
+			})
+			if (err == nil) != tc.ok || flash != 1 || (tc.ok && (calls != 2 || got != config)) {
+				t.Fatalf("err=%v calls=%d flash=%d", err, calls, flash)
+			}
+		})
+	}
+}

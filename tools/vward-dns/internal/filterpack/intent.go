@@ -152,3 +152,36 @@ func WithIntent(dir, rev, mode, h string, b Budget, fn func() error) error {
 	}
 	return fn()
 }
+
+// UseApproved validates the current consent and exact on-disk generation once,
+// then publishes the immutable index before releasing the same directory lock.
+// The callback may only swap in-memory state, never issue I/O or change consent.
+func UseApproved(dir, rev, h string, b Budget, publish func(*Packed) error) error {
+	if publish == nil || !pin(h) {
+		return errInvalid
+	}
+	d, e := dirfd(dir)
+	if e != nil {
+		return e
+	}
+	defer unix.Close(d)
+	if e = unix.Flock(d, unix.LOCK_SH|unix.LOCK_NB); e != nil {
+		return e
+	}
+	v, e := storedIntent(d)
+	if e != nil {
+		return e
+	}
+	if v.Mode != "on" || v.Revision != rev || v.Requested != h {
+		return errors.New("stale filter consent")
+	}
+	p, e := readPair(d)
+	if e != nil || p.cur != h {
+		return errors.New("filter generation changed")
+	}
+	data, e := fromDisk(d, h, b)
+	if e != nil {
+		return e
+	}
+	return publish(data)
+}

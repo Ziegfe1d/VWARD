@@ -42,7 +42,7 @@ func readNativeAt(curl, ndmc, base string) nativeReader {
 		if key == "saved" {
 			return execReader(ndmc)(ctx, startup)
 		}
-		if key != "object-group/fqdn" && key != "dns-proxy" {
+		if key != "object-group/fqdn" && key != "dns-proxy" && key != "show/running-config" {
 			return nil, errShape
 		}
 		c, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -413,4 +413,22 @@ func review(parent context.Context, args []string, read nativeReader) Review {
 		result.Destination = members[1]
 	}
 	return result
+}
+
+// NativeRunningConfiguration bounds the native loopback RCI response before
+// decoding it, unlike general full RCI reads. The flash reader and this endpoint
+// must refer to the same installed router; no caller-supplied address is used.
+func NativeRunningConfiguration(ctx context.Context) (string, error) {
+	b, e := readNative("/opt/bin/curl", "/bin/ndmc")(ctx, "show/running-config")
+	if e != nil {
+		return "", e
+	}
+	if !uniqueJSON(b) {
+		return "", errShape
+	}
+	x, e := ndm.RunningFromRCI(b)
+	if e != nil {
+		return "", errShape
+	}
+	return validNativeFrame([]byte(x))
 }

@@ -35,14 +35,18 @@ type serviceBinding struct {
 	ID      string   `json:"id"`
 	Server  string   `json:"server"`
 	Domains []string `json:"domains"`
+	Mode    string   `json:"mode,omitempty"`
 }
 
 type serviceMapDocument struct {
-	CatalogRevision uint64            `json:"catalog_revision,omitempty"`
-	CatalogSHA256   string            `json:"catalog_sha256,omitempty"`
-	Schema          int               `json:"schema"`
-	Servers         []serviceEndpoint `json:"servers"`
-	Bindings        []serviceBinding  `json:"bindings"`
+	IntentGeneration uint64            `json:"intent_generation,omitempty"`
+	IntentSHA256     string            `json:"intent_sha256,omitempty"`
+	InventorySHA256  string            `json:"inventory_sha256,omitempty"`
+	CatalogRevision  uint64            `json:"catalog_revision,omitempty"`
+	CatalogSHA256    string            `json:"catalog_sha256,omitempty"`
+	Schema           int               `json:"schema"`
+	Servers          []serviceEndpoint `json:"servers"`
+	Bindings         []serviceBinding  `json:"bindings"`
 }
 
 type resolvedServiceEndpoint struct {
@@ -52,6 +56,7 @@ type resolvedServiceEndpoint struct {
 
 type serviceMap struct {
 	byName map[string]*proxy.CustomUpstreamConfig
+	direct map[*proxy.CustomUpstreamConfig]upstream.Upstream
 	opened []*proxy.CustomUpstreamConfig
 }
 
@@ -207,6 +212,11 @@ func compileServiceMapWith(r io.Reader, endpoint func(string, string) (resolvedS
 			len(b.Domains) == 0 || len(b.Domains) > 64 {
 			return nil, errors.New("invalid scoped DoH binding")
 		}
+		switch b.Mode {
+		case "", "auto", "vpn", "isp", "wait":
+		default:
+			return nil, errors.New("invalid fallback mode")
+		}
 		services[b.ID] = true
 		used[b.Server] = true
 		bindServer[b.ID] = b.Server
@@ -230,7 +240,7 @@ func compileServiceMapWith(r io.Reader, endpoint func(string, string) (resolvedS
 			tail = parent
 		}
 	}
-	m := &serviceMap{byName: make(map[string]*proxy.CustomUpstreamConfig, len(owners))}
+	m := &serviceMap{byName: make(map[string]*proxy.CustomUpstreamConfig, len(owners)), direct: make(map[*proxy.CustomUpstreamConfig]upstream.Upstream)}
 	byServer := map[string]*proxy.CustomUpstreamConfig{}
 	for id := range used {
 		ready, err := factory(id, ep[id].u, ep[id].ip)
@@ -240,6 +250,7 @@ func compileServiceMapWith(r io.Reader, endpoint func(string, string) (resolvedS
 		}
 		c := proxy.NewCustomUpstreamConfig(&proxy.UpstreamConfig{Upstreams: []upstream.Upstream{ready}}, false, 0, false)
 		byServer[id] = c
+		m.direct[c] = ready
 		m.opened = append(m.opened, c)
 	}
 	for d, owner := range owners {
