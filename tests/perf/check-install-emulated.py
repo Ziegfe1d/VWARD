@@ -194,9 +194,12 @@ def part1_install_uninstall(work, release):
         committed = read(root / "opt/var/lib/vward/updater/committed.state")
         if f"installed_version={VERSION}" not in committed or "last_sequence=2026099901" not in committed:
             fail(f"the Update Engine did not commit the install:\n{committed}")
-        receipt=root/"opt/share/vward/updater/current/engine-release-manifest.json"
-        if not receipt.is_file() or receipt.read_bytes()!=(root/"emu/repo/updates/dev/v2/manifest.json").read_bytes():
-            fail("cold install did not establish the exact signed engine receipt")
+        # "current" is an absolute symlink in the router. Resolving it on
+        # the CI host checks /opt on the runner, not on this router.
+        receipt = sh(root, "cmp /opt/share/vward/updater/current/engine-release-manifest.json "
+                     "/emu/repo/updates/dev/v2/manifest.json")
+        if receipt.returncode:
+            fail(f"cold install did not establish the exact signed engine receipt:\n{receipt.stdout}")
         dconf = root / "opt/etc/vward/device.conf"
         if read(dconf).strip() != "VWARD_TUNNEL_INTERFACE=Wireguard1" or oct(dconf.stat().st_mode & 0o777) != "0o600":
             fail(f"device.conf: {read(dconf)!r} {oct(dconf.stat().st_mode)}")

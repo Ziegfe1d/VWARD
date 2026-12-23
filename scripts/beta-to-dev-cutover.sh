@@ -6,9 +6,8 @@
 # This script does NOT install VWARD 0.2 itself. It only clears the runway:
 # it stops and retires beta's cron/init surface so the two lines cannot run
 # side by side, and backs up everything it touches. Installing the signed
-# dev package is a separate, already-tested step
-# (components/update-engine/vward-update.sh --apply, driven by the normal
-# feed poll once the router's update.conf points at the dev feed).
+# dev package is a separate step. Stock beta 1.x first needs the dev
+# engine-only bootstrap; apply the signed release from the active slot.
 #
 #   beta-to-dev-cutover.sh --check                 read-only report (default)
 #   beta-to-dev-cutover.sh --apply                 perform the cutover
@@ -311,8 +310,9 @@ cmd_apply() {
     info "Cutover complete. Backup: $BACKUP_ROOT/$stamp"
     info "Next steps (not done by this script):"
     info "  1. Point /opt/etc/vward/update.conf at the dev feed and switch the channel."
-    info "  2. Let or trigger the signed 0.2 package apply: vward-update.sh --apply."
-    info "  3. Verify: ps w | grep vward-route-engine; Panel reachable; DNS/WAN/VPN working."
+    info "  2. Stock beta updater 1.x: run the verified dev engine-only bootstrap (components/update-engine/install-vward-update-engine.sh) with VWARD_REPOSITORY_RAW_URL set to the dev release source. Keep the existing public key."
+    info "  3. Apply from /opt/share/vward/updater/current/vward-update.sh --apply with the matching signed dev v2 feed available."
+    info "  4. Verify: ps w | grep vward-route-engine; Panel reachable; DNS/WAN/VPN working."
     info "  4. Only if something is wrong: $0 --rollback $stamp"
 }
 

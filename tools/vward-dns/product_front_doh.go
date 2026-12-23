@@ -12,10 +12,11 @@ import (
 // Only the already-admitted service's existing DNS egress can become a
 // fallback. We never infer client packet routing from resolver answers.
 type frontDoHFallback struct {
-	origin   map[string]bool
-	states   map[string]*scopedFallbackState
-	next     int
-	observed map[string]frontDNSObservation
+	originUntil time.Time // zero for an uninterrupted, locally observed pre-selection
+	origin      map[string]bool
+	states      map[string]*scopedFallbackState
+	next        int
+	observed    map[string]frontDNSObservation
 }
 
 type frontDNSObservation struct {
@@ -77,9 +78,6 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 	for i := 0; i < len(svcs); i++ {
 		ix := (f.next + i) % len(svcs)
 		svc := svcs[ix]
-		if !f.origin[svc.ID] || !frontEligibleFallback(svc.Mode, d.dohViaVPN) {
-			continue
-		}
 		st := f.states[svc.ID]
 		if st == nil {
 			st = &scopedFallbackState{}
@@ -90,6 +88,28 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 		}
 		f.next = (ix + 1) % len(svcs)
 		h, e := d.plan.ProbeServiceAllowed(svc.ID, allowed)
+		if !f.origin[svc.ID] || !frontEligibleFallback(svc.Mode, d.dohViaVPN) || (!f.originUntil.IsZero() && !time.Now().Before(f.originUntil)) {
+			state := ""
+			if e == nil && h.Observed && h.Healthy && h.Usable {
+				state = "doh"
+				st.failures = 0
+			} else if svc.Mode == "wait" && e == nil && h.Observed && !h.Healthy {
+				if now.Sub(st.last) > 90*time.Second {
+					st.failures = 0
+				}
+				if st.failures < 3 {
+					st.failures++
+				}
+				if st.failures >= 3 {
+					state = "wait"
+				}
+			} else {
+				st.failures = 0
+			}
+			st.last = now
+			f.record(svc.ID, state, time.Now().Add(45*time.Second))
+			return svc.ID, false, time.Time{}
+		}
 		observed := e == nil && h.Observed
 		ordinary := true
 		if observed && (!h.Healthy || st.on) {
@@ -108,10 +128,13 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 			st.observe(now, "auto", true, true, observed, h.Healthy, ordinary)
 		}
 		if st.on {
-			if !verified() {
+			if (!f.originUntil.IsZero() && !time.Now().Before(f.originUntil)) || !verified() {
 				*st = scopedFallbackState{}
 			} else {
 				lease = time.Now().Add(45 * time.Second)
+				if !f.originUntil.IsZero() && lease.After(f.originUntil) {
+					lease = f.originUntil
+				}
 				if lease.After(d.expires) {
 					lease = d.expires
 				}
@@ -132,44 +155,6 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 		}
 		f.record(svc.ID, state, until)
 		return svc.ID, st.on, lease
-	}
-	// Other modes can be observed but never gain an ordinary fallback.
-	for i := 0; i < len(svcs); i++ {
-		ix := (f.next + i) % len(svcs)
-		svc := svcs[ix]
-		if f.origin[svc.ID] && frontEligibleFallback(svc.Mode, d.dohViaVPN) {
-			continue
-		}
-		st := f.states[svc.ID]
-		if st == nil {
-			st = &scopedFallbackState{}
-			f.states[svc.ID] = st
-		}
-		if !st.last.IsZero() && now.Sub(st.last) < 30*time.Second {
-			continue
-		}
-		f.next = (ix + 1) % len(svcs)
-		h, e := d.plan.ProbeServiceAllowed(svc.ID, allowed)
-		state := ""
-		if e == nil && h.Observed && h.Healthy && h.Usable {
-			state = "doh"
-			st.failures = 0
-		} else if svc.Mode == "wait" && e == nil && h.Observed && !h.Healthy {
-			if now.Sub(st.last) > 90*time.Second {
-				st.failures = 0
-			}
-			if st.failures < 3 {
-				st.failures++
-			}
-			if st.failures >= 3 {
-				state = "wait"
-			}
-		} else {
-			st.failures = 0
-		}
-		st.last = now
-		f.record(svc.ID, state, time.Now().Add(45*time.Second))
-		return svc.ID, false, time.Time{}
 	}
 	return
 }

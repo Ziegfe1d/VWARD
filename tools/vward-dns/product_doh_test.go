@@ -619,6 +619,51 @@ func standaloneDoHTLS(t *testing.T, cgi bool) {
 			if prepareFrontDoHFallback(dispatch, &mismatch, allow) != nil {
 				t.Fatal("changed native route invented origin")
 			}
+			// Exercise the real restart handoff with independent newly opened
+			// TLS clients. Disk never lends the second service or a health vote.
+			if scenario.admit {
+				work := t.TempDir()
+				if e = os.Chmod(work, 0700); e != nil {
+					t.Fatal(e)
+				}
+				dev := "wan0"
+				if scenario.vpn {
+					dev = "tun0"
+				}
+				dispatch.statusDevice, dispatch.statusIndex = dev, 4
+				key := frontOriginKey(dispatch, frontOwner{"LAN", "Profile"}, "unchanged", "test-boot")
+				if e = saveFrontOrigin(work, key, fs.origin, time.Now()); e != nil {
+					t.Fatal(e)
+				}
+				chosen.Close()
+				second.fail.Store(true)
+				reopened, err := build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				dispatch.plan = reopened
+				confirmed := 0
+				err = admitFrontSelection(dispatch, nil, true, work, key, allow, func() bool { confirmed++; return true })
+				if err != nil || confirmed != 1 || dispatch.fallback == nil || !dispatch.fallback.origin["first"] || dispatch.fallback.origin["second"] || len(dispatch.fallback.states) > 0 {
+					t.Fatal("failed handoff", err, confirmed, dispatch.fallback)
+				}
+				fs = dispatch.fallback
+				fair := &frontDoHFallback{origin: fs.origin, states: map[string]*scopedFallbackState{}}
+				tickAt := time.Now()
+				votes := map[string]int{}
+				for i := 0; i < 4; i++ {
+					id, _, _ := fair.sample(dispatch, tickAt.Add(time.Duration(i)*31*time.Second), allow, func() bool { return true })
+					votes[id]++
+				}
+				if votes["first"] != 2 || votes["second"] != 2 {
+					t.Fatalf("starved scheduled service: %v", votes)
+				}
+				if admitFrontSelection(dispatch, nil, true, work, "", allow, func() bool { return true }) == nil || admitFrontSelection(dispatch, nil, true, work, key, allow, func() bool { return false }) == nil {
+					t.Fatal("stale handoff accepted")
+				}
+				dispatch.fallback = fs
+				second.fail.Store(false)
+			}
 			l := &frontLive{}
 			l.swap(dispatch)
 			fc := &globalFilterController{state: globalFilterState{rules: policy, generation: "manual"}}
@@ -654,10 +699,13 @@ func standaloneDoHTLS(t *testing.T, cgi bool) {
 			sample := func() {
 				currentTime = currentTime.Add(30 * time.Second)
 				if fs != nil {
-					id, on, lease := fs.sample(dispatch, currentTime, allow, func() bool { return verified })
-					l.mu.Lock()
-					applyFrontDoHFallback(dispatch, id, on, lease)
-					l.mu.Unlock()
+					// One tick per admitted service within the observation period.
+					for j := 0; j < 2; j++ {
+						id, on, lease := fs.sample(dispatch, currentTime, allow, func() bool { return verified })
+						l.mu.Lock()
+						applyFrontDoHFallback(dispatch, id, on, lease)
+						l.mu.Unlock()
+					}
 				}
 			}
 			askFront("one.ab.test.", "192.0.2.2")

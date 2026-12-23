@@ -57,6 +57,8 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox
 
+      - uses: ./.github/actions/v1-gzip-host
+
       - name: Validate repository
         shell: bash
         run: |

@@ -99,6 +99,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: ./.github/actions/v1-gzip-host
+
       - name: Install emulator dependencies
         run: sudo apt-get update && sudo apt-get install -y jq openssl busybox strace gcc libc6-dev
 
@@ -115,10 +117,10 @@ jobs:
         run: sudo python3 tests/perf/check-stabilization-emulated.py
 
       - name: Beta to 0.2 cutover on the router emulator
-        run: sudo python3 tests/perf/check-cutover-emulated.py
+        run: sudo env VWARD_V1_LIBDEFLATE="$VWARD_V1_LIBDEFLATE" python3 tests/perf/check-cutover-emulated.py
 
       - name: First install on a clean router emulator
-        run: sudo python3 tests/perf/check-install-emulated.py
+        run: sudo env VWARD_V1_LIBDEFLATE="$VWARD_V1_LIBDEFLATE" python3 tests/perf/check-install-emulated.py
 
       - name: Chaos run on the router emulator (faults minute by minute)
         run: sudo python3 tests/perf/check-chaos-emulated.py
@@ -155,6 +157,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: ./.github/actions/v1-gzip-host
+
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox
 
@@ -176,6 +180,9 @@ jobs:
             mode=$(git ls-files -s "$f" | awk '{print $1}')
             test "$mode" = 100755
           done
+
+      - name: Dense v1 gzip and unchanged updater cap
+        run: python3 tests/repository/check-v1-dense-gzip.py
 
       - name: Base updater simulations
         run: tests/updater/run-simulations.sh

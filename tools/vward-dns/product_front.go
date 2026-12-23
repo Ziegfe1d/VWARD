@@ -444,7 +444,7 @@ func buildFrontDispatch(p nativeFrontObservation, selection, inv string, dohVPN 
 		}
 		d.statusDevice, d.statusIndex = dev, index
 		d.plan, _, e = filtercmd.OpenIntentServicePlan(frontIntent, frontCatalog, inv, eligible, &tls.Config{MinVersion: tls.VersionTLS12}, filtercmd.DialContext(dial), frontBootstrap(bootstrap))
-		if e != nil || d.plan.Selection() != selection || !d.plan.AllHealthy(func(n string) bool { return !filter.snapshot().rules.BlocksQuery(n) }) {
+		if e != nil || d.plan.Selection() != selection {
 			return nil, errors.New("selected DoH path unverified")
 		}
 		dev, index, err = frontDoHInterface(p, dohVPN)
@@ -666,22 +666,26 @@ func refreshFront(ctx context.Context, o frontOwner, live *frontLive, filter *gl
 	if e != nil {
 		return e
 	}
-	// Sample the corresponding previously working ordinary path for each service
-	// before entering selected DoH. No generic WAN proof, restart or prior DoH
-	// binding can become a service-specific fallback origin.
+	// Same-boot handoff is possible only for a selection previously admitted
+	// with a measured ordinary service origin. A stored origin does not
+	// restore an active fallback, or authorize a different service or exit.
 	d.nativeChecked = checked
+	recordOrigin := false
+	originKey := ""
 	if d.plan != nil {
-		if prev := live.routes; prev != nil && prev.plan == nil && time.Now().Before(prev.expires) && frontSameNative(prev.native, d.native) {
-			d.fallback = prepareFrontDoHFallback(d, prev, func(n string) bool { return !filter.snapshot().rules.BlocksQuery(n) })
-			if d.fallback != nil {
-				current, err := readNativeFront(ctx, o)
-				if err != nil || !frontSameNative(current, d.native) {
-					d.fallback = nil
-				} else {
-					d.nativeChecked = time.Now()
-				}
-			}
+		allowed := func(n string) bool { return !filter.snapshot().rules.BlocksQuery(n) }
+		originKey = frontOriginKey(d, o, stamp, frontBoot())
+		prev := live.routes
+		if err := admitFrontSelection(d, prev, old, frontRuntimeDir, originKey, allowed, func() bool {
+			current, err := readNativeFront(ctx, o)
+			dev, idx, ie := frontDoHInterface(current, viaVPN)
+			return err == nil && ie == nil && frontSameNative(current, d.native) && dev == d.statusDevice && idx == d.statusIndex
+		}); err != nil {
+			d.close()
+			return err
 		}
+		recordOrigin = prev != nil && prev.plan == nil && d.fallback != nil
+		d.nativeChecked = time.Now()
 	}
 	if d.plan != nil && d.fallback == nil {
 		d.fallback = &frontDoHFallback{origin: map[string]bool{}, states: map[string]*scopedFallbackState{}}
@@ -700,6 +704,15 @@ func refreshFront(ctx context.Context, o frontOwner, live *frontLive, filter *gl
 			d.close()
 			return e
 		}
+	}
+	// Persist only fresh pre-selection evidence after final CAS. Refusing an
+	// optional receipt never permits ordinary DNS or a native route write.
+	if recordOrigin && originKey != "" {
+		_ = saveFrontOrigin(frontRuntimeDir, originKey, d.fallback.origin, time.Now())
+	}
+	if stamp != frontInputsStamp() {
+		d.close()
+		return errors.New("front inputs changed during admission")
 	}
 	live.swap(d)
 	return nil
