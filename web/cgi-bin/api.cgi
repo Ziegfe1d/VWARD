@@ -351,7 +351,7 @@ fi
 [ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
 
 case "$ACTION" in
-    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-service|smartdns-server|portable-list-plan) ;;
+    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-intent|doh-service|smartdns-server|portable-list-plan) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -477,7 +477,7 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
             ;;
     esac
     case "$ACTION" in
-        settings|control|update-control|config|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|doh-service|smartdns-server|portable-list-plan) ;;
+        settings|control|update-control|config|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|doh-intent|doh-service|smartdns-server|portable-list-plan) ;;
         *)
             echo 'Status: 405 Method Not Allowed'
             header_json
@@ -855,7 +855,7 @@ fi
 # The config handler invalidates after validation and keeps the cache for journal
 # operations. Notes only update the bell's history.
 if [ "${REQUEST_METHOD:-GET}" = POST ]; then
-    case "$ACTION" in notes|config|doh-service|smartdns-server) ;; *) rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null ;; esac
+    case "$ACTION" in notes|config|doh-intent|doh-service|smartdns-server) ;; *) rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null ;; esac
 fi
 
 # vward-off: the emergency switch («Отключить VWARD», vward-off.sh). GET: its state. POST
@@ -1519,6 +1519,13 @@ ads_profile_bin() {
 ads_profile_dir() {
   printf '%s\n' "${VWARD_FILTER_PROFILE_ETC:-/opt/etc/vward/ads-privacy-guard}"
 }
+ads_filter_intent_store() { printf '%s/filter-generations\n' "${VWARD_ADS_STATE:-/opt/var/lib/vward/ads-privacy-guard}"; }
+ads_filter_intent() (
+  bin="$(ads_profile_bin)" || { echo null; return; }
+  # Read-only: missing or damaged private storage never implies an enabled filter.
+  snapshot="$(timeout -s KILL 2 "$bin" filter-intent-show "$(ads_filter_intent_store)" </dev/null 2>/dev/null)" || { echo null; return; }
+  printf '%s\n' "$snapshot" | "$JQ" -ce 'select(.effective_state=="not_admitted" and .write_authorized==false and (.mode=="on" or .mode=="off")) | {revision,mode,prepared_generation,requested_generation,effective_state,write_authorized}' 2>/dev/null || echo null
+)
 ads_profile_offer() (
   dir="$(ads_profile_dir)/filter-approvals"; [ -f "$dir/PENDING" ] && [ ! -L "$dir/PENDING" ] || { echo null; return; }
   bin="$(ads_profile_bin)" || { echo null; return; }
@@ -1548,7 +1555,7 @@ ads_profile_plan() (
 if [ "$ACTION" = ads-data ]; then
   header_json; [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
   if [ "$(qget view)" = filter-profiles ]; then
-    printf '{"ok":true,"plan":%s,"offer":%s}\n' "$(ads_profile_plan)" "$(ads_profile_offer)"; exit 0
+    printf '{"ok":true,"plan":%s,"offer":%s,"intent":%s}\n' "$(ads_profile_plan)" "$(ads_profile_offer)" "$(ads_filter_intent)"; exit 0
   fi
   if [ "$(qget view)" = filter-metrics ]; then
     printf '{"ok":true,"filter_metrics":%s}\n' "$(ads_filter_metrics)"; exit 0
@@ -2068,6 +2075,20 @@ if [ "$ACTION" = ads-control ]; then
   read_body 1024
   val(){ form_value "$1"; }
   OP="$(val op)"; DOMAIN="$(val domain|tr '[:upper:]' '[:lower:]')"; SCOPE="$(val scope)"; [ -n "$SCOPE" ]||SCOPE=exact
+  if [ "$OP" = filter-intent ]; then
+    form_only op confirm mode generation revision && printf '%s\n' "$BODY" | LC_ALL=C awk -F'&' 'NR!=1 || NF!=5 {bad=1} {for(i=1;i<=NF;i++){k=$i;sub(/=.*/,"",k);if(k=="" || seen[k]++ || $i !~ /^[A-Za-z_]+=[A-Za-z_0-9-]+$/)bad=1}} END{exit bad?1:0}' || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+    MODE="$(val mode)"; REV="$(val revision)"; GEN="$(val generation)"
+    case "$MODE:$(val confirm)" in on:FILTER_INTENT_ON|off:FILTER_INTENT_OFF) ;; *) echo '{"ok":false,"error":"confirmation_required"}'; exit 0;; esac
+    intent_hash() { [ "${#1}" = 64 ] && case "$1" in *[!0-9a-f]*) false;; *) true;; esac; }
+    { [ "$REV" = none ] || intent_hash "$REV"; } && { { [ "$MODE" = off ] && [ "$GEN" = none ]; } || { [ "$MODE" = on ] && intent_hash "$GEN"; }; } || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+    BIN="$(ads_profile_bin)" || { echo '{"ok":false,"error":"component_unavailable"}'; exit 0; }
+    if timeout -s KILL 5 "$BIN" filter-intent-set "$(ads_filter_intent_store)" "$REV" "$MODE" "$GEN" </dev/null >/dev/null 2>&1; then
+      echo '{"ok":true,"effective_state":"not_admitted","write_authorized":false}'
+    else
+      echo '{"ok":false,"error":"intent_not_confirmed_refresh"}'
+    fi
+    exit 0
+  fi
   case "$OP" in pause|resume|allow|block|remove-override|source-mode|source-add|source-delete|source-category|enqueue|job-run|job-cancel|agh|clients|dns-guard|route-dns) ;; *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0;; esac
   case "$OP" in
     allow|block|remove-override) ads_valid_domain "$DOMAIN" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; }; case "$SCOPE" in exact|suffix) ;; *) echo '{"ok":false,"error":"invalid_scope"}'; exit 0 ;; esac ;;
@@ -3638,6 +3659,40 @@ if [ "$ACTION" = doh-catalog ]; then
     exit 0
 fi
 
+# Product intent is independent of the tagged Linux lab or native client admission.
+if [ "$ACTION" = doh-intent ]; then
+    header_json
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    case "${REQUEST_METHOD:-GET}" in
+      GET) di_reply=$("$CONFIG_HELPER" doh-intent show 2>/dev/null) ;;
+      POST)
+        ! updater_mutation_busy && console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+        trap console_mutation_leave EXIT
+        read_body 768
+        form_only op service server mode revision token &&
+            printf '%s' "$BODY" | awk -F '&' '{for (i=1;i<=NF;i++){k=$i;sub(/=.*/,"",k);if(!k||seen[k]++)exit 1}}' ||
+            { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        di_op=$(form_value op); di_s=$(form_value service); di_up=$(form_value server); di_m=$(form_value mode)
+        di_r=$(form_value revision); di_t=$(form_value token)
+        case "$di_op" in bind|clear) ;; *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0;; esac
+        case "$di_r" in ''|*[!0-9]*) echo '{"ok":false,"error":"invalid_request"}'; exit 0;; esac
+        case "$di_t" in *[!0-9a-f]*) echo '{"ok":false,"error":"invalid_request"}'; exit 0;; esac
+        [ "${#di_t}" = 64 ] && [ "${#di_r}" -le 8 ] || { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        case "$di_up:$di_m" in *[!a-z0-9:]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0;; esac
+        di_reply=$(printf '%s:%s\n' "$di_r" "$di_t" | "$CONFIG_HELPER" doh-intent "$di_op" "$di_s" "$di_up" "$di_m" 2>/dev/null)
+        ;;
+      *) echo '{"ok":false,"error":"method_not_allowed"}'; exit 0;;
+    esac
+    case "$di_reply" in
+       '{'*) printf '%s\n' "$di_reply" ;;
+       *) di_e=$(printf '%s\n' "$di_reply" | tail -n 1)
+          case "$di_e" in error=* ) di_e=${di_e#error=} ;; *) di_e=helper_failed;; esac
+          case "$di_e" in ''|*[!a-z0-9_]*) di_e=helper_failed;; esac
+          "$JQ" -cn --arg e "$di_e" '{ok:false,error:$e}' ;;
+    esac
+    exit 0
+fi
+
 # Only the separately built Linux lab binary can serve this API. A stock
 # package always refuses activation; it never falls back to native/legacy DNS.
 if [ "$ACTION" = doh-service ]; then
@@ -4253,6 +4308,54 @@ fi
 # ---------- Updates of other software: Entware packages, Keenetic firmware ----------
 EXT_STATE=${VWARD_EXT_UPDATE_STATE:-/opt/var/lib/vward/ext-update}
 
+# #179: read the actual Entware BusyBox separately from its package record.
+# Never infer the installed revision from the login banner; never repair or upgrade here.
+ext_busybox_readback() (
+    bb_root=${VWARD_ROOT_PREFIX:-}
+    bb_bin="$bb_root/opt/bin/busybox"
+    bb_db=${VWARD_OPKG_STATUS:-/opt/lib/opkg/status}
+    bb_pkg= bb_held=null bb_ver= bb_hash= bb_shell=null bb_state=unverified
+    if [ -f "$bb_db" ] && [ ! -L "$bb_db" ]; then
+        bb_row=$(LC_ALL=C awk '
+            /^Package: / {cur=($2=="busybox"); if(cur)n++}
+            cur && /^Version: / {v=$2; nv++}
+            cur && /^Status: / {if(NF==4 && $2=="install" && ($3=="hold" || $3=="ok") && $4=="installed") {h=($3=="hold"?"true":"false"); ns++}}
+            /^$/ {cur=0}
+            END {if(n==1 && nv==1 && ns==1 && v ~ /^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$/ && length(v)<=32) print v, h}
+        ' "$bb_db" 2>/dev/null)
+        if [ -n "$bb_row" ]; then bb_pkg=${bb_row% *}; bb_held=${bb_row##* }; fi
+    fi
+    if [ ! -L "$bb_bin" ] && [ -f "$bb_bin" ] && [ -O "$bb_bin" ] && [ -x "$bb_bin" ] &&
+        LC_ALL=C ls -ld "$bb_bin" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' &&
+        command -v timeout >/dev/null 2>&1; then
+        umask 077
+        bb_tmp=$(mktemp "${TMPDIR:-/tmp}/vward-busybox-version.XXXXXX") || exit 1
+        trap 'rm -f "$bb_tmp"' EXIT
+        bb_before=$(sha256sum "$bb_bin" 2>/dev/null | cut -d' ' -f1)
+        if (ulimit -c 0; ulimit -f 64; exec timeout -s KILL 2 "$bb_bin" --help) >"$bb_tmp" 2>/dev/null; then
+            bb_ver=$(LC_ALL=C awk 'NR==1 && $1=="BusyBox" && $2 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && length($2)<=24 {print substr($2,2)}' "$bb_tmp")
+        fi
+        if [ -n "$bb_ver" ] && [ "$(readlink -f "$bb_root/opt/bin/sh" 2>/dev/null)" = "$bb_bin" ]; then
+            (ulimit -c 0; ulimit -f 1; exec timeout -s KILL 2 "$bb_root/opt/bin/sh" -c 'printf "%s\n" SHELL_OK') >"$bb_tmp" 2>/dev/null &&
+                [ "$(cat "$bb_tmp")" = SHELL_OK ] && bb_shell=true || bb_shell=false
+        fi
+        bb_after=$(sha256sum "$bb_bin" 2>/dev/null | cut -d' ' -f1)
+        case "$bb_before" in ''|*[!0-9a-f]*) bb_before= ;; esac
+        if [ "${#bb_before}" = 64 ] && [ "$bb_before" = "$bb_after" ] && [ ! -L "$bb_bin" ]; then
+            bb_hash=$bb_before
+            if [ -n "$bb_ver" ] && [ -n "$bb_pkg" ]; then
+                if [ "$bb_ver" != "${bb_pkg%-*}" ]; then bb_state=mismatch
+                elif [ "$bb_shell" = true ]; then bb_state=version_match; fi
+            fi
+        else
+            bb_ver= bb_hash= bb_shell=null
+        fi
+    fi
+    "$JQ" -cn --arg actual "$bb_ver" --arg package "$bb_pkg" --arg sha "$bb_hash" --arg state "$bb_state" --argjson held "$bb_held" --argjson shell "$bb_shell" '
+      {actual:(if $actual=="" then null else $actual end),package:(if $package=="" then null else $package end),
+       sha256:(if $sha=="" then null else $sha end),held:$held,shell_ok:$shell,state:$state,upgrade_guard:"recovery_required"}'
+)
+
 if [ "$ACTION" = ext-update-data ]; then
     header_json
     [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
@@ -4278,6 +4381,7 @@ if [ "$ACTION" = ext-update-data ]; then
     [ -n "$X_HIST" ] || X_HIST='[]'
     "$JQ" -n --argjson at "$X_AT" --argjson orc "$X_ORC" --argjson inst "$X_INST" --argjson up "$X_UP" \
         --argjson fw "$X_FW" --argjson hist "$X_HIST" --argjson run "$(run_json "$EXT_RUN_DIR")" \
+        --argjson busybox "$(ext_busybox_readback || echo null)" \
         --argjson agh_auto "$X_AGH" --argjson ent_auto "$X_ENT" --arg aov "$X_AOV" --arg aop "$X_AOP" \
         --arg critical " libc libgcc libpthread librt libssp libstdcpp busybox opkg entware-opt entware-release entware-upgrade dropbear " \
         --arg vward_pkgs "curl jq tcpdump openssl-util ca-bundle lighttpd lighttpd-mod-cgi lighttpd-mod-setenv cron" \
@@ -4288,7 +4392,7 @@ if [ "$ACTION" = ext-update-data ]; then
           packages: [$up[] | select(.name != "adguardhome-go") | . + {critical: ($critical | contains(" " + .name + " "))}],
           # The packages VWARD itself needs (install.sh PACKAGES), with what is installed (owner 13.11.2026).
           vward: [$vward_pkgs | split(" ")[] | {name: ., installed: ($inst[.] // null)}],
-          firmware: $fw, history: $hist, run: $run}'
+          firmware: $fw, history: $hist, run: $run, busybox:$busybox}'
     exit 0
 fi
 
@@ -4306,6 +4410,7 @@ if [ "$ACTION" = ext-update-control ]; then
         upgrade)
             case "$PKG" in ''|*[!a-z0-9+._-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
             [ "${#PKG}" -le 64 ] || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+            [ "$PKG" != busybox ] || { echo '{"ok":false,"error":"busybox_recovery_required"}'; exit 0; }
             awk -F'\t' -v p="$PKG" '$1 == p {f = 1} END {exit !f}' "$EXT_STATE/upgradable.tsv" 2>/dev/null ||
                 { echo '{"ok":false,"error":"not_upgradable"}'; exit 0; }
             [ "$CONFIRM" = EXT_UPGRADE ] || [ "$CONFIRM" = EXT_UPGRADE_CRITICAL ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }

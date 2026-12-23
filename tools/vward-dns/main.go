@@ -443,11 +443,21 @@ func newProxyWithFilter(address netip.Addr, port int, servers []upstream.Upstrea
 func newProxyWithServicePlan(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, rules *dnsfilter.Policy, plan *filtercmd.ServicePlan) (*proxy.Proxy, error) {
 	return newProxyWithPolicySource(address, port, servers, zones, probeName, func() *dnsfilter.Policy { return rules }, plan, "")
 }
-func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, policy func() *dnsfilter.Policy, plan *filtercmd.ServicePlan, receipt string) (*proxy.Proxy, error) {
+func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.Upstream, zones []string, probeName string, policy func() *dnsfilter.Policy, plan *filtercmd.ServicePlan, receipt string, observed ...string) (*proxy.Proxy, error) {
 	stats := &pilotStats{}
 	// This listener sees the forwarder only. Never attribute it to a LAN client.
 	meter := filtermeter.New(0)
 	faults := &dnsFaults{}
+	splitGate := new(splitHealthGate)
+	localState := ""
+	if len(observed) == 1 && (digestOK(observed[0]) || observed[0] == "off") {
+		if receipt != "" {
+			if st, e := processIdentity(os.Getpid()); e == nil {
+				localState = observed[0] + " " + scopeID(zones, probeName) + " " + strconv.Itoa(os.Getpid()) + " " + st
+			}
+		}
+	}
+
 	return proxy.New(&proxy.Config{
 		UDPListenAddr:  []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
 		TCPListenAddr:  []*net.TCPAddr{{IP: address.AsSlice(), Port: port}},
@@ -470,7 +480,16 @@ func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.U
 				return nil
 			}
 			name := strings.ToLower(questions[0].Name)
+			if name == pairZone || strings.HasSuffix(name, "."+pairZone) {
+				request.Res = pairAnswer(request.Req, peer, receipt, localState)
+				return nil
+			}
 			rules := policy()
+			if strings.HasSuffix(name, "."+splitZone) || name == splitZone {
+				request.Res = answerSplit(questions[0], request.Req, peer, receipt, probeName, zones, rules, plan, servers, splitGate)
+				return nil
+			}
+
 			if (name == filterStatsName || (receipt != "" && name == receipt+"."+filterStatsName)) && questions[0].Qtype == dns.TypeTXT {
 				request.Res = filterStatsAnswer(request.Req, meter, rules != nil)
 				return nil
@@ -537,7 +556,7 @@ func newProxyWithPolicySource(address netip.Addr, port int, servers []upstream.U
 	})
 }
 
-func serve(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, planPath, catalogPath, packDir, statsDir string) error {
+func serve(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, planPath, catalogPath, packDir, statsDir, expectedGeneration string) error {
 	dial, err := tunnelDialer(device)
 	if err != nil {
 		return err
@@ -555,6 +574,13 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 		}
 		defer plan.Close()
 	}
+	return serveScoped(device, address, port, zones, probeName, rules, plan, packDir, statsDir, expectedGeneration, servers)
+}
+
+// Shared product lifecycle. Only serve() constructs upstreams in a shipped binary;
+// tests may substitute a loopback upstream without weakening tunnel admission.
+func serveScoped(device string, address netip.Addr, port int, zones []string, probeName string, rules *dnsfilter.Policy, plan *filtercmd.ServicePlan, packDir, statsDir, expectedGeneration string, servers []upstream.Upstream) error {
+	var err error
 	var live filterRuntime
 	live.now.Store(rules)
 	var reload chan os.Signal
@@ -563,7 +589,7 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 		if e != nil {
 			return e
 		}
-		if e = live.reload(packDir, b, rules); e != nil {
+		if e = live.reloadConfigured(packDir, b, rules, expectedGeneration); e != nil {
 			return e
 		}
 		reload = make(chan os.Signal, 1)
@@ -577,7 +603,13 @@ func serve(device string, address netip.Addr, port int, zones []string, probeNam
 			return err
 		}
 	}
-	server, err := newProxyWithPolicySource(address, port, servers, zones, probeName, live.policy, plan, token)
+	observed := expectedGeneration
+	if rules != nil {
+		observed = ""
+	} else if packDir == "" {
+		observed = "off"
+	}
+	server, err := newProxyWithPolicySource(address, port, servers, zones, probeName, live.policy, plan, token, observed)
 	if err != nil {
 		return err
 	}
@@ -603,7 +635,7 @@ loop:
 		case <-reload:
 			b, e := localFilterBudget(packDir, 0)
 			if e == nil {
-				e = live.reload(packDir, b, rules)
+				e = live.reloadConfigured(packDir, b, rules, expectedGeneration)
 			}
 			if e != nil {
 				fmt.Fprintln(os.Stderr, "filter reload rejected; previous policy retained")
@@ -730,6 +762,12 @@ func printFaults(address string) error {
 const componentVersion = "0.1.0"
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "scope-pair-check" {
+		return pairCLI(args[1:])
+	}
+	if len(args) > 0 && (args[0] == "filter-intent-show" || args[0] == "filter-intent-set") {
+		return filterIntentCLI(args)
+	}
 	if handled, err := filtercmd.DispatchLab(args); handled {
 		return err
 	}
@@ -738,6 +776,9 @@ func run(args []string) error {
 	}
 	if len(args) != 0 && args[0] == "doh-plan-check" {
 		return checkScopedDoH(args[1:])
+	}
+	if len(args) > 0 && args[0] == "scope-health" {
+		return splitHealthCLI(args[1:])
 	}
 	if len(args) == 3 && args[0] == "filter-report" && args[1] == "-stats-dir" {
 		r, e := readReport(args[2])
@@ -790,6 +831,7 @@ func run(args []string) error {
 	scopePath := cmd.String("scope", "", "validated DNS scope file")
 	filterRules := cmd.String("filter-rules", "", "explicit private VWARD rules for this scoped listener only")
 	statsDir := cmd.String("filter-stats-dir", "", "explicit private tmpfs directory for live scoped metrics")
+	selected := cmd.String("filter-generation", "", "exact owner-approved generation for this explicit filter store")
 	packDir := cmd.String("filter-store", "", "explicit private compiled filter directory")
 	planPath, catalogPath := scopedDoHFlags(cmd)
 	var forwarding bool
@@ -814,6 +856,13 @@ func run(args []string) error {
 	cmd.Visit(func(f *flag.Flag) { storeFlag = storeFlag || f.Name == "filter-store" })
 	if storeFlag && (args[0] != "serve" || *packDir == "") {
 		return errors.New("filter store is explicit and only for serve")
+	}
+	selectedFlag := false
+	cmd.Visit(func(f *flag.Flag) { selectedFlag = selectedFlag || f.Name == "filter-generation" })
+	if selectedFlag {
+		if args[0] != "serve" || *packDir == "" || len(*selected) != 64 || strings.Trim(*selected, "0123456789abcdef") != "" {
+			return errors.New("filter generation requires serve, an explicit store, and a lowercase SHA-256")
+		}
 	}
 	filterRequested := false
 	cmd.Visit(func(f *flag.Flag) { filterRequested = filterRequested || f.Name == "filter-rules" })
@@ -861,7 +910,7 @@ func run(args []string) error {
 			return err
 		}
 	}
-	return serve(*device, address, *port, zones, probeName, rules, *planPath, *catalogPath, *packDir, *statsDir)
+	return serve(*device, address, *port, zones, probeName, rules, *planPath, *catalogPath, *packDir, *statsDir, *selected)
 }
 
 func main() {

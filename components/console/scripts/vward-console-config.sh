@@ -4632,6 +4632,16 @@ dcat_host() {
     LC_ALL=C awk '{u=substr($0,9); sub(/[\/:].*/, "", u); print tolower(u)}'
 }
 
+# Keys for comparing addresses only. The original, case-sensitive path is
+# preserved. HTTPS host case, default port and absent path are equivalent.
+dcat_keys() {
+    LC_ALL=C awk '{if (!$0) {print "";next}
+        if ($0 !~ /^https:\/\//) {print $0;next}
+        rest=substr($0,9); slash=index(rest,"/"); host=(slash?substr(rest,1,slash-1):rest)
+        n=split(host,h,":"); port=(n>1 && h[2]+0!=443 ? ":" (h[2]+0) : "")
+        print tolower(h[1]) port (slash?substr(rest,slash):"/")}'
+}
+
 dcat_load() {
     DC_REV=0; DC_RAW=
     if [ -e "$DOH_CATALOG" ] || [ -L "$DOH_CATALOG" ]; then
@@ -4661,6 +4671,87 @@ dcat_show() {
         [ -z "$DC_LEGACY" ] || printf 'legacy\t%s\n' "$(printf '%s\n' "$DC_LEGACY" | dcat_host)"
         [ -z "$DC_RAW" ] || printf '%s\n' "$DC_RAW" | LC_ALL=C awk -F '\t' 'NR>1 {u=substr($2,9); sub(/[\/:].*/, "", u); print $1 "\t" tolower(u)}'
     } | "$JQ" -Rnc --argjson rev "$DC_REV" '{ok:true,revision:$rev,servers:[inputs|split("\t")|{id:.[0],host:.[1],legacy:(.[0]=="legacy")}]}'
+}
+
+# Explicit desired assignments only. Kept apart from every native, legacy and
+# lab policy: no router command consumes this file. No pre-DoH route can be
+# inferred from a service card, a DNS answer or a fallback choice.
+DOH_INTENTS="$ETC/doh-service-intents.private"
+dint_raw() {
+    DI_GEN=0; DI_RAW=
+    if [ -e "$DOH_INTENTS" ] || [ -L "$DOH_INTENTS" ]; then
+        [ -f "$DOH_INTENTS" ] && [ ! -L "$DOH_INTENTS" ] && [ -O "$DOH_INTENTS" ] || return 1
+        [ "$(LC_ALL=C ls -ld "$DOH_INTENTS" | cut -c1-10)" = '-rw-------' ] || return 1
+        di_len=$(wc -c < "$DOH_INTENTS") || return 1
+        [ "$di_len" -le 49152 ] && [ "$di_len" -gt 0 ] || return 1
+        DI_RAW=$(cat "$DOH_INTENTS") || return 1
+        # Reject embedded NUL or stranded/trailing bytes swallowed by a shell variable.
+        [ "$(printf '%s\n' "$DI_RAW" | wc -c)" -eq "$di_len" ] || return 1
+        DI_GEN=$(printf '%s\n' "$DI_RAW" | LC_ALL=C awk -F '\t' '
+          NR==1{if(NF!=2||$1!="VWARD_DOH_INTENT_V1"||$2!~/^[1-9][0-9]*$/||length($2)>8)bad=1; g=$2;next}
+          NF!=3||NR>513||length($1)>63||$1!~/^[a-z0-9][a-z0-9.@_-]*$/||seen[$1]++||
+          length($2)>9||$2!~/^s[1-9][0-9]*$/||$3!~/^(auto|vpn|isp|wait)$/{bad=1}
+          END{if(bad||!g)exit 1;print g}') || return 1
+    fi
+}
+dint_context() {
+    dint_raw || return 1
+    dcat_load || return 1
+    DI_CAT=$(services_catalog) || return 1
+    DI_F=$(sha256sum < "$DI_CAT") || return 1
+    DI_TOKEN=$(printf '%s\n' 'VWARD_DOH_INTENT_CAS_V1' "$DI_RAW" "$DC_RAW" "$DI_F" | sha256sum | cut -d' ' -f1)
+    [ "${#DI_TOKEN}" = 64 ] || return 1
+}
+dint_show() {
+    # Never publish URLs, raw files, client-proof guesses, or coverage claims.
+    di_redacted=$(printf '%s\n' "$DC_RAW" | LC_ALL=C awk -F '\t' 'NR>1{h=substr($2,9);sub(/[\/:].*/,"",h); print $1 "\t" tolower(h)}')
+    "$JQ" -c --arg raw "$DI_RAW" --arg red "$di_redacted" --arg receipt "$DI_TOKEN" --argjson gen "$DI_GEN" --argjson rev "$DC_REV" '
+      .services as $sv |
+      ($red|split("\n")|map(split("\t")|select(length==2)|{id:.[0],host:.[1]})) as $eps |
+      ($raw|split("\n")|map(split("\t")|select(length==3)|{key:.[0],value:{server:.[1],mode:.[2]}})|from_entries) as $b |
+      (reduce $sv[] as $s ({}; reduce ($s.domains[]|ascii_downcase) as $h (.; .[$h]=
+          (if .[$h]==null or .[$h]==$s.id then $s.id else "" end)))) as $ownership |
+      {ok:true,scope:"product_intent_only",active:false,client_path_verified:false,fallback_applied:false,
+       generation:$gen,catalog_revision:$rev,token:$receipt,endpoints:$eps,services:[$sv[].id],
+       bindings:$b,domains:([$sv[]|select($b[.id]!=null)|. as $s|
+         {key:.id,value:[.domains[]|ascii_downcase|select($ownership[.]==$s.id)]}]|from_entries)}
+    ' "$DI_CAT"
+}
+dint_op() {
+    dint_context || die doh_intent_unverified 75
+    if [ "$1" = show ]; then dint_show;return;fi
+    # Mutations share the ordinary settings edit lock with dcat_edit and
+    # services-refresh. Catalog revision and actual endpoint bytes are in CAS.
+    IFS= read -r di_packet || die invalid_value 64
+    ! IFS= read -r more_input || die invalid_value 64
+    di_rev=${di_packet%%:*}; di_token=${di_packet#*:}
+    [ "$di_rev" = "$DC_REV" ] && [ "$di_token" = "$DI_TOKEN" ] || die stale_doh_intent 75
+    di_id=$2; di_ep=$3; di_mode=$4
+    case "$di_id" in ''|[!a-z0-9]*|*[!a-z0-9.@_-]*) die invalid_value 64;; esac
+    [ "${#di_id}" -le 63 ] || die invalid_value 64
+    case "$1" in
+      bind)
+        case "$di_mode" in auto|vpn|isp|wait) ;; *) die invalid_value 64;; esac
+        "$JQ" -e --arg id "$di_id" '[.services[]|select(.id==$id)]|length==1' "$DI_CAT" >/dev/null || die unknown_service 64
+        printf '%s\n' "$DC_RAW" | awk -F '\t' -v i="$di_ep" 'NR>1 && $1==i{n++}END{exit n!=1}' || die unknown_doh_server 64
+        ;;
+      clear) [ -z "$di_ep$di_mode" ] || die invalid_value 64 ;;
+      *) die invalid_operation 64 ;;
+    esac
+    di_current=$(printf '%s\n' "$DI_RAW" | awk -F '\t' -v i="$di_id" 'NR>1 && $1==i {print $2 ":" $3}')
+    if { [ "$1" = clear ] && [ -z "$di_current" ]; } || { [ "$1" = bind ] && [ "$di_current" = "$di_ep:$di_mode" ]; }; then
+        dint_show;return
+    fi
+    di_next=$((DI_GEN+1)); [ "$di_next" -le 99999999 ] || die doh_intent_full
+    di_body=$({ printf 'VWARD_DOH_INTENT_V1\t%s\n' "$di_next"
+        printf '%s\n' "$DI_RAW" | awk -F '\t' -v id="$di_id" 'NR>1 && $1!=id {print}'
+        [ "$1" != bind ] || printf '%s\t%s\t%s\n' "$di_id" "$di_ep" "$di_mode"
+    })
+    [ "$(printf '%s\n' "$di_body" | wc -l)" -le 513 ] || die doh_intent_full
+    new_tmp "$DOH_INTENTS" || die write_failed
+    printf '%s\n' "$di_body" > "$TMPFILE" && install_tmp "$DOH_INTENTS" 0600 || die write_failed
+    dint_context && [ "$DI_RAW" = "$di_body" ] || die doh_intent_unverified 75
+    audit "doh-intent $1 pending"; dint_show
 }
 
 # Catalog settings do not activate or remove route rules. For active endpoints,
@@ -4694,6 +4785,8 @@ dcat_edit() {
         # A complete, independently read DNS section is required. Neither a
         # short/unknown configuration nor legacy external storage authorizes
         # a change when absence from active bindings cannot be demonstrated.
+        dint_raw || die doh_intent_unverified 75
+        if printf '%s\n' "$DI_RAW" | awk -F '\t' -v id="$dc_id" 'NR>1&&$2==id{found=1}END{exit !found}'; then die doh_server_in_use; fi
         snapshot
         awk '
             /^dns-proxy$/ {n++; active=1; next}
@@ -4703,13 +4796,12 @@ dcat_edit() {
         if {
             printf '%s\n' "$dc_old" "$DC_LEGACY"
             doh_lines | awk '{print $3}'
-        } | awk 'NR==1 {match_url=$0; next} $0==match_url {found=1} END {exit !found}'; then die doh_server_in_use; fi
+        } | dcat_keys | awk 'NR==1 {match_url=$0; next} $0==match_url {found=1} END {exit !found}'; then die doh_server_in_use; fi
         [ ! -e "${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}" ] || die doh_usage_unverified
     fi
     if [ -n "$dc_new" ]; then
-        [ "$dc_new" != "$DC_LEGACY" ] || die doh_server_duplicate 64
-        if { printf '%s\n' "$dc_new"; printf '%s\n' "$DC_RAW" | cut -f2; } |
-            awk 'NR==1 {match_url=$0; next} $0==match_url {found=1} END {exit !found}'; then die doh_server_duplicate 64; fi
+        if { printf '%s\n' "$dc_new" "$DC_LEGACY"; printf '%s\n' "$DC_RAW" | awk -F '\t' -v i="$dc_id" 'NR>1 && $1!=i {print $2}'; } |
+            dcat_keys | awk 'NR==1 {match_url=$0; next} $0==match_url {found=1} END {exit !found}'; then die doh_server_duplicate 64; fi
     fi
     dc_next=$((DC_REV + 1))
     new_tmp "$DOH_CATALOG" || die write_failed
@@ -5992,6 +6084,7 @@ op_ext_upgrade() {
     [ -n "$line" ] || die not_upgradable
     from=$(printf '%s\n' "$line" | cut -f2); to=$(printf '%s\n' "$line" | cut -f3)
     ! ext_critical "$1" || [ "$2" = critical ] || die confirmation_required
+    [ "$1" != busybox ] || die busybox_recovery_required 75
     free=$(opt_free_kb) || die space_unknown
     [ "$free" -ge "$EXT_MIN_FREE_KB" ] || die no_space
     load_profile_base
@@ -5999,11 +6092,17 @@ op_ext_upgrade() {
     dir="$EXT_BACKUP/$(date '+%Y%m%d-%H%M%S')-$1"
     mkdir -p "$dir" || die backup_failed
     # What opkg would change: the package and the dependencies it pulls up.
-    "$OPKG" upgrade --noaction "$1" 2>/dev/null |
-        awk '$1 == "Upgrading" && $3 == "on" {print $2 "\t" $6 "\t" $8}
-             $1 == "Installing" {n = $2; v = $3; gsub(/[()]/, "", v); print n "\tnew\t" v}' |
+    # A failed dry-run must not be hidden by the awk/sed exit status.
+    "$OPKG" upgrade --noaction "$1" > "$dir/plan.raw" 2>/dev/null || die package_plan_unverified 75
+    awk '$1 == "Upgrading" && $3 == "on" {print $2 "\t" $6 "\t" $8}
+         $1 == "Installing" {n = $2; v = $3; gsub(/[()]/, "", v); print n "\tnew\t" v}' "$dir/plan.raw" |
         sed 's/\.\.\.$//' > "$dir/plan.tsv"
-    awk -F'\t' -v p="$1" '$1 == p {f = 1} END {exit !f}' "$dir/plan.tsv" || printf '%s\t%s\t%s\n' "$1" "$from" "$to" >> "$dir/plan.tsv"
+    rm -f "$dir/plan.raw"
+    awk -F'\t' -v p="$1" '$1 == p {f = 1} END {exit !f}' "$dir/plan.tsv" || die package_plan_unverified 75
+    # Do not let a non-critical package pull an unprotected BusyBox upgrade.
+    if awk -F'\t' '$1=="busybox" {f=1} END {exit !f}' "$dir/plan.tsv"; then
+        die busybox_recovery_required 75
+    fi
     echo "Будет обновлено:"; awk -F'\t' '{print "  " $1 ": " $2 " -> " $3}' "$dir/plan.tsv"
     while IFS="$(printf '\t')" read -r bp_pkg bp_rest; do
         valid_pkg "$bp_pkg" || continue
@@ -6595,6 +6694,7 @@ case "$OP" in
     wifi-host) [ "$#" -eq 3 ] || die usage 64 ;;
     list) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
     agh-component|module-component) [ "$#" -ge 1 ] && [ "$#" -le 3 ] || die usage 64 ;;
+    doh-intent) case "$1:$#" in show:1|bind:4|clear:4) ;; *) die usage 64;; esac ;;
     doh-catalog) [ "$#" -eq 3 ] || { [ "$#" -eq 1 ] && [ "$1" = show ]; } || die usage 64 ;;
     smartdns-keenetic) [ "$#" -eq 2 ] || die usage 64 ;;
     component-recover) [ "$#" -eq 1 ] || die usage 64 ;;
@@ -6610,6 +6710,7 @@ ARG4=${4:-}
 case "$OP" in route-domain|force-vpn|adaptive|smartdns-domain) ARG2=$(printf '%s' "$ARG2" | tr 'A-Z' 'a-z') ;; esac
 case "$OP" in list-domain) ARG3=$(printf '%s' "$ARG3" | tr 'A-Z' 'a-z') ;; esac
 
+[ "$OP:$ARG1" != doh-intent:show ] || { dint_op show; exit $?; }
 [ "$OP:$ARG1" != doh-catalog:show ] || { dcat_show; exit $?; }
 [ "$OP:$ARG1" != smartdns-store:show ] || { smartdns_store_show; exit $?; }
 # Pure computation for an authenticated CGI's advisory preview. Deliberately
@@ -6649,7 +6750,7 @@ case "$OP" in
     adaptive-dns-auto) change_lock ;;
     force-vpn|domain-category|tunnel-guard|tunnel-fallback|tunnel-return|tunnel-auto|component|\
     adaptive-mode|classifier|ip-category|domain-list-watch|list-adopt|\
-    smartdns-guard|smartdns-domain|smartdns-server|smartdns-store|doh-catalog|wifi|update|wan-param|wifi-host|service|service-category|services-refresh|firmware|cleanup|reset|package-install)
+    smartdns-guard|smartdns-domain|smartdns-server|smartdns-store|doh-catalog|doh-intent|wifi|update|wan-param|wifi-host|service|service-category|services-refresh|firmware|cleanup|reset|package-install)
         edit_lock ;;
     # Settings no routing step reads (owner 08.11: a switch does not wait for a long routing change):
     # their own short lock, not the routing edit lock.
@@ -6720,6 +6821,7 @@ case "$OP" in
     backup-restore) op_backup_restore "$ARG1" ;;
     cleanup) op_cleanup "$ARG1" ;;
     smartdns-server) op_smartdns_server "$ARG1" ;;
+    doh-intent) dint_op "$ARG1" "$ARG2" "$ARG3" "$ARG4" ;;
     doh-catalog) dcat_edit "$ARG1" "$ARG2" "$ARG3" ;;
     smartdns-feature) op_smartdns_feature "$ARG1" ;;
     ai) op_ai "$ARG1" "$ARG2" "$ARG3" ;;

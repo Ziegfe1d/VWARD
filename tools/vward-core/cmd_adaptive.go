@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domaininventory"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
@@ -509,7 +510,25 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 	}
 	var lastLifecycle string
 	runLifecycle := func(model *ndm.Model) {
-		if model == nil && source == nil {
+		// A live narrow read exists even without the independent inventory needed
+		// for mutations. Reuse it for an origin-neutral observation, with no network
+		// work under the writer lock and no way to promote the result to Apply.
+		if source == nil {
+			reason := "running_inventory_unverified"
+			var classify func(string) (string, string)
+			if memberCatalog != nil {
+				classify = memberCatalog.MemberService
+			}
+			if obs, ok := domaininventory.CurrentSummary(model, classify); ok {
+				reason = "saved_and_reference_inventory_unverified " + obs
+			}
+			if legacy := perDomain(); legacy {
+				reason += " mode=per_domain"
+			}
+			if reason != lastLifecycle {
+				log.put("DOMAIN_LIST_LIFECYCLE_HELD", "-", "reason="+reason)
+				lastLifecycle = reason
+			}
 			return
 		}
 		omu.Lock()

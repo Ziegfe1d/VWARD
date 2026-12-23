@@ -37,6 +37,9 @@ type Proof struct {
 	Route                               Route
 	Egress                              string
 	Owned, Live, IPv4, IPv6, CacheGuard bool
+	// Separate same-scope policy admission, not inferred from a reachable WAN
+	// interface or the requested fallback. Unknown and protected both deny.
+	ProviderPermitted bool
 }
 
 type ProofSource uint8
@@ -71,7 +74,7 @@ func Resolve(service Identity, mode Mode, origin Origin, vpn, provider Proof) Ro
 			return VPN
 		}
 	case ForceProvider:
-		if provider.matches(service, Provider) {
+		if provider.ProviderPermitted && provider.matches(service, Provider) {
 			return Provider
 		}
 	case Auto:
@@ -84,7 +87,7 @@ func Resolve(service Identity, mode Mode, origin Origin, vpn, provider Proof) Ro
 				return VPN
 			}
 		case Provider:
-			if origin.matches(service, Provider) && provider.matches(service, Provider) && origin.Egress == provider.Egress {
+			if origin.matches(service, Provider) && provider.ProviderPermitted && provider.matches(service, Provider) && origin.Egress == provider.Egress {
 				return Provider
 			}
 		}

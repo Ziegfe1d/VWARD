@@ -9,7 +9,8 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 )
 
-// No source is configured by the installed worker. The private dependency can
+// No mutation-capable lifecycle source is configured by the installed worker.
+// The production narrow observer is separate and cannot supply an Apply. This private dependency can
 // only be supplied by a Go caller; it is not read from flags, RCI, environment
 // or a profile. Its positive implementation exists in tests only.
 type lifecycleInventory struct {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -74,7 +75,20 @@ func TestPackagedDoHPlanEntry(t *testing.T) {
 	}
 }
 
-func TestPackagedDoHLiveTLSAndFilter(t *testing.T) {
+func TestPackagedDoHLiveTLSAndFilter(t *testing.T) { standaloneDoHTLS(t, false) }
+
+// Bridges the ordinary authenticated CGI's *pending* choices into an
+// independently supplied test-only listener scope. Not a native admission.
+func TestCGIPendingChoiceFeedsIsolatedTLS(t *testing.T) {
+	for _, tool := range []string{"python3", "jq", "sh"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("CGI dependency missing", tool)
+		}
+	}
+	standaloneDoHTLS(t, true)
+}
+
+func standaloneDoHTLS(t *testing.T, cgi bool) {
 	type endpoint struct {
 		server *httptest.Server
 		calls  atomic.Int32
@@ -145,8 +159,15 @@ func TestPackagedDoHLiveTLSAndFilter(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	save(catalog, "VWARD_DOH_CATALOG_V1\t2\ns1\thttps://example.com/one-private/dns-query\ns2\thttps://example.com/two-private/dns-query\n")
-	save(request, `{"schema":1,"revision":2,"upstreams":[{"id":"s1","bootstrap":"192.0.2.1"},{"id":"s2","bootstrap":"192.0.2.2"}],"bindings":[{"id":"first","server":"s1","domains":["one.ab.test"]},{"id":"second","server":"s2","domains":["two.ab.test"]}]}`)
+	if cgi {
+		script := filepath.Join("..", "..", "tests", "repository", "check-doh-production-intent.py")
+		if msg, e := exec.Command("python3", script, "--isolated-plan-fixture", d).CombinedOutput(); e != nil {
+			t.Fatalf("product CGI fixture: %v: %s", e, msg)
+		}
+	} else {
+		save(catalog, "VWARD_DOH_CATALOG_V1\t2\ns1\thttps://example.com/one-private/dns-query\ns2\thttps://example.com/two-private/dns-query\n")
+		save(request, `{"schema":1,"revision":2,"upstreams":[{"id":"s1","bootstrap":"192.0.2.1"},{"id":"s2","bootstrap":"192.0.2.2"}],"bindings":[{"id":"first","server":"s1","domains":["one.ab.test"]},{"id":"second","server":"s2","domains":["two.ab.test"]}]}`)
+	}
 	save(rules, "block suffix ads.ab.test\nblock exact ads.one.ab.test\nblock exact ads.two.ab.test\n")
 	if err := run([]string{"prepare-service-plan", "-catalog", catalog, "-request", request, "-output", plan}); err != nil {
 		t.Fatal(err)

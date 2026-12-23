@@ -273,7 +273,7 @@ const API_ERRORS = {
   this_device_not_registered: 'это устройство не зарегистрировано в Keenetic - вы потеряли бы доступ', devices_unavailable: 'список устройств Keenetic сейчас недоступен', device_not_registered: 'устройство не зарегистрировано в Keenetic', host_not_allowed: 'Адрес панели не разрешён. Открой локальный адрес или проверь имя KeenDNS',
   file_closed: 'файл закрыт: в нём ключи или пароли', not_found: 'не найдено', invalid_path: 'недопустимый путь', folder_missing: 'папки нет на роутере',
   not_a_file: 'это не файл', not_a_folder: 'это не папка', invalid_root: 'неизвестная папка',
-  updater_busy: 'идёт обновление, повторите позже', confirmation_required: 'требуется подтверждение',
+  updater_busy: 'идёт обновление, повторите позже', confirmation_required: 'требуется подтверждение', busybox_recovery_required: 'BusyBox: сначала требуется защищённое восстановление', package_plan_unverified: 'Состав обновляемых пакетов не подтверждён',
   vward_off: 'VWARD отключён - сначала включите его', router_config_unavailable: 'роутер не отдал свои настройки',
   action_unavailable: 'действие недоступно на этом роутере', invalid_domain: 'неверный домен',
   invalid_ipv4: 'неверный IPv4-адрес', control_busy: 'другое действие ещё выполняется', busy: 'другое изменение ещё выполняется, повторите через несколько секунд',
@@ -647,7 +647,7 @@ const ADSV = { filter: 'all', search: '', blockedSearch: '', allowedSearch: '', 
 // Files page: the open folder.
 const FILES = { root: '', path: '' };
 const LOADERS = {
-  dohScope: () => apiGet('doh-service').then(x => x && x.error === 'native_admission_required' ? {ok:true, scope:'off'} : x),
+  dohScope: () => apiGet('doh-service').then(x => x && x.error === 'native_admission_required' ? apiGet('doh-intent') : x),
   componentVersions: () => apiGet("component-versions"),
   status: () => apiGet('status'), route: () => apiGet('route-data'), update: () => apiGet('update-data'), lists: () => apiGet('lists-data'),
   listsOverview: () => apiGet('lists-data', { view: 'summary' }), awgOverview: () => apiGet('awg-data', { view: 'summary' }),
@@ -1556,6 +1556,21 @@ function filterSourceLink(raw,label) {
   try { const u=new URL(raw); if(u.protocol!=='https:' || u.username || u.password || u.port || !['github.com','raw.githubusercontent.com','cdn.jsdelivr.net','pgl.yoyo.org'].includes(u.hostname)) return '';
     return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+label+'</a>'; } catch (_) {return '';}
 }
+function filterIntentModel(x) {
+  const i=x && x.intent, hash=h=>typeof h==='string' && /^[a-f0-9]{64}$/.test(h);
+  if (!i || !['off','on'].includes(i.mode) || !(i.revision==='none'||hash(i.revision)) || i.write_authorized!==false || i.effective_state!=='not_admitted') return null;
+  if (i.mode==='on' && !hash(i.requested_generation)) return null;
+  return {mode:i.mode,revision:i.revision,pin:hash(i.prepared_generation)?i.prepared_generation:null,requested:i.requested_generation};
+}
+function filterIntentActions(i) {
+  if (!i) return '';
+  const pending=i.mode==='on', on=i.pin && (!pending||i.requested!==i.pin);
+  const a=on?btn('filter-intent-on','shield',pending?'Выбрать новый набор':'Запросить включение'):'';
+  const b=pending?btn('filter-intent-off','close','Отменить включение'):'';
+  return '<p class="seg-note muted">'+(pending?'Включение запрошено. Фильтр ещё не применён.':'Включение DNS-фильтра не запрошено.')+'</p>'+
+    (a||b?'<div class="panel-actions">'+a+b+'</div>':'')+
+    confirmBox('filter-intent','Сохранить выбор для DNS-фильтра? Маршруты и работающий DNS не изменятся.','Подтвердить');
+}
 function filterSourcePanel() {
   const x = S.filterProfiles, p=x && x.plan, offer=x && x.offer;
   const rows=[]; const offered=offer && /^[0-9a-f]{64}$/.test(offer.approval) && Array.isArray(offer.sources) && offer.sources.length>0;
@@ -1570,7 +1585,7 @@ function filterSourcePanel() {
   }
   const sources=offered?'<ul class="rows">'+offer.sources.map(z=>'<li class="row"><div class="row-main"><b>'+esc(Object.hasOwn(FILTER_TITLES,z.id)?FILTER_TITLES[z.id]:z.id)+'</b><small>'+esc(z.snapshot_date)+' · '+esc(fmtInt(z.bytes))+' Б</small><small>'+filterSourceLink(z.url,'Источник')+' · '+filterSourceLink(z.license,'Лицензия')+'</small></div></li>').join('')+'</ul>':'';
   return panel('Профиль VWARD DNS',(rows.length?kv(rows):'')+
-     (x && !p?'<p class="seg-note muted">Данные для подбора недоступны.</p>':'')+sources+
+     (x && !p?'<p class="seg-note muted">Данные для подбора недоступны.</p>':'')+sources+filterIntentActions(filterIntentModel(x))+
      '<div class="panel-actions">'+btn('filter-profile-read','search',x?'Обновить подбор':'Подобрать фильтры')+
      (offered?btn('filter-profile-queue','download','Подготовить обновление','primary'):'')+'</div>'+
      confirmBox('filter-profile-queue','Загрузить и проверить указанный снимок? Действующие настройки DNS не изменятся.','В очередь')+resultBox('filter-profile-queue'));
@@ -2180,7 +2195,7 @@ function listPage(name) {
   const inc = fresh ? d.include : [], exc = fresh ? d.exclude : [];
   return cfgNote() + loadError(['listd']) +
     panel(title, '<dl class="kv">' +
-      listWayRows(l, tuns, title) + (scopedDNS ? ctrlRow('Режим стенда', esc(scopedDNS)) : '') + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
+      listWayRows(l, tuns, title) + (scopedDNS ? ctrlRow(dohPending() ? 'Выбор DoH' : 'Режим стенда', esc(scopedDNS)) : '') + '</dl>' + listAdoptBox(l) + (LISTBULK.busy ? '<p class="panel-desc">' + esc(LISTBULK.busy) + '</p>' : '') + resultBox('lists') +
       kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов списка']]) +
       (l.smartdns_conflict ? '<p class="field-warn">В списке есть домены Smart DNS: их общий адрес уйдёт в VPN, и Smart DNS перестанет работать для всех сервисов. Переведите список в обход VPN или уберите эти домены.</p>' : '') +
       (l.auto && viaIs(l, 'vpn') ? '<p class="field-warn">Переведён на VPN автоматически ' + esc(l.auto.at) + ': не открылся ' + esc(l.auto.host) + '</p>' : '')) +
@@ -2445,10 +2460,12 @@ const DOH_SCOPE_EDIT = new Map();
 let DOH_SCOPE_BUSY = false;
 function dohScope() {
   const x = S.dohScope;
-  return x && x.ok && !(S.errors || {}).dohScope && x.scope === 'linux_loopback_only' &&
+  return x && x.ok && !(S.errors || {}).dohScope && (x.scope === 'linux_loopback_only' || (x.scope === 'product_intent_only' && x.active === false && x.client_path_verified === false && x.fallback_applied === false)) &&
     /^[a-f0-9]{64}$/.test(x.token || '') && Array.isArray(x.services) ? x : null;
 }
-function dohScopeBinding(id) {
+function dohPending() { return (dohScope() || {}).scope === 'product_intent_only'; }
+function dohScopeBinding(id) { return dohPending() ? null : dohDesiredBinding(id); }
+function dohDesiredBinding(id) {
   const v = (dohScope() || {}).bindings || {};
   return Object.prototype.hasOwnProperty.call(v, id) ? v[id] : null;
 }
@@ -2457,6 +2474,7 @@ function dohScopeList(domains) {
   if (!x || !Array.isArray(domains) || !domains.length) return '';
   const roots = [].concat(...Object.values(x.domains || {}));
   const count = domains.filter(d => typeof d === 'string' && roots.some(r => d === r || d.endsWith('.' + r))).length;
+  if (dohPending()) return count ? 'DoH ожидает применения · ' + count + ' из ' + domains.length : '';
   return count ? (count === domains.length ? 'DNS · стенд VWARD' : 'Домены DoH на стенде: ' + count + ' из ' + domains.length) : '';
 }
 function dohScopeSummary(id) {
@@ -2464,35 +2482,43 @@ function dohScopeSummary(id) {
   const label = v && DOH_MODES.find(([k]) => k === v.mode);
   return label ? 'DNS · стенд VWARD · ' + label[1] : '';
 }
+function dohIntentNote(id) {
+  const v = dohPending() && dohDesiredBinding(id);
+  const x = dohScope(), ep = v && (x.endpoints || []).find(r => r.id === v.server);
+  return v ? 'DoH ожидает применения' + (ep ? ' · ' + ep.host + ' №' + v.server.slice(1) : '') : '';
+}
 function dohScopeEditor(id, title, sd) {
-  const x = dohScope(), bulk = id === 'all', bound = dohScopeBinding(id);
+  const x = dohScope(), bulk = id === 'all', pending = dohPending(), bound = dohDesiredBinding(id);
+  if (pending && bulk) return resultBox('doh-scope');
   if (!x || !(bulk ? x.services.length : x.services.includes(id))) return '';
   const c = sd.catalog;
-  const servers = c && c.ok && x.catalog_revision === c.revision ? c.servers.filter(v => !v.legacy && /^s[1-9]\d{0,7}$/.test(v.id)) : [];
+  const servers = pending ? (x.endpoints || []) : c && c.ok && x.catalog_revision === c.revision ? c.servers.filter(v => !v.legacy && /^s[1-9]\d{0,7}$/.test(v.id)) : [];
   const saved = DOH_SCOPE_EDIT.get(id) || {}, server = typeof saved.server === 'string' ? saved.server : (bound || {}).server || '', mode = saved.mode || (bound || {}).mode || 'vpn';
-  const off = DOH_SCOPE_BUSY || !servers.length, confirmation = bulk && confirm && confirm.id === 'doh-scope-all';
+  const off = DOH_SCOPE_BUSY || !servers.length || (pending && !cfgOk()), confirmation = bulk && confirm && confirm.id === 'doh-scope-all';
   if (!servers.length && !bound) return '';
   const methods = choiceSlider('doh-mode:' + esc(id), DOH_MODES.map(([k,v]) => [k,v,off]), mode, 'При отказе DoH', true);
   return '<div class="doh-scope-edit"><dl class="kv">' +
-    ctrlRow('DoH · стенд VWARD', sel('data-doh-scope-server="' + esc(id) + '"' + (off ? ' disabled' : ''),
+    ctrlRow(pending ? 'Сервер DoH' : 'DoH · стенд VWARD', sel('data-doh-scope-server="' + esc(id) + '"' + (off ? ' disabled' : ''),
       'Сервер DoH для ' + title, [['','Выбрать сервер']].concat(servers.map(v => [v.id,v.host + ' · ' + v.id.slice(1)])), server)) +
     ctrlRow('При отказе DoH', methods) + '</dl><div class="panel-actions">' +
-    btn('doh-scope-save','save','Применить','small',' data-id="' + esc(id) + '"' + (off || !server ? ' disabled' : '')) +
-    (bound ? btn('doh-scope-clear','close','Снять DoH','small',' data-id="' + esc(id) + '"' + (DOH_SCOPE_BUSY ? ' disabled' : '')) : '') +
+    btn('doh-scope-save','save',pending ? 'Сохранить' : 'Применить','small',' data-id="' + esc(id) + '"' + (off || !server ? ' disabled' : '')) +
+    (bound ? btn('doh-scope-clear','close','Снять DoH','small',' data-id="' + esc(id) + '"' + (DOH_SCOPE_BUSY || (pending && !cfgOk()) ? ' disabled' : '')) : '') +
     '</div>' + (confirmation ? confirmBox('doh-scope-all','Назначить выбранный сервер всем сервисам стенда (' + x.services.length + ')?','Применить') : '') +
     (bulk ? resultBox('doh-scope') : '') + '</div>';
 }
 async function dohScopeApply(op, id, fields, expected) {
   const x = dohScope();
   if (DOH_SCOPE_BUSY || !x || (expected && x.token !== expected)) return;
+  const pending = dohPending();
+  if (pending && op === 'bind-all') return;
   const body = Object.assign({op, token: x.token, revision: x.catalog_revision}, fields);
   if (op !== 'bind-all') body.service = id;
   DOH_SCOPE_BUSY = true;
   try {
     let written = null;
-    try { written = await apiPost('doh-service', body); } catch (_) { }
+    try { written = await apiPost(pending ? 'doh-intent' : 'doh-service', body); } catch (_) { }
     const after = await load('dohScope', true, true);
-    const changed = after && after.ok && after.scope === 'linux_loopback_only' && after.token !== x.token && after.generation === x.generation + 1;
+    const changed = after && after.ok && after.scope === x.scope && ((after.token !== x.token && after.generation === x.generation + 1) || (pending && after.token === x.token && after.generation === x.generation));
     const ids = op === 'bind-all' ? x.services : [id];
     const actual = changed && ids.every(k => {
       const row = (after.bindings || {})[k];
@@ -2502,13 +2528,16 @@ async function dohScopeApply(op, id, fields, expected) {
     if (verified) {
       ids.forEach(k => DOH_SCOPE_EDIT.delete(k)); DOH_SCOPE_EDIT.delete('all');
     }
-    actionResult = {id:'doh-scope', text: verified ? 'Привязка на стенде подтверждена' :
+    actionResult = {id:'doh-scope', text: verified ? (pending ? (op === 'clear' ? 'Выбор снят. Маршрут не менялся' : 'Выбор сохранён. DoH ожидает применения') : 'Привязка на стенде подтверждена') :
       'Привязка не подтверждена' + (written && written.error === 'upstream_unverified' ? ': сервер DoH не ответил' : '')};
   } finally { DOH_SCOPE_BUSY = false; render(); }
 }
 function dohScopeSave(id) {
-  const x = dohScope(), entry = DOH_SCOPE_EDIT.get(id) || {}, bound = dohScopeBinding(id);
+  const x = dohScope(), entry = DOH_SCOPE_EDIT.get(id) || {}, bound = dohDesiredBinding(id);
   if (!x || (id !== 'all' && !x.services.includes(id))) return;
+  if (dohPending() && entry.token && entry.token !== x.token) {
+    DOH_SCOPE_EDIT.delete(id); actionResult={id:'doh-scope',text:'Настройки изменились. Выберите сервер заново'}; render();return;
+  }
   const server = typeof entry.server === 'string' ? entry.server : (bound || {}).server, mode = entry.mode || (bound || {}).mode || 'vpn';
   if (!server) return;
   if (id === 'all') { confirm = { id: 'doh-scope-all', server, mode, token:x.token }; render(); return; }
@@ -2563,7 +2592,7 @@ function aiPage() {
   const busyBtn = s => AICHK[s.id] && AICHK[s.id].busy;
   const row = s => '<div class="ai-row"><div class="ai-head"><div class="row-main">' + aiServiceTitle(s) + '</div>' +
       btn('ai-check', 'refresh', 'Проверить', 'small' + (busyBtn(s) ? ' spinning' : ''), ' data-ai="' + esc(s.id) + '" data-dom="' + esc(s.domain) + '"' + (busyBtn(s) ? ' disabled' : '')) +
-      '<small class="ai-status">' + status(s) + '</small></div>' +
+      '<small class="ai-status">' + status(s) + (dohIntentNote(s.id) ? '<br>' + esc(dohIntentNote(s.id)) : '') + '</small></div>' +
       aiSlider(s.id, dohScopeBinding(s.id) ? 'dns' : s.selected === null ? '' : s.via, s.title, !!dohScopeBinding(s.id), sdDown, sdReason) + dohScopeEditor(s.id, s.title, sd) + (AIRES[s.id] ? '<p class="result-note ai-res">' + esc(AIRES[s.id]) + '</p>' : '') + aiReferenceChoice(s) + aiRouteSources(s.paths) + detail(s) + routingOutcomeNote(s.routing_outcome) +
       (s.tunnel && tuns.length > 1 ? '<dl class="kv">' + ctrlRow('Туннель', sel('data-ai-tunnel="' + esc(s.id) + '"', 'Туннель для ' + s.title, tuns.map(t => [t.name, tunLabel(t.name)]), s.tunnel || prof().tunnel_interface)) + '</dl>' : '') + '</div>';
   // Smart DNS first: the services «через Smart DNS» open only while it works (owner 2026-10-17).
@@ -3445,7 +3474,8 @@ const RENDER = {
     const x = S.ext || {}, pk = x.packages || [], run = x.run || {};
     const c = confirm && confirm.id === 'ext-upgrade' ? pk.find(p => p.name === confirm.pkg) : null;
     const rows = pk.map(p => '<div class="kv-row" data-key="' + esc(p.name) + '"><dt>' + esc(p.name) + '<span class="hint">' + esc(extVer(p.installed) + ' → ' + extVer(p.available)) + (p.critical ? ' · системный пакет' : '') + '</span></dt><dd>' +
-      btn('ask', 'save', 'Обновить', 'small', ' data-confirm="ext-upgrade" data-pkg="' + esc(p.name) + '"') + '</dd></div>').join('');
+      (p.name === 'busybox' ? '<span class="hint">Защищённое восстановление требуется</span>' :
+        btn('ask', 'save', 'Обновить', 'small', ' data-confirm="ext-upgrade" data-pkg="' + esc(p.name) + '"')) + '</dd></div>').join('');
     // Owner 13.11.2026: the state first (when checked, the updates), then the actions, then the settings; the
     // packages VWARD itself needs with their versions (the whole Entware list is the system's own).
     // The opkg database not read (installed_count 0): nothing is known - «—», never a red «не установлен».
@@ -3455,7 +3485,10 @@ const RENDER = {
           ['Проверено', x.checked_at ? fmtStamp(x.checked_at) : 'ещё не проверялись', x.checked_at && x.feed_ok === false ? 'warn' : '', null, '',
             x.checked_at && x.feed_ok === false ? 'список пакетов Entware не скачался' : ''],
           ['Обновления', !x.checked_at ? '—' : pk.length ? fmtInt(pk.length) : 'нет', pk.length ? 'warn' : ''],
-          x.installed_count ? ['Установлено пакетов', fmtInt(x.installed_count)] : null
+          x.installed_count ? ['Установлено пакетов', fmtInt(x.installed_count)] : null,
+          x.busybox ? ['BusyBox', x.busybox.actual || '—', x.busybox.state === 'mismatch' ? 'warn' : '', null, '',
+            'OPKG: ' + (x.busybox.package || '—') + (x.busybox.held === true ? ' · hold' : '') +
+            (x.busybox.state === 'mismatch' ? ' · версии расходятся' : x.busybox.state === 'version_match' ? ' · основная версия совпадает' : ' · не проверен')] : null
         ]) + (pk.length ? '<dl class="kv">' + rows + '</dl>' +
         (c ? confirmBox('ext-upgrade', (c.critical ? 'Системный пакет: если он сломается, может пропасть SSH или командная строка. ' : '') + 'Обновить ' + c.name + ' до ' + extVer(c.available) + '?', 'Обновить') : '') +
         extRunNote(run) + resultBox('ext') : ''),
@@ -3679,13 +3712,13 @@ const RENDER = {
     if (!V) return loadError(['services']) + panel('Сервисы', empty('Загрузка…'));
     if (!V.ok) return panel('Сервисы', empty(errText(V)));
     const on = V.enabled || [], cats = V.categories || [], all = V.services || [], ok = cfgOk() && !SVC.busy;
-    const shown = all.filter(x => SVC.cat === 'on' ? !!dohScopeBinding(x.id) || on.some(e => e.id === x.id) : !SVC.cat || x.category === SVC.cat);
+    const shown = all.filter(x => SVC.cat === 'on' ? !!dohDesiredBinding(x.id) || on.some(e => e.id === x.id) : !SVC.cat || x.category === SVC.cat);
     const chips = [['on', 'Включённые']].concat(cats.map(c => [c.id, c.title]));
     const row = x => {
-      const e = on.find(v => v.id === x.id), scoped = dohScopeSummary(x.id), n = x.count + ' ' + plural(x.count, 'домен', 'домена', 'доменов');
-      return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + (scoped ? esc(scoped) + ' · ' : e ? esc(svcVia(e)) + ' · ' : '') + esc(x.too_big ? 'слишком много доменов для Keenetic' : n) + '</small></div>' +
+      const e = on.find(v => v.id === x.id), scoped = dohScopeSummary(x.id), pending = dohIntentNote(x.id), n = x.count + ' ' + plural(x.count, 'домен', 'домена', 'доменов');
+      return '<li class="row"><div class="row-main"><b>' + esc(x.title) + '</b><small>' + (scoped ? esc(scoped) + ' · ' : e ? esc(svcVia(e)) + ' · ' : '') + (pending ? esc(pending) + ' · ' : '') + esc(x.too_big ? 'слишком много доменов для Keenetic' : n) + '</small></div>' +
         '<span class="row-acts">' + sw('data-svc="' + esc(x.id) + '"', !!e || !!scoped, (e || scoped ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || !!scoped) +
-        ((e || scoped) ? '<button class="icon-btn" type="button" data-go="s-' + esc(x.id) + '" aria-label="Настройки ' + esc(x.title) + '" title="Настройки">' + ico('chevron') + '</button>' : '') + '</span></li>';
+        ((e || scoped || (dohPending() && (dohScope().endpoints || []).length)) ? '<button class="icon-btn" type="button" data-go="s-' + esc(x.id) + '" aria-label="Настройки ' + esc(x.title) + '" title="Настройки">' + ico('chevron') + '</button>' : '') + '</span></li>';
     };
     const tuns = (st().wg && st().wg.interfaces) || [], catObj = cats.find(c => c.id === SVC.cat);
     const catPin = catObj && tuns.length >= 2 ? panel('Туннель', '<dl class="kv">' + ctrlRow(catObj.title, sel('data-svc-cat="' + esc(catObj.id) + '"' + (ok ? '' : ' disabled'), 'Туннель категории ' + catObj.title,
@@ -4418,7 +4451,7 @@ function choiceSlider(key, opts, cur, label, local) {
 function segPick(key, v) {
   if (key.startsWith('doh-mode:') && DOH_MODES.some(([id]) => id === v)) {
     const id = key.slice(9);
-    DOH_SCOPE_EDIT.set(id, Object.assign({}, DOH_SCOPE_EDIT.get(id), {mode:v})); render(); return;
+    DOH_SCOPE_EDIT.set(id, Object.assign({token:(dohScope() || {}).token}, DOH_SCOPE_EDIT.get(id), {mode:v})); render(); return;
   }
   if (key.startsWith('tprobe-method:') && TPROBE_METHODS.some(([id]) => id === v)) {
     tprobeOptions(key.slice(14)).method = v; render(); return;
@@ -4921,6 +4954,7 @@ function servicePage(id) {
       ctrlRow('Через VPN', sw('data-svc="' + esc(id) + '"', !!e || !!scoped, (e || scoped ? 'Выключить ' : 'Включить ') + x.title, !ok || x.too_big || !!scoped), scoped || (e ? svcVia(e) : 'выключен - идёт напрямую')) +
       (e && !scoped ? ctrlRow('Туннель', tuns.length + 1 <= 4 ? choiceSlider('svc-tun:' + id, [['auto', 'Авто', !ok]].concat(tuns.map(t => [t.name, tunLabel(t.name), !ok])), e.tunnel, 'Туннель для ' + x.title)
         : sel('data-svc-tun="' + esc(id) + '"' + (ok ? '' : ' disabled'), 'Туннель для ' + x.title, [['auto', 'Автоматически']].concat(tuns.map(t => [t.name, tunLabel(t.name)])), e.tunnel), e.tunnel === 'auto' ? 'автовыбор по проверке туннелей' : 'туннель закреплён') : '') + '</dl>' +
+      (dohPending() ? dohScopeEditor(id,x.title,{}) + (dohIntentNote(id) ? '<p class="seg-note muted">' + esc(dohIntentNote(id)) + '</p>' : '') + resultBox('doh-scope') : '') +
       (l ? kv([['IP-адреса', l.addresses != null ? fmtInt(l.addresses) : '—', '', 'ip-' + l.name, '', 'адреса, которые Keenetic узнал для доменов сервиса']]) : '') + resultBox('svc'),
       { desc: (l ? 'В Keenetic - доменный список «' + (l.description || l.name) + '». ' : '') + 'Домены из каталога iplist, обновляются сами раз в сутки.' }) +
     (e && e.tunnel === 'auto' && tuns.length >= 2 ? svcProbePanel(id) : '') +
@@ -6480,6 +6514,12 @@ async function runAction(resultId, action, fields, okMsg) {
   finally { render(); }
 }
 const CONFIRMED = {
+  'filter-intent': async c => {
+    const i=filterIntentModel(S.filterProfiles);
+    if (!i || i.revision!==c.revision || (c.mode==='on' && i.pin!==c.gen)) {await load('filterProfiles',true);render();return;}
+    await runAction('filter-intent', 'ads-control',{op:'filter-intent',mode:c.mode,generation:c.gen,revision:c.revision,confirm:c.mode==='on'?'FILTER_INTENT_ON':'FILTER_INTENT_OFF'},'Выбор сохранён');
+    await load('filterProfiles',true);render();
+  },
   'filter-profile-queue': c => { const x=S.filterProfiles && S.filterProfiles.offer; if(!x || x.approval!==c.approval) {render();return;}
     adsControl({op:'enqueue',job:'filter-sources-update',approval:c.approval,confirm:'FILTER_SOURCES_PREPARE'},'Снимок в очереди на проверку','filter-profile-queue'); },
   'ai-bulk': c => aiJob('all', c.mode === 'vpn' ? 'auto' : c.mode,
@@ -7045,6 +7085,7 @@ document.addEventListener('click', e => {
   else if (a === 'diag-save-local') saveLocalReport();
   else if (a === 'agh-clients') aghClientsOp('sync');
   else if (a === 'filter-profile-read') { t.disabled=true; load('filterProfiles',true).then(render); }
+  else if (a === 'filter-intent-on' || a === 'filter-intent-off') { const i=filterIntentModel(S.filterProfiles), m=a==='filter-intent-on'?'on':'off'; if(i && (m==='off'?i.mode==='on':i.pin && (i.mode==='off'||i.requested!==i.pin))) {confirm={id:'filter-intent',mode:m,revision:i.revision,gen:m==='off'?'none':i.pin};render();} }
   else if (a === 'filter-profile-queue') { const x=S.filterProfiles && S.filterProfiles.offer; if (x && /^[0-9a-f]{64}$/.test(x.approval)) {confirm={id:'filter-profile-queue',approval:x.approval};render();} }
   else if (a === 'ads-job') adsControl({ op: 'enqueue', job: t.dataset.job }, 'Задание поставлено в очередь', 'ads-job');
   else if (a === 'ads-job-run') { t.disabled = true; adsControl({ op: 'job-run' }, 'Очередь запущена', 'ads-job-run'); }
@@ -7252,7 +7293,7 @@ document.addEventListener('change', e => {
   }
   if (t.hasAttribute('data-ads-autopub')) { if (t.checked) { t.checked = false; confirm = { id: 'ads-autopub' }; render(); } else adsSetting('AUTO_PUBLISH', '0').then(() => load('adspub', true)).then(render); return; }
   if (t.dataset.adsCat) { adsControl({ op: 'source-category', category: t.dataset.adsCat, state: t.checked ? 'on' : 'off' }, t.checked ? 'Категория включена' : 'Категория выключена', 'ads-rule'); return; }
-  if (t.dataset.dohScopeServer) { const id = t.dataset.dohScopeServer; DOH_SCOPE_EDIT.set(id, Object.assign({}, DOH_SCOPE_EDIT.get(id), {server:t.value})); render(); return; }
+  if (t.dataset.dohScopeServer) { const id = t.dataset.dohScopeServer; DOH_SCOPE_EDIT.set(id, Object.assign({token:(dohScope() || {}).token}, DOH_SCOPE_EDIT.get(id), {server:t.value})); render(); return; }
   if (t.dataset.adsSource) { adsControl({ op: 'source-mode', source: t.dataset.adsSource, mode: t.value }, 'Режим источника изменён', 'ads-rule'); return; }
 });
 // A field with its button inside shows the button busy until the form's work is done.

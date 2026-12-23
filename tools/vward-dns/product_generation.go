@@ -30,6 +30,22 @@ func (f *filterRuntime) reload(dir string, b filterpack.Budget, manual *dnsfilte
 	f.now.Store(manual.WithExternal(p.Shared()))
 	return nil
 }
+
+// reloadPinned swaps only after verifying the exact selected generation, including on SIGHUP.
+func (f *filterRuntime) reloadPinned(dir string, b filterpack.Budget, manual *dnsfilter.Policy, digest string) error {
+	p, e := filterpack.LoadPinned(dir, b, digest)
+	if e != nil {
+		return e
+	}
+	f.now.Store(manual.WithExternal(p.Shared()))
+	return nil
+}
+func (f *filterRuntime) reloadConfigured(dir string, b filterpack.Budget, manual *dnsfilter.Policy, digest string) error {
+	if digest == "" {
+		return f.reload(dir, b, manual)
+	}
+	return f.reloadPinned(dir, b, manual, digest)
+}
 func localFilterBudget(dir string, capMiB int) (filterpack.Budget, error) {
 	b := filterpack.Budget{}
 	m, e := os.ReadFile("/proc/meminfo")

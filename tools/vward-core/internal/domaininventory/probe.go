@@ -1,5 +1,5 @@
 // Package domaininventory observes one Keenetic FQDN scope without authority
-// to modify configuration. It is not imported by the installed worker.
+// to modify configuration. The installed worker reuses its existing narrow read for aggregate observation; on-demand review is separate.
 package domaininventory
 
 import (

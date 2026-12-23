@@ -5,7 +5,7 @@ import "testing"
 func TestFallbackKeepsConfirmedOriginAndNeverGuesses(t *testing.T) {
 	service := Identity{Service: "alpha.example", Scope: "whole/10", Generation: 7}
 	proof := func(route Route, egress string) Proof {
-		return Proof{Identity: service, Route: route, Egress: egress, Owned: true, Live: true, IPv4: true, IPv6: true, CacheGuard: true}
+		return Proof{Identity: service, Route: route, Egress: egress, Owned: true, Live: true, IPv4: true, IPv6: true, CacheGuard: true, ProviderPermitted: route == Provider}
 	}
 	vpn, wan := proof(VPN, "tun0"), proof(Provider, "wan0")
 	prior := func(p Proof) Origin { return Origin{Proof: p, Source: BeforeDoH} }
@@ -78,5 +78,16 @@ func TestRecoveryRequiresFreshFullProofAndHysteresis(t *testing.T) {
 	p.Generation++
 	if CanRestore(s, p, 3) {
 		t.Fatal("restored from a different deployment revision")
+	}
+}
+
+func TestProviderRequiresIndependentServicePermission(t *testing.T) {
+	id := Identity{Service: "protected.example", Scope: "whole", Generation: 3}
+	wire := Proof{Identity: id, Route: Provider, Egress: "wan0", Owned: true, Live: true, IPv4: true, IPv6: true, CacheGuard: true}
+	old := Origin{Proof: wire, Source: BeforeDoH}
+	for _, mode := range []Mode{Auto, ForceProvider} {
+		if actual := Resolve(id, mode, old, Proof{}, wire); actual != WaitRoute {
+			t.Errorf("%s granted %s with no independent policy allowing provider", mode, actual)
+		}
 	}
 }

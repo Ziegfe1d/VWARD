@@ -141,6 +141,7 @@ jobs:
           done
           sudo env "PATH=$PATH" VWARD_CHROMIUM="$(command -v google-chrome || command -v chromium)" \
             python3 tests/perf/check-panel-toggles-emulated.py
+          NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-filter-intent-panel.cjs
 
       - name: Resource budget on the router emulator
         run: |

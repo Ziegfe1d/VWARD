@@ -25,8 +25,11 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domaininventory"
 	"io"
 	"os"
 	"os/exec"
@@ -54,6 +57,11 @@ func main() {
 	switch os.Args[1] {
 	case "version":
 		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", componentVersion, runtime.GOOS, runtime.GOARCH)
+	case "domain-list-review":
+		result := domaininventory.ReviewNative(context.Background(), os.Args[2:])
+		if json.NewEncoder(os.Stdout).Encode(result) != nil || result.State != "observed" {
+			os.Exit(1)
+		}
 	case "probe":
 		probe(os.Args[2:])
 	case "dry-run":
@@ -127,7 +135,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: vward-core version | probe [--rci ADDR] | dry-run [--rci ADDR] [--etc DIR] [--full]\n"+
+	fmt.Fprintln(os.Stderr, "usage: vward-core domain-list-review LIST | SOURCE DESTINATION DOMAIN (read only)\n       vward-core version | probe [--rci ADDR] | dry-run [--rci ADDR] [--etc DIR] [--full]\n"+
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+

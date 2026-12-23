@@ -30,6 +30,11 @@ func (c lifecycleTestCapture) Next([]byte) (string, error) {
 func (lifecycleTestCapture) Close() {}
 
 func TestAdaptiveLifecycleDefaultDoesNotWriteOrScan(t *testing.T) {
+	t.Run("observe", func(t *testing.T) { checkDefaultNativeObservation(t, false, "netflix.com", "1") })
+	t.Run("apply", func(t *testing.T) { checkDefaultNativeObservation(t, true, "netflix.com", "1") })
+	t.Run("ambiguous_real_meta_catalog", func(t *testing.T) { checkDefaultNativeObservation(t, true, "facebook.com", "0") })
+}
+func checkDefaultNativeObservation(t *testing.T, apply bool, other, mixed string) {
 	var posts, full, narrow atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var result any
@@ -40,7 +45,7 @@ func TestAdaptiveLifecycleDefaultDoesNotWriteOrScan(t *testing.T) {
 			return
 		case r.URL.Path == "/rci/object-group/fqdn":
 			narrow.Add(1)
-			result = map[string]any{"AdaptiveAuto": map[string]any{"include": []string{"legacy.example.org"}}}
+			result = map[string]any{"AdaptiveAuto": map[string]any{"include": []string{"legacy.example.org"}}, "ManualByOwner": map[string]any{"include": []string{"youtube.com", other}, "exclude": []string{"owner-excluded.example.org"}}}
 		case r.URL.Path == "/rci/dns-proxy":
 			result = map[string]any{"route": []any{map[string]any{"object-group": "AdaptiveAuto", "interface": "Wireguard0", "auto": true}}}
 		default:
@@ -53,7 +58,7 @@ func TestAdaptiveLifecycleDefaultDoesNotWriteOrScan(t *testing.T) {
 	defer s.Close()
 	dir := t.TempDir()
 	f := &adaptiveFlags{
-		lan: "br-test", wan: "GigabitEthernet1", tunDev: "Wireguard0", group: "AdaptiveAuto",
+		apply: apply, lan: "br-test", wan: "GigabitEthernet1", tunDev: "Wireguard0", group: "AdaptiveAuto",
 		rciAddr: strings.TrimPrefix(s.URL, "http://"), logPath: filepath.Join(dir, "worker.log"),
 		jdir: filepath.Join(dir, "journal"), ownedPath: filepath.Join(dir, "owned"),
 		serviceCatalog: "../../components/console/data/services-catalog.json",
@@ -69,7 +74,7 @@ func TestAdaptiveLifecycleDefaultDoesNotWriteOrScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(b), "|DOMAIN_LIST_LIFECYCLE_HELD|-|reason=inventory_unavailable") != 1 ||
+	if strings.Count(string(b), "|DOMAIN_LIST_LIFECYCLE_HELD|-|reason=saved_and_reference_inventory_unverified live_groups=2 live_include=3 live_exclude=1 live_routes=1 mixed_service_groups="+mixed+" complete_references=0 saved_verified=0 write_authorized=0") != 1 || strings.Contains(string(b), "ManualByOwner") ||
 		posts.Load() != 0 || full.Load() != 0 || narrow.Load() < 3 {
 		t.Fatalf("default post=%d full=%d narrow=%d log=%s", posts.Load(), full.Load(), narrow.Load(), b)
 	}

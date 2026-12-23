@@ -103,6 +103,20 @@ func fromDisk(d int, h string, b Budget) (*Packed, error) {
 // Keep the previous verified object available if the current object is torn.
 // Unknown/malformed CURRENT is not authority to guess an active generation.
 func Load(dir string, b Budget) (*Packed, string, error) {
+	return loadGeneration(dir, b, "")
+}
+
+// LoadPinned loads only the named CURRENT image while holding its directory lock.
+// A predecessor is not activation consent, even when it is cryptographically intact.
+func LoadPinned(dir string, b Budget, digest string) (*Packed, error) {
+	if !pin(digest) {
+		return nil, errInvalid
+	}
+	p, _, e := loadGeneration(dir, b, digest)
+	return p, e
+}
+
+func loadGeneration(dir string, b Budget, expected string) (*Packed, string, error) {
 	d, e := dirfd(dir)
 	if e != nil {
 		return nil, "", e
@@ -115,11 +129,14 @@ func Load(dir string, b Budget) (*Packed, string, error) {
 	if e != nil {
 		return nil, "", e
 	}
+	if expected != "" && expected != p.cur {
+		return nil, "", errors.New("approved filter generation is not current")
+	}
 	v, e := fromDisk(d, p.cur, b)
 	if e == nil {
 		return v, "current", nil
 	}
-	if p.prev != "none" {
+	if expected == "" && p.prev != "none" {
 		v, e = fromDisk(d, p.prev, b)
 		if e == nil {
 			return v, "previous", nil
