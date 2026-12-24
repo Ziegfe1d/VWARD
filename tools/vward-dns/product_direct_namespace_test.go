@@ -195,12 +195,15 @@ func TestDirectTwoInterfaceNamespace(t *testing.T) {
 		t.Error("actual ingress index mismatch", seen)
 	}
 	mu.Unlock()
-	release, e := publishReceipt(dir, p.Addr(proxy.ProtoUDP).String(), token)
+	// The receipt uses the same private tmpfs contract as production. Keep
+	// the direct inventory separate from the metrics receipt.
+	metricsDir := metricsTestDir(t)
+	release, e := publishReceipt(metricsDir, p.Addr(proxy.ProtoUDP).String(), token)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer release()
-	m, e := readReport(dir)
+	m, e := readReport(metricsDir)
 	if e != nil || m.Total != 4 || m.Blocked != 4 || m.UnknownTotal != 0 || len(m.Devices) != 1 || m.Devices[0].ID != 11 || m.Devices[0].Total != 4 {
 		t.Fatal("same explicit MAC, independent live ARP and NDP expected", m, e)
 	}
