@@ -40,6 +40,7 @@ for a in "$@"; do [ "$a" = -n ] && { grep -q BADCONF "$3" && exit 1; exit 0; }; 
 while getopts i:c:s:t: o; do case $o in i) I=$OPTARG ;; c) C=$OPTARG ;; s) S=$OPTARG ;; esac; done
 echo "$I" > "$ST/adapter"
 echo "$GOMAXPROCS" > "$ST/threads"
+trap '[ -f "$ST/delay-stop" ] || [ -f "$ST/hold-stop" ] || exit 0' TERM
 while :; do
     h=0; [ -f "$ST/handshake" ] && h=$(date +%s)
     printf 'handshake=%s\\nrx=1\\ntx=1\\n' "$h" > "$S.tmp" && mv -f "$S.tmp" "$S"
@@ -122,7 +123,17 @@ with tempfile.TemporaryDirectory() as t:
     if engine_src.count("PATH=/opt/bin:") != 1:
         fail("the engine's fixed PATH changed")
     ENGINE = t / "vward-awg-engine.sh"
-    ENGINE.write_text(engine_src.replace("PATH=/opt/bin:", f"PATH={bbdir}:/opt/bin:", 1))
+    # Reproduce the asynchronous delivery of SIGKILL without scheduling assumptions.
+    delayed_kill = """kill() {
+    if [ "${1:-}" = -9 ] && [ -f "@ST@/hold-stop" ]; then return 0; fi
+    if [ "${1:-}" = -9 ] && [ -f "@ST@/delay-stop" ]; then
+        ( sleep 2; command kill "$@" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+        return 0
+    fi
+    command kill "$@"
+}
+""".replace("@ST@", str(t / "state"))
+    ENGINE.write_text(engine_src.replace("PATH=/opt/bin:", f"PATH={bbdir}:/opt/bin:", 1).replace("export PATH\n", "export PATH\n" + delayed_kill, 1))
     ENGINE.chmod(0o755)
     st = t / "state"; st.mkdir()
     tools = t / "tools"; tools.mkdir()
@@ -232,11 +243,55 @@ with tempfile.TemporaryDirectory() as t:
     new.write_text(CONF.replace("10.66.0.25", "10.66.0.77").replace("203.0.113.10:3954", "198.51.100.7:4000")); new.chmod(0o600)
     old_text = (t / "etc/t0.conf").read_text()
     (st / "ndmc.log").write_text("")
+    # A stop that is not confirmed cannot edit either the config or native address,
+    # remove the live owner's state or publish a successful replacement.
+    previous_pid = int((t / "run/t0.pid").read_text())
+    (st / "hold-stop").write_text("1")
+    try:
+        run("replace", "OpkgTun1", str(new), expect="error=engine_stop_failed")
+        if (t / "etc/t0.conf").read_text() != old_text or (st / "ndmc.log").read_text():
+            fail("unconfirmed stop edited the native address or current configuration")
+        if int((t / "run/t0.pid").read_text()) != previous_pid or not (t / "run/t0.state").exists():
+            fail("unconfirmed stop lost the old owner's PID/state")
+        if list((t / "etc").glob("t0.conf.*")):
+            fail("unconfirmed stop left replacement files")
+    finally:
+        (st / "hold-stop").unlink()
+    previous_pid = int((t / "run/t0.pid").read_text())
+    (st / "delay-stop").write_text("1")
     run("replace", "OpkgTun1", str(new), expect="result=changed")
+    (st / "delay-stop").unlink()
+    replacement_pid = int((t / "run/t0.pid").read_text())
+    if replacement_pid == previous_pid:
+        fail("replace reported success from the old process while SIGKILL was pending")
+    if str(t / "etc/t0.conf") not in _safe_cmd(Path(f"/proc/{replacement_pid}")):
+        fail("replace did not start the new slot owner")
     if "198.51.100.7:4000" not in (t / "etc/t0.conf").read_text() or "interface OpkgTun1 ip address 10.66.0.77 255.255.255.255" not in (st / "ndmc.log").read_text():
         fail("replace: the new file and the new address are not in place")
     if (t / "etc/t0.conf").stat().st_mode & 0o077 or list((t / "etc").glob("t0.conf.*")):
         fail("replace left a file behind or loosened a mode")
+    # A stale PID file can name another alive AWG process. Its different -c
+    # argument is authoritative; replacement must stop only the intended owner.
+    foreign_conf = t / "foreign.conf"; foreign_conf.write_text(CONF)
+    foreign = subprocess.Popen([str(share / "vward-awg"), "-i", "opkgtun8", "-c", str(foreign_conf), "-s", str(t / "run/foreign.state")],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 3
+        while not (t / "run/foreign.state").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not (t / "run/foreign.state").exists():
+            fail("foreign fixture did not start")
+        (t / "run/t0.pid").write_text(f"{foreign.pid}\n")
+        run("replace", "OpkgTun1", str(new), expect="result=changed")
+        if foreign.poll() is not None or int((t / "run/t0.pid").read_text()) in (foreign.pid, replacement_pid):
+            fail("replacement picked or killed a foreign owner instead of replacing its own")
+    finally:
+        if foreign.poll() is None:
+            foreign.terminate()
+            try:
+                foreign.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                foreign.kill(); foreign.wait()
     run("replace", "OpkgTun1", str(bad), expect="error=conf_rejected")
     if "198.51.100.7:4000" not in (t / "etc/t0.conf").read_text():
         fail("a rejected file must not replace the working one")
@@ -372,6 +427,38 @@ with tempfile.TemporaryDirectory() as t:
     run("stop", expect="result=changed")
     if list((t / "run").glob("*.pid")):
         fail("a program kept running after remove")
+
+    # PID reuse between TERM and KILL is not reliably forceable on a shared
+    # runner. Exercise the real stop_one against a minimal proc snapshot that
+    # changes the same PID's start time as TERM is acknowledged. No real PID
+    # receives a synthetic signal. The new owner must not be killed or cleared.
+    proc = t / "proc"; fakeproc = proc / "12345"; fakeproc.mkdir(parents=True)
+    (fakeproc / "comm").write_text("vward-awg\n")
+    (fakeproc / "cmdline").write_bytes(b"vward-awg\0-c\0" + str(t / "etc/t0.conf").encode() + b"\0")
+    old_stat = "12345 (vward-awg) S " + "0 " * 18 + "100\n"
+    new_stat = old_stat.replace(" 100\n", " 200\n")
+    (fakeproc / "stat").write_text(old_stat)
+    (t / "run/t0.pid").write_text("12345\n")
+    (t / "run/t0.state").write_text("handshake=1\n")
+    reuse = t / "reuse.sh"
+    reuse.write_text(engine_src.split('case "${1:-}" in\n    install)', 1)[0] + r"""
+kill() {
+    printf '%s\n' "$*" >> "$VWARD_TEST_SIGNALS"
+    [ "$1" != 12345 ] || printf '%s' "$VWARD_TEST_NEW_STAT" > "$VWARD_PROC/12345/stat"
+}
+stop_one 0
+r=$?
+printf 'stop_rc=%s\n' "$r"
+""")
+    sigs = t / "signals"
+    reuse_run = subprocess.run(["sh", str(reuse)], text=True, capture_output=True, timeout=15,
+                               env=env | {"VWARD_PROC": str(proc), "VWARD_TEST_NEW_STAT": new_stat,
+                                          "VWARD_TEST_SIGNALS": str(sigs)})
+    if reuse_run.stdout.strip() != "stop_rc=1" or sigs.read_text().splitlines() != ["12345"]:
+        fail(f"recycled PID was signalled after its identity changed: {reuse_run.stdout!r}")
+    if (t / "run/t0.pid").read_text() != "12345\n" or (t / "run/t0.state").read_text() != "handshake=1\n":
+        fail("recycled slot owner was cleared without confirmed stop")
+    (t / "run/t0.pid").unlink(); (t / "run/t0.state").unlink()
 
     everything = "".join(outs) + (t / "engine.log").read_text() + (st / "ndmc.log").read_text()
     if KEY in everything or HPK in everything:

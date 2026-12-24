@@ -118,9 +118,38 @@ AGH_REMOVE = "no " + AGH_LINE
 AGH_RESTORE_HOLD = "DNS_CHAIN_RESTORE_HOLD|reason=legacy_ownership_unverified"
 
 
+def sync_dns_proc_net(root):
+    """The socket rows must agree with the emulator's netstat, not the CI host's /proc/net.
+
+    AdGuardHome --fixture-idle provides executable identity, not a real socket.  The
+    DNS guard also reads /proc/net/udp{,6} directly to find orphaned name servers.
+    Without this view a slow soak can remove a healthy modeled DNS listener.
+    """
+    emu = root / "emu"
+    net = emu / "proc-net"
+    net.mkdir(exist_ok=True)
+    head = "  sl  local_address rem_address   st\n"
+    udp = head + "   0: 00000000:0035 00000000:0000 07\n"
+    tcp = head
+    # Keep the same predicate as the netstat stand-in.  A silent application can
+    # still own a socket; only its absent PID or the closed-port fault removes it.
+    if (emu / "agh-pid").read_text().strip() and not (emu / "fault-agh-down").exists():
+        udp += f"   1: 010200C0:{int(AGH_ENDPOINT.rsplit(':', 1)[1]):04X} 00000000:0000 07\n"
+        tcp += f"   0: 010200C0:{int(AGH_ENDPOINT.rsplit(':', 1)[1]):04X} 00000000:0000 0A\n"
+    for name, rows in (("udp", udp), ("tcp", tcp), ("udp6", head), ("tcp6", head)):
+        target = net / name
+        if target.exists() and target.read_text() == rows:
+            continue
+        with tempfile.NamedTemporaryFile(mode="w", dir=net, delete=False) as f:
+            f.write(rows)
+        os.replace(f.name, target)
+
+
 def sh(root, command, timeout=JOB_TIMEOUT, background=False):
+    # Refresh before each command, including directly injected PID changes.
+    sync_dns_proc_net(root)
     cmd = ["env", "-i", f"PATH={PATH_ENV}", "HOME=/root", "VWARD_EMU_DNS_INTERVAL=1",
-           "chroot", str(root), "/bin/sh", "-c", command]
+           "VWARD_PROC_NET=/emu/proc-net", "chroot", str(root), "/bin/sh", "-c", command]
     if background:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     t0 = time.time()
@@ -242,6 +271,48 @@ def setup_agh_scenario(root, name):
         if name == "agh-silent-long":
             select_legacy_fixture(root)
     rc.write_text("\n".join(rows) + "\n")
+
+
+def check_agh_socket_observation(root):
+    """Exercise the real orphan guard with both socket states, not host port luck."""
+    chain = root / "tmp/vward-dns-chain"
+    rc = root / "emu/running-config"
+    initial = rc.read_text().splitlines()
+    before = len(ndmc_changes(root))
+    since = chain / "orphan.65053.since"
+    command = ("VWARD_DNS_ORPHAN_EVERY_MIN=0 VWARD_DNS_ORPHAN_SETTLE=0 "
+               "/opt/bin/vward-ads-privacy-dns-guard.sh orphan")
+    select_legacy_fixture(root)
+    chain.mkdir(parents=True, exist_ok=True)
+    since.write_text(f"{int(time.time()) - 660}\n")
+    try:
+        # Even an old absence observation must be cleared when the modeled socket exists.
+        status, out, _ = sh(root, command)
+        if status != 0 or since.exists() or rc.read_text().splitlines() != initial:
+            raise RuntimeError(f"healthy orphan socket view did not clear the stale observation: {out}")
+        # A closed socket is genuinely observable. The first look only records absence.
+        (root / "emu/fault-agh-down").touch()
+        status, out, _ = sh(root, command)
+        if status != 0 or not since.exists() or rc.read_text().splitlines() != initial:
+            raise RuntimeError(f"closed orphan socket view did not record absence: {out}")
+        since.write_text(f"{int(time.time()) - 660}\n")
+        status, out, _ = sh(root, command)
+        if status != 0 or rc.read_text().splitlines() != [line for line in initial if line != AGH_LINE]:
+            raise RuntimeError(f"confirmed orphan socket was not removed exactly: {out}")
+        # A healthy response alone is not enough: the fixture process has actual executable
+        # identity and both modeled socket owners match it, so normal tick can restore it.
+        (root / "emu/fault-agh-down").unlink()
+        for _ in range(3):
+            status, out, _ = sh(root, "/opt/bin/vward-ads-privacy-dns-guard.sh tick")
+            if status != 0:
+                raise RuntimeError(f"orphan restoration tick failed: {out}")
+        changes = [c for c in ndmc_changes(root)[before:] if c != "system configuration save"]
+        if rc.read_text().splitlines() != initial or changes != [AGH_REMOVE, AGH_LINE]:
+            raise RuntimeError(f"orphan restoration did not perform exactly one remove/restore: {changes}")
+        print("AGH_SOCKET_VIEW=PASS healthy clears stale absence, closed port detected and restored", flush=True)
+    finally:
+        (root / "emu/fault-agh-down").unlink(missing_ok=True)
+        setup_agh_scenario(root, "healthy")
 
 
 def set_faults(root, flags, minute):
@@ -373,6 +444,7 @@ def main():
     agh_proc = None
     try:
         agh_proc = start_agh_fixture(root)
+        check_agh_socket_observation(root)
         sh(root, "/opt/etc/init.d/S91vward-route-engine start")
         # The lock of a job killed with SIGKILL (a process that is gone): the next run takes it over.
         gone = subprocess.Popen(["true"]); gone.wait()

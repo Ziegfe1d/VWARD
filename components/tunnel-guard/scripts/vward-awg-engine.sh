@@ -348,22 +348,35 @@ engine_pids() {
     done
 }
 
+# A slot owner is a live engine with the exact -c argument. The start time
+# distinguishes a PID recycled between TERM and KILL. Never trust a stale PID file.
+slot_process_start() {
+    sp_p=$1 sp_slot=$2 sp_proc=${VWARD_PROC:-/proc}
+    [ "$(cat "$sp_proc/$sp_p/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-vward-awg}" ] || return 1
+    sp_stat=$(cat "$sp_proc/$sp_p/stat" 2>/dev/null) || return 1
+    sp_stat=${sp_stat##*) }
+    set -- $sp_stat
+    [ "$#" -ge 20 ] || return 1
+    case "$1" in Z|X|x) return 1 ;; esac
+    sp_start=${20}
+    case "$sp_start" in ''|*[!0-9]*) return 1 ;; esac
+    tr '\000' '\n' 2>/dev/null < "$sp_proc/$sp_p/cmdline" |
+        awk -v c="$ENGINE_ETC/t$sp_slot.conf" 'p=="-c" && $0==c {found=1} {p=$0} END {exit !found}' || return 1
+    printf '%s\n' "$sp_start"
+}
+
 procs_of() {
     for po_p in $(engine_pids); do
-        ! cmdline_has "$po_p" "$ENGINE_ETC/t$1.conf" || echo "$po_p"
+        slot_process_start "$po_p" "$1" >/dev/null || continue
+        echo "$po_p"
     done
 }
 
-# pid_of SLOT: the tunnel's program while it runs (a zombie left by a kill is not running);
-# found by its configuration when the pid file is stale.
+# pid_of SLOT: the tunnel's program while it runs, found by its own configuration.
 pid_of() {
     p=$(cat "$ENGINE_RUN/t$1.pid" 2>/dev/null)
     case "$p" in ''|*[!0-9]*) p= ;; esac
-    if [ -n "$p" ]; then
-        s=$(cat "${VWARD_PROC:-/proc}/$p/stat" 2>/dev/null) || p=
-        s=${s##*) }
-        case "$s" in Z*|X*) p= ;; esac
-    fi
+    [ -z "$p" ] || slot_process_start "$p" "$1" >/dev/null || p=
     [ -n "$p" ] || p=$(procs_of "$1" | head -n 1)
     [ -n "$p" ] || return 1
     echo "$p" > "$ENGINE_RUN/t$1.pid" 2>/dev/null
@@ -446,13 +459,32 @@ recent() {
 }
 
 stop_one() {
-    # The pid file's program and any other copy on the same configuration.
-    pf=$(cat "$ENGINE_RUN/t$1.pid" 2>/dev/null)
-    case "$pf" in ''|*[!0-9]*) pf= ;; esac
-    # A pid from the file only when it still is the tunnel's program (pids are reused).
-    [ -z "$pf" ] || [ "$(cat "${VWARD_PROC:-/proc}/$pf/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-vward-awg}" ] || pf=
-    ps_=$( { [ -z "$pf" ] || echo "$pf"; procs_of "$1"; } | sort -u | tr '\n' ' ')
-    [ -z "$ps_" ] || { kill $ps_ 2>/dev/null; sleep 1; kill -9 $ps_ 2>/dev/null; }
+    # Capture only the current slot's owners. Revalidate each PID and start time
+    # before signalling it; a reused PID or a different slot is not ours to kill.
+    so_tokens=$(for so_pid in $(procs_of "$1"); do
+        so_start=$(slot_process_start "$so_pid" "$1") || continue
+        printf '%s:%s\n' "$so_pid" "$so_start"
+    done)
+    for so_token in $so_tokens; do
+        so_pid=${so_token%:*}
+        [ "$(slot_process_start "$so_pid" "$1")" = "${so_token#*:}" ] || continue
+        kill "$so_pid" 2>/dev/null || :
+    done
+    [ -z "$so_tokens" ] || sleep 1
+    for so_token in $so_tokens; do
+        so_pid=${so_token%:*}
+        [ "$(slot_process_start "$so_pid" "$1")" = "${so_token#*:}" ] || continue
+        kill -9 "$so_pid" 2>/dev/null || :
+    done
+    # Sending SIGKILL is not proof of death. Do not remove the state/PID or
+    # start on the same adapter until no live owner can be found. Bound a
+    # stalled stop separately from the unchanged handshake wait.
+    so_wait=0
+    while [ -n "$(procs_of "$1")" ]; do
+        [ "$so_wait" -lt 3 ] || { log "slot=$1 stop not confirmed"; return 1; }
+        so_wait=$((so_wait+1))
+        sleep 1
+    done
     rm -f "$ENGINE_RUN/t$1.pid" "$ENGINE_RUN/t$1.state"
 }
 
@@ -492,7 +524,7 @@ op_add() {
     (umask 077; tr -d '\r' < "$conf" > "$ENGINE_ETC/t$n.conf") || die write_failed
     "$BIN" -n -c "$ENGINE_ETC/t$n.conf" >/dev/null 2>&1 || { rm -f "$ENGINE_ETC/t$n.conf"; die conf_rejected; }
     # Keenetic makes the connection and its adapter first; the program attaches to it.
-    undo() { stop_one "$n"; ndm "no interface $name" >/dev/null 2>&1; rm -f "$ENGINE_ETC/t$n.conf" "$ENGINE_RUN/t$n.err"; }
+    undo() { stop_one "$n" || die engine_stop_failed; ndm "no interface $name" >/dev/null 2>&1; rm -f "$ENGINE_ETC/t$n.conf" "$ENGINE_RUN/t$n.err"; }
     step router
     for c in "interface $name" "interface $name description \"$desc\"" "interface $name ip address $addr" \
              "interface $name security-level public" "interface $name ip tcp adjust-mss pmtu" "interface $name up"; do
@@ -537,17 +569,18 @@ op_replace() {
     oaddr=$(conf_address "$cur")
     (umask 077; cp "$cur" "$old") || { rm -f "$new"; die write_failed; }
     restore() {
+        # Never change the configuration of an owner we have not stopped.
+        stop_one "$n" || die engine_stop_failed
         mv -f "$old" "$cur"
         [ "$oaddr" = "$addr" ] || ndm "interface $name ip address $oaddr" >/dev/null 2>&1
-        stop_one "$n"
         [ -e "$ENGINE_ETC/t$n.off" ] || start_one "$n" "$name"
     }
     step router
+    stop_one "$n" || { rm -f "$new" "$old"; die engine_stop_failed; }
     if [ "$oaddr" != "$addr" ]; then
-        ndm "interface $name ip address $addr" || { rm -f "$new" "$old"; die router_rejected; }
+        ndm "interface $name ip address $addr" || { rm -f "$new" "$old"; [ -e "$ENGINE_ETC/t$n.off" ] || start_one "$n" "$name"; die router_rejected; }
     fi
-    mv -f "$new" "$cur" || { rm -f "$old"; die write_failed; }
-    stop_one "$n"
+    mv -f "$new" "$cur" || { restore; rm -f "$new"; die write_failed; }
     nohs=0
     if [ ! -e "$ENGINE_ETC/t$n.off" ]; then
         step program
@@ -576,7 +609,7 @@ op_remove() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     ndm "no interface $1" && ndm "system configuration save" || die router_rejected
     rm -f "$ENGINE_ETC/t$n.conf" "$ENGINE_ETC/t$n.wp" "$ENGINE_ETC/t$n.off" "$ENGINE_RUN/t$n.err"
     awk -F'\t' -v p="$1" '$2 != p' "$TUNNELS" > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
@@ -630,7 +663,7 @@ op_supervise() {
         [ -e "$ENGINE_RUN/t$n.down" ] || continue
         if recent "$n"; then rm -f "$ENGINE_RUN/t$n.down"; continue; fi
         restart_due "$n" "$name" || continue
-        stop_one "$n"
+        stop_one "$n" || continue
         start_one "$n" "$name" && started=$((started + 1)) && log "restarted $name on its adapter"
     done < "$TUNNELS"
     [ "$started" = 0 ] && echo "result=unchanged" || echo "result=changed"
@@ -651,7 +684,7 @@ op_restart() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     step program
     start_one "$n" "$1" || die engine_start_failed
     step handshake
@@ -671,7 +704,7 @@ op_start() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     start_one "$n" "$1" || die engine_start_failed
     log "started $1 by request"
     echo "result=changed"
@@ -679,7 +712,9 @@ op_start() {
 
 op_stop() {
     [ -f "$TUNNELS" ] || { echo "result=unchanged"; return 0; }
-    while IFS="$(printf '\t')" read -r n name port desc; do stop_one "$n"; done < "$TUNNELS"
+    stop_failed=0
+    while IFS="$(printf '\t')" read -r n name port desc; do stop_one "$n" || stop_failed=1; done < "$TUNNELS"
+    [ "$stop_failed" = 0 ] || die engine_stop_failed
     echo "result=changed"
 }
 
@@ -707,7 +742,7 @@ op_disable() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     : > "$ENGINE_ETC/t$n.off" || die write_failed
     log "disabled $1"
     echo "result=changed"
