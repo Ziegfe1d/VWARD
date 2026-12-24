@@ -1641,7 +1641,16 @@ vward_profile_load()
 {
     _vp_unresolved_tunnel=0
     vward_first_tunnel_pending && { vward_profile_error "first tunnel recovery pending"; return 1; }
-    _vward_profile_load_topology
+    if [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] || [ -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ]; then
+        vward_profile_error "last owned tunnel paused"; return 1
+    fi
+    _vward_profile_load_topology || return $?
+    # The pause journal is atomically renamed to/from the pending journal.
+    # Check both again after topology, so a concurrent transition cannot
+    # return a previously computed full-VPN profile as ready.
+    vward_first_tunnel_pending && return 1
+    [ ! -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] && [ ! -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] || return 1
+    return 0
 }
 
 _vward_profile_load_topology()
@@ -1914,4 +1923,119 @@ vward_setup_native_clear()
     LC_ALL=C awk 'NR==FNR {known[$0]=1; next}
         /^interface / {if (NF!=2 || !($2 in known) || seen[$2]++) bad=1}
         END {exit bad?1:0}' "$_sc/interfaces" "$_sc/a"
+)
+
+# A distinct read-only provider topology capability. Consumers must opt into
+# this API explicitly; never promote the existing full routing profile or
+# supply a WAN device in place of a VPN. Zero VPN and no native protected
+# dependencies are independently verified; provider traffic is not a proof
+# that VPN-protected flows can be sent there.
+# A paused configured tunnel is not zero inventory. Verify its saved state,
+# independent live identity and lack of forwarding rows before considering
+# any ordinary-provider operation. The full profile remains gated.
+vward_paused_values()
+(
+    vward_first_tunnel_pending && return 1
+    _pv_dir=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+    [ -d "$_pv_dir" ] && [ ! -L "$_pv_dir" ] && [ -O "$_pv_dir" ] || return 1
+    for _pv_file in before after receipt last-delete operation profile.before; do
+        [ -f "$_pv_dir/$_pv_file" ] && [ ! -L "$_pv_dir/$_pv_file" ] && [ -O "$_pv_dir/$_pv_file" ] || return 1
+    done
+    _pv_kind=wireguard
+    case "$(cat "$_pv_dir/operation")" in pause) ;; vless-pause) _pv_kind=opkgtun ;; *) return 1 ;; esac
+    cmp -s "$VWARD_DEVICE_CONFIG" "$_pv_dir/profile.before" || return 1
+    _pv_name=$(cat "$_pv_dir/last-delete"); _pv_dev=$(sed -n 's/^device=//p' "$_pv_dir/receipt")
+    vward_valid_ndm_name "$_pv_name" && vward_valid_ifname "$_pv_dev" || return 1
+    if [ "$_pv_kind" = opkgtun ]; then
+        [ -f "$_pv_dir/token" ] && [ ! -L "$_pv_dir/token" ] && [ -O "$_pv_dir/token" ] || return 1
+        "${VWARD_VLESS_ENGINE_BIN:-/opt/bin/vward-vless-engine.sh}" adoption-observed "$_pv_name" "$(cat "$_pv_dir/token")" >/dev/null 2>&1 || return 1
+    fi
+    _pv_tmp=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vward-paused-proof.XXXXXX") || return 1
+    trap 'rm -rf "$_pv_tmp"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    vward_setup_native_read 'show running-config' "$_pv_tmp/r" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$_pv_tmp/s" frame &&
+      vward_setup_native_read 'show running-config' "$_pv_tmp/r2" frame &&
+      cmp -s "$_pv_dir/after" "$_pv_tmp/r" && cmp -s "$_pv_dir/after" "$_pv_tmp/s" && cmp -s "$_pv_dir/after" "$_pv_tmp/r2" || return 1
+    # Obtain ordinary WAN/LAN identity independently of the full profile gate.
+    _vward_profile_load_topology >/dev/null 2>&1 || :
+    vward_valid_ifname "${VWARD_WAN_DEVICE:-}" && vward_valid_ipv4 "${VWARD_LAN_ADDRESS:-}" &&
+      [ "$VWARD_WAN_DEVICE" != "$_pv_dev" ] && [ "$(vward_discover_wan_device)" = "$VWARD_WAN_DEVICE" ] || return 1
+    _pv_wan=${VWARD_WAN_INTERFACE:-}; [ -n "$_pv_wan" ] || _pv_wan=$(vward_map_ndm_for_kernel "${_vp_devmap:-}" "$VWARD_WAN_DEVICE")
+    vward_valid_ndm_name "$_pv_wan" || return 1
+    _pv_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    _pv_inv=$(vward_rci_get show/interface 4) || return 1
+    printf '%s' "$_pv_inv" | "$_pv_jq" -es --arg n "$_pv_name" --arg w "$_pv_wan" --arg type "$_pv_kind" '
+      length==1 and (.[0]|type=="object" and length>1 and length<=128 and
+      has($n) and .[$n].id==$n and .[$n].state=="down" and (.[$n].type|ascii_downcase)==$type and
+      has($w) and .[$w]["security-level"]=="public" and all(to_entries[]; .key==$n or ((.value.type|ascii_downcase) as $t |
+      ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    _pv_wn=$(vward_rci_get "show/interface/system-name?name=$_pv_wan" 3) || return 1
+    printf '%s' "$_pv_wn" | "$_pv_jq" -es --arg d "$VWARD_WAN_DEVICE" 'length==1 and (.[0] | (if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || return 1
+    for _pv_if in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$_pv_if" ] && [ -r "$_pv_if/uevent" ] || return 1
+        case "${_pv_if##*/}" in "$_pv_dev"|"$VWARD_WAN_DEVICE") continue ;; esac
+        vward_is_tunnel_sysfs "${_pv_if##*/}" && return 1
+    done
+    for _pv_f in inet inet6; do
+        (ulimit -f 2048; timeout 5 ip -f "$_pv_f" -o route list table all) > "$_pv_tmp/route" 2> "$_pv_tmp/err" || return 1
+        [ ! -s "$_pv_tmp/err" ] && [ "$(wc -c < "$_pv_tmp/route")" -lt 1048576 ] || return 1
+        awk -v d="$_pv_dev" '{for(i=1;i<NF;i++)if($i=="dev" && $(i+1)==d)bad=1} END{exit bad?1:0}' "$_pv_tmp/route" || return 1
+        (ulimit -f 32; timeout 4 ip -f "$_pv_f" -o rule list) > "$_pv_tmp/rule" 2> "$_pv_tmp/err" || return 1
+        [ ! -s "$_pv_tmp/err" ] && [ "$(wc -c < "$_pv_tmp/rule")" -lt 16384 ] || return 1
+        awk -v d="$_pv_dev" '{for(i=1;i<=NF;i++)if($i==d)bad=1} END{exit bad?1:0}' "$_pv_tmp/rule" || return 1
+    done
+    _pv_bind=$(vward_console_bind_values) || return 1
+    printf '%s %s %s\n' "$_pv_bind" "$_pv_wan" "$VWARD_WAN_DEVICE"
+)
+
+vward_no_vpn_values()
+(
+    if [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] || [ -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ]; then
+        vward_paused_values; return $?
+    fi
+    _nv=$(vward_setup_values) && vward_setup_native_clear || return 1
+    printf '%s\n' "$_nv"
+)
+
+# Provider-only callers explicitly choose this capability. Route mutation and
+# VPN-dependent workers retain vward_profile_load, so a failed tunnel can
+# never be treated as WAN. Do not call this from the generic routing loader.
+vward_provider_profile_load()
+{
+    VWARD_PROFILE_MODE=unknown
+    _np=$(vward_no_vpn_values) || return 1
+    _vp_unresolved_tunnel=0
+    vward_first_tunnel_pending && return 1
+    if [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ]; then
+        _vward_profile_load_topology >/dev/null 2>&1 || :
+        [ -z "${VWARD_TUNNEL_INTERFACE:-}" ] || [ "$VWARD_TUNNEL_INTERFACE" = "$(cat "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused/last-delete")" ] || return 1
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+    else
+        if _vward_profile_load_topology >/dev/null 2>&1; then return 1; fi
+        [ "${_vp_unresolved_tunnel:-0}" = 1 ] && [ -z "${VWARD_TUNNEL_INTERFACE:-}" ] &&
+            [ -z "${VWARD_TUNNEL_DEVICE:-}" ] && [ -z "${VWARD_POLICY_GROUP:-}" ] || return 1
+    fi
+    set -- $_np
+    [ "$#" = 4 ] && [ "$1" = "$VWARD_LAN_ADDRESS" ] && [ "$2" = "$VWARD_CONSOLE_PORT" ] &&
+        [ "$4" = "$VWARD_WAN_DEVICE" ] || return 1
+    VWARD_WAN_INTERFACE=$3
+    VWARD_PROFILE_MODE=provider-only
+    export VWARD_PROFILE_MODE VWARD_RCI_BASE VWARD_CONSOLE_PORT VWARD_WAN_DEVICE VWARD_WAN_INTERFACE
+    export VWARD_LAN_DEVICE VWARD_LAN_ADDRESS VWARD_LAN_SUBNET VWARD_DNS_SERVER VWARD_PROBE_DNS
+    return 0
+}
+
+# Read-only numeric lookup proves the router's provider path, not client
+# delivery. Refuse an unavailable, ambiguous or different device. Callers
+# must request an ordinary/direct probe; no protected DNS domain uses this
+# function as a fallback. BusyBox does not implement JSON or ip route test.
+vward_provider_route_get()
+(
+    [ "$#" = 1 ] && vward_valid_ipv4 "$1" || return 1
+    vward_provider_profile_load || return 1
+    _pr=$(timeout 3 ip -f inet route get "$1") || return 1
+    printf '%s\n' "$_pr" | awk -v t="$1" -v d="$VWARD_WAN_DEVICE" '
+        NF {if(++n!=1 || $1!=t)bad=1; for(i=1;i<NF;i++)if($i=="dev"){dev++;if($(i+1)!=d)bad=1}}
+        END {if(!bad&&n==1&&dev==1)print "provider "d; else exit 1}'
 )

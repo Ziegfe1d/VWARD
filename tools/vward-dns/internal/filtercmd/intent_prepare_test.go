@@ -98,3 +98,28 @@ func TestSavedIntentRechecksAfterBootstrap(t *testing.T) {
 		t.Fatal("stale intent admitted after bootstrap")
 	}
 }
+
+func TestSavedIntentNativeScopes(t *testing.T) {
+	dir := t.TempDir()
+	a, b, c := filepath.Join(dir, "intent"), filepath.Join(dir, "catalog"), filepath.Join(dir, "inventory")
+	for p, v := range map[string]string{a: "VWARD_DOH_INTENT_V1\t1\nfirst\ts1\tauto\nsecond\ts1\tisp\nthird\ts1\twait\n", b: "VWARD_DOH_CATALOG_V1\t1\ns1\thttps://a.example/dns-query\n", c: `{"schema":1,"services":[{"id":"first","domains":["one.test","api.one.test"]},{"id":"second","domains":["two.test"]},{"id":"third","domains":["three.test","three.example"]}]}`} {
+		if e := os.WriteFile(p, []byte(v), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	digest, scopes, e := SavedIntentNativeScopes(a, b, c, []string{"one.test", "three.test"})
+	if e != nil || len(scopes) != 3 || scopes[0] != (NativeServiceScope{ID: "first", Mode: "auto", Exit: "vpn"}) || scopes[1].Exit != "isp" || scopes[2].Exit != "mixed" {
+		t.Fatalf("bad independent scope: %v %+v", e, scopes)
+	}
+	want, e := CurrentIntentDigest(a, b, c)
+	if e != nil || want != digest {
+		t.Fatal("wrong selection", e)
+	}
+	_, scopes, e = SavedIntentNativeScopes(a, b, c, []string{"api.two.test"})
+	if e != nil || scopes[1].Exit != "mixed" {
+		t.Fatal("parent overlap exposed as provider", e, scopes)
+	}
+	if _, _, e = SavedIntentNativeScopes(a, b, c, []string{"*invalid zone"}); e == nil {
+		t.Fatal("accepted invalid snapshot")
+	}
+}

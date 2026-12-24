@@ -43,6 +43,17 @@ func NewServiceCatalog(services []CatalogService) (*ServiceCatalog, error) {
 	return index, nil
 }
 
+// ServiceIDs returns all catalog identities, including services with no
+// functional local binding. Used only to detect alias ambiguity.
+func (c *ServiceCatalog) ServiceIDs() []string {
+	ids := make([]string, 0, len(c.domains))
+	for id := range c.domains {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 // ServiceForHost maps a captured DNS name to at most one service. A catalog
 // match establishes scope eligibility, independently of probes and policy.
 func (c *ServiceCatalog) ServiceForHost(raw string) string { return c.serviceForHost(raw, false) }

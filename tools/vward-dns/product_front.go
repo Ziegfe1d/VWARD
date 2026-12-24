@@ -163,46 +163,48 @@ func frontNoBindings(raw []byte) bool {
 	n, e := strconv.ParseUint(f[1], 10, 32)
 	return e == nil && n > 0 && n <= 99999999 && strconv.FormatUint(n, 10) == f[1]
 }
-func frontDoHChoice(zones []string, previousActive bool) (string, string, bool, error) {
+func frontDoHChoice(zones []string, previousActive bool) (string, string, []filtercmd.NativeServiceScope, error) {
 	raw, exists, e := frontPrivateInput(frontIntent)
 	if e != nil {
-		return "", "", false, e
+		return "", "", nil, e
 	}
 	if !exists {
 		if previousActive {
-			return "", "", false, errors.New("previously selected DoH intent missing")
+			return "", "", nil, errors.New("previously selected DoH intent missing")
 		}
-		return "none", "", false, nil
+		return "none", "", nil, nil
 	}
 	if frontNoBindings(raw) {
-		return "none:" + fmt.Sprintf("%x", sha256.Sum256(raw)), "", false, nil
+		return "none:" + fmt.Sprintf("%x", sha256.Sum256(raw)), "", nil, nil
 	}
 	inv := frontBundled
 	if _, e := os.Lstat(frontFetched); e == nil {
 		inv = frontFetched
 	} else if !os.IsNotExist(e) {
-		return "", "", false, e
+		return "", "", nil, e
 	}
-	if len(zones) > 0 {
-		if s, e := filtercmd.SavedIntentSelection(frontIntent, frontCatalog, inv, func(n string) bool { return inScope(n, zones) }); e == nil {
-			return s, inv, true, nil
+	selection, scopes, e := filtercmd.SavedIntentNativeScopes(frontIntent, frontCatalog, inv, zones)
+	if e != nil || len(scopes) == 0 {
+		return "", "", nil, errors.New("selected service crosses native protected scope or is incomplete")
+	}
+	for _, scope := range scopes {
+		if scope.Exit == "mixed" {
+			return "", "", nil, errors.New("selected service crosses native protected scope or is incomplete")
 		}
 	}
-	s, e := filtercmd.SavedIntentSelection(frontIntent, frontCatalog, inv, func(n string) bool {
-		if inScope(n, zones) {
+	return selection, inv, scopes, nil
+}
+
+func equalFrontScopes(a, b []filtercmd.NativeServiceScope) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
 			return false
 		}
-		for _, z := range zones {
-			if inScope(z, []string{n}) {
-				return false
-			}
-		}
-		return true
-	})
-	if e != nil {
-		return "", "", false, errors.New("selected service crosses native protected scope or is incomplete")
 	}
-	return s, inv, false, nil
+	return true
 }
 func frontBootstrap(u upstream.Upstream) func(string) (netip.Addr, error) {
 	return func(host string) (netip.Addr, error) {
@@ -259,6 +261,9 @@ type frontDispatch struct {
 	expires         time.Time
 	normalUp, vpnUp upstream.Upstream
 	dohViaVPN       bool
+	mixedRoutes     map[string]bool // non-nil only when both existing exits are in use
+	mixedVPNDevice  string
+	mixedVPNIndex   int
 	dohInventory    string
 	fallback        *frontDoHFallback
 }
@@ -340,7 +345,7 @@ func (l *frontLive) renew(p nativeFrontObservation, selection string) bool {
 	if d == nil || d.selection != selection || d.native.Ordinary != p.Ordinary || strings.Join(d.native.OrdinaryServers, "\n") != strings.Join(p.OrdinaryServers, "\n") || d.native.OrdinaryDevice != p.OrdinaryDevice || d.native.VPNDevice != p.VPNDevice || d.native.VPNTunnel != p.VPNTunnel || strings.Join(d.native.Zones, "\n") != strings.Join(p.Zones, "\n") {
 		return false
 	}
-	if d.plan != nil && d.native.ConfigSHA != p.ConfigSHA {
+	if d.plan != nil && (d.native.ConfigSHA != p.ConfigSHA || !d.mixedInterfaceVerified(p)) {
 		return false
 	}
 	d.native = p
@@ -378,7 +383,19 @@ func verifiedFrontOrdinary(p nativeFrontObservation, dial dialContext, proof fun
 	}
 	return servers, nil
 }
-func buildFrontDispatch(p nativeFrontObservation, selection, inv string, dohVPN bool, filter *globalFilterController) (*frontDispatch, error) {
+func buildFrontDispatch(p nativeFrontObservation, selection, inv string, scopes []filtercmd.NativeServiceScope, filter *globalFilterController) (*frontDispatch, error) {
+	var includesWAN, includesVPN bool
+	for _, scope := range scopes {
+		switch scope.Exit {
+		case "vpn":
+			includesVPN = true
+		case "isp":
+			includesWAN = true
+		default:
+			return nil, errors.New("service crosses native scope")
+		}
+	}
+	dohVPN := includesVPN && !includesWAN
 	normalDial, e := globalBoundDialer(p.OrdinaryDevice, false)
 	if e != nil {
 		return nil, e
@@ -443,12 +460,33 @@ func buildFrontDispatch(p nativeFrontObservation, selection, inv string, dohVPN 
 			return nil, err
 		}
 		d.statusDevice, d.statusIndex = dev, index
-		d.plan, _, e = filtercmd.OpenIntentServicePlan(frontIntent, frontCatalog, inv, eligible, &tls.Config{MinVersion: tls.VersionTLS12}, filtercmd.DialContext(dial), frontBootstrap(bootstrap))
+		if includesWAN && includesVPN {
+			if vdial == nil || vpnUp == nil {
+				return nil, errors.New("second selected DoH path unverified")
+			}
+			dev2, idx2, err := frontDoHInterface(p, true)
+			if err != nil {
+				return nil, err
+			}
+			d.mixedVPNDevice, d.mixedVPNIndex = dev2, idx2
+			paths := map[string]filtercmd.NativeDNSPath{"isp": {Dial: filtercmd.DialContext(normalDial), Bootstrap: frontBootstrap(normal)}, "vpn": {Dial: filtercmd.DialContext(vdial), Bootstrap: frontBootstrap(vpnUp)}}
+			var checked []filtercmd.NativeServiceScope
+			d.plan, checked, e = filtercmd.OpenRoutedIntentServicePlan(frontIntent, frontCatalog, inv, p.Zones, paths, &tls.Config{MinVersion: tls.VersionTLS12})
+			if e != nil || !equalFrontScopes(scopes, checked) {
+				return nil, errors.New("selected DoH scopes changed")
+			}
+			d.mixedRoutes = map[string]bool{}
+			for _, sc := range scopes {
+				d.mixedRoutes[sc.ID] = sc.Exit == "vpn"
+			}
+		} else {
+			d.plan, _, e = filtercmd.OpenIntentServicePlan(frontIntent, frontCatalog, inv, eligible, &tls.Config{MinVersion: tls.VersionTLS12}, filtercmd.DialContext(dial), frontBootstrap(bootstrap))
+		}
 		if e != nil || d.plan.Selection() != selection {
 			return nil, errors.New("selected DoH path unverified")
 		}
 		dev, index, err = frontDoHInterface(p, dohVPN)
-		if err != nil || dev != d.statusDevice || index != d.statusIndex {
+		if err != nil || dev != d.statusDevice || index != d.statusIndex || !d.mixedInterfaceVerified(p) {
 			return nil, errors.New("selected DoH interface identity changed")
 		}
 	}
@@ -655,7 +693,7 @@ func refreshFront(ctx context.Context, o frontOwner, live *frontLive, filter *gl
 	if e != nil {
 		return e
 	}
-	selection, inv, viaVPN, e := frontDoHChoice(p.Zones, old)
+	selection, inv, scopes, e := frontDoHChoice(p.Zones, old)
 	if e != nil {
 		return e
 	}
@@ -668,7 +706,7 @@ func refreshFront(ctx context.Context, o frontOwner, live *frontLive, filter *gl
 	// An observed replacement must not leave the previous temporary fallback
 	// lease active during candidate construction and independent readback.
 	live.hold()
-	d, e := buildFrontDispatch(p, selection, inv, viaVPN, filter)
+	d, e := buildFrontDispatch(p, selection, inv, scopes, filter)
 	if e != nil {
 		return e
 	}
@@ -684,8 +722,8 @@ func refreshFront(ctx context.Context, o frontOwner, live *frontLive, filter *gl
 		prev := live.routes
 		if err := admitFrontSelection(d, prev, old, frontRuntimeDir, originKey, allowed, func() bool {
 			current, err := readNativeFront(ctx, o)
-			dev, idx, ie := frontDoHInterface(current, viaVPN)
-			return err == nil && ie == nil && frontSameNative(current, d.native) && dev == d.statusDevice && idx == d.statusIndex
+			dev, idx, ie := frontDoHInterface(current, d.dohViaVPN)
+			return err == nil && ie == nil && frontSameNative(current, d.native) && dev == d.statusDevice && idx == d.statusIndex && d.mixedInterfaceVerified(current)
 		}); err != nil {
 			d.close()
 			return err
@@ -700,8 +738,8 @@ func refreshFront(ctx context.Context, o frontOwner, live *frontLive, filter *gl
 		d.close()
 		return errors.New("front sources changed")
 	}
-	again, _, _, e := frontDoHChoice(p.Zones, old)
-	if e != nil || again != selection {
+	again, _, checkedScopes, e := frontDoHChoice(p.Zones, old)
+	if e != nil || again != selection || !equalFrontScopes(scopes, checkedScopes) {
 		d.close()
 		return errors.New("front selection changed")
 	}

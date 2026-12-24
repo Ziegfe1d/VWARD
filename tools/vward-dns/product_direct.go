@@ -41,7 +41,11 @@ type directInventory struct {
 	path    string
 	hash    [32]byte
 	iface   string
+	ifindex int
 	address netip.Addr
+	prefix  netip.Prefix
+	all     bool
+	locals  map[netip.Addr]bool
 	expires time.Time
 	clients map[netip.Addr]directClient
 	relays  map[netip.Addr]bool
@@ -66,8 +70,8 @@ func readDirectFile(path string) ([]byte, error) {
 	return raw, nil
 }
 func directLocalPrefix(iface string, address netip.Addr) (netip.Prefix, error) {
-	no := errors.New("direct inventory requires an up local IPv4 LAN interface")
-	if !address.Is4() || !address.IsPrivate() {
+	no := errors.New("direct inventory requires an up local LAN interface")
+	if !directLANAddress(address) {
 		return netip.Prefix{}, no
 	}
 	i, e := net.InterfaceByName(iface)
@@ -88,12 +92,18 @@ func directLocalPrefix(iface string, address netip.Addr) (netip.Prefix, error) {
 			found = p.Masked()
 		}
 	}
-	if !found.IsValid() || found.Bits() < 16 || found.Bits() > 30 {
+	if !found.IsValid() || (address.Is4() && (found.Bits() < 16 || found.Bits() > 30)) || (address.Is6() && found.Bits() != 64) {
 		return netip.Prefix{}, no
 	}
 	return found, nil
 }
+func directLANAddress(a netip.Addr) bool {
+	return a.IsValid() && a.Zone() == "" && !a.Is4In6() && a.IsGlobalUnicast() && (a.Is6() || a.IsPrivate())
+}
 func parseDirectInventory(raw []byte, prefix netip.Prefix, address netip.Addr, now time.Time) (*directInventory, error) {
+	return parseDirectInventoryMode(raw, prefix, address, now, false)
+}
+func parseDirectInventoryMode(raw []byte, prefix netip.Prefix, address netip.Addr, now time.Time, all bool) (*directInventory, error) {
 	no := errors.New("invalid private direct inventory")
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if !uniqueTokens(d, 0) || d.Decode(new(any)) != io.EOF {
@@ -102,14 +112,17 @@ func parseDirectInventory(raw []byte, prefix netip.Prefix, address netip.Addr, n
 	var f directInventoryFile
 	d = json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if d.Decode(&f) != nil || f.Interface == "" || len(f.Interface) > 15 || f.Expires <= now.Unix() || f.Expires > now.Add(24*time.Hour).Unix() || len(f.Clients) < 1 || len(f.Clients) > 64 || len(f.Relays) > 64 {
+	if d.Decode(&f) != nil || f.Interface == "" || len(f.Interface) > 15 || f.Expires <= now.Unix() || f.Expires > now.Add(24*time.Hour).Unix() || (!all && len(f.Clients) < 1) || len(f.Clients) > 64 || len(f.Relays) > 64 {
 		return nil, no
 	}
-	v := &directInventory{hash: sha256.Sum256(raw), iface: f.Interface, address: address, expires: time.Unix(f.Expires, 0), clients: map[netip.Addr]directClient{}, relays: map[netip.Addr]bool{}}
+	v := &directInventory{hash: sha256.Sum256(raw), iface: f.Interface, address: address, prefix: prefix, all: all, expires: time.Unix(f.Expires, 0), clients: map[netip.Addr]directClient{}, relays: map[netip.Addr]bool{}}
 	valid := func(s string) (netip.Addr, bool) {
 		a, e := netip.ParseAddr(s)
-		if e != nil || !a.Is4() || !a.IsPrivate() || a == address || !prefix.Contains(a) || a == prefix.Masked().Addr() || !a.IsGlobalUnicast() {
+		if e != nil || !directLANAddress(a) || a.BitLen() != address.BitLen() || a == address || !prefix.Contains(a) || a == prefix.Masked().Addr() {
 			return a, false
+		}
+		if a.Is6() {
+			return a, true
 		}
 		b := a.As4()
 		n := prefix.Masked().Addr().As4()
@@ -125,16 +138,16 @@ func parseDirectInventory(raw []byte, prefix netip.Prefix, address netip.Addr, n
 		}
 		v.relays[a] = true
 	}
-	ids := map[filtermeter.ID]bool{}
-	macs := map[string]bool{}
+	ids := map[filtermeter.ID]string{}
+	macs := map[string]filtermeter.ID{}
 	for _, r := range f.Clients {
 		a, ok := valid(r.Address)
 		m, e := net.ParseMAC(r.MAC)
-		if !ok || v.relays[a] || r.ID == 0 || ids[r.ID] || e != nil || len(m) != 6 || m[0]&1 != 0 || m.String() == "00:00:00:00:00:00" || macs[m.String()] || v.clients[a].id != 0 {
+		if !ok || v.relays[a] || r.ID == 0 || e != nil || len(m) != 6 || m[0]&1 != 0 || m.String() == "00:00:00:00:00:00" || v.clients[a].id != 0 || (ids[r.ID] != "" && (a.Is4() || ids[r.ID] != m.String())) || (macs[m.String()] != 0 && (a.Is4() || macs[m.String()] != r.ID)) {
 			return nil, no
 		}
-		ids[r.ID] = true
-		macs[m.String()] = true
+		ids[r.ID] = m.String()
+		macs[m.String()] = r.ID
 		v.clients[a] = directClient{r.ID, m.String()}
 	}
 	return v, nil
@@ -144,24 +157,84 @@ func loadDirectInventory(path string, address netip.Addr) (directPeerGate, error
 	return gate, e
 }
 func loadDirectInventoryPinned(path string, address netip.Addr) (directPeerGate, string, error) {
-	raw, e := readDirectFile(path)
+	d, e := readPinnedDirectInventory(path, address)
 	if e != nil {
 		return nil, "", e
+	}
+	return d.peer, fmt.Sprintf("%x", d.hash), nil
+}
+func readPinnedDirectInventory(path string, address netip.Addr) (*directInventory, error) {
+	return readPinnedDirectInventoryMode(path, address, false)
+}
+func readPinnedDirectInventoryMode(path string, address netip.Addr, all bool) (*directInventory, error) {
+	raw, e := readDirectFile(path)
+	if e != nil {
+		return nil, e
 	}
 	var f directInventoryFile
 	if json.Unmarshal(raw, &f) != nil {
-		return nil, "", errors.New("invalid direct inventory")
+		return nil, errors.New("invalid direct inventory")
 	}
 	p, e := directLocalPrefix(f.Interface, address)
 	if e != nil {
-		return nil, "", e
+		return nil, e
 	}
-	d, e := parseDirectInventory(raw, p, address, time.Now())
+	d, e := parseDirectInventoryMode(raw, p, address, time.Now(), all)
 	if e != nil {
-		return nil, "", e
+		return nil, e
 	}
 	d.path = path
-	return d.peer, fmt.Sprintf("%x", d.hash), nil
+	i, e := net.InterfaceByName(d.iface)
+	if e != nil || i.Index <= 0 {
+		return nil, errors.New("direct interface identity unverified")
+	}
+	d.ifindex = i.Index
+	return d, nil
+}
+
+// Both families must refer to the same admitted LAN interface and the same
+// opaque ID must always map to the same MAC across both inventories. This
+// does not infer a v6 identity from the v4 address or MAC alone: each request
+// still requires that family's current observed neighbor and socket proof.
+func consistentDirectPair(a, b *directInventory) bool {
+	if a == nil || b == nil || a.iface != b.iface || !a.address.Is4() || !b.address.Is6() {
+		return false
+	}
+	ids := map[filtermeter.ID]string{}
+	macs := map[string]filtermeter.ID{}
+	for _, d := range []*directInventory{a, b} {
+		for _, r := range d.clients {
+			if (ids[r.id] != "" && ids[r.id] != r.mac) || (macs[r.mac] != 0 && macs[r.mac] != r.id) {
+				return false
+			}
+			ids[r.id] = r.mac
+			macs[r.mac] = r.id
+		}
+	}
+	return len(ids) <= 64
+}
+func loadDirectPair(p4 string, a4 netip.Addr, p6 string, a6 netip.Addr) (directPeerGate, string, string, error) {
+	a, e := readPinnedDirectInventory(p4, a4)
+	if e != nil {
+		return nil, "", "", e
+	}
+	b, e := readPinnedDirectInventory(p6, a6)
+	if e != nil {
+		return nil, "", "", e
+	}
+	if !consistentDirectPair(a, b) {
+		return nil, "", "", errors.New("dual-family direct inventory identity unverified")
+	}
+	digest := directInventoryDigest(a, b, false)
+	return func(p netip.Addr, transport directTransportEvidence) (bool, filtermeter.ID) {
+		if p.Is4() {
+			return a.peer(p, transport)
+		}
+		if p.Is6() && !p.Is4In6() {
+			return b.peer(p, transport)
+		}
+		return false, 0
+	}, digest, a.iface, nil
 }
 
 // Only the bounded independently observed ARP table can corroborate an owner
@@ -196,7 +269,10 @@ func (d *directInventory) peer(a netip.Addr, transport directTransportEvidence) 
 	defer d.mu.Unlock()
 	now := time.Now()
 	r, known := d.clients[a]
-	if !known || d.relays[a] || a == d.address || a.IsLoopback() || !now.Before(d.expires) {
+	if (!known && !d.all) || d.relays[a] || a == d.address || a.IsLoopback() || !now.Before(d.expires) {
+		return false, 0
+	}
+	if d.all && !d.strictTransport(a, transport) {
 		return false, 0
 	}
 	if d.checked.IsZero() || now.Sub(d.checked) >= 2*time.Second || now.Before(d.checked) {
@@ -208,8 +284,14 @@ func (d *directInventory) peer(a netip.Addr, transport directTransportEvidence) 
 			return false, 0
 		}
 		p, e := directLocalPrefix(d.iface, d.address)
-		if e != nil {
+		if e != nil || (d.all && p != d.prefix) {
 			return false, 0
+		}
+		if d.ifindex > 0 {
+			i, e := net.InterfaceByName(d.iface)
+			if e != nil || i.Index != d.ifindex {
+				return false, 0
+			}
 		}
 		locals, e := net.InterfaceAddrs()
 		if e != nil {
@@ -221,34 +303,139 @@ func (d *directInventory) peer(a netip.Addr, transport directTransportEvidence) 
 				localSet[ip.Addr().Unmap()] = true
 			}
 		}
+		d.locals = localSet
 		for a := range d.clients {
 			if !p.Contains(a) || localSet[a] {
 				return false, 0
 			}
 		}
 		d.valid = true
-		f, e := os.Open("/proc/net/arp")
-		if e == nil {
-			b, er := io.ReadAll(io.LimitReader(f, 65537))
-			f.Close()
-			if er == nil && len(b) <= 65536 {
-				d.peers = parseDirectARP(b, d.iface)
+		if d.address.Is6() {
+			d.peers = readDirectNDP(d.iface)
+		} else {
+			f, e := os.Open("/proc/net/arp")
+			if e == nil {
+				b, er := io.ReadAll(io.LimitReader(f, 65537))
+				f.Close()
+				if er == nil && len(b) <= 65536 {
+					d.peers = parseDirectARP(b, d.iface)
+				}
 			}
 		}
 	}
-	if !d.valid {
+	if !d.valid || (d.all && d.locals[a]) {
 		return false, 0
+	}
+	if !known {
+		return true, 0
 	}
 	// The inventory is explicit authorization to serve these addresses on this
 	// LAN. Missing L2 or ingress proof remains unknown. UDP needs the kernel
-	// socket bound to the exact approved interface, in addition to the source
+	// per-packet index or socket bound to the approved interface, in addition to source
 	// address. A mismatched observed link-layer binding remains refused.
 	observed := d.peers[a]
 	if observed != "" && observed != r.mac {
 		return false, 0
 	}
-	if !(transport.tcp || (transport.iface != "" && transport.iface == d.iface)) || observed == "" {
+	if !(transport.tcp || (transport.iface != "" && transport.iface == d.iface) || (d.ifindex > 0 && transport.index == d.ifindex)) || observed == "" {
 		return true, 0
 	}
 	return true, r.id
+}
+
+// The explicit all-LAN gate admits a source only on the exact bound interface,
+// with a unicast address inside the unchanged admitted local prefix. Device
+// identity is a separate assertion; no inventory match means base filter only.
+func (d *directInventory) strictTransport(a netip.Addr, tr directTransportEvidence) bool {
+	if !directLANAddress(a) || a.BitLen() != d.address.BitLen() || !d.prefix.Contains(a) || a == d.prefix.Masked().Addr() || a == d.address || d.ifindex <= 0 {
+		return false
+	}
+	if a.Is4() {
+		b := a.As4()
+		n := d.prefix.Masked().Addr().As4()
+		for i := d.prefix.Bits(); i < 32; i++ {
+			n[i/8] |= byte(1 << (7 - i%8))
+		}
+		if b == n {
+			return false
+		}
+	}
+	if tr.index > 0 && tr.index != d.ifindex {
+		return false
+	}
+	if tr.iface != "" && tr.iface != d.iface {
+		return false
+	}
+	if tr.tcp {
+		return tr.iface == d.iface
+	}
+	return tr.index == d.ifindex || tr.iface == d.iface
+}
+func loadDirectAll(p4 string, a4 netip.Addr, p6 string, a6 netip.Addr) (directPeerGate, string, string, error) {
+	a, e := readPinnedDirectInventoryMode(p4, a4, true)
+	if e != nil {
+		return nil, "", "", e
+	}
+	a.all = true
+	var b *directInventory
+	if a6.IsValid() {
+		b, e = readPinnedDirectInventoryMode(p6, a6, true)
+		if e != nil {
+			return nil, "", "", e
+		}
+		if !consistentDirectPair(a, b) {
+			return nil, "", "", errors.New("all-LAN inventory mismatch")
+		}
+		b.all = true
+	}
+	return func(p netip.Addr, tr directTransportEvidence) (bool, filtermeter.ID) {
+		if p.Is4() {
+			return a.peer(p, tr)
+		}
+		if b != nil && p.Is6() && !p.Is4In6() {
+			return b.peer(p, tr)
+		}
+		return false, 0
+	}, directInventoryDigest(a, b, true), a.iface, nil
+}
+
+// The profile writer and global listener must address the same exact admitted
+// inventory. All-LAN and paired-family scopes are distinct from legacy v4.
+func directInventoryDigest(a, b *directInventory, all bool) string {
+	if a == nil {
+		return ""
+	}
+	if b == nil && !all {
+		return fmt.Sprintf("%x", a.hash)
+	}
+	if b != nil && !consistentDirectPair(a, b) {
+		return ""
+	}
+	h := sha256.New()
+	if all {
+		h.Write([]byte("VWARD-ALL-LAN-V1\n"))
+	} else {
+		h.Write([]byte("VWARD-DUAL-INVENTORY-V1\n"))
+	}
+	h.Write(a.hash[:])
+	if b != nil {
+		h.Write(b.hash[:])
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+func directProfileIdentity(a, b *directInventory, all bool, id filtermeter.ID) string {
+	digest := directInventoryDigest(a, b, all)
+	if digest == "" || id == 0 {
+		return ""
+	}
+	for _, v := range []*directInventory{a, b} {
+		if v != nil {
+			for _, row := range v.clients {
+				if row.id == id {
+					return digest
+				}
+			}
+		}
+	}
+	return ""
 }

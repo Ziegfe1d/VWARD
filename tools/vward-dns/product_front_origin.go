@@ -35,7 +35,15 @@ func frontOriginKey(d *frontDispatch, o frontOwner, stamp, boot string) string {
 		return ""
 	}
 	raw, _ := json.Marshal(d.native) // primitive fields only, deterministic
-	return frontStampDigest(strings.Join([]string{boot, o.Segment, o.Profile, stamp, d.selection, string(raw), dev, strconv.Itoa(d.statusIndex)}, "\x00"))
+	fields := []string{boot, o.Segment, o.Profile, stamp, d.selection, string(raw), dev, strconv.Itoa(d.statusIndex)}
+	if d.mixedRoutes != nil {
+		if d.mixedVPNDevice != d.native.VPNDevice || d.mixedVPNIndex <= 0 {
+			return ""
+		}
+		routes, _ := json.Marshal(d.mixedRoutes)
+		fields = append(fields, string(routes), d.mixedVPNDevice, strconv.Itoa(d.mixedVPNIndex))
+	}
+	return frontStampDigest(strings.Join(fields, "\x00"))
 }
 func saveFrontOrigin(dir, key string, ids map[string]bool, now time.Time) error {
 	if !digestOK(key) || len(ids) == 0 {
@@ -88,7 +96,7 @@ func rearmFrontOrigin(d *frontDispatch, ids map[string]bool, allowed func(string
 	}
 	out := &frontDoHFallback{origin: map[string]bool{}, states: map[string]*scopedFallbackState{}}
 	for _, s := range d.plan.Services() {
-		if ids[s.ID] && frontEligibleFallback(s.Mode, d.dohViaVPN) && d.plan.OrdinaryHealthy(s.ID, frontOrdinary(d), allowed) {
+		if ids[s.ID] && frontEligibleFallback(s.Mode, d.serviceVPN(s.ID)) && d.plan.OrdinaryHealthy(s.ID, frontOrdinary(d, s.ID), allowed) {
 			out.origin[s.ID] = true
 		}
 	}

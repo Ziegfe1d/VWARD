@@ -329,9 +329,23 @@ vward_admission_leave() {
     VWARD_ADMISSION_SELF=
 }
 
+# Route-specific workers cannot enter over a last-tunnel lifecycle gate,
+# including a worker that read the older profile shortly before registration.
+# Provider-only WAN and local DNS/filter/control remain independent.
+vward_vpn_writer_gate() {
+    case "$1" in route-engine|route-reconciler|policy-sync|tunnel-guard|tunnel-health|route-sync|adaptive)
+        _vg_profile=${VWARD_DEVICE_CONFIG:-${VWARD_ROOT_PREFIX:-}/opt/etc/vward/device.conf}
+        for _vg_marker in first-tunnel.pending first-tunnel.paused; do
+            [ ! -e "${_vg_profile%/*}/$_vg_marker" ] && [ ! -L "${_vg_profile%/*}/$_vg_marker" ] || return 75
+        done ;;
+    esac
+    return 0
+}
+
 # A shell worker uses "self" if its actual PID differs from $$.
 vward_admission_enter() {
     va_component=${1:-runtime}
+    vward_vpn_writer_gate "$va_component" || return $?
     va_self=$$
     va_self_mode=${2:-}
     if [ "$va_self_mode" = self ]; then
@@ -380,7 +394,7 @@ vward_admission_enter() {
     VWARD_ADMISSION_SELF=$va_self_mode
     VWARD_ADMISSION_OWNED=1
     [ "${VWARD_ADMISSION_TEST_REQUEST_AFTER_REGISTER:-0}" != 1 ] || printf 'test-request\n' > "$va_request"
-    if [ -e "$va_request" ] || [ -L "$va_request" ] || [ -e "$va_barrier" ] || [ -L "$va_barrier" ]; then
+    if ! vward_vpn_writer_gate "$va_component" || [ -e "$va_request" ] || [ -L "$va_request" ] || [ -e "$va_barrier" ] || [ -L "$va_barrier" ]; then
         vward_admission_leave || return 1
         return 75
     fi

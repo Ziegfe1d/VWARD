@@ -28,3 +28,6 @@ require (
 	golang.org/x/tools v0.37.0 // indirect
 	gonum.org/v1/gonum v0.16.0 // indirect
 )
+
+// Pinned same dnsproxy v0.76.2; only received kernel IFINDEX metadata is exposed.
+replace github.com/AdguardTeam/dnsproxy => ./third_party/dnsproxy

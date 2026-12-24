@@ -117,6 +117,14 @@ doh-fallback-status)
     assert api()["dns_observation"]["states"]=={"chatgpt.com":"provider_dns"}
     marker.touch(); assert "dns_observation" not in api()
     (runtime/"stale").touch(); assert api()["dns_observation"]["scope_exit"]=="isp"
+    # Mixed receipt preserves exactly the verified per-service egress. A map
+    # with a missing or extraneous state is not accepted by the CGI adapter.
+    original_binary=binary.read_text()
+    mixed=original_binary.replace('"scope_exit":"isp"','"scope_exit":"mixed","scope_exits":{{"chatgpt.com":"isp"}}')
+    binary.write_text(mixed.replace('{{"chatgpt.com":"isp"}}','{"chatgpt.com":"isp"}'))
+    obs=api()["dns_observation"]; assert obs["scope_exit"]=="mixed" and obs["scope_exits"]=={"chatgpt.com":"isp"}
+    binary.write_text(mixed.replace('{{"chatgpt.com":"isp"}}','{"foreign":"vpn"}')); assert "dns_observation" not in api()
+    binary.write_text(original_binary)
     fm.unlink(); assert "dns_observation" not in api()
     assert not (t/"ndmc-log").exists()
     del e["VWARD_DNS_BIN"]

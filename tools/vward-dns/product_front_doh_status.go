@@ -30,6 +30,9 @@ type frontDoHReceipt struct {
 	Index       int               `json:"index"`
 	VPN         bool              `json:"vpn"`
 	States      map[string]string `json:"states"`
+	ScopeExits  map[string]string `json:"scope_exits,omitempty"`
+	VPNDevice   string            `json:"vpn_device,omitempty"`
+	VPNIndex    int               `json:"vpn_index,omitempty"`
 }
 
 func frontDoHInterface(p nativeFrontObservation, vpn bool) (string, int, error) {
@@ -70,7 +73,24 @@ func buildFrontDoHReport(d *frontDispatch, o frontOwner, stamp, device string, i
 	if len(states) == 0 || until.Unix() <= now.Unix() {
 		return r, false
 	}
-	return frontDoHReceipt{PID: os.Getpid(), Start: start, Owner: o, Selection: d.selection, NativeSHA: d.native.ConfigSHA, SourceStamp: frontStampDigest(stamp), Checked: d.nativeChecked.Unix(), Until: until.Unix(), Device: device, Index: index, VPN: d.dohViaVPN, States: states}, true
+	r = frontDoHReceipt{PID: os.Getpid(), Start: start, Owner: o, Selection: d.selection, NativeSHA: d.native.ConfigSHA, SourceStamp: frontStampDigest(stamp), Checked: d.nativeChecked.Unix(), Until: until.Unix(), Device: device, Index: index, VPN: d.dohViaVPN, States: states}
+	if d.mixedRoutes != nil {
+		r.ScopeExits = map[string]string{}
+		r.VPNDevice = d.mixedVPNDevice
+		r.VPNIndex = d.mixedVPNIndex
+		for id := range states {
+			v, ok := d.mixedRoutes[id]
+			if !ok {
+				return frontDoHReceipt{}, false
+			}
+			if v {
+				r.ScopeExits[id] = "vpn"
+			} else {
+				r.ScopeExits[id] = "isp"
+			}
+		}
+	}
+	return r, true
 }
 func writeFrontDoHReport(d *frontDispatch, o frontOwner, stamp, device string, index int) {
 	r, ok := buildFrontDoHReport(d, o, stamp, device, index, time.Now())
@@ -94,8 +114,24 @@ func validateFrontDoHReport(r frontDoHReceipt, o frontOwner, selection, stamp st
 	if r.Owner != o || r.Selection != selection || !digestOK(r.Selection) || !digestOK(r.NativeSHA) || r.SourceStamp != frontStampDigest(stamp) || r.Checked > now || r.Checked+60 <= now || r.Until <= now || r.Until > r.Checked+60 || r.PID <= 0 || r.Start == "" || r.Device == "" || r.Index <= 0 || len(r.States) == 0 || len(r.States) > 64 {
 		return false
 	}
+	mixed := len(r.ScopeExits) > 0
+	if mixed {
+		if r.VPN || r.VPNDevice == "" || r.VPNDevice == r.Device || r.VPNIndex <= 0 || r.VPNIndex == r.Index || len(r.ScopeExits) != len(r.States) {
+			return false
+		}
+	} else if r.VPNDevice != "" || r.VPNIndex != 0 {
+		return false
+	}
 	for id, state := range r.States {
-		if id == "" || !(state == "doh" || state == "wait" || state == "cross_exit_hold" || state == "auto_origin_hold" || r.VPN && state == "vpn_dns" || !r.VPN && state == "provider_dns") {
+		vpn := r.VPN
+		if mixed {
+			exit := r.ScopeExits[id]
+			if exit != "isp" && exit != "vpn" {
+				return false
+			}
+			vpn = exit == "vpn"
+		}
+		if id == "" || !(state == "doh" || state == "wait" || state == "cross_exit_hold" || state == "auto_origin_hold" || vpn && state == "vpn_dns" || !vpn && state == "provider_dns") {
 			return false
 		}
 	}
@@ -151,6 +187,13 @@ func frontDoHStatus(args []string) error {
 	if r.VPN {
 		exit = "vpn"
 	}
+	if len(r.ScopeExits) > 0 {
+		_, index, e := frontDoHInterface(nativeFrontObservation{VPNDevice: r.VPNDevice}, true)
+		if e != nil || index != r.VPNIndex || frontInputsStamp(true) != stamp || r.Until <= time.Now().Unix() {
+			return unknown()
+		}
+		exit = "mixed"
+	}
 	return json.NewEncoder(os.Stdout).Encode(struct {
 		Observed           bool              `json:"observed"`
 		Scope              string            `json:"scope"`
@@ -158,5 +201,6 @@ func frontDoHStatus(args []string) error {
 		NativeRouteChanged bool              `json:"native_route_changed"`
 		TTL                int64             `json:"ttl_seconds"`
 		States             map[string]string `json:"states"`
-	}{true, "existing_bound_front_dns_only", exit, false, r.Until - time.Now().Unix(), r.States})
+		ScopeExits         map[string]string `json:"scope_exits,omitempty"`
+	}{true, "existing_bound_front_dns_only", exit, false, r.Until - time.Now().Unix(), r.States, r.ScopeExits})
 }

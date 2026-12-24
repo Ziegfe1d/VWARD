@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
+	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtermeter"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filterpack"
 	"net/netip"
 	"os"
-	"time"
 )
 
 // Operator-only explicit persisted intent. The current recommendation view is
@@ -26,6 +25,9 @@ func deviceProfileCLI(args []string) error {
 	gen := f.String("generation", "", "approved filter generation")
 	inventory := f.String("inventory", "", "private direct client inventory")
 	address := f.String("address", "", "admitted LAN listener address")
+	inventory6 := f.String("inventory6", "", "optional private IPv6 direct client inventory")
+	address6 := f.String("address6", "", "optional admitted IPv6 LAN listener address")
+	allLAN := f.Bool("direct-lan-all", false, "match explicit all-LAN listener scope")
 	id := f.Uint("uid", 0, "opaque verified inventory ID")
 	vendor := f.String("vendor", "", "explicit native.* profile, or none to clear")
 	if e := f.Parse(args[1:]); e != nil {
@@ -35,7 +37,7 @@ func deviceProfileCLI(args []string) error {
 		return errors.New("private filter store required")
 	}
 	if args[0] == "show" {
-		if *expected != "" || *consent != "" || *gen != "" || *inventory != "" || *address != "" || *id != 0 || *vendor != "" {
+		if *expected != "" || *consent != "" || *gen != "" || *inventory != "" || *address != "" || *inventory6 != "" || *address6 != "" || *allLAN || *id != 0 || *vendor != "" {
 			return errors.New("show accepts store only")
 		}
 		v, e := filterpack.ReadDeviceProfiles(*store)
@@ -51,37 +53,33 @@ func deviceProfileCLI(args []string) error {
 	if e != nil {
 		return errors.New("admitted local LAN address required")
 	}
-	raw, e := readDirectFile(*inventory)
+	if (*address6 != "") != (*inventory6 != "") {
+		return errors.New("both IPv6 address and inventory required")
+	}
+	d, e := readPinnedDirectInventoryMode(*inventory, a, *allLAN)
 	if e != nil {
 		return e
 	}
-	var input directInventoryFile
-	if json.Unmarshal(raw, &input) != nil {
-		return errors.New("direct inventory unavailable")
-	}
-	prefix, e := directLocalPrefix(input.Interface, a)
-	if e != nil {
-		return e
-	}
-	d, e := parseDirectInventory(raw, prefix, a, time.Now())
-	if e != nil {
-		return e
-	}
-	found := false
-	for _, p := range d.clients {
-		if uint32(p.id) == uint32(*id) {
-			found = true
-			break
+	var d6 *directInventory
+	if *address6 != "" {
+		a6, e := netip.ParseAddr(*address6)
+		if e != nil || !a6.Is6() || !directLANAddress(a6) {
+			return errors.New("admitted IPv6 LAN address required")
+		}
+		d6, e = readPinnedDirectInventoryMode(*inventory6, a6, *allLAN)
+		if e != nil {
+			return e
 		}
 	}
-	if !found {
-		return errors.New("UID not present in the explicit direct inventory")
+	digest := directProfileIdentity(d, d6, *allLAN, filtermeter.ID(*id))
+	if digest == "" {
+		return errors.New("UID not present in the exact admitted direct inventory")
 	}
 	budget, e := localFilterBudget(*store, 0)
 	if e != nil {
 		return e
 	}
-	profile, e := filterpack.SetDeviceProfile(*store, *expected, *consent, *gen, fmt.Sprintf("%x", d.hash), uint32(*id), *vendor, budget)
+	profile, e := filterpack.SetDeviceProfile(*store, *expected, *consent, *gen, digest, uint32(*id), *vendor, budget)
 	if e != nil {
 		return e
 	}

@@ -528,12 +528,23 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 		}
 	}
 	var lastLifecycle string
+	var lifecycleHeldKey string
+	var lifecycleHeldAt time.Time
 	runLifecycle := func(model *ndm.Model) {
 		// A live narrow read exists even without the independent inventory needed
 		// for mutations. Reuse it for an origin-neutral observation, with no network
 		// work under the writer lock and no way to promote the result to Apply.
 		if source == nil {
 			if f.apply && !perDomain() && serviceInputs != nil {
+				// A failed runtime proof must not repeatedly fetch the full
+				// configuration every refresh. Existing cadence only; changed
+				// native membership bypasses this in-memory 15-minute backoff.
+				if lifecycleHeldKey != "" && time.Since(lifecycleHeldAt) < 15*time.Minute {
+					selections, e := readServiceSelections(own.Default())
+					if e == nil && nativeLifecycleCandidateKey(model, serviceInputs, selections, f.tunDev) == lifecycleHeldKey {
+						return
+					}
+				}
 				omu.Lock()
 				syncMode()
 				result := nativeLifecycleMove(ctx, r, j, f, serviceInputs, model, func() bool { syncMode(); return applyOn.Load() && !perDomain() })
@@ -542,15 +553,29 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					syncMode()
 				}
 				omu.Unlock()
-				if result.State == "hold" && (result.Reason == "member_present_forwarding_unverified" || result.Reason == "destination_saved_waiting_forwarding_proof" || result.Reason == "native_write_unconfirmed" || result.Reason == "inventory_changed" || result.Reason == "routing_admission_unavailable") {
+				if result.State == "hold" && nativeLifecycleHoldBackoff(result.Reason) && model != nil {
+					selections, e := readServiceSelections(own.Default())
+					lifecycleHeldKey = ""
+					if e == nil {
+						lifecycleHeldKey = nativeLifecycleCandidateKey(model, serviceInputs, selections, f.tunDev)
+					}
+					lifecycleHeldAt = time.Now()
+				} else {
+					lifecycleHeldKey = ""
+				}
+				if result.State == "hold" && (nativeLifecycleHoldBackoff(result.Reason) || result.Reason == "native_write_unconfirmed") {
 					if lastLifecycle != result.Reason {
 						log.put("DOMAIN_LIST_LIFECYCLE_HELD", "-", "reason="+result.Reason)
 						lastLifecycle = result.Reason
 					}
 					return
 				}
-				if result.State == "destination_saved" {
-					log.put("DOMAIN_LIST_DESTINATION_SAVED", "-", result.Reason)
+				if result.State == "destination_saved" || result.State == "moved" {
+					event := "DOMAIN_LIST_DESTINATION_SAVED"
+					if result.State == "moved" {
+						event = "DOMAIN_LIST_SAME_PATH_MOVED"
+					}
+					log.put(event, "-", result.Reason)
 					refresh() // invalidate the worker model after the native write
 					return
 				}

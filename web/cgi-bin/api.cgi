@@ -1253,7 +1253,52 @@ if [ "$ACTION" = config-data ]; then
     header_json
     [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
     list_json(){ "$JQ" -Rn '[inputs|select(length>0)]'; }
-    ROUTER=false; ROUTE_DOMAINS='[]'; TGROUPS='[]'
+    ROUTER=false; ROUTE_DOMAINS='[]'; TGROUPS='[]'; LAST_VPN_TOKEN=''; NO_VPN=false; LAST_VPN_PENDING=''; LAST_VPN_RETRY=''; LAST_VPN_OPERATION=''; LAST_VPN_PAUSED=''; LAST_VPN_RESUME=''; LAST_VPN_KIND=''
+    LP="$CONFIG_ETC/first-tunnel.pending"
+    if [ -d "$LP" ] && [ ! -L "$LP" ] && [ -O "$LP" ] && [ -f "$LP/last-delete" ] && [ ! -L "$LP/last-delete" ] &&
+        [ -f "$LP/receipt" ] && [ ! -L "$LP/receipt" ]; then
+        LAST_VPN_PENDING=$(cat "$LP/last-delete"); case "$LAST_VPN_PENDING" in ''|*[!A-Za-z0-9_.-]*) LAST_VPN_PENDING='' ;; esac
+        if [ -n "$LAST_VPN_PENDING" ]; then
+            LAST_VPN_RETRY=$(sha256sum < "$LP/receipt"); LAST_VPN_RETRY=${LAST_VPN_RETRY%% *}
+            LAST_VPN_OPERATION=$(cat "$LP/operation" 2>/dev/null)
+            if [ "$(cat "$LP/kind" 2>/dev/null)" = vless ] && [ -f "$LP/token" ] && [ ! -L "$LP/token" ] && [ -O "$LP/token" ]; then
+                LAST_VPN_KIND=vless; LAST_VPN_RETRY=$(cat "$LP/token")
+                case "$LAST_VPN_OPERATION" in vless-delete|vless-pause|vless-resume) LAST_VPN_OPERATION=${LAST_VPN_OPERATION#vless-} ;; *) LAST_VPN_OPERATION='' ;; esac
+            else
+                case "$LAST_VPN_OPERATION" in delete|pause|resume) ;; *) LAST_VPN_OPERATION='' ;; esac
+            fi
+            case "$LAST_VPN_RETRY" in ''|*[!0-9a-f]*) LAST_VPN_RETRY='' ;; esac
+            [ "${#LAST_VPN_RETRY}" = 64 ] || LAST_VPN_RETRY=''
+        fi
+    fi
+    LPS="$CONFIG_ETC/first-tunnel.paused"
+    if [ -d "$LPS" ] && [ ! -L "$LPS" ] && [ -O "$LPS" ] && [ -f "$LPS/last-delete" ] && [ ! -L "$LPS/last-delete" ] &&
+       [ -f "$LPS/receipt" ] && [ ! -L "$LPS/receipt" ]; then
+        LAST_VPN_PAUSED=$(cat "$LPS/last-delete"); case "$LAST_VPN_PAUSED" in ''|*[!A-Za-z0-9_.-]*) LAST_VPN_PAUSED='' ;; esac
+        if [ -n "$LAST_VPN_PAUSED" ]; then
+            LAST_VPN_RESUME=$(sha256sum < "$LPS/receipt"); LAST_VPN_RESUME=${LAST_VPN_RESUME%% *}
+            if [ "$(cat "$LPS/kind" 2>/dev/null)" = vless ] && [ -f "$LPS/token" ] && [ ! -L "$LPS/token" ] && [ -O "$LPS/token" ]; then
+                LAST_VPN_KIND=vless; LAST_VPN_RESUME=$(cat "$LPS/token")
+            fi
+            case "$LAST_VPN_RESUME" in ''|*[!0-9a-f]*) LAST_VPN_RESUME='' ;; esac
+            [ "${#LAST_VPN_RESUME}" = 64 ] || LAST_VPN_RESUME=''
+        fi
+    fi
+    # Metadata alone is not admission. The mutator verifies a fresh complete
+    # native image under its lock; the opaque digest only binds confirmation.
+    if [ "$PROFILE_READY" = true ]; then
+        case "${VWARD_TUNNEL_INTERFACE:-}" in ''|*[!A-Za-z0-9_.-]*) ;; *)
+            LR="$CONFIG_ETC/tunnels/$VWARD_TUNNEL_INTERFACE/first-created"
+            if [ -f "$LR" ] && [ ! -L "$LR" ] && [ -O "$LR" ] && [ "$(wc -l < "$LR")" = 5 ] &&
+                grep -Eq '^lifetime=[0-9a-f]{64}$' "$LR"; then
+                LAST_VPN_TOKEN=$(sha256sum < "$LR"); LAST_VPN_TOKEN=${LAST_VPN_TOKEN%% *}
+            fi ;;
+        esac
+    else
+        # An empty/missing profile is not proof of no VPN. This observation
+        # is topology-only and separate from PROFILE_READY and route permissions.
+        if command -v vward_setup_values >/dev/null 2>&1 && vward_setup_values >/dev/null 2>&1; then NO_VPN=true; fi
+    fi
     if [ "$PROFILE_READY" = true ]; then
         RUNNING="$(ndm_cached running "$CONFIG_TTL" "show running-config")"
         if [ -n "$RUNNING" ]; then
@@ -1340,8 +1385,8 @@ if [ "$ACTION" = config-data ]; then
       --arg w_weak "$(wnum "$W_WEAK" 5)" --arg w_rssi "$(wnum "$W_RSSI" -75)" \
       --arg u_start "$U_START" --arg u_end "$U_END" --arg u_interval "$U_INTERVAL" --arg u_window "$U_WINDOW" --arg u_method "$U_METHOD" \
       --arg u_feed "$(printf '%s\n' "$U_URL" | sed -n -E 's#^https://raw[.]githubusercontent[.]com/[^/]+/[^/]+/(main|beta|dev)/updates/[a-z0-9-]+/update-manifest[.]json$#\1#p')" \
-      --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
-      '{ok:true,writable:$writable,
+      --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" --arg last_vpn_token "$LAST_VPN_TOKEN" --argjson no_vpn "$NO_VPN" --arg last_vpn_pending "$LAST_VPN_PENDING" --arg last_vpn_retry "$LAST_VPN_RETRY" --arg last_vpn_operation "$LAST_VPN_OPERATION" --arg last_vpn_paused "$LAST_VPN_PAUSED" --arg last_vpn_resume "$LAST_VPN_RESUME" --arg last_vpn_kind "$LAST_VPN_KIND" \
+      '{ok:true,writable:$writable,last_vpn_token:$last_vpn_token,no_vpn_verified:$no_vpn,last_vpn_pending:$last_vpn_pending,last_vpn_retry:$last_vpn_retry,last_vpn_operation:$last_vpn_operation,last_vpn_paused:$last_vpn_paused,last_vpn_resume:$last_vpn_resume,last_vpn_kind:$last_vpn_kind,
         route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_per_domain:$adaptive_per_domain,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
         agents:{mode:$agents_mode,proposed:$proposed},
         tunnel_guard:{enabled:$tunnel_guard},wan_guard:{enabled:$wan_guard,params:$wan_params},components:$components,
@@ -1758,6 +1803,22 @@ if [ "$ACTION" = tunnel-conf ]; then
       fi
       CMD="$CONFIG_HELPER" LABEL="tunnel-$TOP" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG=""
       run_detached "$CONTROL_RUN_DIR" control_busy "$TFILE" "$TFILE.desc" ;;
+    adoption-preview)
+      # Explicit one-shot historical VLESS ownership proof. No registration,
+      # mutation or periodic full running-config polling. Only nonsecret
+      # fields required for the owner's confirmation cross the CGI boundary.
+      case "$TNAME" in OpkgTun[0-9]) ;; *) echo '{"ok":false,"error":"invalid_tunnel"}'; exit 0 ;; esac
+      TOUT="$("$CONFIG_HELPER" vless-last-preview "$TNAME" 2>/dev/null)"
+      case "$(printf '%s\n' "$TOUT" | tail -n 1)" in
+        result=adoption_preview)
+          printf '%s\n' "$TOUT" | sed -n 's/^info\.//p' | "$JQ" -Rn '
+            [inputs|split("=")|{(.[0]):(.[1:]|join("="))}]|add as $a |
+            if ($a.revision|type=="string" and length==64 and all(explode[]; (.>=48 and .<=57) or (.>=97 and .<=102))) then
+            {ok:true,revision:$a.revision,groups:($a.groups|tonumber? // -1),exclusive:($a.exclusive|tonumber? // -1),nonexclusive:($a.nonexclusive|tonumber? // -1),other_dependencies:($a.other_dependencies|tonumber? // -1)}
+            else {ok:false,error:"adoption_unverified"} end' ;;
+        error=*) E="$(printf '%s\n' "$TOUT" | tail -n 1)"; E=${E#error=}; case "$E" in *[!a-z0-9_]*) E=helper_failed;; esac; printf '{"ok":false,"error":"%s"}\n' "$E" ;;
+        *) echo '{"ok":false,"error":"helper_failed"}' ;;
+      esac ;;
     servers)
       # The servers of a VLESS tunnel's subscription with the time each takes to answer.
       [ -n "$TNAME" ] || { echo '{"ok":false,"error":"invalid_tunnel"}'; exit 0; }
@@ -1806,7 +1867,11 @@ if [ "$ACTION" = tunnel-conf ]; then
       elif [ "$TOP" = delete ]; then
         [ "$TCONF" = TUNNEL_DELETE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
         TTO="$(form_value target)"; case "$TTO" in ''|*[!A-Za-z0-9_.-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
-        set -- tunnel-delete "$TNAME" "$TTO"
+        if [ "$TTO" = wait ] || [ "$TTO" = pause ] || [ "$TTO" = resume ]; then
+            TREV=$(form_value revision); case "$TREV" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"last_tunnel_stale"}'; exit 0 ;; esac
+            [ "${#TREV}" = 64 ] || { echo '{"ok":false,"error":"last_tunnel_stale"}'; exit 0; }
+            set -- tunnel-delete "$TNAME" "$TTO" "$TREV"
+        else set -- tunnel-delete "$TNAME" "$TTO"; fi
       elif [ "$TOP" = move ]; then
         # The lists and subnets of a tunnel without settings to the default tunnel; it stays.
         set -- tunnel-delete "$TNAME" vpn move
@@ -3117,9 +3182,17 @@ if [ "$ACTION" = site-test ]; then
     case "$SD" in ''|*[!a-z0-9.-]*|.*|*.|*..*|-*) echo '{"ok":false,"error":"invalid_domain"}'; exit 0 ;; esac
     [ "${#SD}" -le 253 ] || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; }
     command -v vward_map_vpns >/dev/null 2>&1 || { echo '{"ok":false,"error":"profile_unavailable"}'; exit 0; }
-    SRES="$("${VWARD_RESOLVE4_BIN:-/opt/bin/vward-route-resolve4.sh}" "$SD" 2>/dev/null)"
+    SITE_PROVIDER=0
+    if [ "$PROFILE_READY" != true ] && { [ "${VWARD_SETUP_WAITING_VPN:-0}" = 1 ] || [ -d "$CONFIG_ETC/first-tunnel.paused" ]; }; then
+        command -v vward_provider_profile_load >/dev/null 2>&1 && vward_provider_profile_load || { echo '{"ok":false,"error":"vpn_waiting"}'; exit 0; }
+        SITE_PROVIDER=1
+    fi
+    SRES="$(VWARD_EXPLICIT_PROVIDER_TEST=$SITE_PROVIDER "${VWARD_RESOLVE4_BIN:-/opt/bin/vward-route-resolve4.sh}" "$SD" 2>/dev/null)"
     SIP="$(printf '%s\n' "$SRES" | awk '/^Address [0-9]+:/ && $3 ~ /^[0-9]+\./ {ip = $3} END {print ip}')"
     vward_valid_ipv4 "$SIP" 2>/dev/null || { printf '{"ok":false,"error":"domain_not_resolved","domain":"%s"}\n' "$SD"; exit 0; }
+    if [ "$SITE_PROVIDER" = 1 ]; then
+        vward_provider_route_get "$SIP" >/dev/null || { echo '{"ok":false,"error":"provider_path_unverified"}'; exit 0; }
+    fi
     # Where the address came from (fix.35.3, 02.11: «Провайдер · открывается» for a service the owner
     # cannot open directly). The DNS server that answered, and whether the name is a Smart DNS domain
     # (Keenetic's lines, AdGuard Home's rows): then the address may be the Smart DNS proxy's, and a
@@ -3133,7 +3206,7 @@ if [ "$ACTION" = site-test ]; then
     ST_DIR="$(mktemp -d /tmp/vward-console-site.XXXXXX 2>/dev/null)" || { echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -rf "${ST_DIR:?}"' EXIT
     { printf 'direct %s\n' "${VWARD_WAN_DEVICE:-}"
-      vward_map_vpns "$(vward_device_map 2>/dev/null)" "${VWARD_WAN_DEVICE:-}"; } > "$ST_DIR/targets"
+      [ "$SITE_PROVIDER" = 1 ] || vward_map_vpns "$(vward_device_map 2>/dev/null)" "${VWARD_WAN_DEVICE:-}"; } > "$ST_DIR/targets"
     sn=0
     while read -r sname sdev; do
         vward_valid_ifname "$sdev" 2>/dev/null && [ -e "${VWARD_SYSFS_NET:-/sys/class/net}/$sdev" ] || continue
@@ -3766,7 +3839,7 @@ if [ "$ACTION" = doh-intent ]; then
             if [ -f "$di_front" ]; then
                 di_local=$(timeout -s KILL 2 "$di_bin" front-doh-status 2>/dev/null) || di_local=
                 if [ -n "$di_local" ] && [ "${#di_local}" -le 8192 ] && \
-                   printf '%s' "$di_local" | "$JQ" -e '.observed==true and .scope=="existing_bound_front_dns_only" and (.scope_exit=="vpn" or .scope_exit=="isp") and .native_route_changed==false and (.ttl_seconds|type=="number") and (.states|type=="object")' >/dev/null 2>&1; then
+                   printf '%s' "$di_local" | "$JQ" -e '.observed==true and .scope=="existing_bound_front_dns_only" and (.scope_exit=="vpn" or .scope_exit=="isp" or (.scope_exit=="mixed" and (.scope_exits|type=="object") and (.states|type=="object") and ((.scope_exits|keys)==(.states|keys)) and all(.scope_exits[]; .=="vpn" or .=="isp"))) and .native_route_changed==false and (.ttl_seconds|type=="number") and (.states|type=="object")' >/dev/null 2>&1; then
                     di_obs=$di_local; di_count=$((di_count+1))
                 elif ! printf '%s' "$di_local" | "$JQ" -e '.observed==false and .scope=="existing_bound_front_dns_only"' >/dev/null 2>&1; then
                     di_count=2

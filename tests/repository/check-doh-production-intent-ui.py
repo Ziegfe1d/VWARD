@@ -14,6 +14,7 @@ const rows=[{id:'chatgpt.com',title:'ChatGPT',category:'ai',domain:'chatgpt.com'
 S.ai={ok:true,services:rows.slice(0,1),smartdns:{catalog:{ok:true,revision:2,servers:[]}}};
 S.services={ok:true,services:rows,enabled:[{id:'netflix.com',group:'legacy',tunnel:'auto'}],categories:[]};
 S.lists={ok:true,lists:[{name:'manualx',description:'Мои домены',count:2,domains:['a.chatgpt.com','other.example']}]};
+globalThis.observedLabel=(id)=>dohObservedDNS(id);globalThis.holdLabel=(id)=>dohCrossExitHold(id);
 globalThis.set=(state,age=0)=>{S.dohScope=state;S.loadedAt.dohScope=Date.now()-age};globalThis.views=()=>[aiPage(),RENDER['d-services'](),RENDER.lists(), servicePage('netflix.com')];
 globalThis.listControl=(ds,n=ds.length)=>listWayRows({name:'manualx',domains:ds,count:n},[],'Проверка'); globalThis.detail=()=>servicePage('chatgpt.com');
 globalThis.sent=[];globalThis.ret=null;globalThis.wire=null;globalThis.msg=()=>actionResult&&actionResult.text;
@@ -60,6 +61,12 @@ for (const [mode,exit,label] of [['vpn','isp','VPN'],['isp','vpn','Провай�
   cx.set({...held,bindings:{'chatgpt.com':{server:'s1',mode:'auto'}}});assert.doesNotMatch(cx.views().slice(0,3).join(''),/Резерв.+маршрут не подтверждён/);
 }
 cx.set({...front,dns_observation:{...front.dns_observation,states:{'chatgpt.com':'auto_origin_hold'}}});for(const i of [0,1,2])assert.match(cx.views()[i],/Авто: последний маршрут не подтверждён/);
+// Two separately observed native DNS exits must be labelled per service.
+const mixed={...front,bindings:{'chatgpt.com':{server:'s1',mode:'auto'},'netflix.com':{server:'s1',mode:'auto'}},dns_observation:{...front.dns_observation,scope_exit:'mixed',scope_exits:{'chatgpt.com':'isp','netflix.com':'vpn'},states:{'chatgpt.com':'provider_dns','netflix.com':'vpn_dns'}}};
+cx.set(mixed);assert.match(cx.observedLabel('chatgpt.com'),/DNS · Провайдер/);assert.match(cx.observedLabel('netflix.com'),/DNS · VPN/);assert.match(cx.views()[0],/DNS · Провайдер/);assert.match(cx.views()[3],/DNS · VPN/);
+cx.set({...mixed,dns_observation:{...mixed.dns_observation,scope_exits:{'netflix.com':'vpn'}}});assert.equal(cx.observedLabel('chatgpt.com'),'');assert.match(cx.observedLabel('netflix.com'),/DNS · VPN/);
+cx.set({...mixed,bindings:{...mixed.bindings,'chatgpt.com':{server:'s1',mode:'vpn'}},dns_observation:{...mixed.dns_observation,states:{'chatgpt.com':'cross_exit_hold','netflix.com':'vpn_dns'}}});assert.match(cx.holdLabel('chatgpt.com'),/Резерв VPN: маршрут не подтверждён/);assert.match(cx.observedLabel('netflix.com'),/DNS · VPN/);
+cx.set(mixed,31000);assert.equal(cx.observedLabel('chatgpt.com'),'');assert.equal(cx.observedLabel('netflix.com'),'');
 cx.set(base);
 cx.stale();assert.match(cx.msg(),/изменил/);assert.equal(cx.sent.length,0);
 const next={...base,generation:2,token:'b'.repeat(64),bindings:{...base.bindings,'netflix.com':{server:'s2',mode:'wait'}}};

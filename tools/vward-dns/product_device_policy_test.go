@@ -100,9 +100,14 @@ func TestDeviceProfilesActualListeners(t *testing.T) {
 	if e = f.activatePinned(intent.Revision, gen, b); e != nil {
 		t.Fatal(e)
 	}
-	// The production admission adapter is tested separately; adversarially return
-	// a UID even for UDP here to verify the stock listener cannot trust it.
+	// Genuine UDP packet-info now identifies a direct peer. Require the exact
+	// loopback interface in the synthetic identity adapter; incorrect or absent
+	// evidence must never select a vendor policy.
+	idx := loopbackTestIndex(t)
 	gate := func(a netip.Addr, transport directTransportEvidence) (bool, filtermeter.ID) {
+		if !transport.tcp && transport.index != idx {
+			return true, 0
+		}
 		switch a.String() {
 		case "127.0.0.3":
 			return true, 11
@@ -122,12 +127,28 @@ func TestDeviceProfilesActualListeners(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, pr := range []*proxy.Proxy{sc, gl} {
+		// Negative wire cases retain the exact queried name while dropping or
+		// contradicting only the kernel observation immediately before dispatch.
+		original := pr.RequestHandler
+		pr.RequestHandler = func(p *proxy.Proxy, r *proxy.DNSContext) error {
+			if r.Proto == proxy.ProtoUDP && r.Req.Id >= 60000 && r.Req.Id <= 60002 {
+				switch r.Req.Id {
+				case 60000:
+					r.UDPIngressIfIndex = 0
+				case 60001:
+					r.UDPIngressIfIndex = idx + 1000
+				case 60002:
+					r.UDPIngressDestination = netip.MustParseAddr("127.0.0.99")
+				}
+			}
+			return original(p, r)
+		}
 		if e = pr.Start(ctx); e != nil {
 			t.Fatal(e)
 		}
 		defer pr.Shutdown(ctx)
 	}
-	check := func(pr *proxy.Proxy, ip, transport, name string, blocked bool) {
+	check := func(pr *proxy.Proxy, ip, transport, name string, blocked bool, miss ...uint16) {
 		t.Helper()
 		c := &dns.Client{Net: transport, Timeout: time.Second, Dialer: &net.Dialer{}}
 		proto := proxy.ProtoTCP
@@ -137,7 +158,12 @@ func TestDeviceProfilesActualListeners(t *testing.T) {
 			c.Dialer.LocalAddr = &net.UDPAddr{IP: net.ParseIP(ip)}
 			proto = proxy.ProtoUDP
 		}
-		r, _, e := c.Exchange(new(dns.Msg).SetQuestion(name+".", dns.TypeA), pr.Addr(proto).String())
+		q := new(dns.Msg).SetQuestion(name+".", dns.TypeA)
+		q.Id = 4455
+		if len(miss) == 1 {
+			q.Id = miss[0]
+		}
+		r, _, e := c.Exchange(q, pr.Addr(proto).String())
 		want := dns.RcodeSuccess
 		if blocked {
 			want = dns.RcodeNameError
@@ -150,11 +176,15 @@ func TestDeviceProfilesActualListeners(t *testing.T) {
 		for _, x := range []struct {
 			ip, net       string
 			oppo, samsung bool
-		}{{"127.0.0.3", "tcp", true, false}, {"127.0.0.4", "tcp", false, true}, {"127.0.0.1", "tcp", false, false}, {"127.0.0.3", "udp", false, false}, {"127.0.0.4", "udp", false, false}} {
+		}{{"127.0.0.3", "tcp", true, false}, {"127.0.0.4", "tcp", false, true}, {"127.0.0.1", "tcp", false, false}, {"127.0.0.3", "udp", true, false}, {"127.0.0.4", "udp", false, true}} {
 			check(pr, x.ip, x.net, "base.example.org", true)
 			check(pr, x.ip, x.net, "oppo.example.org", x.oppo)
 			check(pr, x.ip, x.net, "samsung.example.org", x.samsung)
 			check(pr, x.ip, x.net, "safe.oppo.example.org", false)
+		}
+		for id := uint16(60000); id <= 60002; id++ {
+			check(pr, "127.0.0.3", "udp", "oppo.example.org", false, id)
+			check(pr, "127.0.0.3", "udp", "base.example.org", true, id)
 		}
 	}
 	bind, e = filterpack.SetDeviceProfile(dir, bind.Revision, intent.Revision, gen, inv, 11, "none", b)

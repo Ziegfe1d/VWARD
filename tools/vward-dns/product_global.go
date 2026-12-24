@@ -100,11 +100,26 @@ func newGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstream.Upstr
 	return newGuardedGlobalProxy(address, port, ordinary, vpn, vpnZones, plan, rules, token, direct, nil, nil, observed...)
 }
 func newGuardedGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstream.Upstream, vpnZones []string, plan *filtercmd.ServicePlan, rules *dnsfilter.Policy, token string, direct directPeerGate, guard *globalGuard, filter *globalFilterController, observed ...string) (*proxy.Proxy, error) {
+	return newGuardedGlobalProxyNativeLocal(address, port, ordinary, vpn, vpnZones, plan, rules, token, direct, guard, filter, nil, observed...)
+}
+func newGuardedGlobalProxyNativeLocal(address netip.Addr, port int, ordinary, vpn []upstream.Upstream, vpnZones []string, plan *filtercmd.ServicePlan, rules *dnsfilter.Policy, token string, direct directPeerGate, guard *globalGuard, filter *globalFilterController, native *nativeLocalResolver, observed ...string) (*proxy.Proxy, error) {
+	return newGuardedGlobalProxyDual(address, netip.Addr{}, port, ordinary, vpn, vpnZones, plan, rules, token, direct, guard, filter, native, observed...)
+}
+func newGuardedGlobalProxyDual(address, address6 netip.Addr, port int, ordinary, vpn []upstream.Upstream, vpnZones []string, plan *filtercmd.ServicePlan, rules *dnsfilter.Policy, token string, direct directPeerGate, guard *globalGuard, filter *globalFilterController, native *nativeLocalResolver, observed ...string) (*proxy.Proxy, error) {
 	if len(ordinary) != 1 || (len(vpnZones) > 0) != (len(vpn) > 0) {
 		return nil, errors.New("global DNS requires exactly one ordinary upstream and explicit VPN scope binding")
 	}
 	if address != routerLoopback && (!address.Is4() || !address.IsPrivate() || direct == nil) {
 		return nil, errors.New("global DNS requires loopback or explicitly admitted private LAN listener")
+	}
+	if address6.IsValid() && (!address6.Is6() || address6.Is4In6() || direct == nil || (!directLANAddress(address6) && !(address == routerLoopback && address6.IsLoopback()))) {
+		return nil, errors.New("IPv6 direct listener not admitted")
+	}
+	udpAddrs := []*net.UDPAddr{{IP: address.AsSlice(), Port: port}}
+	tcpAddrs := []*net.TCPAddr{{IP: address.AsSlice(), Port: port}}
+	if address6.IsValid() {
+		udpAddrs = append(udpAddrs, &net.UDPAddr{IP: address6.AsSlice(), Port: port})
+		tcpAddrs = append(tcpAddrs, &net.TCPAddr{IP: address6.AsSlice(), Port: port})
 	}
 	var vpnConfig *proxy.CustomUpstreamConfig
 	if len(vpn) > 0 {
@@ -125,13 +140,17 @@ func newGuardedGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstrea
 	if filter == nil {
 		filter = &globalFilterController{state: globalFilterState{rules: rules, generation: generation}}
 	}
-	return proxy.New(&proxy.Config{UDPListenAddr: []*net.UDPAddr{{IP: address.AsSlice(), Port: port}}, TCPListenAddr: []*net.TCPAddr{{IP: address.AsSlice(), Port: port}}, UpstreamConfig: &proxy.UpstreamConfig{Upstreams: ordinary}, UpstreamMode: proxy.UpstreamModeParallel, MaxGoroutines: maxDNSQueries, Logger: slog.New(slog.DiscardHandler), RequestHandler: func(p *proxy.Proxy, req *proxy.DNSContext) error {
+	return proxy.New(&proxy.Config{UDPListenAddr: udpAddrs, TCPListenAddr: tcpAddrs, UpstreamConfig: &proxy.UpstreamConfig{Upstreams: ordinary}, UpstreamMode: proxy.UpstreamModeParallel, MaxGoroutines: maxDNSQueries, Logger: slog.New(slog.DiscardHandler), RequestHandler: func(p *proxy.Proxy, req *proxy.DNSContext) error {
 		refuse := func() error { req.Res = new(dns.Msg).SetRcode(req.Req, dns.RcodeRefused); return nil }
 		peer := req.Addr.Addr().Unmap()
-		local := peer == routerLoopback || peer == address
+		local := peer == routerLoopback || peer == address || peer == address6
 		allowed, id := local, filtermeter.ID(0)
 		if !local && direct != nil {
-			transport := observeDirectTransport(req, address)
+			localAddress := address
+			if peer.Is6() {
+				localAddress = address6
+			}
+			transport := observeDirectTransport(req, localAddress)
 			allowed, id = direct(peer, transport)
 			if !transport.verified() {
 				id = 0
@@ -161,7 +180,10 @@ func newGuardedGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstrea
 			}
 			return refuse()
 		}
-		if _, ok := dns.IsDomainName(name); !ok || globalLocalName(name) {
+		if _, ok := dns.IsDomainName(name); !ok {
+			return refuse()
+		}
+		if globalLocalName(name) && (native == nil || direct == nil || local) {
 			return refuse()
 		}
 		blocked := false
@@ -171,6 +193,19 @@ func newGuardedGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstrea
 		if rules.BlocksQuery(name) {
 			blocked = true
 			req.Res = filteredNameError(req.Req)
+			return nil
+		}
+		if globalLocalName(name) {
+			r, err := native.resolve(req.Req, req.Proto)
+			if err != nil {
+				req.Res = new(dns.Msg).SetRcode(req.Req, dns.RcodeServerFailure)
+				return nil
+			}
+			req.Res = r
+			if rules.BlocksAnswer(name, r) {
+				blocked = true
+				req.Res = filteredNameError(req.Req)
+			}
 			return nil
 		}
 		req.CustomUpstreamConfig = plan.Select(name)
@@ -190,6 +225,7 @@ func newGuardedGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstrea
 func globalServeCLI(args []string) error {
 	f := flag.NewFlagSet("serve-global", flag.ContinueOnError)
 	addr := f.String("address", "127.0.0.1", "specific local DNS address")
+	addr6 := f.String("address6", "", "optional admitted IPv6 LAN address on the same interface")
 	port := f.Int("port", globalPort, "fixed optional global DNS port")
 	ordinary := f.String("ordinary", "", "explicit documented external numeric DNS endpoint")
 	ordinaryInterface := f.String("ordinary-interface", "", "explicit ordinary non-tunnel egress")
@@ -204,6 +240,9 @@ func globalServeCLI(args []string) error {
 	off := f.Bool("filter-disabled", false, "explicitly disabled filter; no policy implicit")
 	statsDir := f.String("filter-stats-dir", "", "owned private tmpfs receipt directory")
 	inventory := f.String("direct-client-inventory", "", "optional explicitly trusted direct LAN inventory")
+	inventory6 := f.String("direct-client-inventory6", "", "optional explicitly trusted IPv6 inventory for the same LAN")
+	allLAN := f.Bool("direct-lan-all", false, "explicit admitted LAN prefix, unknown clients use base filter")
+	nativeLocal := f.Bool("native-local", false, "resolve local names only via verified firmware DNS on direct listener")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
@@ -213,6 +252,16 @@ func globalServeCLI(args []string) error {
 	host, e := netip.ParseAddr(*addr)
 	if e != nil || host != routerLoopback && (!host.Is4() || !host.IsPrivate() || *inventory == "") {
 		return errors.New("private global DNS listener not admitted")
+	}
+	var host6 netip.Addr
+	if (*addr6 != "") != (*inventory6 != "") {
+		return errors.New("both IPv6 address and direct inventory required")
+	}
+	if *addr6 != "" {
+		host6, e = netip.ParseAddr(*addr6)
+		if e != nil || !host6.Is6() || !directLANAddress(host6) || host == routerLoopback || *inventory == "" {
+			return errors.New("dual-direct LAN listener not admitted")
+		}
 	}
 	ep, e := globalPublicEndpoint(*ordinary)
 	if e != nil {
@@ -248,15 +297,31 @@ func globalServeCLI(args []string) error {
 		}
 	}
 	var direct directPeerGate
-	var directDigest string
+	var directDigest, strictIface string
+	if *allLAN && (*inventory == "" || host == routerLoopback) {
+		return errors.New("all-LAN requires explicit non-loopback inventory")
+	}
 	if *inventory != "" {
 		if host == routerLoopback {
 			return errors.New("direct inventory requires private LAN address")
 		}
-		direct, directDigest, e = loadDirectInventoryPinned(*inventory, host)
+		if *allLAN {
+			direct, directDigest, strictIface, e = loadDirectAll(*inventory, host, *inventory6, host6)
+		} else if host6.IsValid() {
+			direct, directDigest, _, e = loadDirectPair(*inventory, host, *inventory6, host6)
+		} else {
+			direct, directDigest, e = loadDirectInventoryPinned(*inventory, host)
+		}
 		if e != nil {
 			return e
 		}
+	}
+	var native *nativeLocalResolver
+	if *nativeLocal {
+		if direct == nil || !observedFirmwareNativeDNS() {
+			return errors.New("native local DNS owner unverified")
+		}
+		native = &nativeLocalResolver{endpoint: nativeLocalEndpoint, current: observedFirmwareNativeDNS}
 	}
 	gen := "off"
 	if rules != nil {
@@ -351,9 +416,12 @@ func globalServeCLI(args []string) error {
 	if !guard.current() {
 		return errors.New("global route snapshot changed")
 	}
-	p, e := newGuardedGlobalProxy(host, *port, []upstream.Upstream{normal}, vpnServers, vpnZones, plan, rules, token, direct, guard, filter, *generation)
+	p, e := newGuardedGlobalProxyDual(host, host6, *port, []upstream.Upstream{normal}, vpnServers, vpnZones, plan, rules, token, direct, guard, filter, native, *generation)
 	if e != nil {
 		return e
+	}
+	if *allLAN {
+		p.PlainDNSListenConfig = directBoundListenConfig(strictIface)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()

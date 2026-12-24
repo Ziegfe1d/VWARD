@@ -44,7 +44,7 @@ jobs:
           go-version: "1.25.1"
           cache-dependency-path: tools/vward-dns/go.sum
       - name: Install BusyBox and network lab tools
-        run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux
+        run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux iputils-ping
       - name: Test DNS listener and Keenetic recovery
         run: |
           (cd tools/vward-dns && go vet ./... && go test -race -count=1 ./...)
@@ -54,6 +54,10 @@ jobs:
         run: |
           (cd tools/vward-dns && CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/vward-dns.test")
           sudo python3 tests/perf/check-viva-network-path.py "$RUNNER_TEMP/vward-dns.test"
+      - name: Verify IPv4/IPv6 packet interface identity on an isolated LAN
+        run: |
+          (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_direct_namespace -o "$RUNNER_TEMP/vward-direct.test")
+          sudo env VWARD_DIRECT_NS_TEST=1 VWARD_DIRECT_PARENT_NS="$(readlink /proc/self/ns/net)" unshare --net "$RUNNER_TEMP/vward-direct.test" -test.run '^TestDirectTwoInterfaceNamespace$' -test.v
       - name: Build vward-dns
         run: |
           tools/vward-dns/build.sh "$RUNNER_TEMP/vward-dns"

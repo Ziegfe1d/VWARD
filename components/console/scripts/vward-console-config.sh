@@ -409,6 +409,7 @@ change_lock() {
     _fp_pending=${VWARD_DEVICE_CONFIG:-$ETC/device.conf}
     [ ! -e "${_fp_pending%/*}/first-tunnel.pending" ] && [ ! -L "${_fp_pending%/*}/first-tunnel.pending" ] ||
         die first_tunnel_recovery_required 75
+    [ ! -e "${_fp_pending%/*}/first-tunnel.paused" ] && [ ! -L "${_fp_pending%/*}/first-tunnel.paused" ] || die vpn_waiting 75
     routing_recovery_check
     # Core imports may have reached running-config without a proven save.
     # Do not let a shell fallback write over an unresolved import.
@@ -1079,6 +1080,11 @@ op_force_vpn() {
     present=0
     [ -f "$FORCE_FILE" ] && sed 's/#.*//' "$FORCE_FILE" | awk '{print tolower($1)}' | grep -Fqx -- "$2" && present=1
     if [ "$1" = add ]; then
+        fv_profile=${VWARD_DEVICE_CONFIG:-$ETC/device.conf}
+        # A pinned historical VLESS profile lacks the first-setup marker.
+        # Do not let a new protected force entry appear while it is paused.
+        [ ! -e "${fv_profile%/*}/first-tunnel.paused" ] && [ ! -L "${fv_profile%/*}/first-tunnel.paused" ] || die vpn_waiting 75
+        if [ -f "$fv_profile" ] && grep -qx 'VWARD_SETUP_WAITING_VPN=1' "$fv_profile"; then load_profile_base; fi
         [ "$present" = 0 ] || done_ok "force-vpn add $2" unchanged
         [ ! -f "$FORCE_FILE" ] || [ "$(grep -c . "$FORCE_FILE")" -lt 500 ] || die list_full
         backup_file "$FORCE_FILE" || die backup_failed
@@ -4442,6 +4448,11 @@ op_first_tunnel() {
     FIRST_WAN=$4
     (umask 077; mkdir "$_fa_pending") || die first_tunnel_recovery_required 75
     FIRST_DIR=$_fa_pending
+    # Unpredictable lifetime ID means a stale confirmation cannot delete a
+    # later tunnel reusing the same native name and even the same config.
+    dd if=/dev/urandom of="$FIRST_DIR/lifetime" bs=32 count=1 2>/dev/null &&
+        [ "$(wc -c < "$FIRST_DIR/lifetime")" = 32 ] || die write_failed
+    fa_lifetime=$(sha256sum < "$FIRST_DIR/lifetime"); fa_lifetime=${fa_lifetime%% *}
     # The gate is now visible to every normal profile worker before any write.
     cp -p "$VWARD_DEVICE_CONFIG" "$FIRST_DIR/profile.before" && chmod 0600 "$FIRST_DIR/profile.before" ||
         die backup_failed
@@ -4527,7 +4538,7 @@ op_first_tunnel() {
     # destroy the last tunnel later (complete dependency proof is separate).
     (umask 077; { printf 'interface=%s\ndevice=%s\n' "$FIRST_IF" "$FIRST_DEV";
         printf 'native_sha256=%s\n' "$fa_digest";
-        printf 'peer=%s\n' "$(conf_get peer "$PLAN")";
+        printf 'peer=%s\nlifetime=%s\n' "$(conf_get peer "$PLAN")" "$fa_lifetime";
     } > "$TUNNEL_STORE/$FIRST_IF/first-created") || die first_tunnel_recovery_required 75
     cmp -s "$VWARD_DEVICE_CONFIG" "$FIRST_DIR/profile.before" &&
         first_add_identity && first_add_unchanged_defaults || die first_tunnel_recovery_required 75
@@ -4865,11 +4876,759 @@ tunnel_move_route_policy_check() {
         END {for (g in src) if (src[g]!=1 || all[g]!=1) bad=1; exit bad?1:0}' "$RUNCFG"
 }
 
+# The first-created receipt only authorizes the exact untouched interface on
+# the original fresh setup. Never use a guessed name or an ordinary imported
+# tunnel as ownership evidence; a changed native image must be reviewed.
+# No protected route intent may be silently dropped on the last VPN. A
+# truly fresh first-created tunnel has none; existing active/desired scopes
+# must remain unchanged pending an explicit, independently enforced policy.
+last_tunnel_local_clear() {
+    # Includes service transactions and unresolved legacy DNS/AGH recovery,
+    # including on a later same-token retry before touching any process.
+    vward_routing_legacy_recovery_gate || return 1
+    [ ! -s "$AWG_TUNNELS" ] && { [ "${1:-}" = vless ] || [ ! -s "$VLESS_TUNNELS" ]; } && [ ! -s "$PERSIST" ] && [ ! -s "$ADAPTIVE" ] &&
+        [ ! -s "$POLICY_STATE/owned.dynamic.routes" ] && [ ! -s "$SERVICES_STATE" ] || return 1
+    if [ -e "$FORCE_FILE" ] || [ -L "$FORCE_FILE" ]; then
+        [ -f "$FORCE_FILE" ] && [ ! -L "$FORCE_FILE" ] &&
+        awk '{sub(/#.*/,"")} NF {bad=1} END{exit bad?1:0}' "$FORCE_FILE" || return 1
+    fi
+    if [ -e "$DOH_INTENTS" ] || [ -L "$DOH_INTENTS" ]; then
+        [ -f "$DOH_INTENTS" ] && [ ! -L "$DOH_INTENTS" ] &&
+        awk 'NR>1 && NF {bad=1} END{exit bad?1:0}' "$DOH_INTENTS" || return 1
+    fi
+}
+
+# Admission is raised before this scan. Already-running native writers must
+# drain; an identified route-engine may be stopped through its existing
+# controller (the immutable preflight profile is used only for stopping).
+# Never kill a process based on a guessed PID and never stop unrelated jobs.
+last_tunnel_writer_state() (
+    lw_active=${VWARD_ROOT_PREFIX:-}/tmp/vward-runtime-active
+    [ -d "$lw_active" ] && [ ! -L "$lw_active" ] || return 1
+    lw_engine=0 lw_other=0
+    lw_core_pid=
+    if [ -f "$VWARD_CORE_PIDFILE" ] && [ ! -L "$VWARD_CORE_PIDFILE" ] && [ -O "$VWARD_CORE_PIDFILE" ]; then
+        lw_core_pid=$(cat "$VWARD_CORE_PIDFILE")
+    fi
+    # Discover an orphan too. Only the exact installed executable and exact
+    # adaptive argv may be recognized; a stale pidfile never authorizes kill.
+    for lw_proc in "${VWARD_PROC:-/proc}"/[0-9]*; do
+        [ -r "$lw_proc/comm" ] || continue
+        [ "$(cat "$lw_proc/comm" 2>/dev/null)" = vward-core ] || continue
+        [ "$(readlink "$lw_proc/exe" 2>/dev/null)" = "$CORE_BIN" ] || continue
+        tr '\000' '\n' < "$lw_proc/cmdline" 2>/dev/null | awk 'NR==2 && $0=="adaptive"{ok=1} END{exit !ok}' || continue
+        lw_p=${lw_proc##*/}
+        if [ "$lw_p" = "$lw_core_pid" ]; then
+            vward_pid_start_var "$lw_p" || return 1
+            lw_engine=$lw_p:$VA_PS
+        else
+            lw_other=1
+        fi
+    done
+    for lw_slot in "$lw_active"/route-engine.* "$lw_active"/route-reconciler.* "$lw_active"/policy-sync.* "$lw_active"/tunnel-guard.* "$lw_active"/tunnel-health.* "$lw_active"/route-sync.* "$lw_active"/adaptive.* "$lw_active"/console-config.*; do
+        [ -e "$lw_slot" ] || [ -L "$lw_slot" ] || continue
+        [ "$lw_slot" != "${VWARD_ADMISSION_SLOT:-}" ] || continue
+        [ -d "$lw_slot" ] && [ ! -L "$lw_slot" ] && [ -f "$lw_slot/pid" ] && [ ! -L "$lw_slot/pid" ] &&
+            [ -f "$lw_slot/pid_start" ] && [ ! -L "$lw_slot/pid_start" ] || return 1
+        lw_pid=$(cat "$lw_slot/pid"); lw_start=$(cat "$lw_slot/pid_start")
+        case "$lw_pid:$lw_start" in *[!0-9:]*|:*) return 1 ;; esac
+        [ -e "${VWARD_PROC:-/proc}/$lw_pid/stat" ] || continue
+        vward_pid_start_var "$lw_pid" || return 1
+        [ "$VA_PS" = "$lw_start" ] || continue
+        case "${lw_slot##*/}" in route-engine.*) lw_other=1 ;; *) lw_other=1 ;; esac
+    done
+    printf '%s %s\n' "$lw_engine" "$lw_other"
+)
+
+last_tunnel_quiesce() (
+    lw_state=$(last_tunnel_writer_state) || return 1
+    set -- $lw_state "$1"
+    [ "$#" = 3 ] || return 1
+    if [ "$1" != 0 ]; then
+        lw_pid=${1%%:*}; lw_start=${1#*:}
+        # Only the independently recognized running Go adaptive owner may
+        # receive TERM; never invoke a broad cleanup/kill controller here.
+        [ "$(cat "$VWARD_CORE_PIDFILE" 2>/dev/null)" = "$lw_pid" ] &&
+            vward_pid_start_var "$lw_pid" && [ "$VA_PS" = "$lw_start" ] &&
+            [ "$(readlink "${VWARD_PROC:-/proc}/$lw_pid/exe" 2>/dev/null)" = "$CORE_BIN" ] &&
+            tr '\000' '\n' < "${VWARD_PROC:-/proc}/$lw_pid/cmdline" 2>/dev/null | awk 'NR==2 && $0=="adaptive"{ok=1} END{exit !ok}' || return 1
+        [ "$2" = 0 ] || return 1
+        : > "$3/route-engine.was-running" && sync || return 1
+        kill -TERM "$lw_pid" 2>/dev/null || return 1
+    fi
+    lw_wait=0
+    while [ "$lw_wait" -lt 4 ]; do
+        [ "$(last_tunnel_writer_state)" != '0 0' ] || return 0
+        lw_wait=$((lw_wait+1)); sleep 1
+    done
+    return 1
+)
+
+last_tunnel_defaults() (
+    FIRST_WAN=$VWARD_WAN_DEVICE
+    FIRST_DIR=$1
+    first_add_unchanged_defaults
+)
+
+last_tunnel_kernel_clear() (
+    # A sole interface may still be a route target in a policy table. Reject
+    # any forwarding row to that adapter, except its own kernel local/link IP.
+    # Read each family independently; no route writes or shell JSON assumptions.
+    for lt_f in inet inet6; do
+        (ulimit -f 2048; timeout 5 ip -f "$lt_f" -o route list table all) > "$1/routes.$lt_f" 2> "$1/routes.$lt_f.err" || return 1
+        [ ! -s "$1/routes.$lt_f.err" ] && [ "$(wc -c < "$1/routes.$lt_f")" -lt 1048576 ] || return 1
+        awk -v d="$2" -v link="${3:-}" -v fam="$lt_f" '
+            NF {mine=0; for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d) mine=1;
+                if(mine && !(($1=="local" || $1=="broadcast") && $0~/ proto kernel / && $0~/ scope (host|link)( |$)/) && !(fam=="inet"&&link!=""&&$1==link&&$0~/ proto kernel /&&$0~/ scope link( |$)/)) bad=1}
+            END {exit bad?1:0}' "$1/routes.$lt_f" || return 1
+        (ulimit -f 32; timeout 4 ip -f "$lt_f" -o rule list) > "$1/rules.$lt_f" 2> "$1/rules.$lt_f.err" || return 1
+        [ ! -s "$1/rules.$lt_f.err" ] && [ "$(wc -c < "$1/rules.$lt_f")" -lt 16384 ] || return 1
+        awk -v d="$2" '{for(i=1;i<=NF;i++)if($i==d)bad=1} END{exit bad?1:0}' "$1/rules.$lt_f" || return 1
+    done
+)
+
+last_tunnel_identity() (
+    lt_inv=$(vward_rci_get show/interface 4) || return 1
+    printf '%s' "$lt_inv" | "$JQ" -es --arg n "$1" '
+        length==1 and (.[0]|type=="object" and length>1 and length<=128 and
+          has($n) and .[$n].id==$n and (.[$n].type|ascii_downcase)=="wireguard" and
+          all(to_entries[]; .key==$n or ((.value.type|ascii_downcase) as $t |
+          ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    [ "$(tunnel_live_device "$1")" = "$2" ] && vward_is_tunnel_sysfs "$2" || return 1
+    lt_peer=$(vward_rci_get "show/interface?name=$1" 4) || return 1
+    printf '%s' "$lt_peer" | "$JQ" -es --arg n "$1" --arg p "$3" '
+        length==1 and (.[0]|.id==$n and (.wireguard.peer|type=="array" and length==1 and .[0]["public-key"]==$p))' >/dev/null 2>&1 || return 1
+    for lt_dev in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$lt_dev" ] && [ -r "$lt_dev/uevent" ] || return 1
+        case "${lt_dev##*/}" in "$2"|"$VWARD_WAN_DEVICE") continue ;; esac
+        vward_is_tunnel_sysfs "${lt_dev##*/}" && return 1
+    done
+    return 0
+)
+
+last_tunnel_pause_observed() (
+    lp_inv=$(vward_rci_get show/interface 4) || return 1
+    printf '%s' "$lp_inv" | "$JQ" -es --arg n "$1" '
+      length==1 and (.[0]|type=="object" and length>1 and length<=128 and
+      has($n) and .[$n].id==$n and .[$n].state=="down" and (.[$n].type|ascii_downcase)=="wireguard" and
+      all(to_entries[]; .key==$n or ((.value.type|ascii_downcase) as $t |
+      ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    lp_peer=$(vward_rci_get "show/interface?name=$1" 4) || return 1
+    printf '%s' "$lp_peer" | "$JQ" -es --arg n "$1" --arg p "$3" '
+        length==1 and (.[0]|.id==$n and .state=="down" and (.wireguard.peer|type=="array" and length==1 and .[0]["public-key"]==$p))' >/dev/null 2>&1 || return 1
+    for lp_dev in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$lp_dev" ] && [ -r "$lp_dev/uevent" ] || return 1
+        case "${lp_dev##*/}" in "$2"|"$VWARD_WAN_DEVICE") continue ;; esac
+        vward_is_tunnel_sysfs "${lp_dev##*/}" && return 1
+    done
+    return 0
+)
+
+# Resume only the explicitly re-confirmed *same* journal. No second delete,
+# no reconstruction of private keys, no replay of other mutations. Exact
+# current/saved frames decide whether a save is still needed; a foreign
+# edit or unverifiable observation leaves the durable interlock in place.
+op_last_tunnel_retry() {
+    lr_name=$1 lr_token=$2 lr_requested=${3:-delete}
+    . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"
+    vward_valid_ndm_name "$lr_name" || die invalid_tunnel 64
+    case "$lr_token" in ''|*[!0-9a-f]*) die last_tunnel_stale 75 ;; esac
+    [ "${#lr_token}" = 64 ] || die last_tunnel_stale 75
+    dir_lock "$CHANGE_LOCK" || die route_change_busy 75
+    LOCKED=1
+    lr_dir=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending
+    [ -d "$lr_dir" ] && [ ! -L "$lr_dir" ] && [ -O "$lr_dir" ] || die first_tunnel_recovery_required 75
+    for lr_file in last-delete before after receipt current.sha profile.before default.4 default.6 operation; do
+        [ -f "$lr_dir/$lr_file" ] && [ ! -L "$lr_dir/$lr_file" ] && [ -O "$lr_dir/$lr_file" ] || die first_tunnel_recovery_required 75
+    done
+    lr_mode=$(cat "$lr_dir/operation")
+    [ "$lr_mode" = "$lr_requested" ] && { [ "$lr_mode" = delete ] || [ "$lr_mode" = pause ]; } || die last_tunnel_stale 75
+    [ "$(cat "$lr_dir/last-delete")" = "$lr_name" ] &&
+        [ "$(sha256sum < "$lr_dir/receipt" | cut -d' ' -f1)" = "$lr_token" ] || die last_tunnel_stale 75
+    [ "$(cat "$lr_dir/profile.before")" = VWARD_SETUP_WAITING_VPN=1 ] &&
+        cmp -s "$VWARD_DEVICE_CONFIG" "$lr_dir/profile.before" || die first_tunnel_recovery_required 75
+    lr_store=$TUNNEL_STORE/$lr_name; lr_dev=$(sed -n 's/^device=//p' "$lr_dir/receipt")
+    vward_valid_ifname "$lr_dev" || die first_tunnel_recovery_required 75
+    # No extra actors or owned route state can be admitted while pending.
+    last_tunnel_local_clear && last_tunnel_quiesce "$lr_dir" || die first_tunnel_recovery_required 75
+    vward_setup_native_read 'show running-config' "$lr_dir/retry-r" frame &&
+        vward_setup_native_read 'more flash:startup-config' "$lr_dir/retry-s" frame &&
+        vward_setup_native_read 'show running-config' "$lr_dir/retry-again" frame &&
+        cmp -s "$lr_dir/retry-r" "$lr_dir/retry-again" || die first_tunnel_recovery_required 75
+    if cmp -s "$lr_dir/retry-r" "$lr_dir/before" && cmp -s "$lr_dir/retry-s" "$lr_dir/before"; then
+        # No deletion is observed. Keep the own files, clear the gate only
+        # after positive identity and return a refusal, not false success.
+        (VWARD_DEVICE_CONFIG=$lr_dir/profile.before; VWARD_DEVICE_MAP_CACHE=$lr_dir/map-before.tsv; VWARD_MAP_SHARED_CONFIG=0;
+            unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+            vward_profile_load >/dev/null 2>&1 && [ "$VWARD_TUNNEL_INTERFACE" = "$lr_name" ] && [ "$VWARD_TUNNEL_DEVICE" = "$lr_dev" ] &&
+            last_tunnel_identity "$lr_name" "$lr_dev" "$(sed -n 's/^peer=//p' "$lr_dir/receipt")" && last_tunnel_defaults "$lr_dir") &&
+            [ -d "$lr_store" ] && [ ! -L "$lr_store" ] && cmp -s "$lr_store/first-created" "$lr_dir/receipt" &&
+            rm -rf "$lr_dir" || die first_tunnel_recovery_required 75
+        die last_tunnel_retry 75
+    fi
+    cmp -s "$lr_dir/retry-r" "$lr_dir/after" &&
+        { cmp -s "$lr_dir/retry-s" "$lr_dir/before" || cmp -s "$lr_dir/retry-s" "$lr_dir/after"; } || die first_tunnel_recovery_required 75
+    if [ "$lr_mode" = pause ]; then
+        lr_topology=$(VWARD_DEVICE_CONFIG=$lr_dir/profile.before; VWARD_DEVICE_MAP_CACHE=$lr_dir/map-after.tsv; VWARD_MAP_SHARED_CONFIG=0;
+            unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+            _vward_profile_load_topology >/dev/null 2>&1 || :
+            vward_valid_ifname "${VWARD_WAN_DEVICE:-}" && printf '%s %s %s %s\n' "$VWARD_LAN_ADDRESS" "$VWARD_CONSOLE_PORT" "${VWARD_WAN_INTERFACE:-}" "$VWARD_WAN_DEVICE") || die first_tunnel_recovery_required 75
+        lr_frame=frame
+    else
+    lr_topology=$(VWARD_DEVICE_CONFIG=$lr_dir/profile.before; VWARD_DEVICE_MAP_CACHE=$lr_dir/map-after.tsv; VWARD_MAP_SHARED_CONFIG=0;
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+        vward_setup_values) || die first_tunnel_recovery_required 75
+    lr_frame=zero
+    fi
+    set -- $lr_topology
+    [ "$#" = 4 ] || die first_tunnel_recovery_required 75
+    VWARD_WAN_DEVICE=$4
+    last_tunnel_defaults "$lr_dir" && last_tunnel_kernel_clear "$lr_dir" "$lr_dev" || die first_tunnel_recovery_required 75
+    [ "$lr_mode" != pause ] || last_tunnel_pause_observed "$lr_name" "$lr_dev" "$(sed -n 's/^peer=//p' "$lr_dir/receipt")" || die first_tunnel_recovery_required 75
+    # In an interrupted cleanup, absence of own files is expected ONLY after
+    # a confirmed saved image. Before saving, require the exact receipt.
+    if cmp -s "$lr_dir/retry-s" "$lr_dir/before"; then
+        [ -d "$lr_store" ] && [ ! -L "$lr_store" ] && cmp -s "$lr_store/first-created" "$lr_dir/receipt" &&
+            vward_setup_native_read 'show running-config' "$lr_dir/retry-pre-save" "$lr_frame" && cmp -s "$lr_dir/retry-pre-save" "$lr_dir/after" || die first_tunnel_recovery_required 75
+        : > "$lr_dir/save-intent" && sync && VWARD_SAVE_LATER=0 save_router || die first_tunnel_recovery_required 75
+    fi
+    vward_setup_native_read 'show running-config' "$lr_dir/retry-final-r" "$lr_frame" &&
+       vward_setup_native_read 'more flash:startup-config' "$lr_dir/retry-final-s" "$lr_frame" &&
+       vward_setup_native_read 'show running-config' "$lr_dir/retry-final-again" "$lr_frame" &&
+       cmp -s "$lr_dir/retry-final-r" "$lr_dir/after" && cmp -s "$lr_dir/retry-final-s" "$lr_dir/after" &&
+       cmp -s "$lr_dir/retry-final-again" "$lr_dir/after" && last_tunnel_defaults "$lr_dir" && last_tunnel_kernel_clear "$lr_dir" "$lr_dev" || die first_tunnel_recovery_required 75
+    if [ "$lr_mode" = pause ]; then
+        last_tunnel_pause_observed "$lr_name" "$lr_dev" "$(sed -n 's/^peer=//p' "$lr_dir/receipt")" || die first_tunnel_recovery_required 75
+        lp_saved=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+        [ ! -e "$lp_saved" ] && [ ! -L "$lp_saved" ] && mv "$lr_dir" "$lp_saved" && sync || die first_tunnel_recovery_required 75
+        invalidate_device_map
+        done_ok "tunnel-state down $lr_name last verified after retry; VPN waiting" changed
+    fi
+    if [ -e "$lr_store" ] || [ -L "$lr_store" ]; then
+        [ -d "$lr_store" ] && [ ! -L "$lr_store" ] && [ -O "$lr_store" ] || die first_tunnel_recovery_required 75
+        [ ! -e "$lr_store/first-created" ] || cmp -s "$lr_store/first-created" "$lr_dir/receipt" || die first_tunnel_recovery_required 75
+        # No foreign files may appear in the own directory during recovery.
+        case "$(ls -A "$lr_store")" in ''|current.conf|first-created|"$(printf 'current.conf\nfirst-created')") ;; *) die first_tunnel_recovery_required 75 ;; esac
+        [ ! -e "$lr_store/current.conf" ] || [ "$(sha256sum < "$lr_store/current.conf" | cut -d' ' -f1)" = "$(cat "$lr_dir/current.sha")" ] || die first_tunnel_recovery_required 75
+        [ ! -L "$lr_store/current.conf" ] && [ ! -L "$lr_store/first-created" ] && rm -f "$lr_store/current.conf" "$lr_store/first-created" && rmdir "$lr_store" || die first_tunnel_recovery_required 75
+    fi
+    sync && rm -rf "$lr_dir" || die first_tunnel_recovery_required 75
+    invalidate_device_map
+    done_ok "tunnel-delete $lr_name last verified after retry; VPN waiting" changed
+}
+
+# Reenable only the same owned paused lifetime. Persisted pause and pending
+# resume are separate, so the full profile cannot admit protected routing
+# until the exact original native image and live interface are proven again.
+op_last_tunnel_resume() {
+    ru_name=$1 ru_token=$2
+    . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"
+    vward_valid_ndm_name "$ru_name" || die invalid_tunnel 64
+    case "$ru_token" in ''|*[!0-9a-f]*) die last_tunnel_stale 75 ;; esac
+    [ "${#ru_token}" = 64 ] || die last_tunnel_stale 75
+    dir_lock "$CHANGE_LOCK" || die route_change_busy 75
+    LOCKED=1
+    ru_pause=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+    ru_pending=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending
+    ru_dir=$ru_pause
+    if [ -e "$ru_pending" ] || [ -L "$ru_pending" ]; then
+        ru_dir=$ru_pending
+    fi
+    [ -d "$ru_dir" ] && [ ! -L "$ru_dir" ] && [ -O "$ru_dir" ] || die first_tunnel_recovery_required 75
+    for ru_file in operation last-delete before after receipt profile.before default.4 default.6 current.sha; do
+        [ -f "$ru_dir/$ru_file" ] && [ ! -L "$ru_dir/$ru_file" ] && [ -O "$ru_dir/$ru_file" ] || die first_tunnel_recovery_required 75
+    done
+    ru_operation=$(cat "$ru_dir/operation")
+    case "$ru_operation:$ru_dir" in "pause:$ru_pause"|"resume:$ru_pause"|"resume:$ru_pending") ;; *) die first_tunnel_recovery_required 75 ;; esac
+    [ "$(cat "$ru_dir/last-delete")" = "$ru_name" ] && [ "$(sha256sum < "$ru_dir/receipt" | cut -d' ' -f1)" = "$ru_token" ] || die last_tunnel_stale 75
+    ru_dev=$(sed -n 's/^device=//p' "$ru_dir/receipt"); ru_peer=$(sed -n 's/^peer=//p' "$ru_dir/receipt")
+    vward_valid_ifname "$ru_dev" || die first_tunnel_recovery_required 75
+    ru_store=$TUNNEL_STORE/$ru_name
+    [ -d "$ru_store" ] && [ ! -L "$ru_store" ] && cmp -s "$ru_store/first-created" "$ru_dir/receipt" &&
+        [ "$(sha256sum < "$ru_store/current.conf" | cut -d' ' -f1)" = "$(cat "$ru_dir/current.sha")" ] &&
+        cmp -s "$VWARD_DEVICE_CONFIG" "$ru_dir/profile.before" || die first_tunnel_recovery_required 75
+    vward_setup_native_read 'show running-config' "$ru_dir/resume-r" frame &&
+        vward_setup_native_read 'more flash:startup-config' "$ru_dir/resume-s" frame &&
+        vward_setup_native_read 'show running-config' "$ru_dir/resume-again" frame &&
+        cmp -s "$ru_dir/resume-r" "$ru_dir/resume-again" || die first_tunnel_recovery_required 75
+    # Discover WAN using the immutable private profile; the public profile
+    # remains gated. The owned tunnel may be down or already up after lost ACK.
+    ru_top=$(VWARD_DEVICE_CONFIG=$ru_dir/profile.before;VWARD_DEVICE_MAP_CACHE=$ru_dir/map-resume.tsv;VWARD_MAP_SHARED_CONFIG=0;
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+        _vward_profile_load_topology >/dev/null 2>&1 || :
+        vward_valid_ifname "${VWARD_WAN_DEVICE:-}" && printf '%s\n' "$VWARD_WAN_DEVICE") || die first_tunnel_recovery_required 75
+    VWARD_WAN_DEVICE=$ru_top
+    last_tunnel_defaults "$ru_dir" && last_tunnel_kernel_clear "$ru_dir" "$ru_dev" || die first_tunnel_recovery_required 75
+    if [ "$ru_dir" = "$ru_pause" ]; then
+        cmp -s "$ru_dir/resume-r" "$ru_dir/after" && cmp -s "$ru_dir/resume-s" "$ru_dir/after" &&
+            last_tunnel_pause_observed "$ru_name" "$ru_dev" "$ru_peer" || die first_tunnel_recovery_required 75
+        # First mark resume in the paused directory, with full route gating
+        # still present, then atomically move it to the common pending gate.
+        printf 'resume\n' > "$ru_dir/operation.new" && mv "$ru_dir/operation.new" "$ru_dir/operation" && sync &&
+            mv "$ru_dir" "$ru_pending" && sync || die first_tunnel_recovery_required 75
+        ru_dir=$ru_pending
+    fi
+    last_tunnel_quiesce "$ru_dir" && last_tunnel_local_clear || die first_tunnel_recovery_required 75
+    if cmp -s "$ru_dir/resume-r" "$ru_dir/after" && cmp -s "$ru_dir/resume-s" "$ru_dir/after"; then
+        last_tunnel_pause_observed "$ru_name" "$ru_dev" "$ru_peer" || die first_tunnel_recovery_required 75
+        ndm "interface $ru_name up" || die first_tunnel_recovery_required 75
+    elif ! cmp -s "$ru_dir/resume-r" "$ru_dir/before" ||
+         { ! cmp -s "$ru_dir/resume-s" "$ru_dir/before" && ! cmp -s "$ru_dir/resume-s" "$ru_dir/after"; }; then
+        die first_tunnel_recovery_required 75
+    fi
+    invalidate_device_map
+    vward_setup_native_read 'show running-config' "$ru_dir/resumed" frame && cmp -s "$ru_dir/resumed" "$ru_dir/before" &&
+        vward_setup_native_read 'more flash:startup-config' "$ru_dir/resume-before-save" frame &&
+        { cmp -s "$ru_dir/resume-before-save" "$ru_dir/before" || cmp -s "$ru_dir/resume-before-save" "$ru_dir/after"; } &&
+        last_tunnel_identity "$ru_name" "$ru_dev" "$ru_peer" && last_tunnel_defaults "$ru_dir" || die first_tunnel_recovery_required 75
+    if ! cmp -s "$ru_dir/resume-before-save" "$ru_dir/before"; then
+        : > "$ru_dir/resume-save-intent" && sync && VWARD_SAVE_LATER=0 save_router || die first_tunnel_recovery_required 75
+    fi
+    vward_setup_native_read 'show running-config' "$ru_dir/resume-final" frame &&
+        vward_setup_native_read 'more flash:startup-config' "$ru_dir/resume-final-saved" frame &&
+        vward_setup_native_read 'show running-config' "$ru_dir/resume-final-again" frame &&
+        cmp -s "$ru_dir/resume-final" "$ru_dir/before" && cmp -s "$ru_dir/resume-final-saved" "$ru_dir/before" &&
+        cmp -s "$ru_dir/resume-final-again" "$ru_dir/before" && last_tunnel_defaults "$ru_dir" &&
+        last_tunnel_identity "$ru_name" "$ru_dev" "$ru_peer" || die first_tunnel_recovery_required 75
+    # Re-admit the narrow native full profile only after a real handshake,
+    # matching the first-add admission. This is control-plane proof, not a
+    # promised client packet path. A silent server remains paused/WAIT.
+    (ru_h=$(vward_rci_get "show/interface?name=$ru_name" 4) && printf '%s' "$ru_h" | "$JQ" -es --arg n "$ru_name" --arg p "$ru_peer" '
+        length==1 and (.[0]|.id==$n and .state=="up" and .link=="up" and (.wireguard.peer|type=="array" and length==1 and (.[0]|.["public-key"]==$p and .online==true and ((.["last-handshake"]|tonumber) as $h|$h>=0 and $h<120))))' >/dev/null) || die first_tunnel_recovery_required 75
+    ru_restart=0
+    [ ! -f "$ru_dir/route-engine.was-running" ] || ru_restart=1
+    sync && rm -rf "$ru_dir" || die first_tunnel_recovery_required 75
+    invalidate_device_map
+    if [ "$ru_restart" = 1 ] && [ -x "$ROUTE_ENGINE_INIT" ] && [ -O "$ROUTE_ENGINE_INIT" ] && [ ! -L "$ROUTE_ENGINE_INIT" ]; then
+        # Do not keep the change lock over the controller startup.
+        vward_lock_release "$CHANGE_LOCK"; LOCKED=0
+        "$ROUTE_ENGINE_INIT" start </dev/null >/dev/null 2>&1 || :
+    fi
+    done_ok "tunnel-state up $ru_name last verified" changed
+}
+
+# Historical VLESS ownership is explicit and distinct from WG. Only a sole
+# local engine without any native or local protected dependency qualifies.
+vless_last_identity() (
+    vl_inv=$(vward_rci_get show/interface 4) || return 1
+    printf '%s' "$vl_inv" | "$JQ" -es --arg n "$1" --arg state "$2" '
+      length==1 and (.[0]|type=="object" and length>1 and length<=128 and
+      has($n) and .[$n].id==$n and .[$n].state==$state and (.[$n].type|ascii_downcase)=="opkgtun" and
+      all(to_entries[]; .key==$n or ((.value.type|ascii_downcase) as $t |
+      ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    [ "$(tunnel_live_device "$1")" = "$3" ] || return 1
+    for vl_dev in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$vl_dev" ] && [ -r "$vl_dev/uevent" ] || return 1
+        case "${vl_dev##*/}" in "$3"|"$VWARD_WAN_DEVICE") continue ;; esac
+        vward_is_tunnel_sysfs "${vl_dev##*/}" && return 1
+    done
+    return 0
+)
+vless_last_engine_hashes() (
+    vl_n=$(cat "$1/vless-slot")
+    case "$vl_n" in [0-4]) ;; *) return 1 ;; esac
+    vl_etc=${VLESS_TUNNELS%/*}
+    for vl_f in "$VLESS_TUNNELS" "$vl_etc/v$vl_n.json" "$vl_etc/v$vl_n.applied"; do
+        [ -f "$vl_f" ] && [ ! -L "$vl_f" ] && [ -O "$vl_f" ] || return 1
+    done
+    [ "$(sha256sum < "$VLESS_TUNNELS" | cut -d' ' -f1)" = "$(cat "$1/vless-registry.sha")" ] &&
+      [ "$(sha256sum < "$vl_etc/v$vl_n.json" | cut -d' ' -f1)" = "$(cat "$1/vless-config.sha")" ] &&
+      [ "$(sha256sum < "$vl_etc/v$vl_n.applied" | cut -d' ' -f1)" = "$(cat "$1/vless-applied.sha")" ]
+)
+vless_last_preview() {
+    [ -x "$VLESS_ENGINE" ] || die adoption_unverified 75
+    "$VLESS_ENGINE" adoption-preview "$1"
+    exit $?
+}
+vless_last_load_journal() {
+    for vl_f in kind operation last-delete token before after profile.before vless-owner vless-slot vless-registry.sha vless-config.sha vless-applied.sha default.4 default.6; do
+        [ -f "$1/$vl_f" ] && [ ! -L "$1/$vl_f" ] && [ -O "$1/$vl_f" ] || return 1
+    done
+    [ "$(cat "$1/kind")" = vless ] && [ "$(cat "$1/last-delete")" = "$2" ] &&
+      [ "$(cat "$1/token")" = "$3" ] && cmp -s "$VWARD_DEVICE_CONFIG" "$1/profile.before" &&
+      vless_last_engine_hashes "$1"
+}
+vless_last_topology() {
+    # Use the exact untouched pinned profile copy, not the public mutation gate.
+    vl_top=$(VWARD_DEVICE_CONFIG=$1/profile.before;VWARD_DEVICE_MAP_CACHE=$1/map.tsv;VWARD_MAP_SHARED_CONFIG=0;
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP;
+        _vward_profile_load_topology >/dev/null 2>&1 || :;
+        vward_valid_ifname "${VWARD_WAN_DEVICE:-}" && printf '%s\n' "$VWARD_WAN_DEVICE") || return 1
+    VWARD_WAN_DEVICE=$vl_top
+}
+op_vless_last_begin() {
+    vl_name=$1 vl_token=$2
+    case "$vl_name" in OpkgTun[0-9]) ;; *) die adoption_unverified 75 ;; esac
+    [ "${#vl_token}" = 64 ] || die last_tunnel_stale 75
+    case "$vl_token" in *[!0-9a-f]*) die last_tunnel_stale 75 ;; esac
+    load_profile_base
+    [ "$VWARD_TUNNEL_INTERFACE" = "$vl_name" ] && [ "$VWARD_TUNNEL_DEVICE" = "opkgtun${vl_name#OpkgTun}" ] || die adoption_unverified 75
+    change_lock
+    last_tunnel_local_clear vless || die last_tunnel_unverified 75
+    vl_preview=$("$VLESS_ENGINE" adoption-preview "$vl_name") || die adoption_unverified 75
+    [ "$(printf '%s\n' "$vl_preview" | sed -n 's/^info.revision=//p')" = "$vl_token" ] || die last_tunnel_stale 75
+    for vl_count in groups exclusive nonexclusive other_dependencies; do
+        [ "$(printf '%s\n' "$vl_preview" | sed -n "s/^info.$vl_count=//p")" = 0 ] || die last_tunnel_unverified 75
+    done
+    vl_dir=$(umask 077; mktemp -d "${VWARD_DEVICE_CONFIG%/*}/vless-last-check.XXXXXX") || die backup_failed
+    vl_dev=$VWARD_TUNNEL_DEVICE; vl_link=198.18.${vl_name#OpkgTun}.0/30
+    if ! (vward_setup_native_read 'show running-config' "$vl_dir/before" frame &&
+        vward_setup_native_read 'more flash:startup-config' "$vl_dir/saved" frame &&
+        vward_setup_native_read 'show running-config' "$vl_dir/again" frame &&
+        cmp -s "$vl_dir/before" "$vl_dir/saved" && cmp -s "$vl_dir/before" "$vl_dir/again" &&
+        [ "$(sha256sum < "$vl_dir/before" | cut -d' ' -f1)" = "$(printf '%s\n' "$vl_preview" | sed -n 's/^info.native_sha=//p')" ] &&
+        vless_last_identity "$vl_name" up "$vl_dev" &&
+        last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" &&
+        (FIRST_WAN=$VWARD_WAN_DEVICE; first_add_defaults "$vl_dir/default") &&
+        awk -v n="$vl_name" -v d="$vl_dev" '
+          $0=="interface "n {on=1;k++;print;next}
+          on && /^    (up|no shutdown)$/ {print "    shutdown";m++;next}
+          on && $0=="!" {if(!m){print "    shutdown";m++};on=0;e++;print;next}
+          !on {if(index(tolower($0),tolower(n))||index(tolower($0),tolower(d)))bad=1;
+               if($1=="route"&&$2=="object-group"||($1=="ip"||$1=="ipv6")&&$2=="route"||$1=="object-group"&&$2=="fqdn")bad=1}
+          on && /^[^ \t]/ {bad=1}
+          {print} END{exit !(k==1&&e==1&&m==1&&!on&&!bad)}' "$vl_dir/before" > "$vl_dir/after" &&
+        cp -p "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.before" &&
+        printf 'vless\n' > "$vl_dir/kind" &&
+        printf 'vless-pause\n' > "$vl_dir/operation" &&
+        printf '%s\n' "$vl_name" > "$vl_dir/last-delete" &&
+        printf '%s\n' "$vl_token" > "$vl_dir/token" &&
+        printf 'device=%s\n' "$vl_dev" > "$vl_dir/receipt" &&
+        for vl_meta in owner slot registry_sha config_sha applied_sha; do
+            case "$vl_meta" in *_sha) vl_dest=${vl_meta%_sha}.sha ;; *) vl_dest=$vl_meta ;; esac
+            printf '%s\n' "$vl_preview" | sed -n "s/^info.$vl_meta=//p" > "$vl_dir/vless-$vl_dest" || exit 1
+        done && vless_last_engine_hashes "$vl_dir" && sync); then
+        rm -rf "$vl_dir"; die adoption_unverified 75
+    fi
+    vl_pending=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending
+    [ ! -e "$vl_pending" ] && [ ! -L "$vl_pending" ] && mv "$vl_dir" "$vl_pending" && sync || die first_tunnel_recovery_required 75
+    op_vless_last_continue "$vl_name" "$vl_token" pause
+}
+op_vless_last_continue() {
+    vl_name=$1 vl_token=$2 vl_action=$3
+    . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"
+    case "$vl_name" in OpkgTun[0-9]) ;; *) die adoption_unverified 75 ;; esac
+    if [ "$LOCKED" != 1 ]; then dir_lock "$CHANGE_LOCK" || die route_change_busy 75; LOCKED=1; fi
+    vl_pending=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending
+    vl_paused=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+    vl_dir=$vl_pending
+    [ "$vl_action" != resume ] || [ -e "$vl_pending" ] || vl_dir=$vl_paused
+    [ -d "$vl_dir" ] && [ ! -L "$vl_dir" ] && [ -O "$vl_dir" ] &&
+        vless_last_load_journal "$vl_dir" "$vl_name" "$vl_token" || die last_tunnel_stale 75
+    vl_dev=opkgtun${vl_name#OpkgTun}; vl_link=198.18.${vl_name#OpkgTun}.0/30
+    last_tunnel_local_clear vless && vless_last_topology "$vl_dir" && last_tunnel_defaults "$vl_dir" &&
+      last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" || die first_tunnel_recovery_required 75
+    vward_setup_native_read 'show running-config' "$vl_dir/r" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/s" frame &&
+      vward_setup_native_read 'show running-config' "$vl_dir/r2" frame &&
+      cmp -s "$vl_dir/r" "$vl_dir/r2" || die first_tunnel_recovery_required 75
+    if [ "$vl_action" = resume ] && [ "$vl_dir" = "$vl_paused" ]; then
+        { [ "$(cat "$vl_dir/operation")" = vless-pause ] || [ "$(cat "$vl_dir/operation")" = vless-resume ]; } &&
+          cmp -s "$vl_dir/r" "$vl_dir/after" && cmp -s "$vl_dir/s" "$vl_dir/after" &&
+          vless_last_identity "$vl_name" down "$vl_dev" || die first_tunnel_recovery_required 75
+        printf 'vless-resume\n' > "$vl_dir/operation.new" && mv "$vl_dir/operation.new" "$vl_dir/operation" && sync &&
+          mv "$vl_dir" "$vl_pending" && sync || die first_tunnel_recovery_required 75
+        vl_dir=$vl_pending
+    fi
+    [ "$(cat "$vl_dir/operation")" = "vless-$vl_action" ] || die first_tunnel_recovery_required 75
+    last_tunnel_quiesce "$vl_dir" && last_tunnel_local_clear vless || die first_tunnel_recovery_required 75
+    # Recheck native bytes and forwarding dependencies immediately before
+    # stopping a process, not merely before the later native interface write.
+    vward_setup_native_read 'show running-config' "$vl_dir/pre-hold.r" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/pre-hold.s" frame &&
+      cmp -s "$vl_dir/pre-hold.r" "$vl_dir/r" && cmp -s "$vl_dir/pre-hold.s" "$vl_dir/s" &&
+      last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" && last_tunnel_defaults "$vl_dir" &&
+      vless_last_engine_hashes "$vl_dir" || die first_tunnel_recovery_required 75
+    case "$vl_action" in
+      pause)
+        vl_old=before vl_new=after vl_state=down vl_cmd="interface $vl_name down"
+        # Durable engine-off before native transition and before stopping the
+        # exact application process. A failure at either boundary retains HOLD.
+        "$VLESS_ENGINE" adoption-hold "$vl_name" "$vl_token" >/dev/null 2>&1 || die first_tunnel_recovery_required 75 ;;
+      resume)
+        vl_old=after vl_new=before vl_state=up vl_cmd="interface $vl_name up" ;;
+      *) die invalid_arguments 64 ;;
+    esac
+    vward_setup_native_read 'show running-config' "$vl_dir/pre-action" frame &&
+      cmp -s "$vl_dir/pre-action" "$vl_dir/r" &&
+      last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" && last_tunnel_defaults "$vl_dir" || die first_tunnel_recovery_required 75
+    if cmp -s "$vl_dir/r" "$vl_dir/$vl_old" && cmp -s "$vl_dir/s" "$vl_dir/$vl_old"; then
+        : > "$vl_dir/native-intent" && sync && ndm "$vl_cmd" || die first_tunnel_recovery_required 75
+    elif ! cmp -s "$vl_dir/r" "$vl_dir/$vl_new" ||
+         { ! cmp -s "$vl_dir/s" "$vl_dir/$vl_old" && ! cmp -s "$vl_dir/s" "$vl_dir/$vl_new"; }; then
+        die first_tunnel_recovery_required 75
+    fi
+    invalidate_device_map
+    vward_setup_native_read 'show running-config' "$vl_dir/post-action" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/pre-save" frame &&
+      cmp -s "$vl_dir/post-action" "$vl_dir/$vl_new" &&
+      { cmp -s "$vl_dir/pre-save" "$vl_dir/$vl_old" || cmp -s "$vl_dir/pre-save" "$vl_dir/$vl_new"; } &&
+      last_tunnel_defaults "$vl_dir" && last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" || die first_tunnel_recovery_required 75
+    if ! cmp -s "$vl_dir/pre-save" "$vl_dir/$vl_new"; then
+        : > "$vl_dir/save-intent" && sync && VWARD_SAVE_LATER=0 save_router || die first_tunnel_recovery_required 75
+    fi
+    vward_setup_native_read 'show running-config' "$vl_dir/final" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/final.saved" frame &&
+      vward_setup_native_read 'show running-config' "$vl_dir/final.again" frame &&
+      cmp -s "$vl_dir/final" "$vl_dir/$vl_new" && cmp -s "$vl_dir/final.saved" "$vl_dir/$vl_new" &&
+      cmp -s "$vl_dir/final.again" "$vl_dir/$vl_new" && vless_last_engine_hashes "$vl_dir" &&
+      last_tunnel_defaults "$vl_dir" && last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" || die first_tunnel_recovery_required 75
+    if [ "$vl_action" = pause ]; then
+        vless_last_identity "$vl_name" down "$vl_dev" || die first_tunnel_recovery_required 75
+        [ ! -e "$vl_paused" ] && [ ! -L "$vl_paused" ] && mv "$vl_dir" "$vl_paused" && sync || die first_tunnel_recovery_required 75
+        done_ok "tunnel-state down $vl_name last verified; VPN waiting" changed
+    fi
+    "$VLESS_ENGINE" adoption-resume "$vl_name" "$vl_token" >/dev/null 2>&1 &&
+      vless_last_identity "$vl_name" up "$vl_dev" &&
+      vward_setup_native_read 'show running-config' "$vl_dir/final-resume" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/final-resume.saved" frame &&
+      cmp -s "$vl_dir/final-resume" "$vl_dir/before" && cmp -s "$vl_dir/final-resume.saved" "$vl_dir/before" &&
+      last_tunnel_defaults "$vl_dir" || die first_tunnel_recovery_required 75
+    vl_restart=0; [ ! -f "$vl_dir/route-engine.was-running" ] || vl_restart=1
+    sync && rm -rf "$vl_dir" || die first_tunnel_recovery_required 75
+    invalidate_device_map
+    if [ "$vl_restart" = 1 ] && [ -x "$ROUTE_ENGINE_INIT" ] && [ -O "$ROUTE_ENGINE_INIT" ] && [ ! -L "$ROUTE_ENGINE_INIT" ]; then
+        vward_lock_release "$CHANGE_LOCK"; LOCKED=0
+        "$ROUTE_ENGINE_INIT" start </dev/null >/dev/null 2>&1 || :
+    fi
+    done_ok "tunnel-state up $vl_name last verified" changed
+}
+
+# A historical owned VLESS may be retired only after the actual verified pause.
+# No active protected group may be moved to another exit, including WAN.
+op_vless_last_delete() {
+    vl_name=$1 vl_token=$2
+    . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"
+    case "$vl_name" in OpkgTun[0-9]) ;; *) die adoption_unverified 75 ;; esac
+    [ "${#vl_token}" = 64 ] || die last_tunnel_stale 75
+    case "$vl_token" in *[!0-9a-f]*) die last_tunnel_stale 75 ;; esac
+    dir_lock "$CHANGE_LOCK" || die route_change_busy 75; LOCKED=1
+    vl_pending=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending
+    vl_paused=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+    vl_dir=$vl_pending
+    [ -e "$vl_pending" ] || [ -L "$vl_pending" ] || vl_dir=$vl_paused
+    [ -d "$vl_dir" ] && [ ! -L "$vl_dir" ] && [ -O "$vl_dir" ] || die last_tunnel_unverified 75
+    for vl_f in kind operation last-delete token before after profile.before vless-owner vless-slot vless-registry.sha vless-config.sha vless-applied.sha default.4 default.6; do
+        [ -f "$vl_dir/$vl_f" ] && [ ! -L "$vl_dir/$vl_f" ] && [ -O "$vl_dir/$vl_f" ] || die first_tunnel_recovery_required 75
+    done
+    [ "$(cat "$vl_dir/kind")" = vless ] && [ "$(cat "$vl_dir/last-delete")" = "$vl_name" ] &&
+      [ "$(cat "$vl_dir/token")" = "$vl_token" ] || die last_tunnel_stale 75
+    if ! cmp -s "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.before"; then
+        [ -f "$vl_dir/profile.after" ] && [ ! -L "$vl_dir/profile.after" ] &&
+          cmp -s "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.after" || die first_tunnel_recovery_required 75
+    fi
+    [ -e "$vl_dir/retire.inventory" ] || vless_last_engine_hashes "$vl_dir" || die first_tunnel_recovery_required 75
+    vl_dev=opkgtun${vl_name#OpkgTun}; vl_link=198.18.${vl_name#OpkgTun}.0/30
+    last_tunnel_local_clear vless && vless_last_topology "$vl_dir" && last_tunnel_defaults "$vl_dir" &&
+      last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" || die first_tunnel_recovery_required 75
+    vward_setup_native_read 'show running-config' "$vl_dir/delete.r" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/delete.s" frame &&
+      vward_setup_native_read 'show running-config' "$vl_dir/delete.r2" frame &&
+      cmp -s "$vl_dir/delete.r" "$vl_dir/delete.r2" || die first_tunnel_recovery_required 75
+    if [ "$vl_dir" = "$vl_paused" ]; then
+        case "$(cat "$vl_dir/operation")" in vless-pause|vless-delete) ;; *) die first_tunnel_recovery_required 75 ;; esac
+        cmp -s "$vl_dir/delete.r" "$vl_dir/after" && cmp -s "$vl_dir/delete.s" "$vl_dir/after" &&
+          vless_last_identity "$vl_name" down "$vl_dev" || die first_tunnel_recovery_required 75
+        # For a crash after the operation label was changed but before the
+        # rename, the existing owner pause still has the same exact token.
+        if [ "$(cat "$vl_dir/operation")" = vless-delete ]; then
+            printf 'vless-pause\n' > "$vl_dir/operation.new" && mv "$vl_dir/operation.new" "$vl_dir/operation" && sync || die first_tunnel_recovery_required 75
+        fi
+        "$VLESS_ENGINE" adoption-observed "$vl_name" "$vl_token" >/dev/null 2>&1 || die first_tunnel_recovery_required 75
+        # Strip only explicit old tunnel assignments; preserve existing
+        # independent WAN/LAN/DNS/console settings verbatim. Unknown script
+        # constructs referencing tunnel/policy keys are not silently rewritten.
+        (umask 077; awk '
+          /^VWARD_(TUNNEL_(INTERFACE|DEVICE)|POLICY_GROUP|SETUP_WAITING_VPN)=/ {next}
+          /VWARD_(TUNNEL_(INTERFACE|DEVICE)|POLICY_GROUP|SETUP_WAITING_VPN)/ {if($0!~/^#/)bad=1}
+          {print} END{if(bad)exit 1;print "VWARD_SETUP_WAITING_VPN=1"}' "$vl_dir/profile.before" > "$vl_dir/profile.after") || die first_tunnel_recovery_required 75
+        awk -v n="$vl_name" -v d="$vl_dev" '
+          $0=="interface "n {on=1;k++;next}
+          on && $0=="!" {on=0;e++;next}
+          on {if($0~/^[^ \t]/)bad=1;next}
+          {if(index(tolower($0),tolower(n))||index(tolower($0),tolower(d)))bad=1;
+           if($1=="route"&&$2=="object-group"||($1=="ip"||$1=="ipv6")&&$2=="route"||$1=="object-group"&&$2=="fqdn")bad=1;print}
+          END{exit !(k==1&&e==1&&!on&&!bad)}' "$vl_dir/after" > "$vl_dir/deleted" || die first_tunnel_recovery_required 75
+        printf 'vless-delete\n' > "$vl_dir/operation.new" && mv "$vl_dir/operation.new" "$vl_dir/operation" && sync &&
+          mv "$vl_dir" "$vl_pending" && sync || die first_tunnel_recovery_required 75
+        vl_dir=$vl_pending
+    fi
+    [ "$(cat "$vl_dir/operation")" = vless-delete ] && last_tunnel_quiesce "$vl_dir" && last_tunnel_local_clear vless ||
+      die first_tunnel_recovery_required 75
+    for vl_f in profile.after deleted; do
+        [ -f "$vl_dir/$vl_f" ] && [ ! -L "$vl_dir/$vl_f" ] && [ -O "$vl_dir/$vl_f" ] || die first_tunnel_recovery_required 75
+    done
+    vward_setup_native_read 'show running-config' "$vl_dir/pre-delete" frame &&
+      cmp -s "$vl_dir/pre-delete" "$vl_dir/delete.r" && last_tunnel_defaults "$vl_dir" &&
+      last_tunnel_kernel_clear "$vl_dir" "$vl_dev" "$vl_link" || die first_tunnel_recovery_required 75
+    if cmp -s "$vl_dir/delete.r" "$vl_dir/after" && cmp -s "$vl_dir/delete.s" "$vl_dir/after"; then
+        : > "$vl_dir/delete-intent" && sync && ndm "no interface $vl_name" || die first_tunnel_recovery_required 75
+    elif ! cmp -s "$vl_dir/delete.r" "$vl_dir/deleted" ||
+         { ! cmp -s "$vl_dir/delete.s" "$vl_dir/deleted" && ! cmp -s "$vl_dir/delete.s" "$vl_dir/after"; }; then
+        die first_tunnel_recovery_required 75
+    fi
+    invalidate_device_map
+    vward_setup_native_read 'show running-config' "$vl_dir/post-delete" zero &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/delete-pre-save" frame &&
+      cmp -s "$vl_dir/post-delete" "$vl_dir/deleted" &&
+      { cmp -s "$vl_dir/delete-pre-save" "$vl_dir/after" || cmp -s "$vl_dir/delete-pre-save" "$vl_dir/deleted"; } &&
+      last_tunnel_defaults "$vl_dir" && last_tunnel_kernel_clear "$vl_dir" "$vl_dev" || die first_tunnel_recovery_required 75
+    if ! cmp -s "$vl_dir/delete-pre-save" "$vl_dir/deleted"; then
+        : > "$vl_dir/delete-save-intent" && sync && VWARD_SAVE_LATER=0 save_router || die first_tunnel_recovery_required 75
+    fi
+    vward_setup_native_read 'show running-config' "$vl_dir/delete-final" zero &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/delete-final.saved" zero &&
+      vward_setup_native_read 'show running-config' "$vl_dir/delete-final.again" zero &&
+      cmp -s "$vl_dir/delete-final" "$vl_dir/deleted" && cmp -s "$vl_dir/delete-final.saved" "$vl_dir/deleted" &&
+      cmp -s "$vl_dir/delete-final.again" "$vl_dir/deleted" && last_tunnel_defaults "$vl_dir" &&
+      last_tunnel_kernel_clear "$vl_dir" "$vl_dev" || die first_tunnel_recovery_required 75
+    # Positive zero-tunnel topology through candidate profile, separate from
+    # the still-gated production file. This is not a WAN substitution.
+    (VWARD_DEVICE_CONFIG=$vl_dir/profile.after;VWARD_DEVICE_MAP_CACHE=$vl_dir/no-vpn-map.tsv;VWARD_MAP_SHARED_CONFIG=0;
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP;
+        vward_no_vpn_values >/dev/null) || die first_tunnel_recovery_required 75
+    : > "$vl_dir/native-committed" && sync || die first_tunnel_recovery_required 75
+    "$VLESS_ENGINE" adoption-retire "$vl_name" "$vl_token" >/dev/null 2>&1 || die first_tunnel_recovery_required 75
+    if ! cmp -s "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.after"; then
+        cmp -s "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.before" || die first_tunnel_recovery_required 75
+        vl_new=$(umask 077; mktemp "$VWARD_DEVICE_CONFIG.revised.XXXXXX") || die first_tunnel_recovery_required 75
+        cp "$vl_dir/profile.after" "$vl_new" && chmod 0600 "$vl_new" && cmp -s "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.before" &&
+          mv "$vl_new" "$VWARD_DEVICE_CONFIG" && sync || die first_tunnel_recovery_required 75
+    fi
+    [ ! -s "$VLESS_TUNNELS" ] && cmp -s "$VWARD_DEVICE_CONFIG" "$vl_dir/profile.after" &&
+      vward_setup_native_read 'show running-config' "$vl_dir/retired.r" zero &&
+      vward_setup_native_read 'more flash:startup-config' "$vl_dir/retired.s" zero &&
+      cmp -s "$vl_dir/retired.r" "$vl_dir/deleted" && cmp -s "$vl_dir/retired.s" "$vl_dir/deleted" &&
+      last_tunnel_defaults "$vl_dir" && sync && rm -rf "$vl_dir" || die first_tunnel_recovery_required 75
+    invalidate_device_map
+    done_ok "tunnel-delete $vl_name last verified; VPN waiting" changed
+}
+
+op_last_tunnel_delete() {
+    lt_mode=${3:-delete}
+    case "$lt_mode" in delete|pause) ;; *) die invalid_arguments 64 ;; esac
+    # Explicit wait target: no protected migration to ISP. Initial receipt
+    # scope is limited to fresh, sole, VWARD-created firmware WireGuard.
+    [ "$1" = "$VWARD_TUNNEL_INTERFACE" ] && [ "$1" != "$VWARD_WAN_INTERFACE" ] || die last_tunnel_unverified 75
+    change_lock
+    [ -f "$VWARD_DEVICE_CONFIG" ] && [ ! -L "$VWARD_DEVICE_CONFIG" ] &&
+        [ "$(cat "$VWARD_DEVICE_CONFIG")" = VWARD_SETUP_WAITING_VPN=1 ] || die last_tunnel_unverified 75
+    lt_store=$TUNNEL_STORE/$1
+    [ -d "$TUNNEL_STORE" ] && [ ! -L "$TUNNEL_STORE" ] && [ "$(ls -A "$TUNNEL_STORE")" = "$1" ] &&
+        [ -d "$lt_store" ] && [ ! -L "$lt_store" ] && [ -O "$lt_store" ] &&
+        [ "$(ls -A "$lt_store")" = "$(printf 'current.conf\nfirst-created')" ] || die last_tunnel_unverified 75
+    for lt_leaf in first-created current.conf; do
+        [ -f "$lt_store/$lt_leaf" ] && [ ! -L "$lt_store/$lt_leaf" ] && [ -O "$lt_store/$lt_leaf" ] || die last_tunnel_unverified 75
+        case "$(LC_ALL=C ls -ld "$lt_store/$lt_leaf" | cut -c1-10)" in -rw-------|-r--------) ;; *) die last_tunnel_unverified 75 ;; esac
+    done
+    lt_receipt=$lt_store/first-created
+    lt_dev=$(sed -n 's/^device=//p' "$lt_receipt")
+    lt_hash=$(sed -n 's/^native_sha256=//p' "$lt_receipt")
+    lt_peer=$(sed -n 's/^peer=//p' "$lt_receipt")
+    lt_lifetime=$(sed -n 's/^lifetime=//p' "$lt_receipt")
+    lt_token=$(sha256sum < "$lt_receipt"); lt_token=${lt_token%% *}
+    [ "${#lt_lifetime}" = 64 ] && [ "${#2}" = 64 ] && [ "$2" = "$lt_token" ] || die last_tunnel_stale 75
+    case "$lt_lifetime:$2" in *[!0-9a-f:]*) die last_tunnel_stale 75 ;; esac
+    [ "$(wc -l < "$lt_receipt")" = 5 ] && [ "$(sed -n 's/^interface=//p' "$lt_receipt")" = "$1" ] &&
+        [ "$lt_dev" = "$VWARD_TUNNEL_DEVICE" ] && vward_valid_ifname "$lt_dev" && [ "$lt_dev" != "$VWARD_WAN_DEVICE" ] &&
+        [ "${#lt_hash}" = 64 ] && [ "${#lt_peer}" = 44 ] || die last_tunnel_unverified 75
+    case "$lt_hash:$lt_peer" in *[!A-Za-z0-9+/=:]*) die last_tunnel_unverified 75 ;; esac
+    last_tunnel_local_clear || die last_tunnel_unverified 75
+    for lt_p in "$BACKUP_DIR"/service-transactions/*/pending; do
+        [ ! -e "$lt_p" ] && [ ! -L "$lt_p" ] || die service_recovery_required 75
+    done
+    lt_d=$(umask 077; mktemp -d "${VWARD_DEVICE_CONFIG%/*}/last-tunnel-check.XXXXXX") || die backup_failed
+    # Keep a private preflight directory until exact complete readback. With
+    # no write yet, all refusals are safe. Reserve the existing durable
+    # first-tunnel gate only immediately before the native mutation.
+    if ! (vward_setup_native_read 'show running-config' "$lt_d/before" frame &&
+        vward_setup_native_read 'more flash:startup-config' "$lt_d/saved" frame &&
+        vward_setup_native_read 'show running-config' "$lt_d/again" frame &&
+        cmp -s "$lt_d/before" "$lt_d/saved" && cmp -s "$lt_d/before" "$lt_d/again" &&
+        [ "$(sha256sum < "$lt_d/before" | cut -d' ' -f1)" = "$lt_hash" ] &&
+        last_tunnel_identity "$1" "$lt_dev" "$lt_peer" && last_tunnel_kernel_clear "$lt_d" "$lt_dev" &&
+        (FIRST_WAN=$VWARD_WAN_DEVICE; first_add_defaults "$lt_d/default") &&
+        LC_ALL=C awk -v n="$1" -v d="$lt_dev" '
+          $0=="interface "n {if(on)bad=1;on=1;k++;next}
+          on && $0=="!" {on=0;end++;next}
+          on {if($0~/^[^ \t]/)bad=1;next}
+          {if(index(tolower($0),tolower(n)) || index(tolower($0),tolower(d)))bad=1;
+             if($1=="route" && $2=="object-group" || ($1=="ip"||$1=="ipv6")&&$2=="route" || $1=="object-group"&&$2=="fqdn")bad=1;print}
+          END {exit !(k==1&&end==1&&!on&&!bad)}' "$lt_d/before" > "$lt_d/after" &&
+        # For pause, the only permitted replacement is one explicit shutdown
+        # in the otherwise byte-identical owned interface. Unknown firmware
+        # formatting remains HOLD; don't infer persisted down from a link loss.
+        { [ "$lt_mode" = delete ] || LC_ALL=C awk -v n="$1" '
+            $0=="interface "n {on=1}
+            on && /^    (up|no shutdown)$/ {print "    shutdown"; m++;next}
+            on && $0=="!" {if(!m){print "    shutdown";m++};on=0}
+            {print}
+            END{exit m==1?0:1}' "$lt_d/before" > "$lt_d/after"; } &&
+        cp -p "$VWARD_DEVICE_CONFIG" "$lt_d/profile.before" && cp -p "$lt_receipt" "$lt_d/receipt" &&
+        sha256sum < "$lt_store/current.conf" | cut -d' ' -f1 > "$lt_d/current.sha" &&
+        printf '%s\n' "$1" > "$lt_d/last-delete" && printf '%s\n' "$lt_mode" > "$lt_d/operation" && sync); then
+        rm -rf "$lt_d"; die last_tunnel_unverified 75
+    fi
+    lt_pending=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending
+    [ ! -e "$lt_pending" ] && [ ! -L "$lt_pending" ] && mv "$lt_d" "$lt_pending" || { rm -rf "$lt_d"; die first_tunnel_recovery_required 75; }
+    lt_d=$lt_pending
+    last_tunnel_quiesce "$lt_d" && last_tunnel_local_clear || die first_tunnel_recovery_required 75
+    if ! (vward_setup_native_read 'show running-config' "$lt_d/pre-write" frame &&
+        cmp -s "$lt_d/before" "$lt_d/pre-write" && cmp -s "$VWARD_DEVICE_CONFIG" "$lt_d/profile.before" &&
+        cmp -s "$lt_receipt" "$lt_d/receipt" && last_tunnel_identity "$1" "$lt_dev" "$lt_peer" &&
+        last_tunnel_kernel_clear "$lt_d" "$lt_dev" && last_tunnel_defaults "$lt_d" && sync); then
+        die first_tunnel_recovery_required 75
+    fi
+    # A lost ACK is not permission to replay or reconstruct keys. Check exact
+    # resulting state and do not save unless all remaining native data is unchanged.
+    if [ "$lt_mode" = pause ]; then ndm "interface $1 down" || die first_tunnel_recovery_required 75; lt_frame=frame
+    else ndm "no interface $1" || die first_tunnel_recovery_required 75; lt_frame=zero; fi
+    invalidate_device_map
+    vward_setup_native_read 'show running-config' "$lt_d/deleted" "$lt_frame" &&
+        vward_setup_native_read 'more flash:startup-config' "$lt_d/pre-save" frame &&
+        cmp -s "$lt_d/after" "$lt_d/deleted" && cmp -s "$lt_d/before" "$lt_d/pre-save" &&
+        last_tunnel_kernel_clear "$lt_d" "$lt_dev" && last_tunnel_defaults "$lt_d" || die first_tunnel_recovery_required 75
+    # Independently confirm the no-VPN topology through a private profile copy
+    # while the original profile remains gated. No spoofed surrogate VPN.
+    if [ "$lt_mode" = pause ]; then
+        last_tunnel_pause_observed "$1" "$lt_dev" "$lt_peer" || die first_tunnel_recovery_required 75
+    else
+    (VWARD_DEVICE_CONFIG=$lt_d/profile.before; VWARD_DEVICE_MAP_CACHE=$lt_d/map.tsv; VWARD_MAP_SHARED_CONFIG=0;
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+        vward_setup_values >/dev/null) || die first_tunnel_recovery_required 75
+    fi
+    : > "$lt_d/save-intent" && sync || die first_tunnel_recovery_required 75
+    VWARD_SAVE_LATER=0 save_router || die first_tunnel_recovery_required 75
+    vward_setup_native_read 'show running-config' "$lt_d/committed" "$lt_frame" &&
+        vward_setup_native_read 'more flash:startup-config' "$lt_d/committed.saved" "$lt_frame" &&
+        vward_setup_native_read 'show running-config' "$lt_d/committed.again" "$lt_frame" &&
+        cmp -s "$lt_d/after" "$lt_d/committed" && cmp -s "$lt_d/after" "$lt_d/committed.saved" &&
+        cmp -s "$lt_d/after" "$lt_d/committed.again" && cmp -s "$VWARD_DEVICE_CONFIG" "$lt_d/profile.before" &&
+        last_tunnel_defaults "$lt_d" && last_tunnel_kernel_clear "$lt_d" "$lt_dev" &&
+        cmp -s "$lt_receipt" "$lt_d/receipt" && [ "$(sha256sum < "$lt_store/current.conf" | cut -d' ' -f1)" = "$(cat "$lt_d/current.sha")" ] || die first_tunnel_recovery_required 75
+    if [ "$lt_mode" = pause ]; then
+        last_tunnel_pause_observed "$1" "$lt_dev" "$lt_peer" || die first_tunnel_recovery_required 75
+        lp_saved=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+        [ ! -e "$lp_saved" ] && [ ! -L "$lp_saved" ] && mv "$lt_d" "$lp_saved" && sync || die first_tunnel_recovery_required 75
+        invalidate_device_map
+        done_ok "tunnel-state down $1 last verified; VPN waiting" changed
+    fi
+    # Only now remove the exact own receipt/key and reopen the onboarding gate.
+    rm -f "$lt_store/current.conf" "$lt_receipt" && rmdir "$lt_store" && sync &&
+        rm -rf "$lt_d" || die first_tunnel_recovery_required 75
+    invalidate_device_map
+    done_ok "tunnel-delete $1 last verified; VPN waiting" changed
+}
+
 op_tunnel_delete() {
     # tunnel-delete NAME TARGET [move]: move its lists and subnets to TARGET (bypass, vpn
     # or another tunnel), then remove the interface.  The VWARD tunnel stays.  move: only
     # the lists and subnets, the tunnel stays (a tunnel without settings, fix.32).
     load_profile_base
+    case "$2" in
+        wait) op_last_tunnel_delete "$1" "${3:-}" delete ;;
+        pause) case "$1" in OpkgTun[0-9]) op_vless_last_begin "$1" "${3:-}" ;; *) op_last_tunnel_delete "$1" "${3:-}" pause ;; esac ;;
+    esac
     td_live=0
     case "${3:-}" in
         ''|move) ;;
@@ -7534,6 +8293,7 @@ case "$OP" in
     tunnel-conf) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
     tunnel-subnet|list-domain) [ "$#" -eq 3 ] || die usage 64 ;;
     tunnel-delete) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
+    vless-last-preview) [ "$#" -eq 1 ] || die usage 64 ;;
     vless-server) [ "$#" -ge 2 ] && [ "$#" -le 4 ] || die usage 64 ;;
     service) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && { [ "$1" = reference ] || [ "$1" = on ]; }; } || die usage 64 ;;
     ai) [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || die usage 64 ;;
@@ -7549,7 +8309,7 @@ case "$OP" in
 esac
 ARG1=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
 ARG2=${2:-}
-case "$OP" in portable-import|wifi|update|wan-param|tunnel|policy-group|domain-list|domain-list-watch|list-adopt|list-mode|tunnel-conf|tunnel-delete|tunnel-subnet|backup-restore|wifi-host|service-recover) ARG1=$1 ;; esac
+case "$OP" in portable-import|wifi|update|wan-param|tunnel|policy-group|domain-list|domain-list-watch|list-adopt|list-mode|tunnel-conf|tunnel-delete|vless-last-preview|tunnel-subnet|backup-restore|wifi-host|service-recover) ARG1=$1 ;; esac
 case "$OP" in ext-upgrade|ext-auto|firmware) ARG2=$(printf '%s' "$ARG2" | tr 'A-Z' 'a-z') ;; esac
 ARG3=${3:-}
 ARG4=${4:-}
@@ -7580,6 +8340,27 @@ vward_admission_enter console-config || die updater_busy 75
 routing_live_dispatch
 routing_root0_dispatch
 routing_operation_check
+if [ "$OP" = vless-last-preview ]; then vless_last_preview "$ARG1"; fi
+if [ "$OP" = tunnel-delete ] && [ "$ARG2" = wait ]; then
+    case "$ARG1" in OpkgTun[0-9]) op_vless_last_delete "$ARG1" "$ARG3" ;; esac
+fi
+if [ "$OP" = tunnel-delete ] && [ "$ARG2" = resume ]; then
+    case "$ARG1" in OpkgTun[0-9]) op_vless_last_continue "$ARG1" "$ARG3" resume ;; *) op_last_tunnel_resume "$ARG1" "$ARG3" ;; esac
+fi
+# The retry is a distinct, same-token action under the shared native lock;
+# only it may examine its own first-tunnel pending journal. Every other
+# native writer still encounters the existing recovery gate.
+if [ "$OP" = tunnel-delete ] && { [ "$ARG2" = wait ] || [ "$ARG2" = pause ]; } &&
+    [ -f "${VWARD_DEVICE_CONFIG:-$ETC/device.conf}" ]; then
+    lr_pc=${VWARD_DEVICE_CONFIG:-$ETC/device.conf}
+    if [ -f "${lr_pc%/*}/first-tunnel.pending/last-delete" ]; then
+        lr_op=delete; [ "$ARG2" != pause ] || lr_op=pause
+        if [ "$lr_op" = pause ] && [ "$(cat "${lr_pc%/*}/first-tunnel.pending/kind" 2>/dev/null)" = vless ]; then
+            op_vless_last_continue "$ARG1" "$ARG3" pause
+        fi
+        op_last_tunnel_retry "$ARG1" "$ARG3" "$lr_op"
+    fi
+fi
 
 # Register every descendant before it can write. If its original AI parent died
 # before registration, refuse even when a retry has already acquired the intent.

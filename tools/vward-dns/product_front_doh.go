@@ -58,8 +58,28 @@ func nativeCrossExitChange(h filtercmd.ServiceHealth, d *frontDispatch, mode str
 	}
 }
 
-func frontOrdinary(d *frontDispatch) upstream.Upstream {
-	if d.dohViaVPN {
+func (d *frontDispatch) serviceVPN(id string) bool {
+	if d.mixedRoutes != nil {
+		return d.mixedRoutes[id]
+	}
+	return d.dohViaVPN
+}
+func (d *frontDispatch) mixedInterfaceVerified(p nativeFrontObservation) bool {
+	if d.mixedRoutes == nil {
+		return true
+	}
+	dev, idx, e := frontDoHInterface(p, false)
+	if e != nil || dev != d.statusDevice || idx != d.statusIndex {
+		return false
+	}
+	dev, idx, e = frontDoHInterface(p, true)
+	return e == nil && dev == d.mixedVPNDevice && idx == d.mixedVPNIndex
+}
+func frontOrdinary(d *frontDispatch, id string) upstream.Upstream {
+	return chooseFrontOrdinary(d, d.serviceVPN(id))
+}
+func chooseFrontOrdinary(d *frontDispatch, vpn bool) upstream.Upstream {
+	if vpn {
 		return d.vpnUp
 	}
 	return d.normalUp
@@ -68,13 +88,9 @@ func prepareFrontDoHFallback(d, prev *frontDispatch, allowed func(string) bool) 
 	if d == nil || d.plan == nil || prev == nil || prev.plan != nil || !frontSameNative(d.native, prev.native) || !time.Now().Before(prev.expires) {
 		return nil
 	}
-	u := prev.normalUp
-	if d.dohViaVPN {
-		u = prev.vpnUp
-	}
 	f := &frontDoHFallback{origin: map[string]bool{}, states: map[string]*scopedFallbackState{}}
 	for _, svc := range d.plan.Services() {
-		if frontEligibleFallback(svc.Mode, d.dohViaVPN) && d.plan.OrdinaryHealthy(svc.ID, u, allowed) {
+		if frontEligibleFallback(svc.Mode, d.serviceVPN(svc.ID)) && d.plan.OrdinaryHealthy(svc.ID, chooseFrontOrdinary(prev, d.serviceVPN(svc.ID)), allowed) {
 			f.origin[svc.ID] = true
 		}
 	}
@@ -106,12 +122,12 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 		}
 		f.next = (ix + 1) % len(svcs)
 		h, e := d.plan.ProbeServiceAllowed(svc.ID, allowed)
-		if !f.origin[svc.ID] || !frontEligibleFallback(svc.Mode, d.dohViaVPN) || (!f.originUntil.IsZero() && !time.Now().Before(f.originUntil)) {
+		if !f.origin[svc.ID] || !frontEligibleFallback(svc.Mode, d.serviceVPN(svc.ID)) || (!f.originUntil.IsZero() && !time.Now().Before(f.originUntil)) {
 			state := ""
 			if e == nil && h.Observed && h.Healthy && h.Usable {
 				state = "doh"
 				st.failures = 0
-			} else if e == nil && h.Observed && !h.Healthy && (svc.Mode == "wait" || svc.Mode == "auto" || explicitCrossExit(svc.Mode, d.dohViaVPN)) {
+			} else if e == nil && h.Observed && !h.Healthy && (svc.Mode == "wait" || svc.Mode == "auto" || explicitCrossExit(svc.Mode, d.serviceVPN(svc.ID))) {
 				if now.Sub(st.last) > 90*time.Second {
 					st.failures = 0
 				}
@@ -146,7 +162,7 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 		observed := e == nil && h.Observed
 		ordinary := true
 		if observed && (!h.Healthy || st.on) {
-			ordinary = d.plan.OrdinaryHealthy(svc.ID, frontOrdinary(d), allowed)
+			ordinary = d.plan.OrdinaryHealthy(svc.ID, frontOrdinary(d, svc.ID), allowed)
 		}
 		// Use the common same-path state machine. Already checked the actual mode
 		// and corresponding prior ordinary service above, never authorize Wait or
@@ -176,7 +192,7 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 		state := ""
 		if st.on && lease.After(time.Now()) {
 			state = "provider_dns"
-			if d.dohViaVPN {
+			if d.serviceVPN(svc.ID) {
 				state = "vpn_dns"
 			}
 		} else if observed && h.Healthy && h.Usable {
@@ -197,9 +213,9 @@ func applyFrontDoHFallback(d *frontDispatch, id string, on bool, lease time.Time
 	}
 	var u upstream.Upstream
 	if on {
-		u = frontOrdinary(d)
+		u = frontOrdinary(d, id)
 	}
-	if d.dohViaVPN {
+	if d.serviceVPN(id) {
 		d.plan.SetScopedOrdinary(id, u, lease)
 	} else {
 		d.plan.SetScopedProviderOrdinary(id, u, lease)
@@ -217,7 +233,7 @@ func pollFrontDoHFallback(ctx context.Context, o frontOwner, live *frontLive, fi
 	// Scheduler is sole mutator; read lock protects lifetime during probes,
 	// and write lock serializes config swap with all client exchanges.
 	device, index, e := frontDoHInterface(d.native, d.dohViaVPN)
-	if e != nil || d.statusDevice != "" && (d.statusDevice != device || d.statusIndex != index) {
+	if e != nil || d.statusDevice != "" && (d.statusDevice != device || d.statusIndex != index) || !d.mixedInterfaceVerified(d.native) {
 		release()
 		live.hold()
 		return true
@@ -235,7 +251,7 @@ func pollFrontDoHFallback(ctx context.Context, o frontOwner, live *frontLive, fi
 			return false
 		}
 		p, e := readNativeFront(ctx, o)
-		if e != nil || !frontSameNative(p, d.native) {
+		if e != nil || !frontSameNative(p, d.native) || !d.mixedInterfaceVerified(p) {
 			proofFailed = true
 			return false
 		}
@@ -252,7 +268,7 @@ func pollFrontDoHFallback(ctx context.Context, o frontOwner, live *frontLive, fi
 		validate()
 	}
 	observedDevice, observedIndex, err := frontDoHInterface(d.native, d.dohViaVPN)
-	if err != nil || observedDevice != device || observedIndex != index {
+	if err != nil || observedDevice != device || observedIndex != index || !d.mixedInterfaceVerified(d.native) {
 		proofFailed = true
 	}
 	release()

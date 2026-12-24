@@ -512,6 +512,42 @@ learned the returned addresses and TTLs for its FQDN data-plane routes. A
 client connecting to the advertised address may bypass that learning entirely.
 No invented native API or user setting substitutes for the missing evidence.
 
+The optional, explicitly admitted `serve-global` direct LAN listener supports
+`-native-local`. It forwards standard local-only names and private reverse
+lookups to the unchanged firmware resolver at `127.0.0.1:53` only after both
+port-53 listener inodes (including overlapping IPv6 sockets) are observed in
+the same root-owned firmware `ndnproxy` process. The direct-client gate must
+admit the request; native/loopback re-entry is refused to prevent recursion.
+Admitted queries pass the existing filter before and after the native lookup;
+client-supplied EDNS options are not relayed. Loss of native ownership returns
+SERVFAIL for local names without any public/DoH/VPN fallback. This does not
+change stock DNS or automatically connect either listener. Native firmware
+behavior for local names remains subject to its own configuration.
+
+`front-direct-preview` also reports aggregate `native_local_owned` and
+`redirect_observation` diagnostics: TPROXY target and set match observed loaded
+for each address family, or not observed/unavailable. These are not assertions
+of capability, a successful packet path, or automatic recovery. NAT mappings
+may survive expiration of a set match via conntrack; no NAT rule or kernel
+module is installed by this diagnostic. The non-NAT packet path, kernel lease
+expiry and native FQDN learning remain unverified. No public lookup is
+forwarded to stock DNS under the proposed local-only path.
+
+For the same optional direct listener, `-address6` with
+`-direct-client-inventory6` adds IPv6 on the same admitted LAN interface to
+the same dnsproxy instance and shared metrics. The IPv6 address must already
+be assigned on an up non-point-to-point interface with a /64 prefix, not
+link-local; a separate per-family inventory is required. Opaque IDs across
+both families must refer to the same explicit MAC, and each individual
+address needs its own current independent ARP or NDP observation. Matching
+one IPv4 address does not identify any IPv6 address. UDP attribution uses
+actual received kernel packet-info IFINDEX and destination, or a separately
+verified interface-bound socket; missing/truncated/conflicting metadata is
+unknown. The pinned dnsproxy v0.76.2 Apache-2.0 source is locally included
+with a narrow metadata-only hook; see `third_party/dnsproxy/VWARD_SOURCE.md`.
+No change to the original UDP dispatch or resolver is intended. This is
+explicit direct listener support, not automatic native port-53 interception.
+
 The dedicated alternate-address acceptance fixture uses two actual local clients
 and UDP/TCP over IPv4 with A and AAAA responses. Local names and PTR stay local.
 The **simulated** native mirror validates returned address/expiry and the intended

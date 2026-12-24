@@ -259,3 +259,94 @@ func CurrentIntentDigest(intent, catalog, inventory string) (string, error) {
 	}
 	return selectedIntentDigest(serviceMapDocument{IntentSHA256: intentDigest(a), CatalogSHA256: intentDigest(b), InventorySHA256: intentDigest(c)}), nil
 }
+
+// NativeServiceScope is a configuration admission result, never a packet-path
+// proof. A mixed service cannot be split across native exits; ambiguous domain
+// ownership and exclusions are still refused by compileSavedIntent.
+type NativeServiceScope struct {
+	ID, Mode, Exit string
+}
+
+// SavedIntentNativeScopes independently classifies each complete selected
+// service against the currently read native protected domains. It performs no
+// DNS or TLS traffic, and never authorizes a route write. "mixed" requires
+// explicit whole-service remediation; it is not a WAN fallback.
+func SavedIntentNativeScopes(intent, catalog, inventory string, zones []string) (string, []NativeServiceScope, error) {
+	a, e := boundedPrivateFile(intent)
+	if e != nil {
+		return "", nil, e
+	}
+	b, e := boundedPrivateFile(catalog)
+	if e != nil {
+		return "", nil, e
+	}
+	c, e := readIntentInventory(inventory)
+	if e != nil {
+		return "", nil, e
+	}
+	raw, e := compileSavedIntent(a, b, c, func(string) bool { return true }, func(string) (netip.Addr, error) { return netip.MustParseAddr("192.0.2.1"), nil })
+	if e != nil {
+		return "", nil, e
+	}
+	var doc serviceMapDocument
+	if json.Unmarshal(raw, &doc) != nil {
+		return "", nil, errors.New("invalid selection")
+	}
+	out, e := nativeScopesForDocument(doc, zones)
+	if e != nil {
+		return "", nil, e
+	}
+	// No classification of stale bytes may reach the caller.
+	aa, e := boundedPrivateFile(intent)
+	if e != nil || !bytes.Equal(a, aa) {
+		return "", nil, errors.New("DoH intent changed")
+	}
+	bb, e := boundedPrivateFile(catalog)
+	if e != nil || !bytes.Equal(b, bb) {
+		return "", nil, errors.New("DoH catalog changed")
+	}
+	cc, e := readIntentInventory(inventory)
+	if e != nil || !bytes.Equal(c, cc) {
+		return "", nil, errors.New("service inventory changed")
+	}
+	return selectedIntentDigest(doc), out, nil
+}
+
+func nativeScopesForDocument(doc serviceMapDocument, zones []string) ([]NativeServiceScope, error) {
+	for _, z := range zones {
+		if hostname(z) != z || !validName(z) {
+			return nil, errors.New("invalid native scope")
+		}
+	}
+	var out []NativeServiceScope
+	for _, s := range doc.Bindings {
+		vpn, wan, ambiguous := false, false, false
+		for _, d := range s.Domains {
+			inside, overlaps := false, false
+			for _, z := range zones {
+				if d == z || strings.HasSuffix(d, "."+z) {
+					inside = true
+				}
+				if strings.HasSuffix(z, "."+d) {
+					overlaps = true
+				}
+			}
+			if inside {
+				vpn = true
+			} else if overlaps {
+				ambiguous = true
+			} else {
+				wan = true
+			}
+		}
+		exit := "mixed"
+		if !ambiguous && vpn && !wan {
+			exit = "vpn"
+		}
+		if !ambiguous && wan && !vpn {
+			exit = "isp"
+		}
+		out = append(out, NativeServiceScope{ID: s.ID, Mode: s.Mode, Exit: exit})
+	}
+	return out, nil
+}

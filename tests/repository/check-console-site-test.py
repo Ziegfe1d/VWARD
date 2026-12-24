@@ -76,6 +76,22 @@ case "$dev" in eth3) printf '000 6.001 '; exit 28 ;; nwg0) printf '451 0.210 ' ;
         if site(bad).get("error") != "invalid_domain":
             fail(f"{bad!r} must be refused")
 
+    # Fresh no-VPN or deliberately paused mode uses the real provider-only
+    # CGI branch, never tries a second tunnel, and refuses an unknown path
+    # before making a TCP request. The provider proof itself is separately
+    # exercised against the production profile and actual fixture ip entry.
+    source=(tmp/"profile.sh").read_text()
+    (tmp/"profile.sh").write_text(source+"\nvward_profile_load(){ VWARD_SETUP_WAITING_VPN=1; return 1; }\n"
+        "vward_provider_profile_load(){ VWARD_WAN_DEVICE=eth3; VWARD_WAN_INTERFACE=ISP; [ \"${TEST_PROVIDER:-yes}\" = yes ]; }\n"
+        "vward_provider_route_get(){ [ \"${TEST_PATH:-yes}\" = yes ] && printf 'provider eth3\\n'; }\n")
+    start=(tmp/"curl.args").read_text()
+    direct=site("example.com")
+    assert direct.get("ok") and [r["via"] for r in direct["results"]]==["direct"],direct
+    delta=(tmp/"curl.args").read_text()[len(start):];assert delta.count("--interface eth3")==1 and "nwg" not in delta,delta
+    env["TEST_PATH"]='no';start=(tmp/"curl.args").read_text();assert site("example.com").get("error")=="provider_path_unverified"
+    env["TEST_PROVIDER"]='no';assert site("example.com").get("error")=="vpn_waiting" and (tmp/"curl.args").read_text()==start
+    print("PROVIDER_ONLY_SITE_TEST=PASS")
+
 js = (ROOT / "web/assets/vward-console.js").read_text()
 for need in ("return loadError(['route']) + sitePanel()", "apiGet('site-test'",
              "btn('site-fix'", "function siteFix(", "await tunnelState('restart', tun)",
@@ -88,7 +104,7 @@ for need in ("tunnel-state) op_tunnel_state", 'ndm "interface $2 down"', "save_r
     if need not in helper:
         fail(f"the helper lacks {need}")
 # «Перезапустить» saves nothing: the save is only on «Включить» and «Выключить».
-body = helper[helper.index("op_tunnel_state() {"):helper.index("op_tunnel_delete() {")]
+body = helper[helper.index("op_tunnel_state() {"):helper.index("# dns_on_move OLD NEW:")]
 down = body[body.index('if [ "$1" = down ]; then'):body.index('done_ok "tunnel-state down $2" changed')]
 if body.count("save_router") != 2 or down.count("save_router") != 1 or '[ "$1" != up ] || save_router' not in body:
     fail("a restart must not save the router's settings")

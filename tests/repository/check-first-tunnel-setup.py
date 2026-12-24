@@ -6,6 +6,7 @@ keep the actual production commands, RCI parser, transaction and entry point.
 No real interface, DNS, route, VPN connection, or native configuration touched.
 """
 import json
+import hashlib
 import os
 import signal
 import subprocess
@@ -58,10 +59,11 @@ def command(c):
             n=p/"sys/nwg0"; n.mkdir();(n/"uevent").write_text("DEVTYPE=wireguard\n")
         return 1 if case=="create_lost" else 0
     if c=="no interface "+iface:
+        if case=="delete_reject": return 1
         st["lines"]=None; write()
         (p/"sys/nwg0/uevent").unlink(missing_ok=True)
         if (p/"sys/nwg0").exists(): (p/"sys/nwg0").rmdir()
-        return 0
+        return 1 if case=="delete_lost" else 0
     if c=="no interface "+iface+" wireguard asc": return 0
     if not c.startswith("interface "+iface+" ") or st["lines"] is None: return 90
     l=c[len("interface "+iface)+1:]
@@ -69,6 +71,13 @@ def command(c):
     if l.startswith("wireguard private-key "):
         if case=="good": return 0 # firmware may omit the secret from readback
         l="wireguard private-key MASKED"
+    if l=="down":
+        st["lines"]=["shutdown" if x in ("up","no shutdown") else x for x in st["lines"]]
+        if "shutdown" not in st["lines"]:st["lines"].append("shutdown")
+        write();return 1 if case=="pause_lost" else 0
+    if l=="up" and "shutdown" in st["lines"]:
+        st["lines"]=["up" if x=="shutdown" else x for x in st["lines"]]
+        write();return 1 if case=="resume_lost" else 0
     st["lines"].append(l)
     if l=="up" and case=="foreign": st["foreign"]=True
     if l=="up" and case=="good":
@@ -95,13 +104,20 @@ if mode=="ip":
             print("8: nwg0 inet 172.31.0.2/32 scope global nwg0")
     elif a==["-4","route","show","dev","br2","scope","link"]:
         print("10.77.0.0/24 proto kernel scope link src 10.77.0.1")
+    elif a in (["-f","inet","-o","route","list","table","all"],["-f","inet6","-o","route","list","table","all"]):
+        if st["lines"] and "shutdown" not in st["lines"] and a[1]=="inet":
+            print("local 172.31.0.2 dev nwg0 table local proto kernel scope host")
+            if case=="route_dependency": print("198.51.100.0/24 dev nwg0 table 111")
+        print("default via 100.64.0.1 dev eth2.4")
+    elif a in (["-f","inet","-o","rule","list"],["-f","inet6","-o","rule","list"]): print("0: from all lookup local")
+    elif a==["-f","inet","route","get","198.51.100.1"]: print("198.51.100.1 via 100.64.0.1 dev "+("eth8" if case=="wrong_provider" else "eth2.4"))
     else: sys.exit(64)
     sys.exit(0)
 if mode=="curl":
     url=sys.argv[-1]
     result={wan:{"type":"Vlan","security-level":"public"},lan:{"type":"Bridge","security-level":"private"}}
     if st["lines"] is not None:
-        result[iface]={"id":iface,"type":"Wireguard","state":"up","link":"up","summary":{"layer":{"conf":"running"}}}
+        result[iface]={"id":iface,"type":"Wireguard","state":"down" if "shutdown" in st["lines"] else "up","link":"down" if "shutdown" in st["lines"] else "up","summary":{"layer":{"conf":"running"}}}
     if url.endswith("/rci/"):
         content=json.loads(pathlib.Path(sys.argv[sys.argv.index("--data-binary")+1][1:]).read_text())[0]["parse"]
         rc=command(content)
@@ -113,7 +129,7 @@ if mode=="curl":
         print(json.dumps({wan:"eth2.4",lan:"br2",iface:"nwg0"}[n]))
     elif url.endswith("show/interface?name="+iface) and st["lines"] is not None:
         peers=[r.split()[2] for r in st["lines"] if r.startswith("wireguard peer ") and len(r.split())==3]
-        print(json.dumps({"id":iface,"state":"up","link":"up","wireguard":{"peer":[{"public-key":x,"online":case!="nohs","last-handshake":3 if case!="nohs" else 999999} for x in peers]}}))
+        print(json.dumps({"id":iface,"state":"down" if "shutdown" in st["lines"] else "up","link":"down" if "shutdown" in st["lines"] else "up","wireguard":{"peer":[{"public-key":x,"online":case!="nohs","last-handshake":3 if case!="nohs" else 999999} for x in peers]}}))
     else: sys.exit(22)
     sys.exit(0)
 sys.exit(99)
@@ -182,7 +198,93 @@ with tempfile.TemporaryDirectory() as td:
     # Last deletion remains refused without complete later dependency proof.
     r=subprocess.run(["sh",str(t/"helper"),"tunnel-delete","Wireguard0","bypass"],env=env,text=True,capture_output=True,timeout=30)
     assert r.returncode!=0 and "error=main_tunnel" in r.stdout
-    print("first add, independent saved readback, strict profile, final delete HOLD PASS")
+    print("first add, independent saved readback, strict profile, implicit bypass deletion HOLD PASS")
+    base_writes=(t/"writes").read_text()
+    token=hashlib.sha256((etc/"tunnels/Wireguard0/first-created").read_bytes()).hexdigest()
+    def delete(revision=token): return subprocess.run(["sh",str(t/"helper"),"tunnel-delete","Wireguard0","wait",revision],env=env,text=True,capture_output=True,timeout=80)
+    r=delete("a"*64); assert r.returncode!=0 and "last_tunnel_stale" in r.stdout and base_writes==(t/"writes").read_text(),(r.stdout,r.stderr)
+    (t/"scenario").write_text("route_dependency")
+    r=delete(); assert r.returncode!=0 and "last_tunnel_unverified" in r.stdout and base_writes==(t/"writes").read_text(),(r.stdout,r.stderr)
+    (t/"scenario").write_text("good")
+    active=t/"root/tmp/vward-runtime-active"
+    pid=os.getpid(); start=Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()[19]
+    for component in ("route-reconciler","route-sync","adaptive"):
+        slot=active/f"{component}.{pid}.{start}"; slot.mkdir(mode=0o700)
+        for k,v in (("pid",str(pid)),("pid_start",start),("component",component)): (slot/k).write_text(v+"\n")
+        r=delete(); assert r.returncode!=0 and (etc/"first-tunnel.pending").is_dir() and base_writes==(t/"writes").read_text(),(r.stdout,r.stderr)
+        rr=subprocess.run(["sh","-c",'. "$1"; vward_admission_enter route-engine',"test",env["VWARD_ADMISSION_LIB"]],env=env,capture_output=True)
+        assert rr.returncode==75,rr
+        assert profile().returncode!=0
+        for f in slot.iterdir():f.unlink()
+        slot.rmdir()
+        r=delete(); assert r.returncode!=0 and "last_tunnel_retry" in r.stdout and base_writes==(t/"writes").read_text(),(r.stdout,r.stderr)
+    print("live writer barrier, zero destructive calls, new admission rejected, safe retry PASS")
+    r=delete(); assert r.returncode==0 and "result=changed" in r.stdout,(r.stdout,r.stderr,(t/"writes").read_text())
+    assert (t/"saved").read_text()==BASE and json.loads((t/"state").read_text())["lines"] is None
+    assert not (etc/"first-tunnel.pending").exists() and not (etc/"tunnels/Wireguard0").exists()
+    assert profile().returncode!=0 and dev.read_text()=="VWARD_SETUP_WAITING_VPN=1\n"
+    assert (t/"writes").read_text()[len(base_writes):]=="no interface Wireguard0\nsystem configuration save\n"
+    def provider(cmd): return subprocess.run(["sh","-c",'. "$1"; '+cmd,"test",str(LIB)],env=env,text=True,capture_output=True,timeout=40)
+    rr=provider('vward_provider_profile_load && printf "%s|%s|%s\\n" "$VWARD_PROFILE_MODE" "$VWARD_WAN_DEVICE" "${VWARD_TUNNEL_INTERFACE:-}"');assert rr.returncode==0 and rr.stdout.strip()=="provider-only|eth2.4|",(rr.stdout,rr.stderr)
+    rr=provider('vward_provider_route_get 198.51.100.1');assert rr.returncode==0 and rr.stdout.strip()=="provider eth2.4",(rr.stdout,rr.stderr)
+    (t/"scenario").write_text("wrong_provider");rr=provider('vward_provider_route_get 198.51.100.1');assert rr.returncode!=0,(rr.stdout,rr.stderr)
+    (t/"scenario").write_text("good")
+    assert base_writes+"no interface Wireguard0\nsystem configuration save\n"==(t/"writes").read_text()
+    r=run("create","Fixture");assert r.returncode==0 and "result=changed" in r.stdout,(r.stdout,r.stderr)
+    rr=provider('vward_provider_profile_load');assert rr.returncode!=0,(rr.stdout,rr.stderr)
+    r=delete(token); assert r.returncode!=0 and "last_tunnel_stale" in r.stdout,(r.stdout,r.stderr)
+    print("last owned deletion, dependency HOLD, exact native saved readback, first recreate and stale lifetime PASS")
+
+# Explicit pause/resume with durable state and isolated native proof. No
+# native routes/DNS are moved. Pause retains the exact private configuration.
+for attempt in ("good","pause_lost","resume_lost"):
+    with tempfile.TemporaryDirectory() as td:
+        t=Path(td);etc,dev,env,args,run,profile=setup(t,"good")
+        r=run("create","Fixture");assert r.returncode==0,(attempt,r.stdout,r.stderr)
+        lease=hashlib.sha256((etc/"tunnels/Wireguard0/first-created").read_bytes()).hexdigest()
+        original=(t/"saved").read_text();before=(t/"writes").read_text()
+        def native(op,token=lease):return subprocess.run(["sh",str(t/"helper"),"tunnel-delete","Wireguard0",op,token],env=env,text=True,capture_output=True,timeout=80)
+        (t/"scenario").write_text("pause_lost" if attempt=="pause_lost" else "good")
+        r=native("pause")
+        if attempt=="pause_lost":
+            assert r.returncode!=0 and (etc/"first-tunnel.pending").exists(),(attempt,r.stdout,r.stderr)
+            (t/"scenario").write_text("good");r=native("pause")
+        assert r.returncode==0 and "result=changed" in r.stdout,(attempt,r.stdout,r.stderr,(t/"writes").read_text())
+        assert (etc/"first-tunnel.paused").exists() and not (etc/"first-tunnel.pending").exists() and profile().returncode!=0
+        assert (etc/"tunnels/Wireguard0/current.conf").read_text()==CONF and (t/"saved").read_text()==original.replace("    up\n","    shutdown\n")
+        rr=subprocess.run(["sh","-c",'. "$1"; vward_provider_profile_load && echo "$VWARD_PROFILE_MODE:$VWARD_WAN_DEVICE:${VWARD_TUNNEL_INTERFACE:-}"',"test",str(LIB)],env=env,text=True,capture_output=True,timeout=40)
+        assert rr.returncode==0 and rr.stdout.strip()=="provider-only:eth2.4:",(attempt,rr.stdout,rr.stderr)
+        r=native("resume","b"*64);assert r.returncode!=0 and "last_tunnel_stale" in r.stdout,(attempt,r.stdout,r.stderr)
+        (t/"scenario").write_text("resume_lost" if attempt=="resume_lost" else "good")
+        r=native("resume")
+        if attempt=="resume_lost":
+            assert r.returncode!=0 and (etc/"first-tunnel.pending").exists(),(attempt,r.stdout,r.stderr)
+            (t/"scenario").write_text("good");r=native("resume")
+        assert r.returncode==0 and "result=changed" in r.stdout,(attempt,r.stdout,r.stderr,(t/"writes").read_text())
+        assert not (etc/"first-tunnel.paused").exists() and not (etc/"first-tunnel.pending").exists() and "ROUTE=Wireguard0" in profile().stdout
+        assert (t/"saved").read_text()==original and (t/"writes").read_text()[len(before):]=="interface Wireguard0 down\nsystem configuration save\ninterface Wireguard0 up\nsystem configuration save\n",(attempt,(t/"writes").read_text())
+        print(attempt,"pause/resume native saved provider-only PASS")
+
+# Lost native delete ACK, save ACK, and explicit refusal: retry never issues
+# another destructive command. Independent saved image decides finalization.
+for attempt in ("delete_lost","save_lost","save_noop","delete_reject"):
+    with tempfile.TemporaryDirectory() as td:
+        t=Path(td);etc,dev,env,args,run,profile=setup(t,"good")
+        r=run("create","Fixture");assert r.returncode==0,(attempt,r.stdout,r.stderr)
+        lease=hashlib.sha256((etc/"tunnels/Wireguard0/first-created").read_bytes()).hexdigest()
+        (t/"scenario").write_text(attempt)
+        def delete(token=lease):return subprocess.run(["sh",str(t/"helper"),"tunnel-delete","Wireguard0","wait",token],env=env,text=True,capture_output=True,timeout=80)
+        r=delete();assert r.returncode!=0 and (etc/"first-tunnel.pending").exists(),(attempt,r.stdout,r.stderr)
+        recorded=(t/"writes").read_text(); prior_deletes=recorded.count("no interface Wireguard0\n")
+        r=delete("a"*64);assert r.returncode!=0 and "last_tunnel_stale" in r.stdout and recorded==(t/"writes").read_text(),(attempt,r.stdout,r.stderr)
+        (t/"scenario").write_text("good")
+        r=delete();assert (t/"writes").read_text().count("no interface Wireguard0\n")==prior_deletes,(attempt,r.stdout,r.stderr)
+        if attempt=="delete_reject":
+            assert r.returncode!=0 and "last_tunnel_retry" in r.stdout and "ROUTE=Wireguard0" in profile().stdout,(attempt,r.stdout,r.stderr)
+        else:
+            assert r.returncode==0 and "result=changed" in r.stdout and (t/"saved").read_text()==BASE and profile().returncode!=0,(attempt,r.stdout,r.stderr)
+        assert not (etc/"first-tunnel.pending").exists(),(attempt,r.stdout,r.stderr)
+        print(attempt,"same-token recovery PASS")
 
 for scenario, rolledback in (("create_reject",True),("nohs",True),("save_reject",True),
                              ("save_noop",True),("create_lost",False),("partial",False),("foreign",False),("wan_change",True),("foreign_default",False),("save_lost",False)):

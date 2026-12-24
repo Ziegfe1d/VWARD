@@ -198,6 +198,7 @@ func nativeLifecycleImage(raw string, m *ndm.Model, f *adaptiveFlags, paths own.
 	if m == nil {
 		return empty, fmt.Errorf("native_inventory_unverified")
 	}
+	sels = deriveLifecycleSelections(m, inputs, sels, f.tunDev)
 	if claimBase == nil {
 		claimBase = m
 	}
@@ -271,30 +272,14 @@ func nativeLifecycleMove(ctx context.Context, r *router.RCI, j *journal.Journal,
 	// Narrow gating avoids reading the full configuration every five minutes
 	// unless a selected group actually contains an incompatible catalog member.
 	sels, err := readServiceSelections(paths)
-	if err != nil || len(sels) < 2 || inputs == nil {
+	if err != nil || inputs == nil {
 		return hold("no_selected_move")
 	}
-	candidate, already := false, false
-	for id, sel := range sels {
-		if (sel.pin != "auto" && !strings.EqualFold(sel.pin, f.tunDev)) || working.Groups[sel.group] == nil {
-			continue
-		}
-		for _, h := range working.Groups[sel.group].Include {
-			other, why := inputs.catalog.MemberService(h)
-			if why == "" && other != "" && other != id && (sels[other].pin == "auto" || strings.EqualFold(sels[other].pin, f.tunDev)) {
-				if d := working.Groups[sels[other].group]; d != nil && slices.Contains(d.Include, h) {
-					already = true
-					continue
-				}
-				candidate = true
-				break
-			}
-		}
+	key := nativeLifecycleCandidateKey(working, inputs, sels, f.tunDev)
+	if key == "candidate_budget_exceeded" {
+		return hold(key)
 	}
-	if !candidate {
-		if already {
-			return hold("member_present_forwarding_unverified")
-		}
+	if key == "" {
 		return hold("no_selected_move")
 	}
 	// Even a destination-only insert is a native write. Use the same S91
@@ -310,20 +295,20 @@ func nativeLifecycleMove(ctx context.Context, r *router.RCI, j *journal.Journal,
 	if !ok {
 		return hold("stage_receipt_unverified")
 	}
-	if state == "destination_saved" && reason == "forwarding_proof_unavailable" {
+	if state == "destination_saved" && reason == "forwarding_proof_unavailable" || state == "moved" && reason == "same_path_membership_verified" {
 		return lc.Result{State: state, Reason: reason}
 	}
 	if state == "hold" {
 		switch reason {
-		case "destination_saved_waiting_forwarding_proof", "native_write_unconfirmed", "inventory_changed", "native_inventory_unverified", "no_safe_exact_move", "candidate_budget_exceeded", "parent_coverage_only", "journal_blocked", "local_authority_unverified", "mode_changed":
+		case "destination_saved_waiting_forwarding_proof", "native_write_unconfirmed", "inventory_changed", "native_inventory_unverified", "no_safe_exact_move", "candidate_budget_exceeded", "parent_coverage_only", "journal_blocked", "local_authority_unverified", "mode_changed", "native_phase_budget_unverified":
 			return hold(reason)
 		}
 	}
 	return hold("stage_receipt_unverified")
 }
 
-// Under the stock S91 lock. Only an exact additive destination phase is expressible.
-// No fixture flag, endpoint override, or externally supplied route proof.
+// Under the stock S91 lock. The destination is independently saved before
+// any exact same-path retirement is considered. No caller-supplied proof.
 type nativeStageBackend interface {
 	detachedListBackend
 	Saved(context.Context) (string, error)
@@ -333,7 +318,16 @@ func (b nativeDetachedBackend) Saved(ctx context.Context) (string, error) {
 	return domaininventory.NativeSavedConfiguration(ctx)
 }
 
+func (b nativeDetachedBackend) Runtime(ctx context.Context, group string) (domaininventory.RuntimeGroup, error) {
+	return domaininventory.NativeRuntimeGroup(ctx, group)
+}
+
+type nativeRuntimeBackend interface {
+	Runtime(context.Context, string) (domaininventory.RuntimeGroup, error)
+}
+
 func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.Journal, view func(string, *ndm.Model, *ndm.Model) (lc.State, error), enabled func() bool, advance func(*ndm.Model, *ndm.Model, string) error) lc.Result {
+	started := time.Now()
 	hold := func(s string) lc.Result { return lc.Result{State: "hold", Reason: s} }
 	if !enabled() || ctx.Err() != nil {
 		return hold("mode_changed")
@@ -341,8 +335,15 @@ func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.
 	if j.Gate() != nil {
 		return hold("journal_blocked")
 	}
-	raw, pre, e := b.Snapshot(ctx)
+	// Admit from the complete running frame and independent flash. The
+	// final running re-read below brackets both flash observations, so no
+	// additional leading running frame is necessary before planning.
+	raw, pre, e := b.Running(ctx)
 	if e != nil || pre == nil {
+		return hold("native_inventory_unverified")
+	}
+	firstFlash, e := b.Saved(ctx)
+	if e != nil || firstFlash != raw {
 		return hold("native_inventory_unverified")
 	}
 	s, e := view(raw, pre, nil)
@@ -362,16 +363,67 @@ func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.
 	if dst == req.Group || !pre.GroupHasOnlyRouteReference(dst) || !pre.GroupHasOnlyRouteReference(req.Group) {
 		return hold("inventory_changed")
 	}
-	if len(phase.Commands) == 0 {
+	removal := len(phase.Commands) == 0
+	changedGroup := dst
+	undo := "no " + cmd
+	var runtime nativeRuntimeBackend
+	var sourceRuntime domaininventory.RuntimeGroup
+	competitors := map[string]bool{}
+	noCompetingAddress := func(src domaininventory.RuntimeGroup) bool {
+		for group := range competitors {
+			g := pre.Groups[group]
+			if g == nil {
+				return false
+			}
+			o, e := runtime.Runtime(ctx, group)
+			if e != nil || !o.IncludesMatch(g.Include) || src.CompetesWithMember(o, req.Domain) {
+				return false
+			}
+		}
+		return true
+	}
+	if removal {
 		if pre.Groups[dst] == nil || !slices.Contains(pre.Groups[dst].Include, req.Domain) {
 			return hold("parent_coverage_only")
 		}
 		if lc.VerifyPhase(s, phase) != nil {
 			return hold("inventory_changed")
 		}
-		return hold("destination_saved_waiting_forwarding_proof")
-	}
-	if len(phase.Commands) != 1 || cmd != phase.Commands[0] {
+		var ok bool
+		runtime, ok = b.(nativeRuntimeBackend)
+		if !ok {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+		sourceRuntime, e = runtime.Runtime(ctx, req.Group)
+		if e != nil {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+		other, e := runtime.Runtime(ctx, dst)
+		if e != nil || !sourceRuntime.IncludesMatch(pre.Groups[req.Group].Include) || !other.IncludesMatch(pre.Groups[dst].Include) || !domaininventory.SameMemberCoverage(sourceRuntime, other, req.Domain) {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+		// The planner already proved identical target AND route options; no
+		// route is retargeted here. Reject potentially conflicting other active
+		// native policies with shared addresses. Bounds avoid repeated wide reads.
+		// Different route policies require a negative overlap observation of
+		// each group. Refuse unbounded reads or unknown native references.
+		for _, route := range pre.Routes {
+			if route.Group != req.Group && route.Group != dst && (route.Target != phase.Target || route.Options != phase.RouteOptions) {
+				competitors[route.Group] = true
+			}
+		}
+		if len(competitors) > 4 {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+		if !noCompetingAddress(sourceRuntime) {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+
+		changedGroup = req.Group
+		undo = "object-group fqdn " + req.Group + " include " + req.Domain
+		cmd = "no " + undo
+		phase.Commands = []string{cmd}
+	} else if len(phase.Commands) != 1 || cmd != phase.Commands[0] {
 		return hold("no_safe_exact_move")
 	}
 	next := pre.Clone()
@@ -385,7 +437,26 @@ func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.
 	}
 	// Local authority is independent of the raw model. Re-evaluate the exact
 	// scope rather than accepting an older catalog, PIN, binding or ownership file.
-	raw2, m2, e := b.Snapshot(ctx)
+	if removal {
+		// Re-observe both independently, then re-read configuration immediately before admission.
+		a, e := runtime.Runtime(ctx, req.Group)
+		if e != nil {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+		z, e := runtime.Runtime(ctx, dst)
+		if e != nil || !a.IncludesMatch(pre.Groups[req.Group].Include) || !z.IncludesMatch(pre.Groups[dst].Include) || !domaininventory.SameMemberCoverage(sourceRuntime, a, req.Domain) || !domaininventory.SameMemberCoverage(a, z, req.Domain) || !noCompetingAddress(a) || !enabled() {
+			return hold("destination_saved_waiting_forwarding_proof")
+		}
+		sourceRuntime = a
+	}
+	// Re-read flash then the exact current running frame immediately before
+	// admission. Together with the initial running+flash read, these bracket
+	// both flash observations with two identical complete running frames.
+	flash2, e := b.Saved(ctx)
+	if e != nil || flash2 != raw {
+		return hold("inventory_changed")
+	}
+	raw2, m2, e := b.Running(ctx)
 	if e != nil || raw2 != raw || !enabled() || ctx.Err() != nil {
 		return hold("inventory_changed")
 	}
@@ -393,12 +464,18 @@ func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.
 	if e != nil || lc.Digest(s2) != lc.Digest(s) {
 		return hold("inventory_changed")
 	}
+	// Do not start a mutation when the real preflight has consumed nearly
+	// all continuation budget. Reserve at least the observed read cost plus
+	// two existing 2-second native sends. Never raise timeouts to force it.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < time.Since(started)+4*time.Second {
+		return hold("native_phase_budget_unverified")
+	}
 	op := fmt.Sprintf("native-list-%016x", time.Now().UnixNano())
-	if j.Begin(journal.Pending{Op: op, Commands: []string{cmd}, Undo: []string{"no " + cmd}, Pre: preSig, Post: postSig, RequireSaveProof: true}) != nil {
+	if j.Begin(journal.Pending{Op: op, Commands: []string{cmd}, Undo: []string{undo}, Pre: preSig, Post: postSig, RequireSaveProof: true}) != nil {
 		return hold("journal_blocked")
 	}
 	unknown := func() lc.Result {
-		_ = j.Finish(op, journal.Outcome{State: "unknown", Reason: "native destination or saved readback unverified"})
+		_ = j.Finish(op, journal.Outcome{State: "unknown", Reason: "native membership or saved readback unverified"})
 		return hold("native_write_unconfirmed")
 	}
 	send := func(c string) bool {
@@ -415,7 +492,7 @@ func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.
 		return unknown()
 	}
 	check := func(x string, m *ndm.Model) bool {
-		if m == nil || !sameLifecycleScope(next, m) || !m.GroupHasOnlyRouteReference(dst) || !m.GroupHasOnlyRouteReference(req.Group) || nativeOutsideMembers(raw, dst) != nativeOutsideMembers(x, dst) {
+		if m == nil || !sameLifecycleScope(next, m) || !m.GroupHasOnlyRouteReference(dst) || !m.GroupHasOnlyRouteReference(req.Group) || nativeOutsideMembers(raw, changedGroup) != nativeOutsideMembers(x, changedGroup) {
 			return false
 		}
 		for a, w := range postSig {
@@ -432,27 +509,54 @@ func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.
 		actual.Generation = s.Generation
 		return lc.Digest(s) == lc.Digest(actual)
 	}
-	run, live, e := b.Running(ctx)
-	if e != nil || !check(run, live) || !enabled() || ctx.Err() != nil {
-		return unknown()
+	// Check fresh destination runtime before the final running and saved CAS.
+	// Do not globally save if another writer has replaced either image.
+	if removal {
+		z, e := runtime.Runtime(ctx, dst)
+		if e != nil || !z.IncludesMatch(next.Groups[dst].Include) || !domaininventory.SameMemberCoverage(sourceRuntime, z, req.Domain) || !noCompetingAddress(sourceRuntime) {
+			return unknown()
+		}
 	}
-	// Do not globally save if another writer has replaced flash since admission.
 	preFlash, e := b.Saved(ctx)
 	if e != nil || preFlash != raw || !enabled() || ctx.Err() != nil {
+		return unknown()
+	}
+	run, live, e := b.Running(ctx)
+	if e != nil || !check(run, live) || !enabled() || ctx.Err() != nil {
 		return unknown()
 	}
 	if !send("system configuration save") {
 		return unknown()
 	}
-	saved, persist, e := b.Snapshot(ctx)
-	if e != nil || saved != run || !check(saved, persist) {
+	// The verified running frame immediately before the save is the first
+	// bracket. Read independent flash after ACK, then unchanged running and
+	// its narrow RCI view. A fresh trailing read detects unrelated edits.
+	saved, e := b.Saved(ctx)
+	if e != nil || saved != run {
 		return unknown()
 	}
-	if e = advance(pre, persist, dst); e != nil {
+	after, persist, e := b.Running(ctx)
+	if e != nil || after != run || !check(after, persist) || !enabled() || ctx.Err() != nil {
 		return unknown()
 	}
-	if j.Finish(op, journal.Outcome{State: "done", Reason: "destination durably verified; source retained", Saved: true, Applied: 1}) != nil {
+	if removal {
+		z, e := runtime.Runtime(ctx, dst)
+		if e != nil || !z.IncludesMatch(next.Groups[dst].Include) || !domaininventory.SameMemberCoverage(sourceRuntime, z, req.Domain) || !noCompetingAddress(sourceRuntime) {
+			return unknown()
+		}
+	}
+	if e = advance(pre, persist, changedGroup); e != nil {
 		return unknown()
+	}
+	reason := "destination durably verified; source retained"
+	if removal {
+		reason = "same-path destination ownership retained after exact source retirement"
+	}
+	if j.Finish(op, journal.Outcome{State: "done", Reason: reason, Saved: true, Applied: 1}) != nil {
+		return unknown()
+	}
+	if removal {
+		return lc.Result{State: "moved", Reason: "same_path_membership_verified"}
 	}
 	return lc.Result{State: "destination_saved", Reason: "forwarding_proof_unavailable"}
 }

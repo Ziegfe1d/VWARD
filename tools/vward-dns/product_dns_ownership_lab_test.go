@@ -122,7 +122,7 @@ func labOwnerQuery(t *testing.T, proto proxy.Proto, ip netip.Addr, port int, nam
 // The current engine has no independently proven native fallback or FQDN
 // bridge. The forced handoff in this lab is an observation of real engine
 // behavior, not an activation recommendation. In particular local names and
-// UDP attribution remain gaps; a normal native restart restores local names.
+// Native ingress and production identity remain gaps; a normal native restart restores local names.
 func TestDirectOwnershipLabWireStopRestartAndHealth(t *testing.T) {
 	ctx := context.Background()
 	native := labStartNative(t, 0)
@@ -145,6 +145,7 @@ func TestDirectOwnershipLabWireStopRestartAndHealth(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	loIndex := loopbackTestIndex(t)
 	var observedMu sync.Mutex
 	observed := map[netip.Addr][2]int{}
 	direct := func(ip netip.Addr, transport directTransportEvidence) (bool, filtermeter.ID) {
@@ -159,6 +160,9 @@ func TestDirectOwnershipLabWireStopRestartAndHealth(t *testing.T) {
 				}
 				observed[ip] = v
 				observedMu.Unlock()
+				if !transport.tcp && transport.index != loIndex {
+					return true, 0
+				}
 				return true, filtermeter.ID(i + 1)
 			}
 		}
@@ -252,11 +256,11 @@ func TestDirectOwnershipLabWireStopRestartAndHealth(t *testing.T) {
 	observedMu.Unlock()
 	r := labOwnerQuery(t, proxy.ProtoTCP, nativeAddr, port, token+"."+filterStatsName, dns.TypeTXT, dns.RcodeSuccess)
 	m, e := parseScopedOrGlobalStats(r.Answer[0].(*dns.TXT).Txt)
-	if e != nil || m.Total != 32 || m.Blocked != 16 || m.UnknownTotal != 16 || m.UnknownBlocked != 8 || len(m.Devices) != 2 {
+	if e != nil || m.Total != 32 || m.Blocked != 16 || m.UnknownTotal != 0 || m.UnknownBlocked != 0 || len(m.Devices) != 2 {
 		t.Fatal("unexpected direct fixture receipt", m, e)
 	}
 	for _, d := range m.Devices {
-		if d.Total != 8 || d.Blocked != 4 {
+		if d.Total != 16 || d.Blocked != 8 {
 			t.Fatal(d)
 		}
 	}

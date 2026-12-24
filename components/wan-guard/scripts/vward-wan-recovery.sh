@@ -9,7 +9,7 @@ PATH="/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 [ -r "$VWARD_PROFILE_LIB" ] || { echo "ERROR=PROFILE_UNAVAILABLE"; exit 1; }
 . "$VWARD_PROFILE_LIB"
-vward_profile_load || { echo "ERROR=PROFILE_UNAVAILABLE"; exit 1; }
+vward_profile_load || { command -v vward_provider_profile_load >/dev/null 2>&1 && vward_provider_profile_load; } || { echo "ERROR=PROFILE_UNAVAILABLE"; exit 1; }
 [ -n "${VWARD_WAN_INTERFACE:-}" ] || { echo "ERROR=WAN_INTERFACE_UNKNOWN"; exit 1; }
 
 case "${1:-}" in

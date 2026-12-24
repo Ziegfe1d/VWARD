@@ -40,6 +40,8 @@ type directPreviewResult struct {
 	NativeFQDNVerified bool                          `json:"native_fqdn_verified"`
 	CanApply           bool                          `json:"can_apply"`
 	WriteAuthorized    bool                          `json:"write_authorized"`
+	NativeLocalOwned   bool                          `json:"native_local_owned"`
+	Redirect           *directRedirectObservation    `json:"redirect_observation,omitempty"`
 }
 
 func scan53(r io.Reader, v6 bool, candidate netip.Addr, order binary.ByteOrder) (port53Observation, error) {
@@ -204,5 +206,9 @@ func directPreviewCLI(args []string, w io.Writer) error {
 		}
 		c = directPreviewInput{*iface, a}
 	}
-	return json.NewEncoder(w).Encode(evaluateDirectPreview(c, observe53, candidateAssignment))
+	o := evaluateDirectPreview(c, observe53, candidateAssignment)
+	o.NativeLocalOwned = observedFirmwareNativeDNS()
+	v := observeDirectRedirect(nativeRead)
+	o.Redirect = &v
+	return json.NewEncoder(w).Encode(o)
 }

@@ -9,7 +9,7 @@ export VWARD_ACTOR
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 [ -r "$VWARD_PROFILE_LIB" ] || { echo "VWARD device profile library is unavailable" >&2; exit 1; }
 . "$VWARD_PROFILE_LIB"
-vward_profile_load || exit 1
+vward_profile_load || { command -v vward_provider_profile_load >/dev/null 2>&1 && vward_provider_profile_load; } || exit 1
 command -v vward_keenetic_timed >/dev/null 2>&1 || { vward_uptime_cs() { _VCS=0; }; vward_keenetic_timed() { :; }; }
 VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
 [ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
