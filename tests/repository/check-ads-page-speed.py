@@ -86,12 +86,12 @@ def check_overview_response(shell: list[str], fixture: Path) -> None:
     binary.chmod(0o700)
     report = fixture / "report.json"
     metric = {"scope":"global_listener","generation":"b"*64,"enabled":True,"identity":"direct_binding_partial","total":5,"blocked":2,"unknown_total":3,"unknown_blocked":1,"devices":[{"id":11,"total":2,"blocked":1}]}
-    report.write_text(json.dumps(dict(metric,token="PRIVATE_RECEIPT_TOKEN",client_ip="PRIVATE_CLIENT_IP",devices=[dict(metric["devices"][0],mac="PRIVATE_MAC",domain="PRIVATE_DOMAIN")])))
+    report.write_text(json.dumps(dict(metric,coverage="all_clients",token="PRIVATE_RECEIPT_TOKEN",client_ip="PRIVATE_CLIENT_IP",devices=[dict(metric["devices"][0],mac="PRIVATE_MAC",domain="PRIVATE_DOMAIN")])))
     env.update(VWARD_FILTER_STATS_DIR=str(stats),VWARD_DNS_BIN=str(binary),REPORT_CALLS=str(calls_report),REPORT_JSON=str(report),
                VWARD_ADS_CLIENTS_BIN=str(guard),VWARD_ADS_ROUTE_DNS_BIN=str(guard),VWARD_RCI_BASE="http://127.0.0.1:1")
     assert "filter_metrics" not in summary() and not calls_report.exists()
     native = request("native")
-    assert native["filter_metrics"] == metric, native
+    assert native["filter_metrics"] == (metric | {"coverage":"listener_only"}), native
     assert native["native_filter_enabled"] is True and native["component_enabled"] is False
     assert native["agh_connected"] is False and native["dns_guard"] == {"hosts":[]} and native["clients"] == {} and native["route_dns"] == {}
     assert "PRIVATE_" not in json.dumps(native) and not calls.exists()

@@ -82,8 +82,8 @@ if r.returncode:
     fail(r.stderr[-600:])
 o = json.loads(r.stdout)
 h = o["html"]
-# One slider (owner 12.11.2026): «VPN | Smart DNS | Провайдер | Блок», the current way checked.
-for need in ('data-seg="site-do" data-v="vpn" aria-checked="true"', ">Smart DNS<", ">Провайдер<", 'data-v="block"', "Как открывать"):
+# One slider (owner 12.11.2026): «VPN | DoH | Провайдер | Блок», the current way checked; backend key remains smart.
+for need in ('data-seg="site-do" data-v="vpn" aria-checked="true"', 'data-seg="site-do" data-v="smart" aria-checked="false">DoH</button>', ">Провайдер<", 'data-v="block"', "Как открывать"):
     if need not in h:
         fail(f"choices: {need!r} missing in {h}")
 if 'data-v="smart" aria-checked="true"' not in o["htmlSmart"] or "Снять блокировку" not in o["htmlBlocked"]:
