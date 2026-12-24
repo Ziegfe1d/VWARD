@@ -4209,7 +4209,10 @@ EOF
        [ -f "$PENDING_DIR/pending.state" ] && [ ! -L "$PENDING_DIR/pending.state" ] &&
        [ "$(wc -c < "$PENDING_DIR/manifest.json")" -le 262144 ] &&
        [ "$(wc -c < "$PENDING_DIR/pending.state")" -le 8192 ]; then
-        PENDING_CANON="$("$JQ" -sceS 'select(length == 1) | .[0] | select(.signature | type == "string" and test("^[A-Za-z0-9+/]{86}==$")) | .signed' "$PENDING_DIR/manifest.json" 2>/dev/null)"
+        PENDING_CANON="$("$JQ" -sceS '
+            def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+            select(length == 1) | .[0] | select(.signature | type == "string" and length==88 and .[86:]=="==" and
+                all(.[0:86]|explode[]; ascii_alnum or .==43 or .==47)) | .signed' "$PENDING_DIR/manifest.json" 2>/dev/null)"
         PENDING_HASH="$(printf '%s\n' "$PENDING_CANON" | sha256sum)"
         PENDING_HASH="${PENDING_HASH%% *}"
         # Match each identity field and the currently selected feed, including
@@ -4231,8 +4234,13 @@ EOF
             PENDING_PREVIEW="$(printf '%s\n' "$PENDING_CANON" | "$JQ" -ce \
               --arg hash "$PENDING_HASH" --arg id "$PENDING_ID" --arg v "$PENDING_VERSION" \
               --arg seq "$PENDING_SEQUENCE" --arg priority "$PENDING_PRIORITY" '
-              select(.update_id == $id and ($id | test("^[A-Za-z0-9._-]{1,128}$")) and
-                .version == $v and ($v | test("^[0-9A-Za-z.+-]{1,40}$")) and
+              def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+              def ascii_id($limit): type=="string" and length>0 and length<=$limit and
+                all(explode[]; ascii_alnum or .==46 or .==95 or .==45);
+              def ascii_version: type=="string" and length>0 and length<=40 and
+                all(explode[]; ascii_alnum or .==46 or .==43 or .==45);
+              select(.update_id == $id and ($id | ascii_id(128)) and
+                .version == $v and ($v | ascii_version) and
                 (.sequence | type == "number" and . > 0 and . == floor and . <= 9007199254740991) and
                 (.sequence | tostring) == $seq and .priority == $priority and
                 (.priority | IN("ROUTINE","IMPORTANT","CRITICAL")) and
@@ -4240,7 +4248,7 @@ EOF
                 (.schema | IN(1,2)) and
                 (if .schema == 1 then (.package.size | type == "number" and . > 0 and . == floor and . <= 9007199254740991) else true end))
               | {manifest_hash:$hash, schema, package_bytes:(if .schema == 1 then .package.size else null end),
-                 components:([.affected_components[]? | select(type == "string" and test("^[A-Za-z0-9._-]{1,64}$"))][:12]),
+                 components:([.affected_components[]? | select(ascii_id(64))][:12]),
                  release_notes:([.release_notes[]? | select(type == "string" and length > 0 and length <= 320)][:3])}' 2>/dev/null)" || PENDING_PREVIEW=null
         fi
     fi

@@ -1840,9 +1840,11 @@ vward_setup_values()
     # Positive proof limited to recognized ordinary interface types. Unknown
     # types, any hidden/unmapped VPN, or an incomplete inventory remain HOLD.
     printf '%s' "$_sv_inv" | "$_sv_jq" -es --arg w "$_sv_wan" '
+        def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
         length==1 and (.[0] | type=="object" and length>1 and length<=128 and
         (has($w) and .[$w]["security-level"]=="public") and
-        all(to_entries[]; (.key|test("^[A-Za-z0-9_./:-]+$")) and
+        all(to_entries[]; (.key|length>0 and
+            all(explode[]; ascii_alnum or .==95 or .==46 or .==47 or .==58 or .==45)) and
             (.value|type=="object") and ((.value.id // .key)==.key) and
             ((.value.type|ascii_downcase) as $t |
             ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1

@@ -191,8 +191,10 @@ adaptive_absent() {
         ' "$jf" >/dev/null 2>&1 || return 1
     done
     jq -e '
+        def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
         (if keys==["fqdn"] then .fqdn else . end) |
-        type == "object" and all(to_entries[]; (.key|test("^[A-Za-z0-9][A-Za-z0-9_.-]*$")) and
+        type == "object" and all(to_entries[]; (.key|length>0 and (explode|.[0]|ascii_alnum) and
+            all(explode[]; ascii_alnum or .==95 or .==46 or .==45)) and
             (.value|type=="object" and (keys - ["description","include","exclude"]|length==0)))
     ' "$WORK/adaptive-rci-groups" >/dev/null 2>&1 || return 1
 

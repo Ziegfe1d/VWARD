@@ -4775,8 +4775,10 @@ tunnel_live_device() {
     local td_out td_name
     td_out=$(vward_rci_get "show/interface/system-name?name=$1" 3) || return 1
     td_name=$(printf '%s' "$td_out" | "$JQ" -ers '
+        def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
         select(length==1) | .[0] | if type=="object" then .["system-name"] else . end |
-        select(type=="string" and (length<=15) and test("^[A-Za-z0-9]") and (test("[^A-Za-z0-9_.:-]")|not))') || return 1
+        select(type=="string" and length>0 and length<=15 and (explode|.[0]|ascii_alnum) and
+            all(explode[]; ascii_alnum or .==95 or .==46 or .==58 or .==45))') || return 1
     printf '%s\n' "$td_name"
 }
 
