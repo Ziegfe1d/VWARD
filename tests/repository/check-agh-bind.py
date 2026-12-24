@@ -18,10 +18,13 @@ the devices asked AdGuard Home, and Google answers each with other addresses (Vi
   * at a start only the bindings Keenetic still has count, a refused one is tried again, and
     over Keenetic's limit VWARD's newest bindings are taken out (the owner's stay).
 """
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -192,5 +195,260 @@ esac
             fail(f"{shell[0]} over Keenetic's limit: the newest VWARD bindings go: {asked()[n:]}")
         if lines() != ["googlevideo.com 192.0.2.1:65053", "smart.example ext"] or "AGH_UNBIND|new2.example" not in events.read_text():
             fail(f"{shell[0]} after the trim: {lines()}")
+
+
+# A busy shared configuration/native command must not discard the next distinct
+# list-domain query. Force the real asynchronous engine workers to contend at
+# the mkdir lock, independently of machine speed. Fake only the router CLI.
+for shell in shells:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        names = ["youtube.com", "googlevideo.com", "instagram.com"] + [
+            f"extra{i}.example" for i in range(11)
+        ]
+        (t / "manual").write_text("\n".join(names) + "\n")
+        (t / "adaptive").touch()
+        (t / "AdGuardHome.yaml").write_text(
+            "dns:\n  bind_hosts:\n    - 192.0.2.1\n  port: 65053\n"
+        )
+        script = t / "worker.sh"
+        script.write_text(r"""STATE_DIR="$T"; MANUAL="$T/manual"; ADAPTIVE="$T/adaptive"; EVENT_LOG="$T/events"
+VWARD_DNS_SERVER=192.0.2.1
+HOST_REQUEST=$1
+re_acts() { [ "$MODE" = act ]; }
+vward_running_config() { printf '%s\n' 'object-group fqdn vpn-sites'; }
+mkdir() {
+    if [ "$1" = "$AGH_BIND_RUN/lock" ] && [ -d "$1" ]; then
+        printf '' > "$T/contended.$HOST_REQUEST"
+        [ ! -e "$T/slot.$HOST_REQUEST" ] || printf '' > "$T/waiting.$HOST_REQUEST"
+    fi
+    command mkdir "$@"
+    rc=$?
+    case "$1" in
+        "$AGH_BIND_RUN"/wait.[1-4])
+            if [ "$rc" = 0 ]; then
+                read -r worker_pid _ < /proc/self/stat
+                printf '%s %s\n' "$1" "$worker_pid" > "$T/slot.$HOST_REQUEST"
+            fi ;;
+    esac
+    return "$rc"
+}
+ndmc() {
+    case "$2" in
+        'show ip name-server') return 0 ;;
+        'ip name-server 192.0.2.1:65053 youtube.com')
+            printf '' > "$T/first-held"
+            while [ ! -e "$T/release" ]; do sleep 0.05; done ;;
+    esac
+    if ! command mkdir "$T/native-writer"; then
+        printf '%s\n' "$2" >> "$T/concurrent-writer"
+        return 1
+    fi
+    sleep 0.05
+    printf '%s\n' "$2" >> "$T/writes"
+    command rmdir "$T/native-writer"
+}
+nslookup() { printf '%s\n' "$1" >> "$T/lookups"; }
+""" + fns + '''
+[ "$HOST_REQUEST" != __prune__ ] || { agh_bind_prune; exit 0; }
+agh_bind_start "$HOST_REQUEST"
+agh_bind_stop
+''')
+        env = {
+            "PATH": "/usr/bin:/bin", "T": str(t), "MODE": "act", "QNOW": "1000",
+            "VWARD_AGH_BIND_RUN": str(t / "run"),
+            "VWARD_AGH_BINDINGS": str(t / "bindings"),
+            "VWARD_ADGUARD_CONFIG": str(t / "AdGuardHome.yaml"),
+            "VWARD_DNS_CHAIN_STATE": str(t / "chain"),
+            "VWARD_ROUTE_DNS_ENABLED": str(t / "route-dns.enabled"),
+        }
+        def wait_file(path):
+            deadline = time.monotonic() + 5
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert path.exists(), f"fixture failed to reach {path.name}"
+        def spawn(name):
+            return subprocess.Popen([*shell, str(script), name], env=env)
+        def lines_at(name):
+            p = t / name
+            return p.read_text().splitlines() if p.exists() else []
+        procs = []
+        try:
+            procs.append(spawn(names[0]))
+            wait_file(t / "first-held")
+            for name in names[1:3]:
+                procs.append(spawn(name))
+                wait_file(t / f"contended.{name}")
+            (t / "release").touch()
+            for proc in procs:
+                assert proc.wait(timeout=10) == 0
+            expected = sorted(f"ip name-server 192.0.2.1:65053 {n}" for n in names[:3])
+            if sorted(lines_at("writes")) != expected or sorted(lines_at("lookups")) != sorted(names[:3]):
+                fail(f"{shell[0]} distinct contended list names lost: writes={lines_at('writes')} lookups={lines_at('lookups')}")
+            if sorted(lines_at("bindings")) != sorted(f"{n} 192.0.2.1:65053" for n in names[:3]):
+                fail(f"{shell[0]} contended bindings ledger differs: {lines_at('bindings')}")
+            # Repeats cause no additional writes.
+            assert spawn(names[1]).wait(timeout=10) == 0
+            assert sorted(lines_at("writes")) == expected
+
+            # A bounded saturation episode (a pre-existing held lock and seven
+            # independent names). Every request still gets native resolution
+            # after refusal/timeout and a visible deferral, with no writes.
+            (t / "run/lock").mkdir()
+            started = time.monotonic()
+            procs = [spawn(n) for n in names[3:10]]
+            for proc in procs:
+                assert proc.wait(timeout=12) == 0
+            assert time.monotonic() - started < 12, "legacy binding wait not bounded"
+            assert sorted(lines_at("writes")) == expected, "write without lock"
+            assert all(lines_at("lookups").count(n) == 1 for n in names[3:10]), "native lookups lost during lock contention"
+            for name in names[3:10]:
+                assert any(f"|AGH_BIND_BUSY|{name}|" in line for line in lines_at("events")), f"silent deferral of {name}"
+            busy = [line for line in lines_at("events") if "|AGH_BIND_BUSY|" in line]
+            assert sum(line.endswith("|wait_timeout") for line in busy) == 4, "waiter limit not four"
+            assert sum(line.endswith("|wait_unavailable") for line in busy) == 3, "saturated waiters not explicitly refused"
+            assert list((t / "run").glob("wait.*")) == [], "waiter slot leaked"
+            (t / "run/lock").rmdir()
+
+            # Kill a real waiting worker while the other three are still live:
+            # the next distinct request must reclaim its slot, never the live
+            # owners. The actual native lock deliberately remains held.
+            for path in t.glob("slot.*"):
+                path.unlink()
+            for path in t.glob("waiting.*"):
+                path.unlink()
+            (t / "run/lock").mkdir()
+            live_names = names[3:7]
+            procs = []
+            for name in live_names:
+                procs.append(spawn(name))
+                wait_file(t / f"waiting.{name}")
+            def slot_receipt(name):
+                slot, pid = (t / f"slot.{name}").read_text().split()
+                return Path(slot), int(pid)
+            def marker_ok(pair):
+                slot, pid = pair
+                start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+                return (slot / f"owner.{pid}.{start}").is_dir()
+            old_slot, dead_pid = slot_receipt(live_names[0])
+            survivors = {name: slot_receipt(name) for name in live_names[1:]}
+            os.kill(dead_pid, signal.SIGKILL)
+            assert procs[0].wait(timeout=2) == 0
+            replacement = names[7]
+            procs.append(spawn(replacement))
+            try:
+                wait_file(t / f"waiting.{replacement}")
+            except AssertionError:
+                fail(f"{shell[0]} killed waiter slot unreclaimed: {old_slot.exists()} replacement_events={[line for line in lines_at('events') if replacement in line]}")
+            assert slot_receipt(replacement)[0] == old_slot, "dead waiter slot not reclaimed"
+            assert all(slot_receipt(n) == pair and pair[0].is_dir() for n, pair in survivors.items()), "live waiter replaced"
+            assert marker_ok(slot_receipt(replacement)) and all(marker_ok(pair) for pair in survivors.values()), "not actual worker PID/starttime"
+            assert sorted(lines_at("writes")) == expected, "native write without original lock"
+            (t / "run/lock").rmdir()
+            for proc in procs[1:]:
+                assert proc.wait(timeout=10) == 0
+            expected += [f"ip name-server 192.0.2.1:65053 {n}" for n in live_names[1:] + [replacement]]
+            expected.sort()
+            assert sorted(lines_at("writes")) == expected, "surviving/replacement native writes lost"
+            assert not (t / "concurrent-writer").exists(), "parallel native writers after waiter reclamation"
+            assert not list((t / "run").glob("wait.*")), "waiter slot leaked after reclamation"
+            print(f"AGH_BIND_DEAD_WAITER {shell[0]} PASS: SIGKILL reclaimed, three live waiters retained, exclusive native writes")
+
+            # Test PID reuse without depending on kernel PID recycling: a
+            # syntactically valid marker names our live PID but wrong start
+            # tick. Also test a real live marker and an unknown foreign entry.
+            me = os.getpid()
+            start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+            for mode, name in (("reused-pid", names[10]), ("empty-aged", names[11])):
+                lock = t / "run/lock"
+                lock.mkdir()
+                stale = t / "run/wait.1"
+                stale.mkdir()
+                live = t / "run/wait.2"
+                live.mkdir()
+                live_mark = live / f"owner.{me}.{start}"
+                live_mark.mkdir()
+                foreign = t / "run/wait.3"
+                foreign.mkdir()
+                (foreign / "foreign").mkdir()
+                (foreign / "owner.999999").mkdir()
+                if mode == "reused-pid":
+                    (stale / f"owner.{me}.{int(start) + 1}").mkdir()
+                old = time.time() - 300
+                for path in (stale, live, foreign):
+                    os.utime(path, (old, old))
+                # Startup prune must not touch the live waiter, unknown marker,
+                # or currently held native lock. The old empty/stale slot can go.
+                assert spawn("__prune__").wait(timeout=3) == 0
+                assert lock.is_dir() and live_mark.is_dir() and (foreign / "foreign").is_dir() and (foreign / "owner.999999").is_dir()
+                assert not stale.exists(), f"{mode}: stale waiter survived prune"
+                # Test lazy reaping on ordinary contention, not just prune.
+                stale.mkdir()
+                if mode == "reused-pid":
+                    (stale / f"owner.{me}.{int(start) + 1}").mkdir()
+                os.utime(stale, (old, old))
+                proc = spawn(name)
+                procs.append(proc)
+                wait_file(t / f"waiting.{name}")
+                assert slot_receipt(name)[0] == stale
+                assert live_mark.is_dir() and (foreign / "foreign").is_dir() and (foreign / "owner.999999").is_dir()
+                assert sorted(lines_at("writes")) == expected
+                lock.rmdir()
+                assert proc.wait(timeout=10) == 0
+                expected.append(f"ip name-server 192.0.2.1:65053 {name}")
+                expected.sort()
+                assert sorted(lines_at("writes")) == expected
+                assert not (t / "concurrent-writer").exists()
+                assert live_mark.is_dir() and (foreign / "foreign").is_dir() and (foreign / "owner.999999").is_dir()
+                live_mark.rmdir()
+                live.rmdir()
+                (foreign / "foreign").rmdir()
+                (foreign / "owner.999999").rmdir()
+                foreign.rmdir()
+            print(f"AGH_BIND_STALE_WAITER {shell[0]} PASS: reused PID/starttime, aged empty, live/foreign markers and native lock preserved")
+
+            # An ordinary no-opt-in configuration does not acquire a native
+            # writer even if the historical AGH yaml still exists.
+            env["MODE"] = "watch"
+            (t / "run/lock").mkdir()
+            # Observation is never queued behind the legacy writer.
+            assert spawn(names[3]).wait(timeout=2) == 0
+            assert not list((t / "run").glob("wait.*"))
+            (t / "run/lock").rmdir()
+            assert spawn(names[3]).wait(timeout=10) == 0
+            assert sorted(lines_at("writes")) == expected
+            assert any(f"|AGH_BIND_WOULD|{names[3]}|" in line for line in lines_at("events"))
+
+            # A change made while waiting may invalidate the request. The
+            # route-DNS loop guard must be rechecked under the acquired lock.
+            env["MODE"] = "act"
+            for change in ("route-dns", "removed-list"):
+                (t / "run/lock").mkdir()
+                for prefix in ("contended", "slot", "waiting"):
+                    (t / f"{prefix}.{names[8]}").unlink(missing_ok=True)
+                proc = spawn(names[8])
+                procs.append(proc)
+                wait_file(t / f"waiting.{names[8]}")
+                if change == "route-dns":
+                    (t / "route-dns.enabled").touch()
+                else:
+                    (t / "manual").write_text("\n".join(n for n in names if n != names[8]) + "\n")
+                (t / "run/lock").rmdir()
+                assert proc.wait(timeout=10) == 0
+                assert sorted(lines_at("writes")) == expected, f"stale request after {change}"
+                (t / "route-dns.enabled").unlink(missing_ok=True)
+
+            # VWARD DNS without an AGH runtime/config has no legacy upstream
+            # address, even when a historical act setting is still present.
+            (t / "AdGuardHome.yaml").unlink()
+            assert spawn(names[9]).wait(timeout=10) == 0
+            assert sorted(lines_at("writes")) == expected
+            print(f"AGH_BIND_CONTENTION {shell[0]} PASS: 3 distinct + repeat, 4 timeout + 3 saturated, native lookups retained, watch/stale/no-AGH no writes")
+        finally:
+            (t / "release").touch()
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
 print("AGH_BIND=PASS")

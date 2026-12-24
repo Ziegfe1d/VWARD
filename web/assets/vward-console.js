@@ -4783,6 +4783,7 @@ function tunnelPage(name) {
     ['Работает через', e ? 'VWARD · AmneziaWG' : v ? 'VWARD · VLESS' : 'Keenetic' + (t.type ? ' · ' + (t.type === 'wireguard' && t.awg ? 'AmneziaWG' : TUN_TYPE[t.type] || t.type) : '')]
   ]) + (awgLost().some(x => x.name === name) ? '' : t.type === 'wireguard' && t.handshake != null && hsSec(t) == null ? '<p class="field-warn">Сервер ни разу не ответил. Если это файл Amnezia Premium (AmneziaWG 3.x), загруженный прямо в Keenetic, - Keenetic выбросил часть его настроек. Удалите этот туннель и добавьте тот же файл через «Добавить туннель»: его поднимет модуль AmneziaWG.</p>' : '') +
     confirmBox('tunnel-down', 'Выключить ' + tunLabel(name) + '? Трафик через него остановится, списки и подсети этого туннеля будут недоступны, пока он выключен. Настройка сохранится.', 'Выключить', true) +
+    (TUNERR[name] ? '<p class="field-warn">' + esc(TUNERR[name]) + '</p>' : '') +
     use + cfgNote(), { desc: managed ? '' : 'Маршруты VWARD можно перевести на этот туннель, назначив его туннелем по умолчанию.',
       left: v && v.server_name ? v.server_name : '',
       right: headPill(tunPill(t)[0], tunPill(t)[1]) + (managed || lost ? '' : sw('data-tun-onoff="' + esc(name) + '"', !off, off ? 'Включить туннель' : 'Выключить туннель', !cfgOk() || !!TUNBUSY[name])) }) +
@@ -4968,6 +4969,7 @@ async function tunnelState(op, name) {
   await Promise.all([load('status', true), load('awg', true)]);
   if (r.ok && op === 'up' && tunOff(tunNow(name))) { r.ok = false; TUNERR[name] = 'Туннель не включился'; delete TUNUP[name]; }
   delete TUNBUSY[name]; render();
+  if (!r.ok) popup({ sev: 'warn', title: 'Не выполнено: ' + TUNERR[name] });
   if (r.ok && op !== 'down') await tunnelConnecting(name);
   return r;
 }
@@ -6700,7 +6702,10 @@ const CONFIRMED = {
   'route-reconcile': () => runLong('routes', 'control', { op: 'route-reconcile', confirm: 'ROUTE_RECONCILE' }, 'control-data', 'Маршруты сверены').then(() => load('route', true)).then(render),
   'policy-refresh': () => runLong('routes', 'control', { op: 'policy-refresh', confirm: 'POLICY_REFRESH' }, 'control-data', 'IP-категории обновлены').then(() => load('route', true)).then(render),
   'update-apply': c => {
-    if (c && c.previewKey && updPreviewModel()?.key !== c.previewKey) { toast('Данные об обновлении изменились. Проверьте версию.', 'warn'); render(); return; }
+    if (c && c.previewKey) {
+      const latest = updPreviewModel();
+      if (!latest || latest.key !== c.previewKey) { toast('Данные об обновлении изменились. Проверьте версию.', 'warn'); render(); return; }
+    }
     return updateOp('apply', 'APPLY_UPDATE');
   },
   'update-apply-dns': c => {
@@ -6905,7 +6910,7 @@ function updPreviewSync(allowOpen = true) {
   }
   if (!allowOpen || !model || updPreviewOpening || updOverlay || $('tunOverlay') ||
       runningId || confirm || editing || document.hidden || $('layer').innerHTML ||
-      document.activeElement?.matches('input,select,textarea,[contenteditable="true"]')) return;
+      (document.activeElement && document.activeElement.matches('input,select,textarea,[contenteditable="true"]'))) return;
   const seen = store.get(updPreviewSeenKey, []);
   if (updPreviewSeen.has(model.version) || Array.isArray(seen) && seen.includes(model.version)) return;
   const el = document.createElement('dialog');

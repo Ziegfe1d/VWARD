@@ -151,7 +151,11 @@ def prepare(root):
     slot.mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "config/components/component-registry.json", slot / "component-registry.json")
     ifs = json.loads((root / "emu/rci-interface.json").read_text())
-    ifs["Wireguard2"] = {"type": "Wireguard", "security-level": "public", "description": "second"}
+    # The healthy default must satisfy the production survivor interlock, not
+    # merely appear in inventory. Both live adapter identities must be distinct.
+    up = {"state": "up", "link": "up", "summary": {"layer": {"conf": "running"}}}
+    ifs["Wireguard1"].update(up)
+    ifs["Wireguard2"] = {"type": "Wireguard", "security-level": "public", "description": "second", **up}
     (root / "emu/rci-interface.json").write_text(json.dumps(ifs))
     rc = root / "emu/running-config"
     rc.write_text(rc.read_text() + "interface Wireguard2\n    description second\n!\n")
@@ -159,6 +163,8 @@ def prepare(root):
     curl.write_text(curl.read_text().replace(
         "*/rci/show/interface) cat /emu/rci-interface.json ;;",
         "*/rci/show/interface) jq --rawfile d /emu/iface-down 'reduce ($d | split(\"\\n\")[] | select(length > 0)) as $n (.; if .[$n] then .[$n].state = \"down\" else . end)' /emu/rci-interface.json 2>/dev/null || cat /emu/rci-interface.json ;;", 1))
+    # The fake currently knows only Wireguard1; map the second live adapter too.
+    curl.write_text(curl.read_text().replace("s/Wireguard1/nwg1/;", "s/Wireguard1/nwg1/;s/Wireguard2/nwg2/;", 1))
     (root / "emu/iface-down").write_text("")
     nd = root / "bin/ndmc"
     nd.write_text(nd.read_text().replace(

@@ -54,6 +54,41 @@ if r.returncode or json.loads(r.stdout) != ["/vpn/tunnel/OpkgTun2/subnets", "tn-
 def block(begin, end):
     return JS[JS.index(begin):JS.index(end, JS.index(begin))]
 
+# Both switches use the same production runner. A safety refusal restores the
+# controls and is visible immediately on either page without another API write.
+refusal = r"""
+const assert = require('node:assert/strict');
+let calls = [], notices = [], renders = [], reply = {ok:false,error:'tunnel_survivor_unverified'};
+const apiPost = async (action, data) => { calls.push([action,data]); return reply; };
+const load = async () => {}; const tunNow = () => ({state:'up'});
+const tunOff = t => t.state === 'down'; const tunnelConnecting = async () => {};
+const render = () => { renders.push(TUNBUSY.Wireguard2 || 'ready'); };
+const popup = n => notices.push(n);
+""" + block("const API_ERRORS = {", "const errBase = ") + JS[JS.index("const errBase = "):JS.index("\n", JS.index("const errBase = "))+1] + block("const TUNBUSY = ", "const tunNow = ") + r"""
+(async () => {
+  const r = await tunnelState('down','Wireguard2');
+  assert.equal(r.ok,false);
+  assert.equal(r.code,'tunnel_survivor_unverified');
+  assert.equal(TUNERR.Wireguard2,API_ERRORS.tunnel_survivor_unverified);
+  assert.equal(TUNBUSY.Wireguard2,undefined);
+  assert.deepEqual(calls,[['tunnel-conf',{op:'down',name:'Wireguard2'}]]);
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].sev,'warn');
+  assert(notices[0].title.includes(API_ERRORS.tunnel_survivor_unverified));
+  assert.deepEqual(renders,['down','ready']);
+  reply={ok:true}; await tunnelState('down','Wireguard2');
+  assert.equal(TUNERR.Wireguard2,undefined);
+  assert.equal(notices.length,1); // ordinary owner switch-off remains quiet
+  console.log('TUNNEL_REFUSAL=PASS');
+})().catch(err=>{console.error(err);process.exit(1);});
+"""
+r = subprocess.run(["node", "-e", refusal], text=True, capture_output=True, timeout=30)
+if r.returncode:
+    fail("router refusal must be visible and the switch released: " + r.stderr[-750:])
+if "(TUNERR[name] ? '<p class=\"field-warn\">' + esc(TUNERR[name])" not in JS:
+    fail("tunnel detail must keep the refusal visible after the notice")
+print(r.stdout.strip())
+
 manual = (
     "const document = {addEventListener: () => {}}; const S = {tprobe: {}}; "
     "const esc = s => s; const cfgOk = () => true; const TUNBUSY = {}, TUNUP = {}; "

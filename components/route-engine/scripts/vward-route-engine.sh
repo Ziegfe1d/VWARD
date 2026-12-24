@@ -2057,6 +2057,87 @@ agh_bind_record()
     return "$AB_RECORD_RC"
 }
 
+# Read the longest current list domain for the captured name.
+agh_list_domain()
+{
+    cat "$MANUAL" "$ADAPTIVE" 2>/dev/null | awk -v h="$1" '{d = tolower($1); sub(/^\*\./, "", d); n = length(d)
+        if (n > m && (h == d || (length(h) > n && substr(h, length(h) - n) == "." d))) {m = n; b = d}}
+        END {if (b != "") print b}'
+}
+
+# Waiters are short-lived RAM leases. BusyBox subshells inherit $$; the
+# builtin reads the actual process, never an external cat's /proc/self.
+agh_wait_identity()
+{
+    read -r AW_STAT 2>/dev/null < "/proc/$1/stat" || return 1
+    AW_PID=${AW_STAT%% *}
+    AW_TAIL=${AW_STAT##*) }
+    set -- $AW_TAIL
+    [ "$#" -ge 20 ] || return 1
+    AW_START=${20}
+    case "$AW_PID" in ''|0*|*[!0-9]*) return 1 ;; esac
+    case "$AW_START" in ''|0*|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+agh_wait_reap()
+{
+    [ -d "$1" ] && [ ! -L "$1" ] || return 0
+    # Without a known mounted proc and readable own identity, absence of
+    # another PID's directory is not evidence that it is dead.
+    agh_wait_identity self || return 0
+    AW_REMOVED=0
+    for AW_PATH in "$1"/owner.*; do
+        [ -d "$AW_PATH" ] && [ ! -L "$AW_PATH" ] || continue
+        AW_NAME=${AW_PATH##*/owner.}
+        case "$AW_NAME" in *.*) ;; *) continue ;; esac
+        AW_OLD_PID=${AW_NAME%%.*}
+        AW_OLD_START=${AW_NAME#*.}
+        case "$AW_OLD_PID" in ''|0*|*[!0-9]*) continue ;; esac
+        case "$AW_OLD_START" in ''|0*|*[!0-9]*) continue ;; esac
+        # A present but unreadable identity is unknown, not dead. An exact
+        # starttime mismatch proves PID reuse; remove only that old marker.
+        if [ ! -d "/proc/$AW_OLD_PID" ] ||
+           { agh_wait_identity "$AW_OLD_PID" && [ "$AW_PID" = "$AW_OLD_PID" ] && [ "$AW_START" != "$AW_OLD_START" ]; }; then
+            if rmdir "$AW_PATH" 2>/dev/null; then AW_REMOVED=1; fi
+        fi
+    done
+    # A kill between mkdir and identity publication can leave an empty
+    # slot. Age-reap only with rmdir, never a live/foreign marker.
+    if [ "$AW_REMOVED" = 1 ] ||
+       [ -n "$(find "$1" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+        rmdir "$1" 2>/dev/null || :
+    fi
+}
+
+agh_wait_claim()
+{
+    AB_SLOT= AB_OWNER=
+    agh_wait_identity self || return 1
+    AB_IDENT="$AW_PID.$AW_START"
+    for AB_I in 1 2 3 4; do
+        AB_CAND="$AGH_BIND_RUN/wait.$AB_I"
+        if ! mkdir "$AB_CAND" 2>/dev/null; then
+            agh_wait_reap "$AB_CAND"
+            mkdir "$AB_CAND" 2>/dev/null || continue
+        fi
+        AB_OWNER="$AB_CAND/owner.$AB_IDENT"
+        if mkdir "$AB_OWNER" 2>/dev/null; then
+            # A delayed empty-slot reaper can race a new publication. Only
+            # the sole owner may wait, and only its own marker is removed.
+            AB_EXCLUSIVE=1
+            for AB_PEER in "$AB_CAND"/owner.*; do
+                [ "$AB_PEER" = "$AB_OWNER" ] || AB_EXCLUSIVE=0
+            done
+            if [ "$AB_EXCLUSIVE" = 1 ]; then AB_SLOT="$AB_CAND"; return 0; fi
+            rmdir "$AB_OWNER" 2>/dev/null
+        fi
+        rmdir "$AB_CAND" 2>/dev/null
+    done
+    AB_OWNER=
+    return 1
+}
+
 # agh_bind NAME: the list domain of NAME (the longest one it falls under) is bound to AdGuard
 # Home. Run in the background: it waits for Keenetic.
 agh_bind()
@@ -2068,16 +2149,45 @@ agh_bind()
     # Keenetic, which sees the answers; a binding back would make a circle.
     [ ! -e "${VWARD_ROUTE_DNS_ENABLED:-/opt/etc/vward/ads-privacy-guard/route-dns.enabled}" ] || return 0
     agh_bound "$1" && return 0
-    AB_D=$(cat "$MANUAL" "$ADAPTIVE" 2>/dev/null | awk -v h="$1" '{d = tolower($1); sub(/^\*\./, "", d); n = length(d)
-        if (n > m && (h == d || (length(h) > n && substr(h, length(h) - n) == "." d))) {m = n; b = d}}
-        END {if (b != "") print b}')
+    AB_D=$(agh_list_domain "$1")
     # A domain with a dot only: a whole zone («com») is never handed to AdGuard Home.
     case "$AB_D" in *.*) ;; *) return 0 ;; esac
     valid_fqdn "$AB_D" || return 0
     # One at a time; a lock a killed run left is taken back after 2 minutes.
     mkdir -p "$AGH_BIND_RUN" 2>/dev/null
     [ -z "$(find "$AGH_BIND_RUN/lock" -maxdepth 0 -mmin +2 2>/dev/null)" ] || rmdir "$AGH_BIND_RUN/lock" 2>/dev/null
-    mkdir "$AGH_BIND_RUN/lock" 2>/dev/null || return 0
+    if ! mkdir "$AGH_BIND_RUN/lock" 2>/dev/null; then
+        # Only the explicitly enabled legacy writer waits. Capture dedup would
+        # otherwise discard a distinct domain for 30s after a busy lock.
+        # At most four existing background workers may wait for five seconds;
+        # no new daemon, unbounded queue or wait in the capture loop.
+        re_acts dns_bind_act || return 0
+        if ! agh_wait_claim; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|AGH_BIND_BUSY|$AB_D|wait_unavailable" >> "$EVENT_LOG"
+            return 0
+        fi
+        AB_HAVE=0 AB_WAIT=0
+        while :; do
+            if mkdir "$AGH_BIND_RUN/lock" 2>/dev/null; then AB_HAVE=1; break; fi
+            [ "$AB_WAIT" -lt 5 ] || break
+            sleep 1
+            AB_WAIT=$((AB_WAIT + 1))
+        done
+        rmdir "$AB_OWNER" 2>/dev/null
+        rmdir "$AB_SLOT" 2>/dev/null
+        if [ "$AB_HAVE" != 1 ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|AGH_BIND_BUSY|$AB_D|wait_timeout" >> "$EVENT_LOG"
+            return 0
+        fi
+        # The chain, route-DNS switch, or list may have changed while waiting.
+        # Do not publish a stale request; agh_bind_one checks writer opt-in again.
+        if [ "$(cat "$DNS_CHAIN_STATE" 2>/dev/null)" = out ] ||
+           [ -e "${VWARD_ROUTE_DNS_ENABLED:-/opt/etc/vward/ads-privacy-guard/route-dns.enabled}" ] ||
+           [ "$(agh_list_domain "$1")" != "$AB_D" ]; then
+            rmdir "$AGH_BIND_RUN/lock" 2>/dev/null
+            return 0
+        fi
+    fi
     agh_bind_one "$AB_D"; AB_BIND_RC=$?
     rmdir "$AGH_BIND_RUN/lock" 2>/dev/null
     return "$AB_BIND_RC"
@@ -2141,6 +2251,14 @@ agh_bind_one()
 agh_bind_prune()
 {
     rm -f "$AGH_BIND_RUN/full" "$AGH_BIND.full"
+    AB_PRUNE_BUSY=0
+    for AB_I in 1 2 3 4; do
+        agh_wait_reap "$AGH_BIND_RUN/wait.$AB_I"
+        [ ! -d "$AGH_BIND_RUN/wait.$AB_I" ] || AB_PRUNE_BUSY=1
+    done
+    # A worker may have survived an abrupt engine death. Do not disturb
+    # the native lock or run startup mutations while a waiter is unproved.
+    [ "$AB_PRUNE_BUSY" = 0 ] || return 0
     rmdir "$AGH_BIND_RUN/lock" "$AGH_BIND.lock" 2>/dev/null
     [ -s "$AGH_BIND" ] || return 0
     AP_RC=$(shared_config 2>/dev/null) || return 0

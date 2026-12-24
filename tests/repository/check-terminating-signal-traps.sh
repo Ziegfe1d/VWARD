@@ -42,4 +42,32 @@ PROBE_RC=$?
 [ "$PROBE_RC" -eq 73 ] || fail "terminating signal probe rc=$PROBE_RC"
 [ "$PROBE_OUT" = CLEANUP ] || fail "terminating signal probe continued or cleaned incorrectly: $PROBE_OUT"
 
+# Exercise the real setup proof (a subshell), not only the generic trap above.
+# Signal the proof itself from its child; $$ inside a subshell may refer to
+# the calling shell. No native router requests are made by this fixture.
+cat > "$WORK/native-probe.sh" <<'SH'
+#!/bin/sh
+. "$1"
+SIGNAL=$2
+rm(){ echo CLEANUP; command rm "$@"; }
+vward_setup_native_read(){
+    echo READ
+    sh -c 'kill -"$1" "$PPID"' native-probe "$SIGNAL"
+    echo CONTINUED
+    return 1
+}
+vward_setup_native_clear
+SH
+
+for SIGNAL in HUP INT TERM; do
+    case "$SIGNAL" in HUP) EXPECT=129 ;; INT) EXPECT=130 ;; TERM) EXPECT=143 ;; esac
+    NATIVE_TMP="$WORK/native-$SIGNAL"
+    mkdir -p "$NATIVE_TMP" || fail "cannot create setup proof fixture"
+    NATIVE_OUT="$(TMPDIR="$NATIVE_TMP" sh "$WORK/native-probe.sh" "$ROOT/components/runtime/lib/vward-device-profile.sh" "$SIGNAL" 2>&1)"
+    NATIVE_RC=$?
+    [ "$NATIVE_RC" -eq "$EXPECT" ] || fail "native proof $SIGNAL rc=$NATIVE_RC: $NATIVE_OUT"
+    [ "$NATIVE_OUT" = "$(printf 'READ\nCLEANUP\n')" ] || fail "native proof $SIGNAL continued or cleaned incorrectly: $NATIVE_OUT"
+    [ -z "$(ls -A "$NATIVE_TMP")" ] || fail "native proof $SIGNAL leaked temporary state"
+done
+
 echo TERMINATING_SIGNAL_TRAPS=PASS

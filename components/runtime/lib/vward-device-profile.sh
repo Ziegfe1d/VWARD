@@ -1898,7 +1898,10 @@ vward_setup_native_clear()
 (
     umask 077
     _sc=$(mktemp -d "${TMPDIR:-/tmp}/vward-setup-proof.XXXXXX") || return 1
-    trap 'rm -rf "$_sc"' EXIT HUP INT TERM
+    trap 'rm -rf "$_sc"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     vward_setup_native_read 'show running-config' "$_sc/a" zero &&
         vward_setup_native_read 'more flash:startup-config' "$_sc/b" zero &&
         vward_setup_native_read 'show running-config' "$_sc/c" zero &&
