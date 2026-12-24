@@ -50,6 +50,16 @@ cx.set({...front,dns_observation:{...front.dns_observation,scope_exit:'vpn',stat
 cx.set({...front,bindings:{'chatgpt.com':{server:'s1',mode:'vpn'}}});assert.doesNotMatch(cx.views().slice(0,3).join(''),/DNS · Провайдер/);
 cx.set({...front,bindings:{'chatgpt.com':{server:'s1',mode:'wait'}},dns_observation:{...front.dns_observation,states:{'chatgpt.com':'wait'}}});assert.match(cx.views()[0],/DNS · Ожидание/);
 cx.set(front,31000);assert.doesNotMatch(cx.views().slice(0,3).join(''),/DNS · Провайдер/);
+for (const [mode,exit,label] of [['vpn','isp','VPN'],['isp','vpn','Провайдер']]) {
+  const held={...front,bindings:{'chatgpt.com':{server:'s1',mode}},dns_observation:{...front.dns_observation,scope_exit:exit,states:{'chatgpt.com':'cross_exit_hold'}}};
+  cx.set(held);for(const i of [0,1,2])assert.match(cx.views()[i],new RegExp('Резерв '+label+': маршрут не подтверждён'));
+  assert.doesNotMatch(cx.views()[1],/data-svc="chatgpt.com" checked disabled/);
+  assert.doesNotMatch(cx.listControl(['a.chatgpt.com']),/data-v="dns" aria-checked="true" disabled/);
+  assert.doesNotMatch(cx.views()[0],/data-ai-via="dns" data-ai="chatgpt.com" aria-checked="true" disabled/);
+  cx.set(held,31000);assert.doesNotMatch(cx.views().slice(0,3).join(''),/Резерв.+маршрут не подтверждён/);
+  cx.set({...held,bindings:{'chatgpt.com':{server:'s1',mode:'auto'}}});assert.doesNotMatch(cx.views().slice(0,3).join(''),/Резерв.+маршрут не подтверждён/);
+}
+cx.set({...front,dns_observation:{...front.dns_observation,states:{'chatgpt.com':'auto_origin_hold'}}});for(const i of [0,1,2])assert.match(cx.views()[i],/Авто: последний маршрут не подтверждён/);
 cx.set(base);
 cx.stale();assert.match(cx.msg(),/изменил/);assert.equal(cx.sent.length,0);
 const next={...base,generation:2,token:'b'.repeat(64),bindings:{...base.bindings,'netflix.com':{server:'s2',mode:'wait'}}};

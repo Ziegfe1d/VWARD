@@ -33,6 +33,7 @@ def check_queue(shell, work):
     env = os.environ | {"VWARD_AGENT_REQ": str(req), "VWARD_AGENT_PIDFILE": str(pidfile),
                         "VWARD_ACTOR": "first-agent", "FIXTURE": str(work), "ADMISSION": str(LIB),
                         "VWARD_ROOT_PREFIX": str(work)}
+    runner=work/"opt/bin/vward-cron-supervisor.sh"; runner.parent.mkdir(parents=True); runner.touch(); runner.chmod(0o700)
     setup = '''
 . "$ADMISSION"
 REQ_DIR=$VWARD_AGENT_REQ

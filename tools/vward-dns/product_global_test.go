@@ -75,7 +75,8 @@ func TestGlobalFilterRoutesRealDoHAndOrdinary(t *testing.T) {
 	ordinary := &productAdUpstream{}
 	vpn := &productAdUpstream{}
 	rules, _ := dnsfilter.Parse(strings.NewReader("block exact ads.other.test\nblock exact ads.doh.test\nblock exact ads.vpn.test\n"))
-	p, e := newGlobalProxy(routerLoopback, 0, []upstream.Upstream{ordinary}, []upstream.Upstream{vpn}, []string{"vpn.test"}, selected, rules, "", nil)
+	token, _ := newReceiptToken()
+	p, e := newGlobalProxy(routerLoopback, 0, []upstream.Upstream{ordinary}, []upstream.Upstream{vpn}, []string{"vpn.test"}, selected, rules, token, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -121,6 +122,16 @@ func TestGlobalFilterRoutesRealDoHAndOrdinary(t *testing.T) {
 	r, _, e := c.Exchange(new(dns.Msg).SetQuestion("ordinary.other.test.", dns.TypeA), p.Addr(proxy.ProtoTCP).String())
 	if e != nil || r.Rcode != dns.RcodeRefused || ordinary.calls.Load() != 2 {
 		t.Fatal(r, e)
+	}
+	// Same shared filter, three actual upstream choices, failures and refused
+	// local/non-loopback names. No special attribution from transport.
+	r, _, e = (&dns.Client{Net: "tcp", Timeout: time.Second}).Exchange(new(dns.Msg).SetQuestion(token+"."+filterStatsName, dns.TypeTXT), p.Addr(proxy.ProtoTCP).String())
+	if e != nil || r == nil || len(r.Answer) != 1 {
+		t.Fatal(r, e)
+	}
+	metrics, e := parseScopedOrGlobalStats(r.Answer[0].(*dns.TXT).Txt)
+	if e != nil || metrics.Total != 14 || metrics.Blocked != 6 || metrics.UnknownTotal != 14 || metrics.UnknownBlocked != 6 || metrics.Identity != "unverified" || len(metrics.Devices) != 0 {
+		t.Fatal(metrics, e)
 	}
 }
 func TestGlobalAdmissionRejectsUnsafeEndpoints(t *testing.T) {

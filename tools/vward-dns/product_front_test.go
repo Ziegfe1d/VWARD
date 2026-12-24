@@ -214,3 +214,59 @@ func TestStockFrontDoHFallbackIncludesSecondProvider(t *testing.T) {
 		t.Fatal("provider DHCP topology changed but old DoH fallback admission remains valid")
 	}
 }
+
+func TestStockFrontMetricsHoldAndRelayAttribution(t *testing.T) {
+	a, b := &productAdUpstream{}, &productAdUpstream{}
+	custom := func(u upstream.Upstream) *proxy.CustomUpstreamConfig {
+		return proxy.NewCustomUpstreamConfig(&proxy.UpstreamConfig{Upstreams: []upstream.Upstream{u}}, false, 0, false)
+	}
+	live := &frontLive{}
+	live.swap(&frontDispatch{native: nativeFrontObservation{Zones: []string{"vpn.test"}}, selection: "none", ordinary: custom(a), vpn: custom(b), expires: time.Now().Add(time.Minute)})
+	rules, _ := dnsfilter.Parse(strings.NewReader("block suffix ads.example.test\nblock exact ads.vpn.test\nallow exact safe.ads.example.test\n"))
+	filter := &globalFilterController{state: globalFilterState{rules: rules, generation: "manual"}}
+	token, _ := newReceiptToken()
+	p, e := newFrontProxy(0, live, filter, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	if e = p.Start(ctx); e != nil {
+		t.Fatal(e)
+	}
+	defer p.Shutdown(ctx)
+	ask := func(proto proxy.Proto, q *dns.Msg, want int) *dns.Msg {
+		t.Helper()
+		r, _, e := (&dns.Client{Net: string(proto), Timeout: time.Second}).Exchange(q, p.Addr(proto).String())
+		if e != nil || r == nil || r.Rcode != want {
+			t.Fatal(q.Question, r, e)
+		}
+		return r
+	}
+	for _, proto := range []proxy.Proto{proxy.ProtoUDP, proxy.ProtoTCP} {
+		for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+			for _, name := range []string{"ads.example.test.", "ads.vpn.test.", "alias.example.test.", "safe.ads.example.test.", "ordinary.test.", "x.vpn.test."} {
+				q := new(dns.Msg).SetQuestion(name, qt)
+				q.SetEdns0(1232, false)
+				q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: []byte{192, 0, 2, 9}})
+				want := dns.RcodeSuccess
+				if name == "ads.example.test." || name == "ads.vpn.test." || name == "alias.example.test." {
+					want = dns.RcodeNameError
+				}
+				ask(proto, q, want)
+			}
+		}
+	}
+	check := func(enabled bool) {
+		r := ask(proxy.ProtoTCP, new(dns.Msg).SetQuestion(token+"."+filterStatsName, dns.TypeTXT), dns.RcodeSuccess)
+		stats, e := parseScopedOrGlobalStats(r.Answer[0].(*dns.TXT).Txt)
+		if e != nil || stats.Identity != "unverified" || stats.Enabled != enabled || stats.Total != 24 || stats.Blocked != 12 || stats.UnknownTotal != 24 || stats.UnknownBlocked != 12 || len(stats.Devices) != 0 {
+			t.Fatalf("%+v %v", stats, e)
+		}
+	}
+	check(true)
+	live.hold()
+	ask(proxy.ProtoUDP, new(dns.Msg).SetQuestion("x.vpn.test.", dns.TypeA), dns.RcodeServerFailure)
+	check(true)
+	filter.replace(globalFilterState{generation: "off"})
+	check(false)
+}

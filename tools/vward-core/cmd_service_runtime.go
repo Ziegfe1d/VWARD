@@ -274,24 +274,25 @@ type serviceRecoveryRound struct {
 }
 
 type serviceRecoveryRounds struct {
-	inputs *serviceInputs
-	ids    []string
-	next   int
-	night  string
-	series map[string]serviceRecoveryRound
+	inputs    *serviceInputs
+	ids       []string
+	next      int
+	lastCheck time.Time
+	series    map[string]serviceRecoveryRound
+	retryAt   map[string]time.Time
 }
 
 func newServiceRecoveryRounds(inputs *serviceInputs) *serviceRecoveryRounds {
 	return &serviceRecoveryRounds{
-		inputs: inputs,
-		ids:    slices.Sorted(maps.Keys(inputs.byID)),
-		series: make(map[string]serviceRecoveryRound),
+		inputs:  inputs,
+		ids:     slices.Sorted(maps.Keys(inputs.byID)),
+		series:  make(map[string]serviceRecoveryRound),
+		retryAt: make(map[string]time.Time),
 	}
 }
 
-func serviceRecoveryTime(now time.Time) bool {
-	return now.Hour() < 6
-}
+// Pause invalidates the observations, not the routes or pending backoff.
+func (n *serviceRecoveryRounds) pause() { clear(n.series) }
 
 func (n *serviceRecoveryRounds) owned(j *journal.Journal, model *ndm.Model) map[string]adaptive.OwnedServiceRoute {
 	routes := make(map[string]adaptive.OwnedServiceRoute)
@@ -328,18 +329,19 @@ func (n *serviceRecoveryRounds) recoverable(j *journal.Journal, model *ndm.Model
 }
 
 func (n *serviceRecoveryRounds) recheck(ctx context.Context, now time.Time, active bool, routes map[string]adaptive.OwnedServiceRoute, selections map[string]serviceSelection, probe func(context.Context, string, string) adaptive.ProbeResult) (string, adaptive.ServicePolicyDecision, error) {
-	night := now.Format("2006-01-02")
-	if !active || !serviceRecoveryTime(now) || night != n.night {
-		clear(n.series)
-		n.night = night
-	}
-	if !active || !serviceRecoveryTime(now) {
+	if !active || now.IsZero() || !n.lastCheck.IsZero() && now.Before(n.lastCheck) {
+		n.pause()
 		return "", adaptive.ServicePolicyDecision{}, nil
 	}
+	n.lastCheck = now
+	// A series may cross midnight, but an old/changed route or admission
+	// cannot lend successful observations to the current whole-service scope.
 	for id, round := range n.series {
 		route, exists := routes[id]
 		_, selected := selections[id]
-		if !exists || route.Image != round.image || selected {
+		if !exists || route.Image != round.image || selected ||
+			now.Sub(round.decision.LastSuccess) > 30*time.Minute ||
+			round.decision.LastSuccess.After(now) {
 			delete(n.series, id)
 		}
 	}
@@ -349,23 +351,46 @@ func (n *serviceRecoveryRounds) recheck(ctx context.Context, now time.Time, acti
 		n.next = (current + 1) % len(n.ids)
 		route, found := routes[id]
 		_, selected := selections[id]
-		if !found || selected || route.Policy != adaptive.ServiceAutomaticVPN {
+		if !found || selected || route.Policy != adaptive.ServiceAutomaticVPN || now.Before(n.retryAt[id]) {
 			continue
 		}
 		previous := n.series[id].decision
 		input := n.inputs.byID[id]
+		// A complete whole-service round, never count a truncated set of
+		// endpoints as recovery. Cost is a conservative upper bound: even
+		// if the catalog later excludes an endpoint it cannot exceed this.
+		required := map[[2]string]bool{}
+		for _, d := range input.Dependencies {
+			if d.Required {
+				required[[2]string{d.Host, d.ProbePath}] = true
+			}
+		}
+		if len(required) > backgroundEndpointCap {
+			delete(n.series, id)
+			n.retryAt[id] = now.Add(time.Hour)
+			return "", adaptive.ServicePolicyDecision{}, fmt.Errorf("service %s exceeds bounded background round", id)
+		}
 		input.Policy, input.CheckedAt = route.Policy, now
 		input.DirectStreak, input.LastSuccess, input.RecoveryScope = previous.DirectStreak, previous.LastSuccess, previous.RecoveryScope
 		result, err := n.inputs.catalog.RecheckService(ctx, input, probe)
 		if err == nil && ctx.Err() == nil {
-			n.series[id] = serviceRecoveryRound{image: route.Image, decision: result}
-			// Finish a started series before moving on so a long service list
-			// cannot prevent every streak from completing within the window.
 			if result.DirectStreak > 0 {
+				n.series[id] = serviceRecoveryRound{image: route.Image, decision: result}
+				// Finish at most the three successful confirmations before
+				// rotating; a failed/unknown service cannot monopolize turns.
 				n.next = current
+			} else {
+				delete(n.series, id)
+				if result.Policy != adaptive.ServiceDirect {
+					n.retryAt[id] = now.Add(10 * time.Minute)
+				}
 			}
 		} else {
 			delete(n.series, id)
+			n.retryAt[id] = now.Add(10 * time.Minute)
+			if err == nil {
+				err = ctx.Err()
+			}
 			return "", adaptive.ServicePolicyDecision{}, err
 		}
 		return id, result, nil

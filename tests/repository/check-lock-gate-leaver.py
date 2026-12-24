@@ -13,6 +13,7 @@ contender: the entry succeeds. A path that is still there and is not a ticket di
 a directory with other rights) refuses the entry as before, and so does a live contender ahead of
 us that stays."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,23 @@ def fail(m):
 # The look at a ticket as the library does it, with the fault before it: the ticket named OTHER is
 # removed on its VANISH_AT-th look (1: the choosing loop, 2: the first round of the waiting loop).
 SCRIPT = r'''. "$LIB"
+LOOK_FUNCTION_ALIAS
+# The normal ls obtained valid metadata. The other contender leaves before
+# the shell can open number; the command-substitution needs a filesystem
+# counter since shell variable updates are not visible to its caller.
+vward_lock_ls() {
+    fixture_lock_ls "$1" || return "$?"
+    if [ "$1" = "$OTHER/number" ] && [ "${NUMBER_VANISH_AT:-0}" -ne 0 ]; then
+        fixture_n=0
+        [ ! -r "$NUMBER_LOOKS" ] || read -r fixture_n < "$NUMBER_LOOKS"
+        fixture_n=$((fixture_n+1))
+        printf '%s\n' "$fixture_n" > "$NUMBER_LOOKS"
+        if [ "$fixture_n" -eq "$NUMBER_VANISH_AT" ]; then
+            rm "$OTHER/number" "$OTHER/pid" "$OTHER/start"
+            rmdir "$OTHER"
+        fi
+    fi
+}
 looks=0
 vward_lock_gate_dir() {
     if [ "$1" = "$OTHER" ]; then
@@ -42,6 +60,11 @@ vward_lock_gate_enter "$LOCK"; rc=$?
 echo "enter=$rc looks=$looks"
 [ "$rc" != 0 ] || { vward_lock_gate_leave "$LOCK"; echo "leave=$?"; }
 '''
+# Call the library's real metadata look; inject only the disappearing ticket.
+ls_function = re.search(r"^vward_lock_ls\(\) \{\n[\s\S]*?^\}", LIB.read_text(), re.M)
+assert ls_function is not None, "metadata look changed"
+SCRIPT = SCRIPT.replace("LOOK_FUNCTION_ALIAS", ls_function.group().replace(
+    "vward_lock_ls()", "fixture_lock_ls()", 1))
 # The library's own look must be what the stand-in above repeats.
 if '[ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" && [ "$vl_lsmode" = drwx------ ]' not in LIB.read_text():
     fail("vward_lock_gate_dir changed: repeat its checks in this test")
@@ -53,7 +76,7 @@ def start_of(pid):
     return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
 
 
-def case(name, vanish_at, want_enter, other="ticket", number="1"):
+def case(name, vanish_at, want_enter, other="ticket", number="1", number_vanish_at=0):
     holder = subprocess.Popen(["sleep", "60"])
     try:
         with tempfile.TemporaryDirectory() as t:
@@ -73,12 +96,18 @@ def case(name, vanish_at, want_enter, other="ticket", number="1"):
                     (ticket / leaf).chmod(0o600)
             r = subprocess.run([*SHELL, "-c", SCRIPT], text=True, capture_output=True, timeout=60,
                                env={"PATH": os.environ["PATH"], "LIB": str(LIB), "LOCK": str(lock), "OTHER": str(ticket),
-                                    "VANISH_AT": str(vanish_at)})
+                                    "VANISH_AT": str(vanish_at), "NUMBER_VANISH_AT": str(number_vanish_at),
+                                    "NUMBER_LOOKS": str(Path(t) / "number-looks")})
             out = r.stdout.split()
             if not out or out[0] != f"enter={want_enter}":
                 fail(f"{name}: {r.stdout!r} {r.stderr[-300:]!r}, want enter={want_enter}")
             if want_enter == 0 and "leave=0" not in out:
                 fail(f"{name}: the entry must be left cleanly: {r.stdout!r}")
+            if number_vanish_at:
+                if int((Path(t) / "number-looks").read_text()) != number_vanish_at:
+                    fail(f"{name}: injection not reached")
+                if r.stderr:
+                    fail(f"{name}: ordinary leave emitted an error: {r.stderr!r}")
             left = [p.name for p in gate.iterdir()]
             if want_enter == 0 and left:
                 fail(f"{name}: tickets left behind: {left}")
@@ -92,6 +121,11 @@ case("gone in the choosing loop", 1, 0)
 out = case("gone in the waiting loop", 2, 0)
 if "looks=2" not in out:
     fail(f"the waiting loop must have looked at the ticket: {out}")
+# W1R 23.12: a ticket can also leave after the checks of its number.
+case("number gone after metadata in the choosing loop", 0, 0, number_vanish_at=1)
+case("number gone after metadata in the waiting loop", 0, 0, number_vanish_at=2)
+# Malformed number in a ticket that stays must NOT be treated as permission.
+case("live malformed number refuses", 0, 75, number="not-a-number")
 # Still there and not a ticket directory: refused, as before.
 case("a file in the gate", 0, 75, other="file")
 case("a directory with other rights", 0, 75, other="open")

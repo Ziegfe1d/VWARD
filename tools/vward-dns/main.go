@@ -484,14 +484,9 @@ func newProxyWithPeerPolicySource(address netip.Addr, port int, servers []upstre
 			local := peer == address || peer == routerLoopback
 			allowed, id := local, filtermeter.ID(0)
 			if !local && direct != nil {
-				tcp := false
-				if request.Proto == proxy.ProtoTCP && request.Conn != nil {
-					if a, e := netip.ParseAddrPort(request.Conn.RemoteAddr().String()); e == nil && a == request.Addr {
-						tcp = true
-					}
-				}
-				allowed, id = direct(peer, tcp)
-				if !tcp {
+				transport := observeDirectTransport(request, address)
+				allowed, id = direct(peer, transport)
+				if !transport.verified() {
 					id = 0
 				}
 			}
@@ -877,6 +872,8 @@ const componentVersion = "0.1.0"
 func run(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "front-direct-preview":
+			return directPreviewCLI(args[1:], os.Stdout)
 		case "front-opt-in":
 			return frontOptIn(args[1:])
 		case "serve-front":

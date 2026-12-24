@@ -20,7 +20,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filterpack"
 )
 
-type directPeerGate func(netip.Addr, bool) (bool, filtermeter.ID)
+type directPeerGate func(netip.Addr, directTransportEvidence) (bool, filtermeter.ID)
 type directClientRow struct {
 	ID      filtermeter.ID `json:"id"`
 	Address string         `json:"address"`
@@ -191,7 +191,7 @@ func parseDirectARP(raw []byte, iface string) map[netip.Addr]string {
 	}
 	return out
 }
-func (d *directInventory) peer(a netip.Addr, tcp bool) (bool, filtermeter.ID) {
+func (d *directInventory) peer(a netip.Addr, transport directTransportEvidence) (bool, filtermeter.ID) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
@@ -240,13 +240,14 @@ func (d *directInventory) peer(a netip.Addr, tcp bool) (bool, filtermeter.ID) {
 		return false, 0
 	}
 	// The inventory is explicit authorization to serve these addresses on this
-	// LAN. Unknown L2 or UDP source does not prove device identity. A mismatched
-	// observed link-layer binding is refused rather than silently attributed.
+	// LAN. Missing L2 or ingress proof remains unknown. UDP needs the kernel
+	// socket bound to the exact approved interface, in addition to the source
+	// address. A mismatched observed link-layer binding remains refused.
 	observed := d.peers[a]
 	if observed != "" && observed != r.mac {
 		return false, 0
 	}
-	if !tcp || observed == "" {
+	if !(transport.tcp || (transport.iface != "" && transport.iface == d.iface)) || observed == "" {
 		return true, 0
 	}
 	return true, r.id

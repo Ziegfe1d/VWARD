@@ -15,11 +15,12 @@ const ctrlRow=(a,b,c)=>a+b+c;
 const choiceSlider=(key,opts,cur)=>JSON.stringify({key,opts,cur});
 let SDSTORE_BUSY=false, isLegacy=false; const legacyAdsDNS=()=>isLegacy?'legacy':'absent';
 '''+js[start:end]+'''
-let sd={store:'auto',keenetic:0,agh_domains:0,storage:{component:'AdGuard Home',available:false,reason:'not_running',target:'keenetic'}};
+let sd={store:'auto',domain_inventory:{observed:true},keenetic:0,agh_domains:0,storage:{component:'AdGuard Home',available:false,reason:'not_running',target:'keenetic'}};
 let x=sdStoreRow({},sd);
-if(!x.includes('Привязок пока нет') || !x.includes('"cur":"auto"') || !x.includes('Роутер') || x.includes('AdGuard') || x.includes('["agh",')) throw Error(x);
+if(!x.includes('Роутер: 0 из 8') || !x.includes('Привязок пока нет') || !x.includes('"cur":"auto"') || !x.includes('Роутер') || x.includes('AdGuard') || x.includes('["agh",')) throw Error(x);
 sd={...sd,store:'agh',keenetic:2,agh_domains:3}; x=sdStoreRow({},sd);
 if(!x.includes('"cur":"agh"') || !x.includes('Роутер: 2') || x.includes('AdGuard') || !x.includes('Прежнее хранилище') || !x.includes('["agh","Прежнее хранилище",true]')) throw Error(x);
+x=sdStoreRow({}, {...sd,domain_inventory:{observed:false}}); if(x.includes('Роутер: 2') || !x.includes('Строки конфигурации DoH не подтверждены')) throw Error(x);
 isLegacy=true; x=sdStoreRow({},sd);
 if(!x.includes('"cur":"agh"') || !x.includes('AdGuard Home: 3') || !x.includes('не запущен')) throw Error(x);
 '''

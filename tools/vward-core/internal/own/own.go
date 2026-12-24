@@ -314,7 +314,14 @@ func CheckAutomaticMembership(p Paths, group string) error {
 	return nil
 }
 
-func CheckAutomaticGroupCleanup(p Paths, group string) error {
+func CheckAutomaticGroupCleanup(p Paths, group string) error { return checkGroupUse(p, group, nil) }
+
+// Only a membership insert may continue an existing, exactly matching claim.
+// Destructive list cleanup still refuses any claim or retained group state.
+func CheckStagedMembership(p Paths, before *ndm.Model, group string) error {
+	return checkGroupUse(p, group, before)
+}
+func checkGroupUse(p Paths, group string, before *ndm.Model) error {
 	if err := CheckAutomaticMembership(p, group); err != nil {
 		return err
 	}
@@ -323,14 +330,24 @@ func CheckAutomaticGroupCleanup(p Paths, group string) error {
 		return err
 	}
 	for _, line := range strings.Split(string(b), "\n") {
-		key, _, _ := strings.Cut(line, "=")
+		key, value, _ := strings.Cut(line, "=")
 		if strings.HasSuffix(key, "."+group) {
+			// list-adopt G 1 explicitly authorizes VWARD to manage G. It
+			// neither changes forwarding nor authorizes destructive cleanup.
+			if before != nil && key == "managed."+group && value == "1" {
+				continue
+			}
 			return fmt.Errorf("group %s has list setting %s", group, key)
 		}
 	}
 	for _, f := range []string{"services/owned/" + group, "route-engine/domain-lists/" + group,
 		"route-engine/domain-lists.dns/" + group} {
 		if _, err := os.Lstat(filepath.Join(p.Etc, f)); !os.IsNotExist(err) {
+			if before != nil && f == "services/owned/"+group && err == nil {
+				if ok, _ := Claim(p, before, group); ok {
+					continue
+				}
+			}
 			return fmt.Errorf("group %s has existing state %s", group, f)
 		}
 	}

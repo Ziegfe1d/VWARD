@@ -117,6 +117,16 @@ with tempfile.TemporaryDirectory() as td:
     assert log.read_text().splitlines() == ["module-component", "awg", "update-pinned", "b"*64]
 
 
+    # Old clients used to submit direct implicitly. Reject at the CGI boundary
+    # without starting a detached job; the same guard also exists in the helper.
+    log.unlink()
+    for part in ("awg","vless"):
+        body=f"op=comp&id={part}&action=disable&confirm=COMPONENT_OP&tunnel=direct"
+        q=subprocess.run(["sh",str(ROOT/"web/cgi-bin/api.cgi")],
+                         input=body,text=True,capture_output=True,check=True,timeout=6,
+                         env=ep|{"CONTENT_LENGTH":str(len(body)),"VWARD_CONSOLE_CONTROL_RUN":str(Path(td)/("lock-direct-"+part))})
+        assert json.loads(q.stdout.split("\n\n",1)[1]) == {"ok":False,"error":"default_tunnel_in_module"},q.stdout
+        assert not log.exists(), "rejected request launched a helper"
     awg = Path(td)/"awg"
     awg.write_text("#!/bin/sh\n[ \"$*\" = pinned-update ] || exit 1\nprintf 'installed=1.2.0\\ncandidate=1.2.1\\nos=linux\\narch=mipsle\\ntoken=" + "a"*64 + "\\n'\n")
     awg.chmod(0o700)

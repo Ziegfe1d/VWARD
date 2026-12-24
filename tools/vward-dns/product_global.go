@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -130,14 +131,9 @@ func newGuardedGlobalProxy(address netip.Addr, port int, ordinary, vpn []upstrea
 		local := peer == routerLoopback || peer == address
 		allowed, id := local, filtermeter.ID(0)
 		if !local && direct != nil {
-			tcp := false
-			if req.Proto == proxy.ProtoTCP && req.Conn != nil {
-				if a, e := netip.ParseAddrPort(req.Conn.RemoteAddr().String()); e == nil && a == req.Addr {
-					tcp = true
-				}
-			}
-			allowed, id = direct(peer, tcp)
-			if !tcp {
+			transport := observeDirectTransport(req, address)
+			allowed, id = direct(peer, transport)
+			if !transport.verified() {
 				id = 0
 			}
 		}
@@ -423,6 +419,37 @@ func globalLocalName(name string) bool {
 		if n == suffix || strings.HasSuffix(n, "."+suffix) {
 			return true
 		}
+	}
+	// Recognize IPv6 host and delegation reverse names without sending a
+	// private address to a public upstream. Unspecified low nibbles of a
+	// partial name are zero-filled, so a private delegation is also local.
+	if strings.HasSuffix(n, ".ip6.arpa") {
+		rev := strings.Split(strings.TrimSuffix(n, ".ip6.arpa"), ".")
+		if len(rev) > 32 {
+			return true
+		}
+		var ip [16]byte
+		for i := range rev {
+			label := rev[len(rev)-1-i]
+			digit, e := strconv.ParseUint(label, 16, 4)
+			if e != nil || len(label) != 1 {
+				return true
+			}
+			if i%2 == 0 {
+				ip[i/2] = byte(digit) << 4
+			} else {
+				ip[i/2] |= byte(digit)
+			}
+		}
+		a := netip.AddrFrom16(ip)
+		if a.Is4In6() {
+			for _, p := range globalReserved {
+				if p.Contains(a.Unmap()) {
+					return true
+				}
+			}
+		}
+		return a.IsPrivate() || !a.IsGlobalUnicast()
 	}
 	if strings.HasSuffix(n, ".in-addr.arpa") {
 		rev := strings.Split(strings.TrimSuffix(n, ".in-addr.arpa"), ".")

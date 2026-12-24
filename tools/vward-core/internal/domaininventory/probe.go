@@ -239,6 +239,16 @@ func summarize(raw []byte, group string) (observed, error) {
 	return x, nil
 }
 
+// NativeSavedConfiguration reads only the installed firmware's saved config.
+// Never use a successful save acknowledgement as its substitute.
+func NativeSavedConfiguration(ctx context.Context) (string, error) {
+	b, e := execReader("/bin/ndmc")(ctx, startup)
+	if e != nil {
+		return "", e
+	}
+	return validNativeFrame(b)
+}
+
 // NativeConfigurationPair reads two complete RCI running frames bracketing
 // an independent native flash read. No retained raw config or credentials.
 // Strict frame equality is intentional: unknown formatting or truncation is a hold.

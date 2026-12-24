@@ -227,13 +227,13 @@ func parseScopedOrGlobalStats(chunks []string) (metricsReport, error) {
 		return metricsReport{}, no
 	}
 	gen, ok := strings.CutPrefix(fields[2], "generation=")
-	if !ok || gen != "manual" && gen != "off" && !digestOK(gen) {
+	if !ok || gen != "manual" && gen != "off" && gen != "hold" && !digestOK(gen) {
 		return metricsReport{}, no
 	}
 	copyChunks := append([]string(nil), chunks...)
 	copyChunks[0] = "v2 " + fields[3]
 	m, e := parseDirectStats(copyChunks)
-	if e != nil || mode == "unverified" && len(m.Devices) != 0 || m.Enabled == (gen == "off") {
+	if e != nil || mode == "unverified" && len(m.Devices) != 0 || gen == "hold" && mode != "unverified" || m.Enabled == (gen == "off" || gen == "hold") {
 		return metricsReport{}, no
 	}
 	m.Scope = "global_listener"

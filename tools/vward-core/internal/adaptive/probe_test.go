@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -198,5 +199,28 @@ func TestWANFunctionUsesItsOwnDNSAndRequestPath(t *testing.T) {
 	}
 	if result := p.ProbeWANFunction(context.Background(), "example.com", "lo", "//example.net"); result.Verdict != Unknown || calls != 1 {
 		t.Fatalf("invalid path probed: %+v, calls=%d", result, calls)
+	}
+}
+
+func TestBackgroundProbeLimitsIncomingTLS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://example.com/"+strings.Repeat("x", 200<<10))
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	p := NewProber(3*time.Second, "")
+	p.Port = port
+	p.Lookup = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.IPv4(127, 0, 0, 1)}, nil }
+	control := p.probeAt(context.Background(), "site.example.com", "", "/", []net.IP{net.IPv4(127, 0, 0, 1)})
+	if control.Verdict != Open || !strings.Contains(control.Why, "http 302") {
+		t.Fatalf("unlimited positive control failed: %+v", control)
+	}
+	p.ReceiveLimit = 96 << 10
+	// This tests the real HTTPS reader on loopback, not native interface
+	// admission (the surrounding host sandbox may deny NETLINK_ROUTE).
+	got := p.probeAt(context.Background(), "site.example.com", "", "/", []net.IP{net.IPv4(127, 0, 0, 1)})
+	if got.Verdict != Unknown || !strings.Contains(got.Why, "background byte budget") {
+		t.Fatalf("oversized TLS data accepted: %+v", got)
 	}
 }

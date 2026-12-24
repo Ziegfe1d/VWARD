@@ -423,6 +423,23 @@ small.st .icon{width:14px;height:14px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
 /* Окно установки обновления */
+/* Native dialog: same Panel palette, top-layer focus and inert backdrop. */
+#updPreview{width:min(440px,calc(100% - 32px));max-width:440px;max-height:calc(100dvh - 32px);overflow:auto;margin:auto;padding:0;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:0 12px 40px rgba(0,0,0,.24)}
+#updPreview::backdrop{background:var(--overlay);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
+.upd-preview-body{padding:22px;overflow-wrap:anywhere}
+.upd-preview-title{font-size:var(--fs-sm);font-weight:650;color:var(--muted);margin:0 0 10px}
+.upd-preview-ver{font-size:30px;font-weight:700;letter-spacing:-.7px;line-height:1.15;margin:0 0 10px}
+.upd-preview-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:16px}
+.upd-preview-chip{display:inline-flex;padding:5px 9px;border-radius:var(--r-sm);background:var(--surface-2);color:var(--muted);font-size:12px;font-weight:600;max-width:100%;overflow-wrap:anywhere}
+.upd-preview-chip.new{color:var(--accent);background:var(--accent-soft)}
+.upd-preview-meta{margin:0 0 16px;color:var(--muted);font-size:14px;line-height:1.45}
+.upd-preview-section{font-size:var(--fs-sm);font-weight:650;margin:16px 0 6px}
+.upd-preview-list{padding-left:17px;margin:0 0 23px;font-size:14px;line-height:1.5}
+.upd-preview-list li+li{margin-top:7px}
+.upd-preview-components{margin:0 0 16px;font-size:14px}
+.upd-preview-actions{display:grid;grid-template-columns:1fr 1.25fr;gap:10px}
+.upd-preview-actions .btn{min-height:44px;font-size:14px;min-width:0;justify-content:center}
+@media(max-width:359px){#updPreview{width:calc(100% - 24px);max-height:calc(100dvh - 24px)}.upd-preview-body{padding:17px}.upd-preview-ver{font-size:27px}.upd-preview-list{font-size:13px}}
 #updOverlay,#tunOverlay{position:fixed;inset:0;z-index:60;overflow:auto;background:var(--bg)}
 .upd-page{max-width:520px;margin:0 auto;padding:40px 24px 32px}
 .upd-page h2{margin:0 0 6px;font-size:var(--fs-xl,24px);line-height:1.25}
@@ -532,6 +549,17 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .seg-slider.four.last-wide .seg-thumb{width:calc((100% - 8px) * .225);transition:transform .25s,width .25s}
 .seg-slider.four.last-wide[data-i="3"] .seg-thumb{width:calc((100% - 8px) * .325);transform:translateX(207.69%)}
 .seg-slider.four.last-wide button{padding-inline:2px;text-overflow:clip}
+/* DNS selections have two long Russian labels; keep their full text on 320px. */
+.doh-scope-edit .seg-slider.four.last-wide{grid-template-columns:17fr 15fr 34fr 34fr}
+.doh-scope-edit .seg-slider.four.last-wide .seg-thumb{width:calc((100% - 8px)*.17)}
+.doh-scope-edit .seg-slider.four.last-wide[data-i="1"] .seg-thumb{width:calc((100% - 8px)*.15);transform:translateX(113.3333%)}
+.doh-scope-edit .seg-slider.four.last-wide[data-i="2"] .seg-thumb{width:calc((100% - 8px)*.34);transform:translateX(94.1176%)}
+.doh-scope-edit .seg-slider.four.last-wide[data-i="3"] .seg-thumb{width:calc((100% - 8px)*.34);transform:translateX(194.1176%)}
+.doh-scope-edit .seg-slider.four.last-wide button{padding-inline:1px}
+.ai-row>.seg-slider:not(.two){grid-template-columns:4fr 4fr 7fr}
+.ai-row>.seg-slider:not(.two) .seg-thumb{width:calc((100% - 8px)*.2666667);transition:transform .25s,width .25s}
+.ai-row>.seg-slider:not(.two)[data-i="2"] .seg-thumb{width:calc((100% - 8px)*.4666667);transform:translateX(114.2857%)}
+@media (max-width:360px){.doh-scope-edit .seg-slider.four.last-wide button{font-size:var(--fs-xs)}}
 /* A switch that cannot be used now looks so (owner 2026-10-17). */
 .switch input:disabled+i{opacity:.4;cursor:not-allowed}
 @media (prefers-reduced-motion:reduce){.seg-thumb,.seg-slider button{transition:none}}

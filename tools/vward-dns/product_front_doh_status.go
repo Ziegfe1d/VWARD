@@ -95,7 +95,7 @@ func validateFrontDoHReport(r frontDoHReceipt, o frontOwner, selection, stamp st
 		return false
 	}
 	for id, state := range r.States {
-		if id == "" || !(state == "doh" || state == "wait" || r.VPN && state == "vpn_dns" || !r.VPN && state == "provider_dns") {
+		if id == "" || !(state == "doh" || state == "wait" || state == "cross_exit_hold" || state == "auto_origin_hold" || r.VPN && state == "vpn_dns" || !r.VPN && state == "provider_dns") {
 			return false
 		}
 	}

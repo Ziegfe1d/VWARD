@@ -42,7 +42,7 @@ def line(start):
 code = "".join([
     line("const isTrue = "), line("const tunnelModuleState = "), line("const vlessOf = "), line("const awgOf = "),
     grab("const tunLost = ", "\n};\n"), line("const tunNow = "), line("const FO_WHY = "), line("const foText = "), grab("const tunPill = ", "];\n"), line("const tunGuardOff = "),
-    line("const tunOff = "), line("const viaIs = "), line("const vpnDirect = "),
+    line("const tunOff = "), line("const viaIs = "), line("const defaultTunnelUnavailable = "),
     grab("function tunDupAddresses("), grab("function vpnSummary() {"), grab("function updateSummary() {"),
     grab("function visibleLists() {"), grab("function routeSummary() {"), line("const compsOff = "), line("const compsOffUnexpected = "),
     grab("function adsStatusKey() {"), grab("function legacyAdsPresent() {"), grab("function notifications() {"), grab("function cardData(id) {"),

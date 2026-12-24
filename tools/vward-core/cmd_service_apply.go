@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	lc "github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domainlifecycle"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -125,6 +127,37 @@ func serviceRouteApply(catalog, etc, lock string) error {
 		return err
 	}
 	id := hex.EncodeToString(opID[:])
+	if request.Kind == "stage-list-destination" {
+		paths := own.Default()
+		if etc != filepath.Join(paths.Etc, "route-engine") || !adaptive.IsDNSAutoTunnel(strings.ToLower(request.Tunnel)) {
+			return fmt.Errorf("invalid native destination scope")
+		}
+		f := &adaptiveFlags{serviceCatalog: catalog, serviceBindings: filepath.Join(etc, "service-bindings.json"), tunDev: request.Tunnel}
+		enabled := func() bool {
+			p, e := os.ReadFile(filepath.Join(lock, "pid"))
+			return e == nil && strings.TrimSpace(string(p)) == strconv.Itoa(os.Getppid()) && checkServiceMode(etc, false) == nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		client.Timeout = 2 * time.Second
+		// No caller-supplied host, destination, policy or proof is used.
+		res := runNativeDestination(ctx, nativeDetachedBackend{router.New(client, true)}, j, func(raw string, m, pre *ndm.Model) (lc.State, error) {
+			return nativeLifecycleImage(raw, m, f, paths, pre)
+		}, enabled,
+			func(before, after *ndm.Model, g string) error {
+				owed, _ := own.Claim(paths, before, g)
+				if err := own.ContinueClaim(paths, before, after, g); err != nil {
+					return err
+				}
+				got, _ := own.Claim(paths, after, g)
+				if got != owed {
+					return fmt.Errorf("ownership changed")
+				}
+				return nil
+			})
+		fmt.Println(res.State + " " + res.Reason)
+		return nil
+	}
 	if request.Kind == "member-retire" {
 		if request.Checks == nil {
 			return fmt.Errorf("member retirement evidence is missing")

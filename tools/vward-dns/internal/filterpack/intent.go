@@ -157,6 +157,17 @@ func WithIntent(dir, rev, mode, h string, b Budget, fn func() error) error {
 // then publishes the immutable index before releasing the same directory lock.
 // The callback may only swap in-memory state, never issue I/O or change consent.
 func UseApproved(dir, rev, h string, b Budget, publish func(*Packed) error) error {
+	return useApproved(dir, rev, h, b, false, publish)
+}
+
+// ResumeStockApproved rechecks the owner-selected digest under the same lock
+// as its bytes. Staging a successor is not consent to switch. Only the exact
+// approved digest in CURRENT's retained pair can resume, never an arbitrary
+// predecessor, an orphan, or a cache file.
+func ResumeStockApproved(dir, rev, h string, b Budget, publish func(*Packed) error) error {
+	return useApproved(dir, rev, h, b, true, publish)
+}
+func useApproved(dir, rev, h string, b Budget, retained bool, publish func(*Packed) error) error {
 	if publish == nil || !pin(h) {
 		return errInvalid
 	}
@@ -176,7 +187,7 @@ func UseApproved(dir, rev, h string, b Budget, publish func(*Packed) error) erro
 		return errors.New("stale filter consent")
 	}
 	p, e := readPair(d)
-	if e != nil || p.cur != h {
+	if e != nil || (p.cur != h && (!retained || p.prev != h)) {
 		return errors.New("filter generation changed")
 	}
 	data, e := fromDisk(d, h, b)

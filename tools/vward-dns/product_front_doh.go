@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/AdguardTeam/dnsproxy/upstream"
+	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/dohpolicy"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtercmd"
 )
 
@@ -40,6 +41,23 @@ func frontSameNative(a, b nativeFrontObservation) bool {
 func frontEligibleFallback(mode string, vpn bool) bool {
 	return mode == "auto" || vpn && mode == "vpn" || !vpn && mode == "isp"
 }
+
+// A same-exit Auto origin is not permission to move to the other exit.
+func explicitCrossExit(mode string, viaVPN bool) bool {
+	return mode == "vpn" && !viaVPN || mode == "isp" && viaVPN
+}
+
+func nativeCrossExitChange(h filtercmd.ServiceHealth, d *frontDispatch, mode string, failures int) dohpolicy.NativeChange {
+	target, device := dohpolicy.VPN, d.native.VPNDevice
+	if mode == "isp" {
+		target, device = dohpolicy.Provider, d.native.OrdinaryDevice
+	}
+	return dohpolicy.NativeChange{
+		Identity: h.Observation().Identity, Mode: dohpolicy.Mode(mode),
+		Target: target, Egress: device, Failures: failures,
+	}
+}
+
 func frontOrdinary(d *frontDispatch) upstream.Upstream {
 	if d.dohViaVPN {
 		return d.vpnUp
@@ -93,7 +111,7 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 			if e == nil && h.Observed && h.Healthy && h.Usable {
 				state = "doh"
 				st.failures = 0
-			} else if svc.Mode == "wait" && e == nil && h.Observed && !h.Healthy {
+			} else if e == nil && h.Observed && !h.Healthy && (svc.Mode == "wait" || svc.Mode == "auto" || explicitCrossExit(svc.Mode, d.dohViaVPN)) {
 				if now.Sub(st.last) > 90*time.Second {
 					st.failures = 0
 				}
@@ -101,7 +119,22 @@ func (f *frontDoHFallback) sample(d *frontDispatch, now time.Time, allowed func(
 					st.failures++
 				}
 				if st.failures >= 3 {
-					state = "wait"
+					if svc.Mode == "wait" {
+						state = "wait"
+					} else if svc.Mode == "auto" {
+						state = "auto_origin_hold"
+					} else if verified() {
+						// Existing native route readback explicitly has no client
+						// path proof or write authorization. No supported adapter
+						// can yet furnish a cache/flow guard for the opposite exit.
+						// Invoke the same transaction admission contract rather
+						// than infer a change from the ordinary upstream health.
+						change := nativeCrossExitChange(h, d, svc.Mode, st.failures)
+						result := dohpolicy.TryNativeChange(context.Background(), change, nil)
+						if result.Route == dohpolicy.WaitRoute {
+							state = "cross_exit_hold"
+						}
+					}
 				}
 			} else {
 				st.failures = 0

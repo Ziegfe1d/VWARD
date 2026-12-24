@@ -24,15 +24,15 @@ func TestDirectPeerMetricsThroughResolver(t *testing.T) {
 	token, _ := newReceiptToken()
 	// Test adapter supplies independently proven identities; actual transport peer
 	// is selected by dnsproxy, not by an EDNS claim or a request parameter.
-	gate := func(a netip.Addr, tcp bool) (bool, filtermeter.ID) {
+	gate := func(a netip.Addr, transport directTransportEvidence) (bool, filtermeter.ID) {
 		switch a.String() {
 		case "127.0.0.3":
-			if tcp {
+			if transport.tcp {
 				return true, 11
 			}
 			return true, 0
 		case "127.0.0.4":
-			if tcp {
+			if transport.tcp {
 				return true, 22
 			}
 			return true, 0
@@ -159,21 +159,21 @@ func TestDirectPeerUnknownAndRevocation(t *testing.T) {
 		tcp, allowed bool
 		id           filtermeter.ID
 	}{{a, true, true, 11}, {b, true, true, 22}, {a, false, true, 0}, {relay, true, false, 0}, {d.address, true, false, 0}, {netip.MustParseAddr("127.0.0.1"), true, false, 0}} {
-		ok, id := d.peer(x.a, x.tcp)
+		ok, id := d.peer(x.a, directTransportEvidence{tcp: x.tcp})
 		if ok != x.allowed || id != x.id {
 			t.Fatal(x, ok, id)
 		}
 	}
 	delete(d.peers, a)
-	if ok, id := d.peer(a, true); !ok || id != 0 {
+	if ok, id := d.peer(a, directTransportEvidence{tcp: true}); !ok || id != 0 {
 		t.Fatal("source address alone identified", ok, id)
 	}
 	d.peers[a] = "02:00:00:00:00:ff"
-	if ok, id := d.peer(a, true); ok || id != 0 {
+	if ok, id := d.peer(a, directTransportEvidence{tcp: true}); ok || id != 0 {
 		t.Fatal("contradictory link-layer identity", ok, id)
 	}
 	d.expires = time.Now().Add(-time.Second)
-	if ok, id := d.peer(b, true); ok || id != 0 {
+	if ok, id := d.peer(b, directTransportEvidence{tcp: true}); ok || id != 0 {
 		t.Fatal("expired inventory", ok, id)
 	}
 }

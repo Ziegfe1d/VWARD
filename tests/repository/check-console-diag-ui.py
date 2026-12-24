@@ -25,7 +25,7 @@ if "Проверка выполняется" not in js or "diagRunNote() +" not 
 if "'выключено: ' + n :" in js or "off.join(', ')" not in js:
     fail("«Управление» must name the switched-off components")
 # Smart DNS (01.11): a server that does not answer is said so; «Убрать свой сервер» tells what was cleared.
-if "sd.alive === 'no'" not in js or "Smart DNS не отвечает" not in js:
+if "sd.alive === 'no'" not in js or "DoH не отвечает" not in js:
     fail("the Panel must say that the Smart DNS server does not answer")
 if "в Keenetic строк ' + (c.keenetic || 0)" not in js or "Убирать нечего" not in js:
     fail("«Убрать свой сервер» must report what was cleared, and say when there was nothing")
@@ -85,11 +85,11 @@ delete AICHK.s; sdDown=true; sdServerDown=true;
 for(const why of ['сервер не отвечает','сервер не настроен','ответ сервера не подтверждён']) {
   sdReason=why;
   text=status({id:'s',via:'dns',selected:'dns'});
-  assert(text.includes('Smart DNS · '+why) && text.includes('dot crit'));
+  assert(text.includes('DoH · '+why) && text.includes('dot crit'));
   text=aiSlider('s','vpn','service',false,true,why);
   const dns=text.match(/<button[^>]*data-ai-via="dns"[^>]*>/)[0];
   assert(dns.includes(' disabled') && dns.includes('title="'+why+'"'));
-  assert(text.includes('Smart DNS: '+why));
+  assert(text.includes('DoH: '+why));
   for(const way of ['vpn','isp'])
     assert(!text.match(new RegExp('<button[^>]*data-ai-via="'+way+'"[^>]*>'))[0].includes(' disabled'));
 }

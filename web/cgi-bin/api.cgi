@@ -1518,14 +1518,14 @@ ads_filter_metrics() (
     def count: type=="number" and .>=0 and .<=9007199254740991 and floor==.;
     select(length==1) | .[0] | select((.enabled|type)=="boolean" and (.total|count) and (.blocked|count) and .blocked<=.total
       and (.unknown_total|count) and (.unknown_blocked|count) and .unknown_total<=.total and .unknown_blocked<=.unknown_total and .unknown_blocked<=.blocked)
-    | select(.scope!="global_listener" or ((.generation|type)=="string" and ((.enabled and (.generation|length==64 and (explode|all(.[]; (.>=48 and .<=57) or (.>=97 and .<=102))))) or ((.enabled|not) and .generation=="off"))))
+    | select(.scope!="global_listener" or ((.generation|type)=="string" and ((.enabled and (.generation|length==64 and (explode|all(.[]; (.>=48 and .<=57) or (.>=97 and .<=102))))) or ((.enabled|not) and (.generation=="off" or (.generation=="hold" and .identity=="unverified"))))))
     | (if .scope=="global_listener" then {generation} else {} end) as $generation
     | if (.scope=="scoped_listener" or .scope=="global_listener") and .identity=="unverified" and .total==.unknown_total and .blocked==.unknown_blocked then
-        {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked} + $generation
+        {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked} + $generation + {coverage:"listener_only"}
       elif (.scope=="direct_scoped_listener" or .scope=="global_listener") and .identity=="direct_binding_partial" then
         (.devices // []) as $d | select(($d|type)=="array" and ($d|length)<=64 and all($d[]; (.id|count) and .id>0 and .id<=4294967295 and (.total|count) and .total>0 and (.blocked|count) and .blocked<=.total)
          and ($d|map(.id)|unique|length)==($d|length) and (([$d[].total]|add)//0)==.total-.unknown_total and (([$d[].blocked]|add)//0)==.blocked-.unknown_blocked)
-        | {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked,devices:[$d[]|{id,total,blocked}]} + $generation
+        | {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked,devices:[$d[]|{id,total,blocked}]} + $generation + {coverage:"listener_only"}
       else error end' "$fm_tmp" 2>/dev/null) || { echo null; return; }
   printf '%s\n' "$value"
 )
@@ -3643,6 +3643,7 @@ if [ "$ACTION" = ai-data ]; then
         --arg cap_supported "$AI_CAP_SUPPORTED" --arg cap_available "$AI_CAP_AVAILABLE" --arg cap_why "$AI_CAP_WHY" --arg handler "$AI_HANDLER" --arg store_target "$AI_STORE_TARGET" --argjson snapshot_ok "$AI_SNAPSHOT_OK" \
         --arg reference_token "$AI_REFERENCE_TOKEN" --arg claims "$AI_CLAIMS" --arg default_tunnel "${VWARD_TUNNEL_INTERFACE:-}" \
         --argjson smartdns_on "$AI_SD_ON" --argjson doh_catalog "$AI_DOH_CATALOG" \
+        --argjson domain_guard "$([ "$(awk -F= '$1 == "smartdns_guard" {print $2; exit}' "${VWARD_DOMAIN_LISTS_CONF:-$CONFIG_ETC/route-engine/domain-lists.conf}" 2>/dev/null)" = 0 ] && echo false || echo true)" \
         --argjson agh_on "$([ -r "${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}" ] && echo true || echo false)" '
         ($doh | split("\n") | map(select(length > 0) | split("\t"))) as $k
         | ($agh | split("\n") | map(select(length > 0))) as $a
@@ -3668,6 +3669,7 @@ if [ "$ACTION" = ai-data ]; then
             | reduce .[] as $d ([]; if any(.[]; . as $k | $d | endswith("." + $k)) then . else . + [$d] end) | .[:4];
         {ok: true, smartdns_enabled: $smartdns_on, evidence: "configuration", client_path_verified: false, recovery: $recovery, reference_token: $reference_token,
          smartdns: {store: $store, catalog: $doh_catalog, keenetic: ($k | length), keenetic_max: 8, agh: $agh_on, agh_running: $agh_run, agh_domains: ($a | length),
+                    domain_inventory: {observed: $snapshot_ok, guard: $domain_guard, domains: ($sd | unique), sources: {keenetic: ([$k[] | .[0]] | unique), adguard: ($a | unique)}, legacy_limit_possible: (($a | length) >= 400)},
                     storage: {component: "AdGuard Home", supported: ($cap_supported == "1"), available: ($cap_available == "1"), reason: $cap_why, handler: $handler, target: $store_target},
                     waiting: ($wait | split("\n") | map(select(length > 0))),
                     servers: ([$k[] | .[1]] + $ah + (if $own == "" then [] else [$own] end) | unique), own: $own, alive: $alive,
@@ -4010,7 +4012,8 @@ if [ "$ACTION" = services ]; then
                     ;;
                 agh:install|agh:enable) ;;
                 agh:disable|agh:remove|agh:reset|agh:reinstall|awg:disable|vless:disable)
-                    [ "$(form_value confirm)" = COMPONENT_OP ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;;
+                    [ "$(form_value confirm)" = COMPONENT_OP ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                    case "$SID:$STO" in awg:direct|vless:direct) echo '{"ok":false,"error":"default_tunnel_in_module"}'; exit 0 ;; esac ;;
                 awg:enable|vless:enable|awg:install|vless:install|dnsmasq:install|singbox:install) ;;
                 *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0 ;;
             esac
@@ -4140,12 +4143,13 @@ if [ "$ACTION" = "update-data" ]; then
     PENDING_PRIORITY=""
     PENDING_SEQUENCE=""
     if [ -r "$PENDING_DIR/manifest.json" ] && [ -r "$PENDING_DIR/pending.state" ]; then
-        if "$JQ" -e '.signed.version and .signed.priority and .signed.sequence' "$PENDING_DIR/manifest.json" >/dev/null 2>&1; then
-            PENDING=true
-            PENDING_VERSION="$($JQ -r '.signed.version' "$PENDING_DIR/manifest.json" 2>/dev/null)"
-            PENDING_PRIORITY="$($JQ -r '.signed.priority' "$PENDING_DIR/manifest.json" 2>/dev/null)"
-            PENDING_SEQUENCE="$($JQ -r '.signed.sequence' "$PENDING_DIR/manifest.json" 2>/dev/null)"
-        fi
+        # Read the three small identity fields in one jq invocation, not four
+        # separate parses of a potentially large v2 manifest.
+        PENDING_META="$("$JQ" -er 'select(.signed.version and .signed.priority and .signed.sequence) | [.signed.version,.signed.priority,.signed.sequence] | @tsv' "$PENDING_DIR/manifest.json" 2>/dev/null)" &&
+        IFS="$(printf '\t')" read -r PENDING_VERSION PENDING_PRIORITY PENDING_SEQUENCE <<EOF
+$PENDING_META
+EOF
+        [ -n "$PENDING_VERSION" ] && [ -n "$PENDING_PRIORITY" ] && [ -n "$PENDING_SEQUENCE" ] && PENDING=true
     fi
     # The channel the pending update was found on against the one update.conf names now
     # (owner 2026-11-01): another one - the updater will not install it; neither does «Установить».
@@ -4195,6 +4199,52 @@ if [ "$ACTION" = "update-data" ]; then
         esac
     fi
 
+    # Only the updater's local, previously admitted pending snapshot may open
+    # a notice. Bind the exact signed payload to its recorded hash/identity;
+    # never fetch a feed or run NDM from this display projection. Installation
+    # still performs the normal full signature and policy checks in the updater.
+    PENDING_PREVIEW=null
+    if [ "$APPLY_ALLOWED" = true ] && [ "$PENDING_FEED" = '"current"' ] &&
+       [ -f "$PENDING_DIR/manifest.json" ] && [ ! -L "$PENDING_DIR/manifest.json" ] &&
+       [ -f "$PENDING_DIR/pending.state" ] && [ ! -L "$PENDING_DIR/pending.state" ] &&
+       [ "$(wc -c < "$PENDING_DIR/manifest.json")" -le 262144 ] &&
+       [ "$(wc -c < "$PENDING_DIR/pending.state")" -le 8192 ]; then
+        PENDING_CANON="$("$JQ" -sceS 'select(length == 1) | .[0] | select(.signature | type == "string" and test("^[A-Za-z0-9+/]{86}==$")) | .signed' "$PENDING_DIR/manifest.json" 2>/dev/null)"
+        PENDING_HASH="$(printf '%s\n' "$PENDING_CANON" | sha256sum)"
+        PENDING_HASH="${PENDING_HASH%% *}"
+        # Match each identity field and the currently selected feed, including
+        # the two manifest URLs, in one bounded state-file read. Duplicate or
+        # mismatched values suppress the notice.
+        PENDING_ID="$(PP_HASH="$PENDING_HASH" PP_FEED="$PN" PP_VERSION="$PENDING_VERSION" \
+          PP_SEQUENCE="$PENDING_SEQUENCE" PP_PRIORITY="$PENDING_PRIORITY" awk '
+          BEGIN {want["manifest_hash"]=ENVIRON["PP_HASH"]; want["feed"]=ENVIRON["PP_FEED"];
+                 want["version"]=ENVIRON["PP_VERSION"]; want["sequence"]=ENVIRON["PP_SEQUENCE"];
+                 want["priority"]=ENVIRON["PP_PRIORITY"]}
+          {k=$0; sub(/=.*/,"",k); v=substr($0,index($0,"=")+1);
+           if (k in want) {if (++seen[k] != 1) bad=1; if (k=="feed") gsub(sprintf("%c",1),"\t",v);
+                           if(v!=want[k]) bad=1}
+           if(k=="update_id"){if(++id_count!=1) bad=1; id=v}}
+          END {for(k in want) if(seen[k]!=1) bad=1;
+               if(!bad && id_count==1 && length(id)>0) print id}
+          ' "$PENDING_DIR/pending.state" 2>/dev/null)"
+        if [ -n "$PENDING_CANON" ] && [ -n "$PENDING_ID" ]; then
+            PENDING_PREVIEW="$(printf '%s\n' "$PENDING_CANON" | "$JQ" -ce \
+              --arg hash "$PENDING_HASH" --arg id "$PENDING_ID" --arg v "$PENDING_VERSION" \
+              --arg seq "$PENDING_SEQUENCE" --arg priority "$PENDING_PRIORITY" '
+              select(.update_id == $id and ($id | test("^[A-Za-z0-9._-]{1,128}$")) and
+                .version == $v and ($v | test("^[0-9A-Za-z.+-]{1,40}$")) and
+                (.sequence | type == "number" and . > 0 and . == floor and . <= 9007199254740991) and
+                (.sequence | tostring) == $seq and .priority == $priority and
+                (.priority | IN("ROUTINE","IMPORTANT","CRITICAL")) and
+                .requires_reboot == false and .signature.algorithm == "Ed25519" and
+                (.schema | IN(1,2)) and
+                (if .schema == 1 then (.package.size | type == "number" and . > 0 and . == floor and . <= 9007199254740991) else true end))
+              | {manifest_hash:$hash, schema, package_bytes:(if .schema == 1 then .package.size else null end),
+                 components:([.affected_components[]? | select(type == "string" and test("^[A-Za-z0-9._-]{1,64}$"))][:12]),
+                 release_notes:([.release_notes[]? | select(type == "string" and length > 0 and length <= 320)][:3])}' 2>/dev/null)" || PENDING_PREVIEW=null
+        fi
+    fi
+
     # Engine 1.x has no version line; the last apply is written by engine 2.
     ENGINE_VERSION="$(sed -n 's/^VU_ENGINE_VERSION=//p' /opt/share/vward/updater/current/vward-update-common-base.sh 2>/dev/null | head -n 1)"
     case "$ENGINE_VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) ENGINE_VERSION=1 ;; esac
@@ -4222,6 +4272,7 @@ if [ "$ACTION" = "update-data" ]; then
       --argjson busy "$BUSY" \
       --argjson pending "$PENDING" \
       --argjson pending_feed "$PENDING_FEED" \
+      --argjson pending_preview "$PENDING_PREVIEW" \
       --argjson rollback "$ROLLBACK" \
       --argjson check_allowed "$CHECK_ALLOWED" \
       --argjson apply_allowed "$APPLY_ALLOWED" \
@@ -4229,7 +4280,7 @@ if [ "$ACTION" = "update-data" ]; then
       --argjson rollback_allowed "$ROLLBACK_ALLOWED" \
       --argjson recover_allowed "$RECOVER_ALLOWED" \
       --argjson run "$RUN_JSON" \
-      '{ok:true,phase:$phase,busy:$busy,pending:{present:$pending,version:$version,priority:$priority,sequence:$sequence,feed:$pending_feed},rollback_available:$rollback,allowed:{check:$check_allowed,apply:$apply_allowed,retry:$retry_allowed,rollback:$rollback_allowed,recover:$recover_allowed},
+      '{ok:true,phase:$phase,busy:$busy,pending:{present:$pending,version:$version,priority:$priority,sequence:$sequence,feed:$pending_feed,preview:$pending_preview},rollback_available:$rollback,allowed:{check:$check_allowed,apply:$apply_allowed,retry:$retry_allowed,rollback:$rollback_allowed,recover:$recover_allowed},
         run:$run,engine:{version:$engine},
         last_apply:(if $la_changed < 0 then null else {version:$la_version,changed_files:$la_changed,fetched_bytes:$la_bytes,applied_at:$la_at} end),
         last_method:(if $lm_method == "" then null else {method:$lm_method,at:$lm_at} end)}'

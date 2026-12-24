@@ -39,7 +39,8 @@ type Retirement struct {
 type State struct {
 	Format          string
 	Complete        bool
-	CatalogComplete bool `json:"catalog_complete"`
+	Authority       string `json:"local_authority,omitempty"`
+	CatalogComplete bool   `json:"catalog_complete"`
 	Generation      string
 	ObservedAt      int64 `json:"observed_at"`
 	Catalog         []adaptive.CatalogService
@@ -73,6 +74,7 @@ type Phase struct {
 	// When present, read back a working target before advancing the journal.
 	Group, Target     string
 	Required          []string
+	RouteOptions      string `json:"route_options,omitempty"`
 	ImportFingerprint string `json:"import_fingerprint,omitempty"`
 }
 type Result struct {
@@ -244,7 +246,7 @@ func (p planner) policy(id string) (Policy, string) {
 	}
 	return v, ""
 }
-func (p planner) selectGroup(id string, v Policy) (string, bool, string) {
+func (p planner) selectGroup(id string, v Policy, opt ...string) (string, bool, string) {
 	var candidates []string
 	for g := range p.m.Groups {
 		if reserved(g) {
@@ -287,15 +289,22 @@ func (p planner) selectGroup(id string, v Policy) (string, bool, string) {
 	if p.s.Locks[g] {
 		return "", false, "explicit_group_lock"
 	}
-	if !matchRoute(p.m, g, v.Target) {
+	if !matchRoute(p.m, g, v.Target, opt...) {
 		return "", false, "incompatible_route"
 	}
 	return g, false, ""
 }
-func matchRoute(m *ndm.Model, g, target string) bool {
+func matchRoute(m *ndm.Model, g, target string, opt ...string) bool {
 	rs := m.RoutesOf(g)
-	// This fixture has no Exclusive write authority.
-	return len(rs) == 1 && rs[0].Target == target && rs[0].Options == "auto"
+	// Exclusive is accepted only for an explicitly matched membership-only read.
+	want := "auto"
+	if len(opt) > 1 {
+		return false
+	}
+	if len(opt) == 1 && opt[0] != "" {
+		want = opt[0]
+	}
+	return (want == "auto" || want == ndm.GlobalDNSRouteExclusiveOptions) && len(rs) == 1 && rs[0].Target == target && rs[0].Options == want
 }
 func add(g, h string) string      { return "object-group fqdn " + g + " include " + h }
 func newRoute(g, t string) string { return "dns-proxy route object-group " + g + " " + t + " auto" }
@@ -413,7 +422,7 @@ func (p planner) pinned(group, name string) bool {
 	}
 	return false
 }
-func (p planner) move(src, h string) Result {
+func (p planner) move(src, h string, opt ...string) Result {
 	id, why := p.classify(h)
 	if why != "" {
 		return hold(why)
@@ -435,7 +444,7 @@ func (p planner) move(src, h string) Result {
 	if excluded(source, h) {
 		return hold("explicit_exclusion")
 	}
-	g, new, why := p.selectGroup(id, v)
+	g, new, why := p.selectGroup(id, v, opt...)
 	if why != "" {
 		return hold(why)
 	}
@@ -449,7 +458,7 @@ func (p planner) move(src, h string) Result {
 	if srcID == id && noAmbiguity && g == src {
 		return noChange()
 	}
-	if srcID == "" || !noAmbiguity || !matchRoute(p.m, src, v.Target) {
+	if srcID == "" || !noAmbiguity || !matchRoute(p.m, src, v.Target, opt...) {
 		return hold("source_policy_unconfirmed")
 	}
 	srcPolicy, why := p.policy(srcID)
@@ -478,6 +487,45 @@ func (p planner) move(src, h string) Result {
 	return ready(Phase{Commands: first, Group: g, Target: v.Target, Required: required},
 		Phase{Commands: []string{"no " + add(src, h)}, Group: g, Target: v.Target, Required: required})
 }
+
+// PreviewMembershipStage never returns a route change or a source removal. Only
+// existing explicitly selected groups with identical target and route options qualify.
+func PreviewMembershipStage(s State, r Request) Result {
+	m, why := ValidateSnapshot(s)
+	if why != "" {
+		return hold(why)
+	}
+	if r.Op != "move" || s.Bindings[r.Group] == "" {
+		return hold("binding_unverified")
+	}
+	rs := m.RoutesOf(r.Group)
+	if len(rs) != 1 {
+		return hold("source_policy_unconfirmed")
+	}
+	cat, e := adaptive.NewServiceCatalog(s.Catalog)
+	if e != nil {
+		return hold("catalog_unavailable")
+	}
+	p := planner{s, m, cat, ImageForRetirement(s)}
+	id, why := p.classify(r.Domain)
+	if why != "" {
+		return hold(why)
+	}
+	plan := p.move(r.Group, r.Domain, rs[0].Options)
+	if plan.State != "planned" {
+		return plan
+	}
+	if len(plan.Phases) != 2 {
+		return hold("unverified_move_plan")
+	}
+	out := plan.Phases[0]
+	if id == "" || s.Bindings[out.Group] != id || out.Group == r.Group || len(s.References[out.Group]) != 0 || len(out.Required) != 1 || out.Required[0] != r.Domain || len(out.Commands) > 1 || (len(out.Commands) == 1 && out.Commands[0] != add(out.Group, r.Domain)) {
+		return hold("not_exact_existing_destination")
+	}
+	out.RouteOptions = rs[0].Options
+	return ready(out)
+}
+
 func (p planner) retired(key string) bool {
 	v := p.s.Retire[key]
 	g, _, _ := strings.Cut(key, ":")
@@ -699,7 +747,7 @@ func VerifyPhase(s State, p Phase) error {
 			}
 		}
 	}
-	if p.Target != "" && (!matchRoute(m, p.Group, p.Target) || !matchRoute(n, p.Group, p.Target)) {
+	if p.Target != "" && (!matchRoute(m, p.Group, p.Target, p.RouteOptions) || !matchRoute(n, p.Group, p.Target, p.RouteOptions)) {
 		return fmt.Errorf("target path is not confirmed")
 	}
 	for _, h := range p.Required {

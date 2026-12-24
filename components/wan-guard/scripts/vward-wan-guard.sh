@@ -57,6 +57,32 @@ cleanup()
     vward_admission_leave 2>/dev/null || true
 }
 
+# The first line is the existing class for old readers. The second, when
+# present, is a completed WAN+DNS observation for the background scheduler.
+# last_check is written by this same guard before probing; the reader checks
+# the identical boot uptime and rejects in-flight/stale/missing observations.
+wg_background_state() {
+    (
+        umask 077
+        set -C
+        {
+            printf '%s\n' "$CLASS"
+            case "${UPTIME:-}" in ''|*[!0-9]*) exit 0 ;; esac
+            case "${ETH:-}" in ''|*[!a-zA-Z0-9_.:-]*) exit 0 ;; esac
+            if [ "$CLASS" = HEALTHY ] && [ "${DNS_ACCESSIBLE:-}" = true ] &&
+               [ "${INTERNET:-}" = true ] && [ "${CARRIER:-}" = 1 ] &&
+               [ "${LINK:-}" = up ] && [ "${PORT_LINK:-}" = up ]; then
+                # DISABLED_BY_USER suppresses WAN automation, not the
+                # independent completed health observation (owner's switch).
+                case "${ACTION:-NONE}" in NONE|DISABLED_BY_USER)
+                    printf 'background-v1 %s %s\n' "$UPTIME" "$ETH" ;;
+                esac
+            fi
+        } > "$STATE.$$"
+    ) || return 1
+    mv -f "$STATE.$$" "$STATE" || { rm -f "$STATE.$$"; return 1; }
+}
+
 emit_state()
 {
     CLASS="$1"
@@ -80,7 +106,11 @@ emit_state()
             "${PREV:-NONE}" \
             "$DETAIL" >> "$LOG"
 
-        printf '%s\n' "$CLASS" > "$STATE"
+    fi
+    # Refresh the existing volatile state only on a class transition or a
+    # completed healthy check. This adds neither an RCI request nor a probe.
+    if [ "$PREV" != "$CLASS" ] || [ "$CLASS" = HEALTHY ]; then
+        wg_background_state || :
     fi
 }
 

@@ -48,6 +48,7 @@ LOST=
 TUNNEL=
 TUNNEL_DEV=
 LAN_CHOICE=
+VPNLESS=0
 
 # ---------- output ----------
 
@@ -364,7 +365,20 @@ network() {
     VWARD_WAN_DEVICE=$wan; export VWARD_WAN_DEVICE
 
     tunnels=$(vward_map_vpns "$map" "$wan")
-    [ -n "$tunnels" ] || fail "в Keenetic нет VPN-подключения. Настройте VPN (WireGuard, OpenVPN и др.) в Keenetic и запустите установку снова"
+    VPNLESS=0
+    if [ -z "$tunnels" ]; then
+        # A fresh setup may wait for a VPN. Never infer absence from an empty
+        # filtered/cached map alone, and never adopt previous policy settings.
+        for sd in "$ETC" "$SHARE" "$UPDATER_STATE" "${ETC%/etc/vward}/var/lib/vward" "${ETC%/etc/vward}/var/cache/vward"; do
+            if [ -e "$sd" ] || [ -L "$sd" ]; then
+                [ -d "$sd" ] && [ ! -L "$sd" ] &&
+                    se=$(ls -A "$sd" 2>/dev/null) && [ -z "$se" ] ||
+                    fail "режим без VPN: найдены прежние настройки VWARD; безопасный переход не подтверждён"
+            fi
+        done
+        VPNLESS=1
+        skip "VPN не настроен: проверяется возможность начального режима"
+    else
     ifaces=$(rci_json show/interface)
 
     routed=$(vward_select_tunnel "$map" 2>/dev/null | awk '{print $1}')
@@ -408,6 +422,8 @@ network() {
         END {for (x in t) {o = ""; if (l[x]) o = "списков доменов " l[x]; if (n[x]) o = o (o ? ", " : "") "подсетей " n[x]; if (dn[x]) o = o (o ? ", " : "") "DNS через туннель " dn[x]; printf "%s%s: %s", (c++ ? ", " : ""), x, o}}')
     [ -z "$dr" ] || warn "Найдены настройки туннелей без локальных данных VWARD: $dr. Установщик не изменяет эти маршруты и DNS."
 
+    fi # observed VPN selection; zero mode is validated below
+
     # The home network: the profile's own choice, or the owner's when there are several.
     lan=$(vward_discover_lan_record "$wan" "$map")
     if [ -n "$lan" ]; then
@@ -427,15 +443,29 @@ network() {
 
     # The whole profile, as VWARD will load it.
     {
-        printf 'VWARD_TUNNEL_INTERFACE=%s\n' "$TUNNEL"
+        if [ "$VPNLESS" = 1 ]; then
+            printf 'VWARD_SETUP_WAITING_VPN=1\n'
+        else
+            printf 'VWARD_TUNNEL_INTERFACE=%s\n' "$TUNNEL"
+        fi
         [ -z "$LAN_CHOICE" ] || printf 'VWARD_LAN_ADDRESS=%s\n' "$LAN_CHOICE"
     } > "$WORK/device.conf"
     chmod 600 "$WORK/device.conf"
+    if [ "$VPNLESS" = 1 ]; then
+        probe=$(VWARD_DEVICE_CONFIG=$WORK/device.conf VWARD_DEVICE_MAP_CACHE=$WORK/map2.tsv sh -c '
+            . "$1"; vward_setup_values && vward_setup_native_clear' sh "$WORK/profile.sh" 2>&1) ||
+            fail "нулевой VPN или отсутствие существующих зависимостей не подтверждены: HOLD"
+        set -- $probe
+        [ "$#" = 4 ] || fail "не удалось определить параметры начального режима"
+        LAN_ADDR=$1 CONSOLE_PORT=$2
+        ok "локальная панель готова к начальной настройке; маршруты VPN не применяются"
+    else
     probe=$(VWARD_DEVICE_CONFIG=$WORK/device.conf VWARD_DEVICE_MAP_CACHE=$WORK/map2.tsv sh -c '
         . "$1"; vward_profile_load && printf "%s %s %s\n" "$VWARD_LAN_ADDRESS" "$VWARD_TUNNEL_INTERFACE" "${VWARD_CONSOLE_PORT:-8088}"' sh "$WORK/profile.sh" 2>&1) ||
         fail "настройки сети не сходятся: $probe"
     set -- $probe
     LAN_ADDR=$1 CONSOLE_PORT=$3
+    fi
     curl --fail --silent --connect-timeout 10 --max-time 20 -o /dev/null "$BASE_URL/VERSION" ||
         fail "GitHub недоступен с роутера"
     ok "интернет есть"
@@ -533,7 +563,11 @@ configure() {
 
     # The native DNS and all existing lists/routes are left as-is. The installer
     # does not infer migration authority from a missing package or tunnel file.
-    configure_adaptive || fail "создание AdaptiveAuto не подтверждено; возможна незавершённая запись"
+    if [ "$VPNLESS" = 1 ]; then
+        skip "AdaptiveAuto: ожидание VPN; родные маршруты и DNS сохранены"
+    else
+        configure_adaptive || fail "создание AdaptiveAuto не подтверждено; возможна незавершённая запись"
+    fi
 
     # Scheduled jobs: VWARD's lines are added, the owner's lines stay.
     tmp=$WORK/crontab.new
@@ -564,7 +598,7 @@ start_all() {
     [ -x /opt/etc/init.d/S90crond ] && /opt/etc/init.d/S90crond start >/dev/null 2>&1
     pidof crond >/dev/null 2>&1 || fail "cron не запустился"
     ok "cron работает"
-    /opt/etc/init.d/S91vward-route-engine start >/dev/null 2>&1 </dev/null
+    [ "$VPNLESS" = 1 ] || /opt/etc/init.d/S91vward-route-engine start >/dev/null 2>&1 </dev/null
     /opt/etc/init.d/S92vward-runtime start >/dev/null 2>&1 </dev/null
     /opt/etc/init.d/S93vward-console start >/dev/null 2>&1 </dev/null
     t=0
@@ -574,12 +608,16 @@ start_all() {
         sleep 1
     done
     ok "Панель VWARD отвечает"
+    if [ "$VPNLESS" = 1 ]; then
+        skip "автоподбор: ожидание VPN"
+    else
     t=0
     until [ -r /opt/var/run/vward/route-engine.pid ] && kill -0 "$(sed -n 1p /opt/var/run/vward/route-engine.pid)" 2>/dev/null; do
         t=$((t + 1)); [ "$t" -lt 10 ] || { warn "автоподбор ещё не запустился - cron поднимет его в течение минуты"; break; }
         sleep 1
     done
     [ "$t" -ge 10 ] || ok "автоподбор работает"
+    fi
     # The catalogs of known services, so autopick has hints from the first day.
     [ -x /opt/bin/vward-route-hints-update.sh ] && nohup /opt/bin/vward-route-hints-update.sh </dev/null >/dev/null 2>&1 &
     STAGE=finished
@@ -624,7 +662,11 @@ cmd_install() {
     mkdir -p /opt/var/log/vward && LOG_OK=1
     line ""
     # Running the command is the consent (owner 2026-10-18): no question here.
-    line "Устанавливается: VWARD в /opt, задания cron; новый $ADAPTIVE_GROUP только если его отсутствие подтверждено."
+    if [ "$VPNLESS" = 1 ]; then
+        line "Устанавливается начальный режим VWARD: локальная панель, без записи маршрутов и DNS."
+    else
+        line "Устанавливается: VWARD в /opt, задания cron; новый $ADAPTIVE_GROUP только если его отсутствие подтверждено."
+    fi
     trap 'fail "прервано"' INT TERM HUP
     install_engine
     configure
@@ -633,16 +675,77 @@ cmd_install() {
     line ""
     pass "VWARD установлен"
     line "Панель VWARD: http://$LAN_ADDR:$CONSOLE_PORT"
-    line "Настройки автоподбора доступны в Панели VWARD. Существующие маршруты и DNS установщик не переносит."
+    if [ "$VPNLESS" = 1 ]; then
+        line "Начальный режим: панель доступна. Добавьте VPN в настройках Keenetic. Маршруты VPN и фильтрация VWARD пока не активированы."
+    else
+        line "Настройки автоподбора доступны в Панели VWARD. Существующие маршруты и DNS установщик не переносит."
+    fi
     line "Обновления приходят сами. Удаление:"
     line "  curl -fsSL $BASE_URL/install.sh -o /opt/tmp/vward-install.sh && sh /opt/tmp/vward-install.sh --uninstall"
 }
 
+# Coordinate queue retirement with the updater and the sole executor. This
+# uses the existing admission request only: do not stop the shared cron, DNS
+# or active tunnels just to acquire an uninstall barrier.
+agent_uninstall_finish() {
+    if [ -n "${UN_AGENT_TICKET:-}" ]; then
+        vlg_claim=$UN_AGENT_TICKET; vward_lock_gate_leave /tmp/vward-cron-supervisor.lock || :
+        UN_AGENT_TICKET=
+    fi
+    if [ "${UN_AGENT_COORD:-0}" = 1 ]; then
+        vu_barrier_leave || warn "не удалось снять запрос остановки VWARD"
+        vu_lock_release || warn "не удалось снять блокировку обновления"
+        UN_AGENT_COORD=0
+    fi
+    if [ "${UN_AGENT_RESUME:-0}" = 1 ] && [ -x /opt/etc/init.d/S92vward-runtime ]; then
+        UN_AGENT_RESUME=0
+        /opt/etc/init.d/S92vward-runtime start >/dev/null 2>&1 || warn "агент компонентов не возобновил работу"
+    fi
+}
+agent_uninstall_prepare() {
+    un_q=/tmp/vward-agent-components
+    # Pre-agent installations never had a queue or this service.
+    if [ ! -e "$un_q" ] && [ ! -L "$un_q" ] && [ ! -x /opt/etc/init.d/S92vward-runtime ]; then return 0; fi
+    un_lib=/opt/lib/vward/vward-runtime-admission.sh
+    SELF_DIR=$UPDATER_ROOT/current
+    [ -r "$un_lib" ] && [ -r "$SELF_DIR/vward-update-common.sh" ] || return 75
+    . "$un_lib" && . "$SELF_DIR/vward-update-common.sh" || return 75
+    command -v vward_lock_gate_enter >/dev/null && command -v vu_activity_clear >/dev/null &&
+        command -v vu_barrier_request >/dev/null || return 75
+    vu_lock_acquire || return 75
+    UN_AGENT_COORD=1
+    vu_barrier_request || return 75
+    un_wait=0
+    if command -v vward_agent_queue_quiet >/dev/null 2>&1; then un_quiet=vward_agent_queue_quiet
+    else un_quiet=vu_activity_clear; fi
+    while ! "$un_quiet"; do
+        [ "$un_wait" -lt 6 ] || return 75
+        sleep 1; un_wait=$((un_wait + 1))
+    done
+    if [ -x /opt/etc/init.d/S92vward-runtime ]; then
+        /opt/etc/init.d/S92vward-runtime status >/dev/null 2>&1 && UN_AGENT_RESUME=1
+        /opt/etc/init.d/S92vward-runtime stop >/dev/null 2>&1 || return 75
+    fi
+    vward_lock_gate_enter /tmp/vward-cron-supervisor.lock || return 75
+    UN_AGENT_TICKET=$vlg_claim
+    if command -v vward_agent_retire_queue >/dev/null 2>&1; then
+        vward_agent_retire_queue || return 75
+    elif [ -e "$un_q" ] || [ -L "$un_q" ]; then
+        # Older binaries had no producer lease. Preserve pending work, don't
+        # claim a safe drain while a writer's result is unknown.
+        warn "старая очередь агентов: остановка не подтверждена; содержимое сохранено"
+        return 75
+    fi
+}
 cmd_uninstall() {
     [ "$(id -u)" = 0 ] || fail "запустите от root"
     installed || [ -e "$ETC" ] || { pass "VWARD не установлен"; exit 0; }
     line "VWARD будет удалён. Настройки сохранятся в /opt/var/backups/vward."
     ask "Удалить VWARD?" || { line "Отменено."; exit 0; }
+    if ! agent_uninstall_prepare; then
+        warn "удаление отложено: очередь или работа агента не подтверждена; программа сохранена"
+        return 75
+    fi
     tun=$(sed -n 's/^tunnel=//p' "$INSTALL_STATE" 2>/dev/null)
     g=$(sed -n 's/^adaptive_group_created=//p' "$INSTALL_STATE" 2>/dev/null)
     r=$(sed -n 's/^adaptive_route_created=//p' "$INSTALL_STATE" 2>/dev/null)
@@ -684,7 +787,7 @@ for a in "$@"; do
     esac
 done
 WORK=$(mktemp -d /tmp/vward-install.XXXXXX) || { echo "[ FAIL ] нет места в /tmp"; exit 1; }
-trap 'rm -rf "${WORK:?}"' EXIT
+trap 'agent_uninstall_finish; rm -rf "${WORK:?}"' EXIT
 
 case "$MODE" in
     uninstall) cmd_uninstall ;;

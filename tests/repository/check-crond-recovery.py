@@ -42,7 +42,8 @@ def check_tick(shell, work, case, expected):
         "agent_process_request", "process_requests",
     ))
     body = (functions + tick + "\nwait\n").replace("/opt/etc/init.d/", str(work) + "/").replace("/opt/bin/", str(work) + "/")
-    script.write_text('''
+    lib=ROOT/"components/runtime/lib/vward-runtime-admission.sh"
+    script.write_text(f'. "{lib}" || exit 1\n' + '''
 TICK=0 RE_HELD= RE_HELD_AT=0 UNNICE=
 CROND_RECOVERY_PID=0 CROND_RECOVERY_START=
 RESTART_MAX=5 RESTART_DIR=$WORK RUN_DIR=$WORK OFF_FLAG=$WORK/off HEARTBEAT=$WORK/heartbeat

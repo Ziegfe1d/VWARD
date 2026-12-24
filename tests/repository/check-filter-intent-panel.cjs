@@ -20,7 +20,7 @@ for(const width of [320,390,1280]){
  await page.getByText('HaGeZi Light',{exact:true}).first().waitFor({timeout:4000});assert.equal(reads,1);assert.equal(writes.length,0);
  const on=page.getByRole('button',{name:'Запросить включение',exact:true});await on.click();assert.equal(writes.length,0);
  await page.getByRole('button',{name:'Отмена',exact:true}).click();assert.equal(writes.length,0);
- await on.click();await page.getByRole('button',{name:'Подтвердить',exact:true}).click();await page.getByText('Включение запрошено. Фильтр ещё не применён.',{exact:true}).waitFor();assert.equal(writes.length,1);
+ await on.click();await page.getByRole('button',{name:'Подтвердить',exact:true}).click();await page.getByText('Включение запрошено. Статус работы показан в разделе «Проверка VWARD».',{exact:true}).waitFor();assert.equal(writes.length,1);
  let post=new URLSearchParams(writes[0]);assert.equal(post.get('confirm'),'FILTER_INTENT_ON');assert.equal(post.get('generation'),digest);assert.equal(post.get('revision'),'none');
  await page.getByRole('button',{name:'Отменить включение',exact:true}).click();await page.getByRole('button',{name:'Подтвердить',exact:true}).click();await on.waitFor();assert.equal(writes.length,2);
  post=new URLSearchParams(writes[1]);assert.equal(post.get('generation'),'none');assert.equal(post.get('confirm'),'FILTER_INTENT_OFF');assert.equal(post.get('revision'),'2'.repeat(64));

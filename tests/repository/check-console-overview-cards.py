@@ -52,7 +52,7 @@ def line(start):
 
 
 code = "".join([line("const isTrue = "), grab("const tunPill = ", "];\n"), line("const tunGuardOff = "), line("const tunOff = "), line("const viaIs = "),
-                line("const vpnDirect = "), line("const lowDisk = "), line("const adsOff = "), grab("function wifiWarnText("),
+                line("const defaultTunnelUnavailable = "), line("const lowDisk = "), line("const adsOff = "), grab("function wifiWarnText("),
                 line("const tunnelModuleState = "), line("const vlessOf = "), line("const awgOf = "), grab("const tunLost = ", "\n};\n"),
                 grab("function visibleLists() {"), grab("function adsStatusKey() {"),
                 grab("function routeSummary() {"), grab("function vpnSummary() {"), grab("function updateSummary() {"),
@@ -88,7 +88,9 @@ out.unknownRoutes = [
   { interfaces: [T('OpkgTun2', false, 'down')], interfaces_cached: true }
 ].map(v => { STATUS.wg = v; return routesState(); });
 STATUS.wg = { interfaces: [T('OpkgTun2', false, 'down')] };
-out.directRoutes = routesState();
+out.unavailableRoutes = routesState();
+STATUS.wg = { interfaces: [] };
+out.emptyRoutes = routesState();
 STATUS.wg = wg;
 const wan = () => { const c = cardData('wan'); return [c.value, c.sub, c.pill[0]]; };
 delete STATUS.wan; out.cold = wan();
@@ -141,8 +143,10 @@ if o.pop("stale") != [["warn", "Данные на T1791770000"]] * 2:
     fail("the cards show the age of a stale routing snapshot")
 if o.pop("unknownRoutes") != [[["Нет данных", "Нет данных"]] * 2] * 2:
     fail("an unsuccessful current interface read must report unknown routing")
-if [v[0] for v in o.pop("directRoutes")] != ["сейчас напрямую"] * 2:
-    fail("a fresh down interface still reports direct routing")
+if [v[0] for v in o.pop("unavailableRoutes")] != ["Туннель недоступен"] * 2:
+    fail("a fresh down interface is not evidence that protected traffic went direct")
+if o.pop("emptyRoutes") != [["Нет данных", "Нет данных"]] * 2:
+    fail("no default tunnel is not proof of WAN routing")
 want = {
     "wan": ["Интернет", "В сети", "порт 1 Гбит/с"],
     "vpn": ["VPN", "1 из 1", "ещё 1 выключен вами"],
@@ -227,6 +231,7 @@ const cardOrder = ['wan'], hiddenCards = [];
 const cardData = () => overviewWan(S.status && S.status.wan);
 const ico = () => '', btn = () => '', cardAlert = p => p.join(':'), esc = s => s;
 const loadError = () => '', chainNotice = () => '', cacheWrite = () => {}, panelVerWatch = () => {};
+const previewChecks = [], updPreviewSync = allowOpen => previewChecks.push(allowOpen);
 const fmtSpeed = () => '1 Гбит/с', wanAt = at => '12:34';
 const calls = [], replies = {}, timers = [];
 const document = {activeElement: null, body: {classList: {add() {}, remove() {}, toggle() {}}}, addEventListener() {}};
@@ -270,6 +275,7 @@ const LOADERS = Object.fromEntries(['status', 'route', 'off', 'notes'].map(key =
   await confirmed;
   assert.match(overview(), /crit:Не работает.*Нет связи/);
   assert.equal(calls.filter(k => k === 'status').length, 4);
+  assert.deepEqual(previewChecks, [false,false,false,false]); // stale notices revalidate, never open from this loader
 })();
 """
 r = subprocess.run(["node", "-e", program], capture_output=True, text=True, timeout=30)

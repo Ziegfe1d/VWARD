@@ -448,7 +448,10 @@ vward_lock_gate_number() {
     [ -f "$1/number" ] && [ ! -L "$1/number" ] && [ -O "$1/number" ] || return 1
     # shellcheck disable=SC2012
     vward_lock_ls "$1/number" && [ "$vl_lsmode $vl_lslinks" = '-rw------- 1' ] || return 2
-    vlg_n=;read -r vlg_n < "$1/number" || return 2
+    # A peer may leave after metadata was checked. The failed open is an
+    # expected transient read failure; keep rc=2 (wait/recheck), not a shell error.
+    # Redirect diagnostics before opening the file (BusyBox ash, dash).
+    vlg_n=;read -r vlg_n 2>/dev/null < "$1/number" || return 2
     case $vlg_n in ''|*[!0-9]*|0*) return 2 ;; esac
     [ "${#vlg_n}" -le 10 ] && [ "$vlg_n" -lt 2147483647 ] || return 2
     printf '%s\n' "$vlg_n"
@@ -1098,15 +1101,26 @@ vward_agent_mode() {
 # the last 200 kept).
 vward_agent_acts() {
     [ "$(vward_agent_mode "$1")" = watch ] || return 0
-    _vaa_now=$(date +%s)
-    mkdir -p "${VWARD_PROPOSED%/*}" 2>/dev/null || return 1
-    _vaa_last=$(awk -F'\t' -v a="$1" -v x="$2" '$2 == a && $3 == x {t = $1} END {print t + 0}' "$VWARD_PROPOSED" 2>/dev/null)
-    case "$_vaa_last" in ''|*[!0-9]*) _vaa_last=0 ;; esac
-    [ $((_vaa_now - _vaa_last)) -lt 3600 ] && return 1
-    printf '%s\t%s\t%s\t%s\n' "$_vaa_now" "$1" "$2" "$(printf '%s' "$3" | tr '\000-\037\177' ' ')" >> "$VWARD_PROPOSED" 2>/dev/null
-    [ "$(wc -l < "$VWARD_PROPOSED")" -le 220 ] ||
-        { tail -n 200 "$VWARD_PROPOSED" > "$VWARD_PROPOSED.$$" && mv -f "$VWARD_PROPOSED.$$" "$VWARD_PROPOSED"; } 2>/dev/null
-    return 1
+    # A proposal records intent only. Failure or contention never permits acting.
+    (
+        _vaa_now=$(date +%s) || exit 1
+        mkdir -p "${VWARD_PROPOSED%/*}" 2>/dev/null || exit 1
+        # Avoid locking at all for the common case of an already stored event.
+        _vaa_recent() {
+            [ -s "$VWARD_PROPOSED" ] && awk -F '\t' -v a="$1" -v x="$2" -v n="$_vaa_now" \
+                '$2==a && $3==x && $1+3600>n {found=1} END{exit !found}' "$VWARD_PROPOSED"
+        }
+        _vaa_recent "$1" "$2" && exit 1
+        _vaa_l="${VWARD_ROOT_PREFIX:-}/tmp/vward-agent-proposals.lock"
+        [ -d "${_vaa_l%/*}" ] || mkdir -p "${_vaa_l%/*}" || exit 1
+        if ! vward_lock_take "$_vaa_l"; then sleep 1; vward_lock_take "$_vaa_l" || exit 1; fi
+        trap 'vward_lock_release "$_vaa_l" || :' EXIT
+        _vaa_recent "$1" "$2" && exit 1
+        printf '%s\t%s\t%s\t%s\n' "$_vaa_now" "$1" "$2" "$(printf '%s' "$3" | tr '\000-\037\177' ' ')" >> "$VWARD_PROPOSED" 2>/dev/null || exit 1
+        [ "$(wc -l < "$VWARD_PROPOSED")" -le 220 ] ||
+            { tail -n 200 "$VWARD_PROPOSED" > "$VWARD_PROPOSED.$$" && mv -f "$VWARD_PROPOSED.$$" "$VWARD_PROPOSED"; } 2>/dev/null
+        exit 1
+    )
 }
 
 # ---- Agents ---------------------------------------------------------------------------
@@ -1115,7 +1129,7 @@ vward_agent_acts() {
 # agent (the cron supervisor) starts, stops and restarts a program; the others ask it:
 #   agh-start | start:NAME | restart:NAME | engine-restart:TUNNEL | engine-kick:TUNNEL
 # A request is a file; a byte into the agent's pipe wakes it at once (a pipe opened for reading
-# and writing never blocks, and a byte nobody reads is simply dropped: the file stays).
+# and writing can still fill; failure to wake never loses the file).
 VWARD_AGENT_REQ=${VWARD_AGENT_REQ:-${VWARD_ROOT_PREFIX:-}/tmp/vward-agent-components}
 VWARD_AGENT_PIDFILE=${VWARD_AGENT_PIDFILE:-${VWARD_ROOT_PREFIX:-}/opt/var/run/vward/cron-supervisor.pid}
 
@@ -1130,12 +1144,99 @@ vward_agent_request_pending() {
     [ -e "$VWARD_AGENT_REQ/$1" ] || [ -e "$VWARD_AGENT_REQ/.running.$1" ]
 }
 
-vward_agent_ask() {
-    # Capitals too: Keenetic names its tunnels with them (without them every
-    # «engine-kick:OpkgTun2» of the tunnel guard was refused before it was sent).
-    case "$1" in ''|.*|*[!A-Za-z0-9:._-]*) return 64 ;; esac
-    # During an update the components agent is stopped on purpose: asking would start it.
-    ! vward_update_pending || return 75
+# 0 = exactly one executable/configured owner, 1 = no VWARD-managed
+# engine, 75 = ambiguous/unreadable. A new assignment invalidates the
+# producer's observation, so its consumer calls the same resolver again.
+vward_agent_engine() (
+    va_found=
+    for va_entry in "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}|${VWARD_VLESS_ENGINE_BIN:-${2:-/opt/bin}/vward-vless-engine.sh}" \
+                    "${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}|${VWARD_AWG_ENGINE_BIN:-${2:-/opt/bin}/vward-awg-engine.sh}"; do
+        va_bin=${va_entry#*|}; va_table=${va_entry%%|*}/tunnels.tsv
+        [ -x "$va_bin" ] || continue
+        [ -e "$va_table" ] || { [ ! -L "$va_table" ] || return 75; continue; }
+        [ -f "$va_table" ] && [ -r "$va_table" ] || return 75
+        va_n=$(awk -F '\t' -v n="$1" '$2==n{c++} END{print c+0}' "$va_table") || return 75
+        case $va_n in 0) continue ;; 1) [ -z "$va_found" ] || return 75 ;; *) return 75 ;; esac
+        va_found=$va_bin
+    done
+    [ -n "$va_found" ] || return 1
+    printf '%s\n' "$va_found"
+)
+# Only protocol keys may be consumed. Unknown files in this shared /tmp
+# namespace are not requests, even when they happen to be regular files.
+vward_agent_key() {
+    case $1 in
+        agh-start|start:panel|start:route-engine|restart:panel|restart:route-engine) return 0 ;;
+        start:awg-t*|restart:awg-t*|start:xray-v*|restart:xray-v*)
+            va_num=${1##*-}; va_num=${va_num#?}
+            case $va_num in ''|*[!0-9]*) return 1 ;; esac ;;
+        engine-restart:*|engine-kick:*)
+            va_tun=${1#*:}
+            case $va_tun in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+            [ "${#va_tun}" -le 63 ] || return 1 ;;
+        *) return 1 ;;
+    esac
+}
+# Only an agent producer/executor pins the queue. Route-engine has a normal
+# long-lived slot and must not be stopped merely to decide whether we can
+# retire this queue. Unknown identity or incomplete slot always holds.
+vward_agent_queue_quiet() (
+    va_active=${VWARD_ROOT_PREFIX:-}/tmp/vward-runtime-active
+    [ -e "$va_active" ] || [ -L "$va_active" ] || return 0
+    vward_lock_gate_dir "$va_active" || return 75
+    IFS= read -r va_boot < /proc/sys/kernel/random/boot_id || return 75
+    for va_slot in "$va_active"/agent-produce.* "$va_active"/agent-request.*; do
+        [ -e "$va_slot" ] || [ -L "$va_slot" ] || continue
+        vward_lock_gate_dir "$va_slot" || return 75
+        vward_lock_gate_decimal_var "$va_slot/pid" || return 75; va_pid=$vlg_dec
+        vward_lock_gate_decimal_var "$va_slot/pid_start" || return 75; va_birth=$vlg_dec
+        [ "${va_slot##*/}" = "agent-produce.$va_pid.$va_birth" ] ||
+          [ "${va_slot##*/}" = "agent-request.$va_pid.$va_birth" ] || return 75
+        va_rc=0; vward_lock_gate_live "$va_boot.$va_pid.$va_birth" || va_rc=$?
+        [ "$va_rc" = 1 ] || return 75
+    done
+)
+# Caller holds the supervisor lifetime ticket and prevents new producer
+# admissions. Two passes: no destructive guess about a malformed entry.
+vward_agent_retire_queue() {
+    vward_update_pending && vward_agent_queue_quiet || return 75
+    va_lock=${VWARD_ROOT_PREFIX:-}/tmp/vward-cron-supervisor.lock
+    [ "${vlg_claim%/*}" = "$va_lock.gate" ] &&
+        vward_lock_gate_dir "$vlg_claim" || return 75
+    IFS=' ' read -r va_self _ < /proc/self/stat || return 75
+    vward_pid_start_var "$va_self" && read -r va_boot < /proc/sys/kernel/random/boot_id &&
+        [ "${vlg_claim##*/}" = "$va_boot.$va_self.$VA_PS" ] || return 75
+    vward_lock_gate_live "${vlg_claim##*/}" && vward_lock_gate_quiet "$vlg_claim" || return 75
+    [ -e "$VWARD_AGENT_REQ" ] || [ -L "$VWARD_AGENT_REQ" ] || return 0
+    [ -d "$VWARD_AGENT_REQ" ] && [ ! -L "$VWARD_AGENT_REQ" ] && [ -O "$VWARD_AGENT_REQ" ] || return 75
+    vward_lock_ls "$VWARD_AGENT_REQ" || return 75
+    case $vl_lsmode in drwx------|drwxr-x---|drwxr-xr-x) ;; *) return 75 ;; esac
+    for va_pass in check retire; do
+        for va_f in "$VWARD_AGENT_REQ"/* "$VWARD_AGENT_REQ"/.running.* "$VWARD_AGENT_REQ"/.wake; do
+            [ -e "$va_f" ] || [ -L "$va_f" ] || continue
+            va_k=${va_f##*/}
+            case $va_k in
+                .wake) [ -p "$va_f" ] && va_mode=prw------- || return 75 ;;
+                *) vward_agent_key "${va_k#.running.}" || continue
+                   [ -f "$va_f" ] && va_mode=-rw------- || return 75 ;;
+            esac
+            [ ! -L "$va_f" ] && [ -O "$va_f" ] && vward_lock_ls "$va_f" &&
+                [ "$vl_lsmode $vl_lslinks" = "$va_mode 1" ] || return 75
+            [ "$va_pass" = check ] || rm -f "$va_f" || return 75
+        done
+    done
+    # An unrecognized file stays at exactly the same path. Never rm -rf.
+    rmdir "$VWARD_AGENT_REQ" 2>/dev/null || :
+}
+
+vward_agent_publish() (
+    # Existing updater admission also drains a producer paused before mv.
+    # Do not keep this lease while waiting for the executor or its FIFO.
+    VWARD_FOREGROUND=1 vward_admission_enter agent-produce self || return $?
+    trap 'vward_admission_leave >/dev/null 2>&1 || :' EXIT
+    # A caller which loaded the library before uninstall must not recreate
+    # a request after the barrier and package were removed.
+    [ -x "${VWARD_ROOT_PREFIX:-}/opt/bin/vward-cron-supervisor.sh" ] || return 75
     mkdir -p "$VWARD_AGENT_REQ" 2>/dev/null || return 1
     [ ! -d "$VWARD_AGENT_REQ/$1" ] || return 1
     # Who asks (VWARD_ACTOR), for the journals: «started by the components agent, asked by…».
@@ -1144,7 +1245,7 @@ vward_agent_ask() {
         rm -f "$_va_tmp"
         return 1
     fi
-    if vward_update_pending; then
+    if vward_update_pending || [ -e "$_va_off" ]; then
         rm -f "$_va_tmp"
         return 75
     fi
@@ -1152,11 +1253,27 @@ vward_agent_ask() {
         rm -f "$_va_tmp"
         return 1
     fi
-    [ ! -p "$VWARD_AGENT_REQ/.wake" ] || printf 'x\n' 1<>"$VWARD_AGENT_REQ/.wake" 2>/dev/null || :
+    return 0
+)
+
+vward_agent_ask() {
+    # Capitals too: Keenetic names its tunnels with them (without them every
+    # «engine-kick:OpkgTun2» of the tunnel guard was refused before it was sent).
+    case "$1" in ''|.*|*[!A-Za-z0-9:._-]*) return 64 ;; esac
+    # During an update the components agent is stopped on purpose: asking would start it.
+    _va_off=${VWARD_COMPONENT_STATE:-${VWARD_ROOT_PREFIX:-}/opt/etc/vward/components}/vward.off
+    ! vward_update_pending && [ ! -e "$_va_off" ] || return 75
+    vward_agent_key "$1" || return 64
+    vward_agent_publish "$1" || return $?
+    # The file is the durable request; wake is a best-effort hint only.
+    # A full pipe must not hold either the producer or update admission.
+    if [ -p "$VWARD_AGENT_REQ/.wake" ] && command -v timeout >/dev/null 2>&1; then
+        timeout -s KILL 1 sh -c 'printf "x\n" 1<>"$1"' sh "$VWARD_AGENT_REQ/.wake" 2>/dev/null || :
+    fi
     _va_p=
     [ ! -r "$VWARD_AGENT_PIDFILE" ] || read -r _va_p 2>/dev/null < "$VWARD_AGENT_PIDFILE" || :
     case "$_va_p" in ''|*[!0-9]*) _va_p=0 ;; esac
-    if { [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; } && ! vward_update_pending; then
+    if { [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; } && ! vward_update_pending && [ ! -e "$_va_off" ]; then
         "${VWARD_AGENT_INIT:-/opt/etc/init.d/S92vward-runtime}" start </dev/null >/dev/null 2>&1 || :
     fi
     _va_w=${2:-0}

@@ -142,6 +142,50 @@ rss_kb()
     return 1
 }
 
+# Exact executable arguments and process birth time, never PID/file-name alone.
+# Checked only immediately before an exceptional action, not every poll.
+target_identity()
+{
+    TI_ID=$1 TI_PID=$2 TI_PROC=${PROC:-/proc}
+    case "$TI_PID" in ''|*[!0-9]*|0*|1) return 1;; esac
+    TI_STAT=; IFS= read -r TI_STAT 2>/dev/null < "$TI_PROC/$TI_PID/stat" || return 1
+    case "$TI_STAT" in "$TI_PID ("*") "*) ;; *) return 1;; esac
+    # shellcheck disable=SC2086
+    set -- ${TI_STAT##*) }
+    TI_BIRTH=${20:-}
+    case "$TI_BIRTH" in ''|*[!0-9]*) return 1;; esac
+    case "$TI_ID" in
+      panel) TI_BIN=/opt/sbin/lighttpd; TI_CONF=/opt/var/run/vward/console-lighttpd.conf; TI_KIND=p;;
+      routeengine|route-engine) TI_BIN=${BIN_DIR:-/opt/bin}/vward-route-engine.sh; TI_CONF=; TI_KIND=r;;
+      awg-t[0-9]*|awgt[0-9]*) TI_N=${TI_ID##*t}; TI_BIN=${VWARD_AWG_SHARE:-/opt/share/vward/awg-engine}/vward-awg; TI_CONF=${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}/t$TI_N.conf; TI_KIND=a;;
+      xray-v[0-9]*|vlessv[0-9]*) TI_N=${TI_ID##*v}; TI_BIN=${VWARD_VLESS_SHARE:-/opt/share/vward/vless-engine}/xray; TI_CONF=${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}/v$TI_N.json; TI_KIND=x;;
+      *) return 1;;
+    esac
+    # Match the executable inode too; the requested PID may have been reused.
+    case "$TI_KIND" in
+      r) [ "$TI_PROC/$TI_PID/exe" -ef "${VWARD_ROOT_PREFIX:-}/bin/sh" ] ||
+           [ "$TI_PROC/$TI_PID/exe" -ef "${VWARD_ROOT_PREFIX:-}/opt/bin/sh" ] || return 1;;
+      *) [ "$TI_PROC/$TI_PID/exe" -ef "${VWARD_ROOT_PREFIX:-}$TI_BIN" ] || return 1;;
+    esac
+    tr '\000' '\n' 2>/dev/null < "$TI_PROC/$TI_PID/cmdline" | LC_ALL=C awk -v b="$TI_BIN" -v c="$TI_CONF" -v k="$TI_KIND" '
+      { arg[NR]=$0 }
+      END {
+        if(k=="p") ok=(NR==3 && arg[1]==b && arg[2]=="-f" && arg[3]==c)
+        if(k=="r") ok=(NR==2 && (arg[1]=="/bin/sh" || arg[1]=="/opt/bin/sh") && arg[2]==b)
+        if(k=="x") ok=(NR==4 && arg[1]==b && arg[2]=="run" && arg[3]=="-c" && arg[4]==c)
+        if(k=="a") ok=(NR==7 && arg[1]==b && arg[2]=="-i" && arg[4]=="-c" && arg[5]==c && arg[6]=="-s")
+        exit !ok
+      }'
+}
+
+target_signal()
+{
+    TS_ID=$1 TS_PID=$2 TS_BIRTH=$3 TS_ACTION=$4 TS_FILE=$5
+    TS_CURRENT=; IFS= read -r TS_CURRENT 2>/dev/null < "$TS_FILE" || return 1
+    [ "$TS_CURRENT" = "$TS_PID" ] && target_identity "$TS_ID" "$TS_PID" && [ "$TI_BIRTH" = "$TS_BIRTH" ] || return 1
+    case "$TS_ACTION" in TERM) kill "$TS_PID" 2>/dev/null;; KILL) kill -9 "$TS_PID" 2>/dev/null;; *) return 1;; esac
+}
+
 # check_leak ID PIDFILE LIMIT_KB
 check_leak()
 {
@@ -163,7 +207,7 @@ check_leak()
         eval "OVER_$1=0"
         return 0
     fi
-    kill "$L_PID" 2>/dev/null
+    target_identity "$1" "$L_PID" && target_signal "$1" "$L_PID" "$TI_BIRTH" TERM "$2" &&
     log_event "MEM_RESTART|$1|rss_kb=$RSS|limit_kb=$3"
     eval "OVER_$1=0"
 }
@@ -217,6 +261,8 @@ doh_note()
 # holds their lock for minutes and is no reason to look away).
 agh_watched()
 {
+    # Native VWARD DNS installations have no legacy service to supervise.
+    [ -x "$AGH_INIT" ] || return 1
     command -v vward_agh_ensure >/dev/null 2>&1 || return 1
     vward_component_enabled ads-privacy-guard || return 1
     # Switched off in «Компоненты» (fix.32): not started again.
@@ -323,13 +369,7 @@ start_of()
 # engine_of TUNNEL: the module (AmneziaWG or VLESS) that runs this tunnel.
 engine_of()
 {
-    for EK in "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}|${VWARD_VLESS_ENGINE_BIN:-$BIN_DIR/vward-vless-engine.sh}" \
-              "${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}|${VWARD_AWG_ENGINE_BIN:-$BIN_DIR/vward-awg-engine.sh}"; do
-        EB=${EK#*|}
-        [ -x "$EB" ] && awk -F '\t' -v n="$1" '$2 == n {f = 1} END {exit !f}' "${EK%%|*}/tunnels.tsv" 2>/dev/null || continue
-        echo "$EB"; return 0
-    done
-    return 1
+    vward_agent_engine "$1" "$BIN_DIR"
 }
 
 # restart_allowed NAME: at most RESTART_MAX starts of one program within an hour (fix.32). One
@@ -339,24 +379,36 @@ RESTART_DIR=${VWARD_RESTART_DIR:-/tmp/vward-restarts}
 RESTART_MAX=${VWARD_RESTART_MAX:-5}
 restart_allowed()
 {
-    mkdir -p "$RESTART_DIR" 2>/dev/null || return 0
-    RA_F="$RESTART_DIR/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
-    RA_NOW=$(date +%s)
-    RA_N=$(awk -v n="$RA_NOW" '$1 == "t" && $2 + 3600 > n {c++} END {print c + 0}' "$RA_F" 2>/dev/null)
-    if [ "${RA_N:-0}" -ge "$RESTART_MAX" ]; then
-        RA_TOLD=$(awk '$1 == "told" {print $2}' "$RA_F" 2>/dev/null | tail -n 1)
-        if [ $((RA_NOW - ${RA_TOLD:-0})) -ge 21600 ]; then
-            echo "told $RA_NOW" >> "$RA_F"
+    case "$1" in ''|*[!A-Za-z0-9._-]*) return 1;; esac
+    mkdir -p "$RESTART_DIR" 2>/dev/null || return 1
+    RA_F="$RESTART_DIR/$1"
+    RA_NOW=$(date +%s) || return 1
+    case "$RA_NOW:$RESTART_MAX" in *[!0-9:]*|:*|*:) return 1;; esac
+    RA_N=0 RA_TOLD=0
+    if [ -e "$RA_F" ] || [ -L "$RA_F" ]; then
+        [ -f "$RA_F" ] && [ ! -L "$RA_F" ] || return 1
+        RA_V=$(awk -v now="$RA_NOW" '
+          NF!=2 || $2 !~ /^[0-9]+$/ || length($2)>11 || $2>now || ($1!="t" && $1!="told") {bad=1}
+          $1=="t" && $2+3600>now {n++}
+          $1=="told"{t=$2}
+          END{if(bad) exit 1; printf "%d %.0f",n,t}' "$RA_F") || return 1
+        RA_N=${RA_V%% *} RA_TOLD=${RA_V##* }
+    fi
+    if [ "$RA_N" -ge "$RESTART_MAX" ]; then
+        if [ $((RA_NOW - RA_TOLD)) -ge 21600 ]; then
+            echo "told $RA_NOW" >> "$RA_F" || return 1
             log_event "RESTART_LIMIT|$1|starts_last_hour=$RA_N"
             command -v vward_note >/dev/null 2>&1 ||
                 { [ ! -r "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}" ] || . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"; } 2>/dev/null
             ! command -v vward_note >/dev/null 2>&1 || vward_note err "Компонент $1 остановлен" \
-                "За час он запускался $RA_N раз и снова останавливался. Агент компонентов больше не запускает его до следующего часа, чтобы не нагружать роутер. Подробности: Система → Журналы." utils
+                "За час выполнено попыток запуска: $RA_N. Следующая попытка возможна после освобождения лимита. Подробности: Система → Журналы." utils
         fi
         return 1
     fi
-    { awk -v n="$RA_NOW" '($1 == "t" && $2 + 3600 > n) || $1 == "told"' "$RA_F" 2>/dev/null; echo "t $RA_NOW"; } > "$RA_F.$$" && mv -f "$RA_F.$$" "$RA_F"
-    return 0
+    RA_IN=$RA_F; [ -e "$RA_IN" ] || RA_IN=/dev/null
+    awk -v n="$RA_NOW" '$1=="t" && $2+3600>n {print} $1=="told"{t=$2}
+        END{if(t+21600>n)print "told",t; print "t",n}' "$RA_IN" > "$RA_F.$$" &&
+        mv -f "$RA_F.$$" "$RA_F"
 }
 
 # agent_do REQUEST: what another agent asked for.
@@ -372,26 +424,35 @@ agent_do()
         restart:*)
             AN=${1#restart:}
             AF=$(pidfile_of "$AN") || return 1
+            vward_agent_acts components "restart:$AN" "Перезапустить $AN (просит $RQ_BY)" || return 0
+            AP=; [ ! -e "$AF" ] || { IFS= read -r AP 2>/dev/null < "$AF" && target_identity "$AN" "$AP"; } ||
+                { log_event "RESTART_HELD|$AN|identity_unverified"; return 1; }
+            AS=${TI_BIRTH:-}
             restart_allowed "$AN" || return 0
-            ! command -v vward_agent_acts >/dev/null 2>&1 ||
-                vward_agent_acts components "restart:$AN" "Перезапустить $AN (просит $RQ_BY)" || return 0
-            AP=
-            [ ! -r "$AF" ] || read -r AP < "$AF" || :
-            case "$AP" in ''|*[!0-9]*) ;; *)
-                kill "$AP" 2>/dev/null
+            if [ -n "$AP" ]; then
+                target_signal "$AN" "$AP" "$AS" TERM "$AF" || { log_event "RESTART_HELD|$AN|identity_or_signal"; return 1; }
                 AW=0
-                while kill -0 "$AP" 2>/dev/null && [ "$AW" -lt 5 ]; do sleep 1; AW=$((AW + 1)); done
-                kill -9 "$AP" 2>/dev/null ;;
-            esac
-            start_of "$AN"
-            log_event "RESTARTED|$AN|asked-by=$RQ_BY" ;;
+                while [ "$AW" -lt 5 ] && target_identity "$AN" "$AP" && [ "$TI_BIRTH" = "$AS" ]; do sleep 1; AW=$((AW + 1)); done
+                if target_identity "$AN" "$AP" && [ "$TI_BIRTH" = "$AS" ]; then
+                    target_signal "$AN" "$AP" "$AS" KILL "$AF" || { log_event "RESTART_HELD|$AN|identity_or_signal"; return 1; }
+                fi
+            fi
+            if start_of "$AN"; then log_event "RESTARTED|$AN|asked-by=$RQ_BY"
+            else AR=$?; log_event "RESTART_FAILED|$AN|rc=$AR|asked-by=$RQ_BY"; return "$AR"; fi ;;
         engine-restart:*|engine-kick:*)
             AT=${1#*:}
-            AB=$(engine_of "$AT") || return 0
             AO=restart; case "$1" in engine-kick:*) AO=kick ;; esac
+            vward_agent_acts network "$1" "Восстановить туннель $AT" &&
+                vward_agent_acts components "$1" "Запустить восстановление $AT" || return 0
+            AB=$(engine_of "$AT") || {
+                AR=$?; [ "$AR" != 75 ] || log_event "MODULE_HELD|$AT|owner_unverified"
+                return 0
+            }
             restart_allowed "module-$AT" || return 0
-            "$AB" "$AO" "$AT" </dev/null >/dev/null 2>&1
-            log_event "MODULE_$(echo "$AO" | tr 'a-z' 'A-Z')|$AT|asked-by=$RQ_BY" ;;
+            if AU=$("$AB" "$AO" "$AT" </dev/null 2>/dev/null); then
+                case "$AU" in *result=unchanged*) log_event "MODULE_UNCHANGED|$AT|asked-by=$RQ_BY";;
+                    *) log_event "MODULE_$(echo "$AO" | tr 'a-z' 'A-Z')|$AT|asked-by=$RQ_BY";; esac
+            else AR=$?; log_event "MODULE_FAILED|$AT|action=$AO|rc=$AR|asked-by=$RQ_BY"; return "$AR"; fi ;;
         *) return 64 ;;
     esac
 }
@@ -402,6 +463,7 @@ recover_interrupted_requests()
 {
     for RQ in "$REQ_DIR"/.running.*; do
         [ -f "$RQ" ] || continue
+        vward_agent_key "${RQ##*/.running.}" || continue
         log_event "AGENT_REQUEST_INTERRUPTED|${RQ##*/.running.}"
         rm -f "$RQ"
     done
@@ -437,6 +499,7 @@ process_requests()
 {
     for RQ in "$REQ_DIR"/*; do
         [ -f "$RQ" ] || continue
+        vward_agent_key "${RQ##*/}" || continue
         agent_process_request "$RQ" || return 0
     done
 }

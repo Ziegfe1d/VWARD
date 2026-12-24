@@ -1628,8 +1628,25 @@ vward_doh_alive()
     return "$_vda_r"
 }
 
+# Durable first-tunnel transaction is a routing admission interlock. It
+# outlives killed helpers/reboots; only the panel bind may read topology without
+# yielding route permissions. Do not treat a partially created link as ready.
+vward_first_tunnel_pending()
+{
+    [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending" ] ||
+        [ -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending" ]
+}
+
 vward_profile_load()
 {
+    _vp_unresolved_tunnel=0
+    vward_first_tunnel_pending && { vward_profile_error "first tunnel recovery pending"; return 1; }
+    _vward_profile_load_topology
+}
+
+_vward_profile_load_topology()
+{
+    _vp_unresolved_tunnel=0
     VWARD_RCI_BASE=${VWARD_RCI_BASE:-http://127.0.0.1:79/rci}
     VWARD_CONSOLE_PORT=${VWARD_CONSOLE_PORT:-8088}
 
@@ -1714,6 +1731,7 @@ vward_profile_load()
     [ "$VWARD_ADGUARD_PORT" -ge 1 ] && [ "$VWARD_ADGUARD_PORT" -le 65535 ] ||
         { vward_profile_error "AdGuard Home port must be 1..65535"; return 1; }
 
+    _vp_unresolved_tunnel=1
     if [ -z "${VWARD_TUNNEL_DEVICE:-}" ] || [ -z "${VWARD_TUNNEL_INTERFACE:-}" ]; then
         _vp_tunnel=
         [ -z "$_vp_devmap" ] || _vp_tunnel=$(vward_select_tunnel "$_vp_devmap")
@@ -1740,6 +1758,7 @@ vward_profile_load()
         { vward_profile_error "tunnel device is missing or ambiguous"; return 1; }
     vward_valid_ndm_name "$VWARD_TUNNEL_INTERFACE" || { vward_profile_error "invalid tunnel interface"; return 1; }
 
+    _vp_unresolved_tunnel=0
     if [ -n "$_vp_devmap" ]; then
         [ -n "${VWARD_WAN_INTERFACE:-}" ] ||
             VWARD_WAN_INTERFACE=$(vward_map_ndm_for_kernel "$_vp_devmap" "$VWARD_WAN_DEVICE")
@@ -1768,3 +1787,126 @@ vward_profile_load()
     export VWARD_TUNNEL_INTERFACE VWARD_POLICY_GROUP
     export VWARD_WAN_INTERFACE VWARD_LAN_DEVICE VWARD_LAN_INTERFACE
 }
+
+# Only the two values used by the local web listener; do not export a
+# "ready" routing profile. A failed discovery is not permission to bind to
+# WAN or to make a previously VPN-only request go direct.
+vward_console_bind_values()
+(
+    if ! _vward_profile_load_topology >/dev/null 2>&1; then
+        [ "${_vp_unresolved_tunnel:-0}" = 1 ] || return 1
+        vward_valid_ifname "${VWARD_LAN_DEVICE:-}" && vward_valid_ifname "${VWARD_WAN_DEVICE:-}" &&
+            [ "$VWARD_WAN_DEVICE" != "$VWARD_LAN_DEVICE" ] || return 1
+        _cb_name=${VWARD_LAN_INTERFACE:-}
+        [ -n "$_cb_name" ] || _cb_name=$(vward_map_ndm_for_kernel "${_vp_devmap:-}" "$VWARD_LAN_DEVICE")
+        vward_valid_ndm_name "$_cb_name" || return 1
+        _cb_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+        _cb_links=$(vward_rci_get show/interface 4) || return 1
+        printf '%s' "$_cb_links" | "$_cb_jq" -es --arg n "$_cb_name" '
+            length==1 and (.[0][$n] | .["security-level"]=="private" and (.type|ascii_downcase)=="bridge")' >/dev/null 2>&1 || return 1
+        _cb_sys=$(vward_rci_get "show/interface/system-name?name=$_cb_name" 3) || return 1
+        printf '%s' "$_cb_sys" | "$_cb_jq" -es --arg d "$VWARD_LAN_DEVICE" '
+            length==1 and (.[0] | (if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || return 1
+        _cb_addrs=$(ip -o -4 addr show scope global 2>/dev/null) || return 1
+        printf '%s\n' "$_cb_addrs" | awk -v d="$VWARD_LAN_DEVICE" -v ip="$VWARD_LAN_ADDRESS" '
+            $3=="inet" {split($4,a,"/"); if (a[1]==ip) {n++; if ($2==d) on=1}} END{exit !(on && n==1)}' || return 1
+    fi
+    vward_valid_ipv4 "${VWARD_LAN_ADDRESS:-}" || return 1
+    case "$VWARD_LAN_ADDRESS" in 0.*|255.255.255.255) return 1 ;; esac
+    case "${VWARD_CONSOLE_PORT:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$VWARD_CONSOLE_PORT" -ge 1024 ] && [ "$VWARD_CONSOLE_PORT" -le 65535 ] || return 1
+    printf '%s %s\n' "$VWARD_LAN_ADDRESS" "$VWARD_CONSOLE_PORT"
+)
+
+# Narrow onboarding capability, consumed only by installation/control-plane
+# checks. Never called by the normal routing, VPN or DNS writer loaders.
+# A missing mapping is not proof of no configured tunnel: require a fresh,
+# bounded RCI inventory and the local sysfs observation as well.
+vward_setup_values()
+(
+    if vward_profile_load >/dev/null 2>&1; then return 1; fi
+    [ "${_vp_unresolved_tunnel:-0}" = 1 ] && [ "${VWARD_SETUP_WAITING_VPN:-0}" = 1 ] || return 1
+    [ -f "$VWARD_DEVICE_CONFIG" ] && [ ! -L "$VWARD_DEVICE_CONFIG" ] &&
+        [ "$(grep -c '^VWARD_SETUP_WAITING_VPN=' "$VWARD_DEVICE_CONFIG")" = 1 ] &&
+        grep -qx 'VWARD_SETUP_WAITING_VPN=1' "$VWARD_DEVICE_CONFIG" || return 1
+    [ -z "${VWARD_TUNNEL_INTERFACE:-}" ] && [ -z "${VWARD_TUNNEL_DEVICE:-}" ] &&
+        [ -z "${VWARD_POLICY_GROUP:-}" ] || return 1
+    _sv_bind=$(vward_console_bind_values) || return 1
+    _sv_wan=${VWARD_WAN_INTERFACE:-}
+    [ -n "$_sv_wan" ] || _sv_wan=$(vward_map_ndm_for_kernel "${_vp_devmap:-}" "$VWARD_WAN_DEVICE")
+    vward_valid_ndm_name "$_sv_wan" || return 1
+    _sv_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    _sv_inv=$(vward_rci_get show/interface 4) || return 1
+    # Positive proof limited to recognized ordinary interface types. Unknown
+    # types, any hidden/unmapped VPN, or an incomplete inventory remain HOLD.
+    printf '%s' "$_sv_inv" | "$_sv_jq" -es --arg w "$_sv_wan" '
+        length==1 and (.[0] | type=="object" and length>1 and length<=128 and
+        (has($w) and .[$w]["security-level"]=="public") and
+        all(to_entries[]; (.key|test("^[A-Za-z0-9_./:-]+$")) and
+            (.value|type=="object") and ((.value.id // .key)==.key) and
+            ((.value.type|ascii_downcase) as $t |
+            ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    _sv_wn=$(vward_rci_get "show/interface/system-name?name=$_sv_wan" 3) || return 1
+    printf '%s' "$_sv_wn" | "$_sv_jq" -es --arg d "$VWARD_WAN_DEVICE" '
+        length==1 and (.[0] | (if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || return 1
+    [ "$(vward_discover_wan_device)" = "$VWARD_WAN_DEVICE" ] || return 1
+    [ -d "$VWARD_SYSFS_NET" ] || return 1
+    for _sv_if in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$_sv_if" ] && [ -r "$_sv_if/uevent" ] || return 1
+        [ "${_sv_if##*/}" = "$VWARD_WAN_DEVICE" ] && continue
+        vward_is_tunnel_sysfs "${_sv_if##*/}" && return 1
+    done
+    printf '%s %s %s\n' "$_sv_bind" "$_sv_wan" "$VWARD_WAN_DEVICE"
+)
+
+# Only a genuinely new setup is eligible: a complete native image that
+# independently agrees with startup and has no routed/protected dependencies.
+# Nothing is migrated, removed, saved or written to Keenetic. On uncertain
+# framing (including known older firmware reads), HOLD rather than claim safe.
+vward_setup_native_read()
+(
+    command -v timeout >/dev/null 2>&1 || return 1
+    case "$1" in 'show running-config'|'more flash:startup-config') ;; *) return 1 ;; esac
+    case "$3" in zero|frame) ;; *) return 1 ;; esac
+    umask 077
+    (ulimit -f 1024 || exit 1; timeout 4 "${VWARD_NDMC:-ndmc}" -c "$1") > "$2.raw" 2>"$2.err" || return 1
+    [ ! -s "$2.err" ] && [ "$(wc -c < "$2.raw")" -lt 524288 ] || return 1
+    sed 's/\r$//' "$2.raw" > "$2" || return 1
+    LC_ALL=C awk -v empty="$3" '
+        length($0)>8192 || NR>16384 {bad=1}
+        /^! [$][$][$] Model: / {model++}
+        /^system([[:space:]]|$)/ {sys++}
+        /^interface[[:space:]]/ {iface++}
+        NF {last=$0; low=tolower($0)}
+        low ~ /^[[:space:]]*(error:|unknown command|access denied|--more--|[.][.][.]|([a-z0-9_]+::)+[a-z0-9_]+[[:space:]]+(error|warning|failed))/ {bad=1}
+        empty=="zero" {
+            if ($1=="route" && $2=="object-group") bad=1
+            if (($1=="ip" || $1=="ipv6") && $2=="route") bad=1
+            if ($1=="object-group" && $2=="fqdn") bad=1
+            if ($1=="no" && (($2=="ip" || $2=="ipv6") && $3=="route")) bad=1
+            if ($1=="interface" && tolower($2)~/(wireguard|opkgtun|openvpn|sstp|pptp|l2tp|ipsec|ike|proxy)/) bad=1
+            if (tolower($0)~/adaptiveauto|force-vpn|auto reject/) bad=1
+        }
+        END {exit !(model==1 && sys==1 && iface>0 && last=="!" && !bad)}
+    ' "$2" || return 1
+    rm -f "$2.raw" "$2.err"
+)
+
+vward_setup_native_clear()
+(
+    umask 077
+    _sc=$(mktemp -d "${TMPDIR:-/tmp}/vward-setup-proof.XXXXXX") || return 1
+    trap 'rm -rf "$_sc"' EXIT HUP INT TERM
+    vward_setup_native_read 'show running-config' "$_sc/a" zero &&
+        vward_setup_native_read 'more flash:startup-config' "$_sc/b" zero &&
+        vward_setup_native_read 'show running-config' "$_sc/c" zero &&
+        cmp -s "$_sc/a" "$_sc/b" && cmp -s "$_sc/a" "$_sc/c" || return 1
+    # A configured interface absent from current RCI may be a lost/custom-named
+    # tunnel. Do not equate omission with no dependencies.
+    _sc_inv=$(vward_rci_get show/interface 4) || return 1
+    _sc_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    printf '%s' "$_sc_inv" | "$_sc_jq" -ers 'select(length==1 and (.[0]|type=="object" and length>1 and length<=128))|.[0]|keys[]' > "$_sc/interfaces" || return 1
+    LC_ALL=C awk 'NR==FNR {known[$0]=1; next}
+        /^interface / {if (NF!=2 || !($2 in known) || seen[$2]++) bad=1}
+        END {exit bad?1:0}' "$_sc/interfaces" "$_sc/a"
+)

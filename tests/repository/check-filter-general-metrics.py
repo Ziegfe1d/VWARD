@@ -15,11 +15,15 @@ with tempfile.TemporaryDirectory() as td:
             VWARD_RCI_BASE='http://127.0.0.1:1',JQ='/usr/bin/jq')
         o=subprocess.check_output(['sh',str(root/'web/cgi-bin/api.cgi')],env=env)
         return json.loads(o.split(b'\n\n',1)[1])['filter_metrics']
-    assert call(base)==base
+    assert call(base)==dict(base,coverage="listener_only")
     part=dict(base,identity='direct_binding_partial',total=7,blocked=3,devices=[dict(id=11,total=2,blocked=2)])
-    assert call(part)==part
+    assert call(part)==dict(part,coverage="listener_only")
     assert call(dict(part,devices=[dict(id=11,total=2,blocked=1)])) is None
     assert call(dict(base,generation='')) is None
     assert call(dict(base,unknown_total=4)) is None
-    raw=dict(base,device_mac='sensitive',native_active=True,client_verified=True);assert call(raw)==base
-    print('GLOBAL_FILTER_CGI=PASS (six cases)')
+    raw=dict(base,device_mac='sensitive',native_active=True,client_verified=True,coverage='all_clients');assert call(raw)==dict(base,coverage='listener_only')
+    held=dict(base,enabled=False,generation='hold')
+    assert call(held)==dict(held,coverage='listener_only')
+    assert call(dict(held,enabled=True)) is None
+    assert call(dict(held,identity='direct_binding_partial')) is None
+    print('GLOBAL_FILTER_CGI=PASS (nine cases)')

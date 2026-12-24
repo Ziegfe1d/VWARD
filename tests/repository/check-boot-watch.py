@@ -124,12 +124,17 @@ with tempfile.TemporaryDirectory() as tmp:
     for pid, rss in ((4242, 20000), (4343, 9000)):
         (tmp / f"proc/{pid}").mkdir(parents=True)
         (tmp / f"proc/{pid}/status").write_text(f"Name:\tsh\nVmRSS:\t   {rss} kB\n")
+    (tmp / "bin").mkdir()
+    (tmp / "bin/sh").touch()
+    (tmp / "proc/4242/exe").symlink_to(tmp / "bin/sh")
+    (tmp / "proc/4242/stat").write_text("4242 (sh) S " + "0 " * 18 + "1234 0\n")
+    (tmp / "proc/4242/cmdline").write_bytes(b"/bin/sh\0/opt/bin/vward-route-engine.sh\0")
     (tmp / "run/awg-engine").mkdir(parents=True)
     (tmp / "run/route-engine.pid").write_text("4242\n")
     (tmp / "run/awg-engine/t0.pid").write_text("4343\n")
     meminfo = tmp / "proc/meminfo"
     harness = tmp / "m.sh"
-    harness.write_text(f"""VWARD_PROC="{tmp}/proc" VWARD_RUN_DIR="{tmp}/run" CONSOLE_PIDFILE="{tmp}/none"
+    harness.write_text(f"""VWARD_ROOT_PREFIX="{tmp}" VWARD_PROC="{tmp}/proc" VWARD_RUN_DIR="{tmp}/run" CONSOLE_PIDFILE="{tmp}/none"
 log_event() {{ echo "$*"; }}
 kill() {{ echo "KILL $*"; }}
 {MEM}

@@ -664,6 +664,10 @@ func standaloneDoHTLS(t *testing.T, cgi bool) {
 				dispatch.fallback = fs
 				second.fail.Store(false)
 			}
+			if fs == nil {
+				fs = &frontDoHFallback{origin: map[string]bool{}, states: map[string]*scopedFallbackState{}}
+				dispatch.fallback = fs
+			}
 			l := &frontLive{}
 			l.swap(dispatch)
 			fc := &globalFilterController{state: globalFilterState{rules: policy, generation: "manual"}}
@@ -741,6 +745,23 @@ func standaloneDoHTLS(t *testing.T, cgi bool) {
 				askFront("one.ab.test.", "203.0.113.8")
 			} else {
 				askFront("one.ab.test.", "fail")
+				if fs != nil && ((scenario.mode == "isp" && scenario.vpn) || (scenario.mode == "vpn" && !scenario.vpn)) {
+					if fs.observed["first"].state != "cross_exit_hold" {
+						t.Fatalf("confirmed opposite exit unavailable: %+v", fs.observed)
+					}
+					dispatch.nativeChecked = time.Now()
+					owner := frontOwner{"LAN", "Profile"}
+					report, ok := buildFrontDoHReport(dispatch, owner, "stamp", "fixture", 3, time.Now())
+					if !ok || !validateFrontDoHReport(report, owner, dispatch.selection, "stamp", time.Now().Unix()) || report.States["first"] != "cross_exit_hold" {
+						t.Fatalf("cross-exit unavailable receipt unverified: %+v", report)
+					}
+					second.fail.Store(false)
+					sample()
+					askFront("one.ab.test.", "192.0.2.2")
+					if fs.observed["first"].state != "doh" {
+						t.Fatal("selected DoH recovery not reported")
+					}
+				}
 			}
 			askFront("two.ab.test.", "fail")
 			askFront("ads.one.ab.test.", "block")

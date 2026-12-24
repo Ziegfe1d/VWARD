@@ -102,7 +102,7 @@ func TestDeviceProfilesActualListeners(t *testing.T) {
 	}
 	// The production admission adapter is tested separately; adversarially return
 	// a UID even for UDP here to verify the stock listener cannot trust it.
-	gate := func(a netip.Addr, tcp bool) (bool, filtermeter.ID) {
+	gate := func(a netip.Addr, transport directTransportEvidence) (bool, filtermeter.ID) {
 		switch a.String() {
 		case "127.0.0.3":
 			return true, 11

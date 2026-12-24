@@ -38,6 +38,9 @@ type NetProber struct {
 	resolver *net.Resolver
 	Lookup   func(ctx context.Context, host string) ([]net.IP, error)
 	Port     string
+	// Optional cap for maintenance probes, including received TLS framing.
+	// Foreground probes retain their existing behavior.
+	ReceiveLimit int
 	// ViaLookup replaces LookupVia (tests).
 	ViaLookup func(ctx context.Context, host, dev string) []net.IP
 	mu        sync.Mutex
@@ -95,13 +98,35 @@ func (p *NetProber) measured(dev string, d time.Duration) {
 // readCount: the bytes read from the server, TLS included.
 type readCount struct {
 	net.Conn
-	n int
+	n, limit  int
+	exhausted bool
+	deadline  time.Time
 }
 
 func (c *readCount) Read(b []byte) (int, error) {
+	if c.limit > 0 {
+		left := c.limit - c.n
+		if left <= 0 {
+			c.exhausted = true
+			return 0, errors.New("background receive budget exhausted")
+		}
+		if len(b) > left {
+			b = b[:left]
+		}
+	}
 	n, err := c.Conn.Read(b)
 	c.n += n
 	return n, err
+}
+func (c *readCount) boundDeadline(t time.Time) time.Time {
+	if !c.deadline.IsZero() && (t.IsZero() || t.After(c.deadline)) {
+		return c.deadline
+	}
+	return t
+}
+func (c *readCount) SetDeadline(t time.Time) error { return c.Conn.SetDeadline(c.boundDeadline(t)) }
+func (c *readCount) SetReadDeadline(t time.Time) error {
+	return c.Conn.SetReadDeadline(c.boundDeadline(t))
 }
 
 // NewProber: dns "" uses /etc/resolv.conf (the router's own DNS).
@@ -225,7 +250,7 @@ func (p *NetProber) ProbeWANFunction(ctx context.Context, host, dev, path string
 	return p.probeAt(ctx, host, dev, path, ips)
 }
 
-func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []net.IP) ProbeResult {
+func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []net.IP) (verdict ProbeResult) {
 	// 0.0.0.0 from DNS: a DNS filter blocks the name (AdGuard Home, the provider) -
 	// an advert or a tracker, not a site VPN would open: never a reason for a route
 	// (ad.doubleclick.net, api.mixpanel.com in the owner's autopick, 12.11.2026).
@@ -243,7 +268,17 @@ func (p *NetProber) probeAt(ctx context.Context, host, dev, path string, ips []n
 		return classify(err, "connect")
 	}
 	p.measured(dev, time.Since(started))
-	raw := &readCount{Conn: nc}
+	raw := &readCount{Conn: nc, limit: p.ReceiveLimit}
+	if p.ReceiveLimit > 0 {
+		raw.deadline, _ = ctx.Deadline()
+		defer func() {
+			if raw.exhausted {
+				verdict = ProbeResult{Unknown, "background byte budget exhausted"}
+			} else if ctx.Err() != nil {
+				verdict = ProbeResult{Unknown, "background time budget exhausted"}
+			}
+		}()
+	}
 	defer raw.Close()
 	_ = raw.SetDeadline(time.Now().Add(q))
 	hctx, hcancel := context.WithTimeout(ctx, q)

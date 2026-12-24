@@ -74,6 +74,8 @@ for URL do :; done
 case "$URL" in
   */show/interface) cat "{tmp}/interface.json" ;;
   */show/interface?name=*) if [ -e "{tmp}/nohs" ]; then echo '{{"id":"x","state":"up","link":"up","wireguard":{{"peer":[{{"online":false}}]}}}}'; else echo '{{"id":"x","state":"up","link":"up","wireguard":{{"peer":[{{"online":true,"last-handshake":3}}]}}}}'; fi ;;
+  */show/interface/system-name?name=Wireguard1) echo '"nwg1"' ;;
+  */show/interface/system-name?name=Wireguard2) echo '"nwg2"' ;;
   */show/interface/system-name?name=*) echo '"nwg0"' ;;
   */rci/) cat >/dev/null; echo '[{{"parse":{{"status":[{{"status":"message"}}]}}}}]' ;;
   *) exit 22 ;;
@@ -268,6 +270,73 @@ esac
     if not (tmp / "audit.log").read_text().count("engine instead"):
         fail("the switch to the engine is in the audit log")
 
+    # The configured default is not necessarily still on the router. A cached/profile
+    # name alone must never authorize removal or disabling of the last real tunnel.
+    import json
+    inv_file = tmp / "interface.json"
+    default = {"id":"Wireguard1", "type":"Wireguard", "state":"up", "link":"up", "summary":{"layer":{"conf":"running"}}}
+    candidate = {"id":"Wireguard2", "type":"Wireguard", "state":"up", "link":"up"}
+    old_profile = devconf.read_bytes()
+    devconf.write_text(devconf.read_text() + "VWARD_TUNNEL_DEVICE=nwg1\n")
+    for label, other in (("absent", None), ("wrong type", default | {"type":"Bridge"}),
+                         ("disabled", default | {"summary":{"layer":{"conf":"disabled"}}}),
+                         ("down", default | {"link":"down"}), ("unknown", default | {"state":None}),
+                         ("alias", default | {"id":"Wireguard2"})):
+        inv_file.write_text(json.dumps({"Wireguard2":candidate} | ({} if other is None else {"Wireguard1":other})))
+        for args in (("tunnel-state","down","Wireguard2"), ("tunnel-delete","Wireguard2","bypass")):
+            before = (cfg.read_bytes(), (tmp/"engine.log").read_bytes(), devconf.read_bytes())
+            cmdlog = tmp/"running.cfg.log"; off = cmdlog.stat().st_size
+            out, r = run(*args)
+            if out != "error=tunnel_survivor_unverified" or r.returncode != 75:
+                fail(f"{label} {args[:2]}: wanted HOLD, got {out}")
+            if before != (cfg.read_bytes(), (tmp/"engine.log").read_bytes(), devconf.read_bytes()) or any(
+                not line.startswith("show ") for line in cmdlog.read_text()[off:].splitlines()):
+                fail(f"{label}: modified state")
+    devconf.write_bytes(old_profile)
+    inv_file.write_text(json.dumps({"Wireguard1":default, "Wireguard2":candidate}))
+    (tmp / "map.tsv").unlink(missing_ok=True)
+    # Module actions must not imply WAN and must prove a surviving VPN before
+    # moving a single dependency. Keep the pending record of legacy "direct" jobs.
+    env.update({"VWARD_COMPONENT_OP_LOCK":str(tmp/"comp.lock"),
+                "VWARD_COMPONENT_STATE":str(tmp/"components")})
+    (tmp/"components").mkdir()
+    (tmp/"etc/awg/tunnels.tsv").write_text("0\tWireguard2\t-\tFixture\n")
+    devconf.write_text(devconf.read_text() + "VWARD_TUNNEL_DEVICE=nwg1\n")
+    pending=tmp/"etc/component-ops/pending"
+    def refuse_unchanged(args,error,rc):
+        before=(cfg.read_bytes(),(tmp/"engine.log").read_bytes(),devconf.read_bytes())
+        log=tmp/"running.cfg.log"; off=log.stat().st_size
+        before_pending=pending.read_bytes() if pending.exists() else None
+        out,r=run(*args)
+        if out!=error or r.returncode!=rc:
+            fail(f"{args}: expected {error}/{rc}, got {out}/{r.returncode}")
+        if before!=(cfg.read_bytes(),(tmp/"engine.log").read_bytes(),devconf.read_bytes()) or any(
+            not line.startswith("show ") for line in log.read_text()[off:].splitlines()):
+            fail(f"{args}: modified router/engine/profile")
+        if (pending.read_bytes() if pending.exists() else None)!=before_pending:
+            fail(f"{args}: recovery state changed")
+        if any((tmp/"components").iterdir()):
+            fail(f"{args}: module flags changed")
+    refuse_unchanged(("module-component","awg","disable","direct"),"error=default_tunnel_in_module",64)
+    inv_file.write_text(json.dumps({"Wireguard2":candidate}))
+    refuse_unchanged(("module-component","awg","disable"),"error=tunnel_survivor_unverified",75)
+    inv_file.write_text(json.dumps({"Wireguard1":default,"Wireguard2":candidate}))
+    # The old migration loses the reject flag; it must not even start.
+    oldcfg=cfg.read_bytes()
+    for opts in ("auto reject","auto unknown"):
+        cfg.write_bytes(oldcfg + (f"\ndns-proxy\n    route object-group Protected Wireguard2 {opts}\n!\n").encode())
+        refuse_unchanged(("module-component","awg","disable"),"error=tunnel_route_policy_unverified",75)
+        refuse_unchanged(("tunnel-delete","Wireguard2","vpn","move"),"error=tunnel_route_policy_unverified",75)
+        refuse_unchanged(("tunnel-delete","Wireguard2","bypass"),"error=tunnel_route_policy_unverified",75)
+    cfg.write_bytes(oldcfg + b"\ndns-proxy\n    route object-group Protected Wireguard2 auto\n    route object-group protected Wireguard1 auto reject\n!\n")
+    refuse_unchanged(("tunnel-delete","Wireguard2","vpn","move"),"error=tunnel_route_policy_unverified",75)
+    cfg.write_bytes(oldcfg)
+    pending.parent.mkdir(exist_ok=True)
+    pending.write_text("op=module-awg-disable direct\nat=1234\n")
+    refuse_unchanged(("component-recover","run"),"error=default_tunnel_in_module",64)
+    pending.unlink()
+    (tmp/"etc/awg/tunnels.tsv").unlink()
+    devconf.write_bytes(old_profile)
     # Switching off: the default tunnel stays; an ordinary one goes down and is saved.
     out, _ = run("tunnel-state", "down", "Wireguard1")
     if out != "error=main_tunnel":

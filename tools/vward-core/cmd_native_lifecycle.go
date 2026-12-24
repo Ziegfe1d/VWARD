@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domaininventory"
+
 	lc "github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domainlifecycle"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
@@ -35,6 +39,16 @@ func nativeLifecycleRequest(s lc.State) (lc.Request, lc.Result) {
 		groups = append(groups, g)
 	}
 	sort.Strings(groups)
+	if _, ok := domaininventory.CurrentSummary(m, nil); !ok {
+		return lc.Request{}, lc.Result{State: "hold", Reason: "native_inventory_unverified"}
+	}
+	incumbents := map[string]bool{}
+	for _, id := range s.Bindings {
+		incumbents[id] = true
+	}
+	checks := 0
+	var savedReq lc.Request
+	var saved lc.Result
 	for _, g := range groups {
 		x := m.Groups[g]
 		if x == nil {
@@ -47,68 +61,166 @@ func nativeLifecycleRequest(s lc.State) (lc.Request, lc.Result) {
 			}
 			// The destination must already have an explicit service binding; an
 			// inferred catalog affiliation does not grant route selection authority.
-			found := false
-			for _, bound := range s.Bindings {
-				if id == bound {
-					found = true
-					break
-				}
+			if !incumbents[id] || s.Locks[g] {
+				continue
 			}
-			if !found {
+			// Bound deep overlap, membership and retirement-image work on constrained routers.
+			checks++
+			if checks > 16 {
+				return lc.Request{}, lc.Result{State: "hold", Reason: "candidate_budget_exceeded"}
+			}
+			if nativeStageExcluded(m, h) {
 				continue
 			}
 			req := lc.Request{Op: "move", Group: g, Domain: h}
-			p := lc.Preview(s, req)
+			p := lc.PreviewMembershipStage(s, req)
 			if p.State == "planned" {
-				return req, p
+				if len(p.Phases[0].Commands) > 0 {
+					return req, p
+				}
+				if saved.State == "" {
+					savedReq, saved = req, p
+				}
 			}
 		}
 	}
+	if saved.State != "" {
+		return savedReq, saved
+	}
 	return lc.Request{}, lc.Result{State: "hold", Reason: "no_safe_exact_move"}
+}
+
+// A documented exclusion, including a narrower subdomain, is never
+// reinterpreted as permission to broaden another group's route.
+func nativeStageExcluded(m *ndm.Model, host string) bool {
+	for _, g := range m.Groups {
+		for _, d := range g.Exclude {
+			if detachedOverlap(d, host) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // A fresh complete configuration pair excludes unsaved edits; narrow RCI is
 // still independently compared, so a truncated full read cannot authorize
 // deletion. Local ownership claims and list preferences are conservative vetoes.
-func nativeLifecycleImage(ctx context.Context, r *router.RCI, f *adaptiveFlags, inputs *serviceInputs, paths own.Paths) (lc.State, *ndm.Model, error) {
+func nativeLifecycleImage(raw string, m *ndm.Model, f *adaptiveFlags, paths own.Paths, claimBase *ndm.Model) (lc.State, error) {
 	empty := lc.State{}
-	if inputs == nil || r.C.Addr != "127.0.0.1:79" {
-		return empty, nil, fmt.Errorf("service_bindings_unavailable")
+	// Panel authority and device policy must be readable from their normal
+	// owner-controlled locations; ignore neither a broken symlink nor ambiguity.
+	if _, e := detachedDir(paths.Etc, true); e != nil {
+		return empty, e
 	}
-	read := router.New(rci.New(r.C.Addr, true), true)
-	read.C.Timeout = 2 * time.Second
-	raw, err := domaininventory.NativeConfigurationPair(ctx, func() (string, error) { return domaininventory.NativeRunningConfiguration(ctx) })
-	if err != nil {
-		return empty, nil, err
+	for _, n := range []string{"services", "services/owned", "route-engine", "route-engine/domain-lists", "route-engine/domain-lists.dns"} {
+		if _, e := detachedDir(filepath.Join(paths.Etc, n), false); e != nil {
+			return empty, e
+		}
 	}
-	m := ndm.ParseRunning(raw)
-	narrow, err := read.Read([]string{"groups", "routes", "doh"})
-	if err != nil || !sameLifecycleScope(m, narrow) {
-		return empty, nil, fmt.Errorf("running_scope_changed")
+	for _, n := range []string{"services/enabled.tsv", "route-engine/domain-lists.conf"} {
+		if _, e := detachedFile(filepath.Join(paths.Etc, n), false, false); e != nil {
+			return empty, e
+		}
+	}
+	device, e := detachedFile(filepath.Join(paths.Etc, "device.conf"), true, true)
+	if e != nil {
+		return empty, e
+	}
+	profile, e := detachedAssignments(device)
+	if e != nil || !detachedName.MatchString(profile["vward_policy_group"]) || !strings.EqualFold(profile["vward_tunnel_interface"], f.tunDev) || (profile["vward_rci_base"] != "" && profile["vward_rci_base"] != "http://127.0.0.1:79/rci") {
+		return empty, fmt.Errorf("device_profile_unverified")
+	}
+	prefText, e := detachedFile(filepath.Join(paths.Etc, "route-engine/domain-lists.conf"), false, false)
+	if e != nil {
+		return empty, e
+	}
+	prefs, e := detachedAssignments(prefText)
+	if e != nil {
+		return empty, e
+	}
+	for k, v := range prefs {
+		if v != "1" && v != "0" {
+			return empty, fmt.Errorf("list_preferences_unverified")
+		}
+		if k == "service_adopt" {
+			if v == "0" {
+				return empty, fmt.Errorf("automatic_membership_disabled")
+			}
+			continue
+		}
+		kind, g, ok := strings.Cut(k, ".")
+		if !ok || (kind != "managed" && kind != "watch") || !detachedName.MatchString(g) {
+			return empty, fmt.Errorf("list_preferences_unverified")
+		}
+	}
+	inputs, err := loadServiceInputs(f.serviceCatalog, f.serviceBindings)
+	if err != nil || inputs == nil {
+		return empty, fmt.Errorf("service_bindings_unavailable")
 	}
 	entries, err := readServiceCatalogEntries(f.serviceCatalog)
 	if err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	sels, err := readServiceSelections(paths)
 	if err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	s := lc.State{Format: lc.Format, Complete: true, CatalogComplete: true, Generation: lc.Digest(raw), BaseRunning: raw, BaseSaved: raw, Catalog: entries, Bindings: map[string]string{}, Policies: map[string]lc.Policy{}, References: map[string][]string{}, Locks: map[string]bool{}, Pins: map[string]bool{}}
+	intentFile := filepath.Join(paths.Etc, "doh-service-intents.private")
+	intents, e := detachedFile(intentFile, false, true)
+	if e != nil {
+		return empty, e
+	}
+	if intents == "" {
+		if _, e := os.Lstat(intentFile); !os.IsNotExist(e) {
+			return empty, fmt.Errorf("doh_intent_unverified")
+		}
+	}
+	endpoints, e := detachedFile(filepath.Join(paths.Etc, "doh-catalog.private"), false, true)
+	if e != nil {
+		return empty, e
+	}
+	activeCatalog := entries
+	if intents != "" {
+		const ap = "/opt/var/lib/vward/services/catalog.json"
+		st, ae := os.Lstat(ap)
+		if ae == nil {
+			if !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 {
+				return empty, fmt.Errorf("doh_catalog_unverified")
+			}
+			activeCatalog, ae = readServiceCatalogEntries(ap)
+		}
+		if ae != nil && !os.IsNotExist(ae) {
+			return empty, ae
+		}
+	}
+	if m == nil {
+		return empty, fmt.Errorf("native_inventory_unverified")
+	}
+	if claimBase == nil {
+		claimBase = m
+	}
 	for g := range m.Groups {
 		s.References[g] = []string{}
-		if !m.GroupHasOnlyRouteReference(g) || own.CheckAutomaticGroupCleanup(paths, g) != nil {
+		if !m.GroupHasOnlyRouteReference(g) {
 			s.Locks[g] = true
 			s.References[g] = []string{"additional_or_unknown_reference"}
 		}
 	}
+	counts := map[string]int{}
+	for _, sel := range sels {
+		counts[strings.ToLower(sel.group)]++
+	}
+	claims := map[string]bool{}
 	for id, sel := range sels {
-		if sel.pin != "auto" || s.Bindings[sel.group] != "" {
+		if strings.EqualFold(sel.group, profile["vward_policy_group"]) || !detachedName.MatchString(sel.group) || prefs["managed."+strings.ToLower(sel.group)] == "0" || prefs["watch."+strings.ToLower(sel.group)] != "" || m.Groups[sel.group] == nil || counts[strings.ToLower(sel.group)] != 1 || (sel.pin != "auto" && !strings.EqualFold(sel.pin, f.tunDev)) || s.Bindings[sel.group] != "" || own.CheckStagedMembership(paths, claimBase, sel.group) != nil {
 			s.Locks[sel.group] = true
 			continue
 		}
+		claims[sel.group], _ = own.Claim(paths, claimBase, sel.group)
 		rs := m.RoutesOf(sel.group)
-		if len(rs) != 1 || rs[0].Options != "auto" || !strings.EqualFold(rs[0].Target, f.tunDev) {
+		if len(rs) != 1 || (rs[0].Options != "auto" && rs[0].Options != ndm.GlobalDNSRouteExclusiveOptions) || !strings.EqualFold(rs[0].Target, f.tunDev) {
 			s.Locks[sel.group] = true
 			continue
 		}
@@ -117,18 +229,34 @@ func nativeLifecycleImage(ctx context.Context, r *router.RCI, f *adaptiveFlags, 
 			continue
 		}
 		var required []string
+		guardNames := slices.Clone(m.Groups[sel.group].Include)
 		for _, d := range input.Dependencies {
-			if d.Required && !d.Excluded {
+			if d.Excluded {
+				s.Pins[sel.group+":"+d.Host] = true
+				continue
+			}
+			guardNames = append(guardNames, d.Host)
+			if d.Required {
 				required = append(required, d.Host)
 			}
 		}
-		if len(required) == 0 {
+		if len(required) == 0 || bootstrapDoHGuard(intents, endpoints, activeCatalog, id, guardNames) != nil {
+			s.Locks[sel.group] = true
 			continue
 		}
 		s.Bindings[sel.group] = id
 		s.Policies[id] = lc.Policy{Mode: "auto", Target: rs[0].Target, Required: required}
 	}
-	return s, m, nil
+	s.Authority = lc.Digest([]any{selsToStrings(sels), inputs.byID, intents, endpoints, activeCatalog, claims, profile["vward_policy_group"], profile["vward_tunnel_interface"], prefs})
+	return s, nil
+}
+
+func selsToStrings(sels map[string]serviceSelection) map[string]string {
+	out := map[string]string{}
+	for id, sel := range sels {
+		out[id] = sel.group + "\t" + sel.pin
+	}
+	return out
 }
 
 // Saved readback, not a save ACK, authorizes the next phase. Only membership
@@ -146,136 +274,187 @@ func nativeLifecycleMove(ctx context.Context, r *router.RCI, j *journal.Journal,
 	if err != nil || len(sels) < 2 || inputs == nil {
 		return hold("no_selected_move")
 	}
-	candidate := false
+	candidate, already := false, false
 	for id, sel := range sels {
-		if sel.pin != "auto" || working.Groups[sel.group] == nil {
+		if (sel.pin != "auto" && !strings.EqualFold(sel.pin, f.tunDev)) || working.Groups[sel.group] == nil {
 			continue
 		}
 		for _, h := range working.Groups[sel.group].Include {
 			other, why := inputs.catalog.MemberService(h)
-			if why == "" && other != "" && other != id && sels[other].pin == "auto" {
+			if why == "" && other != "" && other != id && (sels[other].pin == "auto" || strings.EqualFold(sels[other].pin, f.tunDev)) {
+				if d := working.Groups[sels[other].group]; d != nil && slices.Contains(d.Include, h) {
+					already = true
+					continue
+				}
 				candidate = true
 				break
 			}
 		}
 	}
 	if !candidate {
+		if already {
+			return hold("member_present_forwarding_unverified")
+		}
 		return hold("no_selected_move")
 	}
-	s, m, err := nativeLifecycleImage(ctx, r, f, inputs, paths)
-	if err != nil || !sameLifecycleScope(m, working) {
+	// Even a destination-only insert is a native write. Use the same S91
+	// admission, update barrier and route lock as ordinary service operations.
+	if f.serviceEntry == "" || r.C.Addr != "127.0.0.1:79" || !enabled() {
+		return hold("routing_admission_unavailable")
+	}
+	out, e := dispatchServiceOperationOutput(f.serviceEntry, serviceOperation{Kind: "stage-list-destination", Tunnel: f.tunDev})
+	if e != nil {
+		return hold("routing_admission_unavailable")
+	}
+	state, reason, ok := strings.Cut(out, " ")
+	if !ok {
+		return hold("stage_receipt_unverified")
+	}
+	if state == "destination_saved" && reason == "forwarding_proof_unavailable" {
+		return lc.Result{State: state, Reason: reason}
+	}
+	if state == "hold" {
+		switch reason {
+		case "destination_saved_waiting_forwarding_proof", "native_write_unconfirmed", "inventory_changed", "native_inventory_unverified", "no_safe_exact_move", "candidate_budget_exceeded", "parent_coverage_only", "journal_blocked", "local_authority_unverified", "mode_changed":
+			return hold(reason)
+		}
+	}
+	return hold("stage_receipt_unverified")
+}
+
+// Under the stock S91 lock. Only an exact additive destination phase is expressible.
+// No fixture flag, endpoint override, or externally supplied route proof.
+type nativeStageBackend interface {
+	detachedListBackend
+	Saved(context.Context) (string, error)
+}
+
+func (b nativeDetachedBackend) Saved(ctx context.Context) (string, error) {
+	return domaininventory.NativeSavedConfiguration(ctx)
+}
+
+func runNativeDestination(ctx context.Context, b nativeStageBackend, j *journal.Journal, view func(string, *ndm.Model, *ndm.Model) (lc.State, error), enabled func() bool, advance func(*ndm.Model, *ndm.Model, string) error) lc.Result {
+	hold := func(s string) lc.Result { return lc.Result{State: "hold", Reason: s} }
+	if !enabled() || ctx.Err() != nil {
+		return hold("mode_changed")
+	}
+	if j.Gate() != nil {
+		return hold("journal_blocked")
+	}
+	raw, pre, e := b.Snapshot(ctx)
+	if e != nil || pre == nil {
 		return hold("native_inventory_unverified")
+	}
+	s, e := view(raw, pre, nil)
+	if e != nil {
+		return hold("local_authority_unverified")
 	}
 	req, p := nativeLifecycleRequest(s)
 	if p.State != "planned" {
 		return p
 	}
-	wroteDestination := false
-	for i, phase := range p.Phases {
-		if !enabled() || ctx.Err() != nil {
-			return hold("mode_changed")
+	if len(p.Phases) != 1 {
+		return hold("no_safe_exact_move")
+	}
+	phase := p.Phases[0]
+	dst := phase.Group
+	cmd := "object-group fqdn " + dst + " include " + req.Domain
+	if dst == req.Group || !pre.GroupHasOnlyRouteReference(dst) || !pre.GroupHasOnlyRouteReference(req.Group) {
+		return hold("inventory_changed")
+	}
+	if len(phase.Commands) == 0 {
+		if pre.Groups[dst] == nil || !slices.Contains(pre.Groups[dst].Include, req.Domain) {
+			return hold("parent_coverage_only")
 		}
-		fresh, pre, err := nativeLifecycleImage(ctx, r, f, inputs, paths)
-		if err != nil || fresh.BaseRunning != s.BaseRunning || lc.Digest(fresh.Bindings) != lc.Digest(s.Bindings) || lc.Digest(fresh.Policies) != lc.Digest(s.Policies) || lc.Digest(fresh.Locks) != lc.Digest(s.Locks) {
+		if lc.VerifyPhase(s, phase) != nil {
 			return hold("inventory_changed")
 		}
-		dest := phase.Group
-		if fresh.Locks[dest] || fresh.Locks[req.Group] {
-			return hold("reference_changed")
-		}
-		post := pre.Clone()
-		var undo []string
-		for _, cmd := range phase.Commands {
-			parts := strings.Fields(strings.TrimPrefix(cmd, "no "))
-			if len(parts) != 5 || parts[0] != "object-group" || parts[1] != "fqdn" || parts[3] != "include" || parts[2] != dest || strings.HasPrefix(cmd, "no ") || !lc.ValidHost(parts[4]) {
-				return hold("unsupported_native_phase")
-			}
-			if err := post.Apply(cmd); err != nil {
-				return hold("invalid_native_phase")
-			}
-			if strings.HasPrefix(cmd, "no ") {
-				undo = append([]string{strings.TrimPrefix(cmd, "no ")}, undo...)
-			} else {
-				undo = append([]string{"no " + cmd}, undo...)
-			}
-		}
-		// A bound HTTP probe through the configured tunnel is not independent
-		// forwarding evidence for this client's service. Never remove the old
-		// membership until native per-service route attribution can demonstrate
-		// the saved destination is effective on its own. This production
-		// reader does not yet expose that evidence. The destination remains
-		// saved, the source untouched; repeats write nothing.
-		if i > 0 {
-			if wroteDestination {
-				return lc.Result{State: "destination_saved", Reason: "forwarding_proof_unavailable"}
-			}
-			return hold("destination_saved_waiting_forwarding_proof")
-		}
-		// Reconfirm after potentially slow probes before borrowing the writer.
-		last, _, checkErr := nativeLifecycleImage(ctx, r, f, inputs, paths)
-		if checkErr != nil || lc.Digest(last) != lc.Digest(fresh) || !enabled() {
-			return hold("inventory_changed")
-		}
-		if len(phase.Commands) == 0 {
-			if err := lc.VerifyPhase(fresh, phase); err != nil {
-				return hold("destination_readback_unconfirmed")
-			}
-			continue
-		}
-		areas := []string{"group:" + req.Group, "group:" + dest, "route:" + req.Group, "route:" + dest}
-		before, after := map[string]string{}, map[string]string{}
-		for _, a := range areas {
-			before[a] = pre.Fingerprint(a)
-			after[a] = post.Fingerprint(a)
-		}
-		op := fmt.Sprintf("native-list-%016x-%d", time.Now().UnixNano(), i)
-		if j.Gate() != nil || j.Begin(journal.Pending{Op: op, Commands: phase.Commands, Undo: undo, Pre: before, Post: after, RequireSaveProof: true}) != nil {
+		return hold("destination_saved_waiting_forwarding_proof")
+	}
+	if len(phase.Commands) != 1 || cmd != phase.Commands[0] {
+		return hold("no_safe_exact_move")
+	}
+	next := pre.Clone()
+	if next.Apply(cmd) != nil {
+		return hold("inventory_changed")
+	}
+	preSig, postSig := map[string]string{}, map[string]string{}
+	for _, a := range []string{"group:" + req.Group, "group:" + dst, "route:" + req.Group, "route:" + dst} {
+		preSig[a] = pre.Fingerprint(a)
+		postSig[a] = next.Fingerprint(a)
+	}
+	// Local authority is independent of the raw model. Re-evaluate the exact
+	// scope rather than accepting an older catalog, PIN, binding or ownership file.
+	raw2, m2, e := b.Snapshot(ctx)
+	if e != nil || raw2 != raw || !enabled() || ctx.Err() != nil {
+		return hold("inventory_changed")
+	}
+	s2, e := view(raw2, m2, nil)
+	if e != nil || lc.Digest(s2) != lc.Digest(s) {
+		return hold("inventory_changed")
+	}
+	op := fmt.Sprintf("native-list-%016x", time.Now().UnixNano())
+	if j.Begin(journal.Pending{Op: op, Commands: []string{cmd}, Undo: []string{"no " + cmd}, Pre: preSig, Post: postSig, RequireSaveProof: true}) != nil {
+		return hold("journal_blocked")
+	}
+	unknown := func() lc.Result {
+		_ = j.Finish(op, journal.Outcome{State: "unknown", Reason: "native destination or saved readback unverified"})
+		return hold("native_write_unconfirmed")
+	}
+	send := func(c string) bool {
+		ack, e := b.Send([]string{c})
+		return e == nil && nativeLifecycleAck(ack, []string{c})
+	}
+	if !enabled() || ctx.Err() != nil {
+		if j.Finish(op, journal.Outcome{State: "failed", Reason: "canceled before send"}) != nil {
 			return hold("journal_blocked")
 		}
-		fail := func() lc.Result {
-			_ = j.Finish(op, journal.Outcome{State: "unknown", Reason: "native lifecycle readback unconfirmed"})
-			return hold("native_write_unconfirmed")
-		}
-		ack, err := r.Send(phase.Commands)
-		if err != nil || !nativeLifecycleAck(ack, phase.Commands) {
-			return fail()
-		}
-		got, err := r.Read([]string{"groups", "routes", "doh"})
-		if err != nil || !sameLifecycleScope(post, got) {
-			return fail()
-		}
-		for _, a := range areas {
-			if got.Fingerprint(a) != after[a] {
-				return fail()
-			}
-		}
-		// Whole native frame, excluding only the intended membership rows,
-		// must remain identical before the global save.
-		rawAfter, readErr := domaininventory.NativeRunningConfiguration(ctx)
-		fullAfter := ndm.ParseRunning(rawAfter)
-		if readErr != nil || !sameLifecycleScope(post, fullAfter) || nativeOutsideMembers(rawAfter, req.Group, dest) != nativeOutsideMembers(fresh.BaseRunning, req.Group, dest) || !enabled() {
-			return fail()
-		}
-		ack, err = r.Send([]string{"system configuration save"})
-		if err != nil || !nativeLifecycleAck(ack, []string{"system configuration save"}) {
-			return fail()
-		}
-		next, actual, err := nativeLifecycleImage(ctx, r, f, inputs, paths)
-		if err != nil || lc.VerifyPhase(next, phase) != nil || !sameLifecycleScope(post, actual) || nativeOutsideMembers(next.BaseRunning, req.Group, dest) != nativeOutsideMembers(fresh.BaseRunning, req.Group, dest) {
-			return fail()
-		}
-		for _, a := range areas {
-			if actual.Fingerprint(a) != after[a] {
-				return fail()
-			}
-		}
-		if err := j.Finish(op, journal.Outcome{State: "done", Reason: "native saved phase verified", Saved: true, Applied: len(phase.Commands)}); err != nil {
-			return fail()
-		}
-		s = next
-		wroteDestination = true
+		return hold("mode_changed")
 	}
-	return hold("destination_saved_waiting_forwarding_proof")
+	if !send(cmd) {
+		return unknown()
+	}
+	check := func(x string, m *ndm.Model) bool {
+		if m == nil || !sameLifecycleScope(next, m) || !m.GroupHasOnlyRouteReference(dst) || !m.GroupHasOnlyRouteReference(req.Group) || nativeOutsideMembers(raw, dst) != nativeOutsideMembers(x, dst) {
+			return false
+		}
+		for a, w := range postSig {
+			if m.Fingerprint(a) != w {
+				return false
+			}
+		}
+		actual, e := view(x, m, pre)
+		if e != nil || lc.VerifyPhase(actual, phase) != nil {
+			return false
+		}
+		actual.BaseRunning = s.BaseRunning
+		actual.BaseSaved = s.BaseSaved
+		actual.Generation = s.Generation
+		return lc.Digest(s) == lc.Digest(actual)
+	}
+	run, live, e := b.Running(ctx)
+	if e != nil || !check(run, live) || !enabled() || ctx.Err() != nil {
+		return unknown()
+	}
+	// Do not globally save if another writer has replaced flash since admission.
+	preFlash, e := b.Saved(ctx)
+	if e != nil || preFlash != raw || !enabled() || ctx.Err() != nil {
+		return unknown()
+	}
+	if !send("system configuration save") {
+		return unknown()
+	}
+	saved, persist, e := b.Snapshot(ctx)
+	if e != nil || saved != run || !check(saved, persist) {
+		return unknown()
+	}
+	if e = advance(pre, persist, dst); e != nil {
+		return unknown()
+	}
+	if j.Finish(op, journal.Outcome{State: "done", Reason: "destination durably verified; source retained", Saved: true, Applied: 1}) != nil {
+		return unknown()
+	}
+	return lc.Result{State: "destination_saved", Reason: "forwarding_proof_unavailable"}
 }
 
 // Compare the entire raw config excluding only include rows in the two

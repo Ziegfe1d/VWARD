@@ -72,13 +72,7 @@ LW=""
 # program starts afresh on the adapter. Other tunnels: nothing.
 engine_of()
 {
-    for ek in "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}|${VWARD_VLESS_ENGINE_BIN:-/opt/bin/vward-vless-engine.sh}" \
-              "${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}|${VWARD_AWG_ENGINE_BIN:-/opt/bin/vward-awg-engine.sh}"; do
-        ek_bin=${ek#*|}
-        [ -x "$ek_bin" ] && awk -F '\t' -v n="$1" '$2 == n {f = 1} END {exit !f}' "${ek%%|*}/tunnels.tsv" 2>/dev/null || continue
-        echo "$ek_bin"; return 0
-    done
-    return 1
+    vward_agent_engine "$1"
 }
 
 # The network agent decides, the components agent restarts (it alone touches programs): the

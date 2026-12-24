@@ -176,3 +176,41 @@ for _id, _g in (("services-refresh", "Маршрутизация"), ("dnscap", "
     if _parts[_id]["group"] != _g:
         fail(f"RED: {_id} belongs to «{_g}», not «{_parts[_id]['group']}»")
 print("CONSOLE_COMPONENTS=PASS")
+
+# Exercise the stock module confirmation renderer and request dispatch (actual
+# extracted functions, not a reconstruction of their decisions).
+parts = "".join([JS[JS.index("function compModTunnels("):].splitlines()[0]+"\n", grab("function moduleAlternatives("),
+                 grab("function compPanel("), grab("async function compRun(")])
+module_harness=r"""
+let S = {status: {}, awg: {installed:true,tunnels:[{name:'OpkgTun0'},{name:'OpkgTun1'}]}};
+const st=()=>S.status, prof=()=>({tunnel_interface:'OpkgTun0'}), isTrue=v=>v===true,
+      tunOff=t=>t.state==='down', compPreview=()=>'', compBusy=()=>null, compButtons=()=>['button'],
+      compName=x=>x, tunLabel=x=>x, resultBox=()=>'', esc=x=>String(x), panel=(h,b)=>b,
+      sel=(k,l,options,v)=>JSON.stringify({k,l,options,v});
+const COMP_ACT={disable:'Отключить'}, COMP_DONE={disable:'отключён'};
+let COMP_JOB=null, actionResult=null, confirm=null, posts=[], warns=[];
+const document={querySelector:()=>null}, render=()=>{}, toast=(...x)=>warns.push(x),
+      load=async()=>{}, bgJob=async(f)=>{posts.push(f);return {ok:true,done:true}};
+function yesDisabled(html) {return /data-act="comp-yes" disabled/.test(html)}
+""" + parts + r"""
+function ck(ok,msg) {if(!ok) throw Error(msg)}
+(async()=>{
+  let defaultRows=[{name:'OpkgTun0',connected:true},{name:'OpkgTun1',connected:true},
+             {name:'WG2',connected:true},{name:'WG3',connected:true,state:'down'},{name:'WG4',connected:false}];
+  S.status.wg={interfaces:defaultRows};
+  confirm={id:'comp',act:'disable',comp:'awg'};
+  let html=compPanel('awg');
+  ck(yesDisabled(html)&&html.includes('Выберите туннель')&&html.includes('WG2')&&!html.includes('WG3')&&!html.includes('direct'),'selection default');
+  await compRun(confirm); ck(posts.length===0,'missing selection sent');
+  confirm.to='direct'; await compRun(confirm); ck(posts.length===0,'WAN token sent');
+  confirm.to='OpkgTun1'; await compRun(confirm); ck(posts.length===0,'same-module token sent');
+  confirm.to='WG2'; S.status.wg.interfaces_cached=true; await compRun(confirm); ck(posts.length===0&&yesDisabled(compPanel('awg')),'stale selection sent');
+  S.status.wg={interfaces:[]}; await compRun(confirm); ck(posts.length===0&&yesDisabled(compPanel('awg')),'no alternative sent');
+  S.status.wg={interfaces:defaultRows}; ck(!yesDisabled(compPanel('awg')),'explicit selection disabled');
+  await compRun(confirm); ck(posts.length===1 && posts[0].tunnel==='WG2','explicit VPN choice not sent');
+})().catch(err=>{console.error(err.message);process.exit(1)});
+"""
+res=subprocess.run(["node","-e",module_harness],capture_output=True,text=True,timeout=10)
+if res.returncode:
+    fail("module confirmation: "+res.stderr)
+print("CONSOLE_MODULE_EXPLICIT_VPN=PASS")

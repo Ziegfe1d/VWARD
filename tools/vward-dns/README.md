@@ -408,3 +408,114 @@ GET `doh-intent` не делает сетевых проверок; если о�
 две актуальные квитанции от front и пилота, состояние не подтверждается.
 Три существующих представления панели показывают только DNS режим,
 не меняя состояние обычного маршрута.
+
+### Stock filter / ordinary LAN entry: acceptance boundary
+
+The local stock front re-checks previously confirmed filter consent on startup
+and refresh. It can reload **only the digest selected by that consent**, from
+the validated current/previous pair; a newly staged list alone changes nothing.
+An already running good policy survives an unsuccessful update. If no approved
+image can be loaded, the already opted-in listener returns SERVFAIL without
+sending the query to WAN, VPN or selected DoH. It does not report these errors
+as blocked ads. On confirmed off normal routing resumes. A private, fsynced
+on/off receipt in the VWARD owner-selection directory distinguishes loss of the
+filter store from never having enrolled; it does not identify a device or allow a
+network write. Removing both independent records (or losing them before first
+enrollment) is not recoverable evidence. Restore the verified local settings,
+not an arbitrary previous pack. No second daemon, DNS profile, per-site rule,
+port-53 listener, or DHCP/RA setting is created.
+
+**Choice of entry on KN-1913.** Keenetic's [KN-1913 DNS
+documentation](https://support.keenetic.com/skipper/kn-1913/en/19399-ways-to-add-custom-dns-servers.html)
+distinguishes a client using the router's DNS proxy from a client assigned
+another DNS address by DHCP. Neither a DNS answer nor the router's inventory
+alone establishes which client sent a request received by VWARD. [KeeneticOS
+5.2 release notes](https://support.keenetic.com/skipper/kn-1913/en/47326-latest-main-release.html)
+describe additional native facilities but do not establish original-client
+metadata on 5.1.10. No dependency on these newer features.
+
+| Option | What can be proven now | What must change / be proven before admission |
+|---|---|---|
+| Keep Keenetic :53, forward to VWARD | Existing owner-selected, exclusive, compatible general ingress may send requests to local 65155. VWARD sees the router, so those counts belong to **unknown**. | Need documented, authenticated per-query native original-client handoff; none demonstrated. Inventory, DNS ID, EDNS field or timing is not source proof. No per-device profiles/listeners or per-site native DNS rows are proposed. Mixed existing resolver entries are not silently removed. |
+| Direct clients to one VWARD listener on the same router | On an exact local listen address, a verified TCP peer with an owner-approved, live inventory/ARP binding can have an opaque device counter. UDP additionally needs an actual socket bound to that inventory's interface before receiving traffic. The loopback/socket and inventory fixtures verify this predicate. Unbound UDP and relays remain unknown. | Viva's observed IPv4/IPv6 TCP/UDP :53 listeners are wildcard. A second LAN IP alone is insufficient. The documented `opkg dns-override` transfers native port ownership; it has not been proven to preserve the independent native DNS fallback after flash loss or the local-name/FQDN path. The current dnsproxy listener does not expose a supported ingress-interface binding before start. No direct production cutover is performed. IPv6 requires its own trusted source mapping and RDNSS/DHCPv6 proof. |
+
+**Direct ownership gate on KN-1913 (5.1.10).** See the model-specific
+[CLI reference, sections 3.144 and 3.188.10](https://storage.googleapis.com/docs.help.keenetic.com/cli/5.1/ru/cli_manual_kn-1913_ru.pdf)
+for `opkg dns-override` / `no opkg dns-override` and saving configuration.
+An orderly stop/restart can return the shared socket to a native owner in the
+isolated laboratory. A temporary guard in RAM cannot survive both power loss
+and missing storage if another config writer saved the override. Firmware-owned,
+independent DNS recovery with storage absent remains unproven; see the prior
+install/roadmap safety contract. Known local names (including `home.arpa` and private IPv4/IPv6 reverse
+lookup) are not sent to public DNS; the candidate returns REFUSED until an
+independent, nonrecursive native resolver endpoint is established. Exact native
+FQDN A/AAAA/TTL synchronization must also be demonstrated. A health reply alone
+is not an acceptance criterion for general DNS ownership. A trusted source-IP
+mapping is a LAN observation, not cryptographic device authentication; it
+cannot distinguish a malicious same-LAN sender impersonating an authorized IP.
+Do not enable manufacturer-specific rules or attribute unknown devices from an
+unbound socket, an EDNS claim or a router-forwarded request. There is no new
+resolver process, native profile or activation command here.
+
+**Before enabling general entry:** start with observations, not a cutover. From
+two existing clients on the intended segment, compare a small batch of previously
+uncached controlled names over ordinary UDP/TCP (A/AAAA) against an isolated
+upstream/receipt. Check that UDP/TCP, IPv4/IPv6 transport, local host names,
+cache hits and failures, WAN, protected service and selected DoH take their
+expected paths without fallback to unfiltered WAN. Require an independent
+readback of which DNS addresses each client actually uses and a trusted source
+binding for each attributed query. Do not collect browsing history; aggregate
+only counters. A unique query or concurrent timing can demonstrate arrival, not
+identity. A/AAAA over IPv4 does not prove IPv6 transport. Private DNS,
+application DoH/DoT, clients with their own resolver or VPN and responses
+already served by a client or firmware cache are outside the listener's
+measurement. Do not imply that they were filtered.
+
+For a future change to advertised DNS, first validate a listener and route/local
+name compatibility, preserve the original DNS/DHCPv6/RA settings, and stage
+a single, explicit segment change with independent running/saved/client
+readback and a verified revert plan. During DHCP lease/RA lifetime overlap,
+keep the former entry working; do not promote an ISP resolver as automatic
+fallback when it would bypass the requested policy. If the post-check fails,
+restore exactly the previous values and renew/verify client leases before
+stopping the candidate listener; do not touch an unrelated VPN tunnel. A
+failed trial is **not** a verified general ingress.
+
+The panel reports measurements for the responding listener, since process
+startup. Block counts represent DNS decisions, not ad impressions. A routing
+hold refuses data but does not hide the private local counters. Pending,
+unavailable, explicitly off and a live filter are distinct. On the observed
+5.1.10 Viva, all four port-53 transports were already occupied; no VWARD client
+front/profile bindings were observed. Ordinary LAN-wide DNS and per-device
+attribution remain unproven, not zero and not an active product capability.
+
+**One-shot direct-ingress preview** (not started by the supervisor): the binary
+provides `front-direct-preview`. With no flags it reports only counts of
+wildcard/specific port-53 socket rows across UDP/TCP v4/v6. With both
+`-interface` and `-address` naming an *already assigned* private candidate, it
+also checks whether it appears uniquely on the selected up, non-loopback
+interface. It only reads up to 512 KiB per Linux socket table and the local
+interface inventory. Missing/truncated/unsupported data is HOLD, not a free
+port. A wildcard indicates possible overlap (per-device binds and IPV6_V6ONLY
+cannot be established here). Even a clean observation does not authorize a bind,
+an address, DHCP, IPv6 or any cutover: every result has `can_apply=false`.
+No raw addresses, domains, packet captures, peer identities or config are
+returned, and no new listener, timer or API endpoint is introduced.
+
+The first useful observation from the actual Viva is just **wildcard vs.
+specific** for those four transports; aggregate counts already showed each is
+used. No diagnostics repeat the full route/config dump. If overlap is reported,
+do not propose the same-router secondary IP as operational. If none is seen,
+it is still necessary to verify the candidate's actual native/local-name path:
+success of DNS resolution via the right upstream is not evidence that Keenetic
+learned the returned addresses and TTLs for its FQDN data-plane routes. A
+client connecting to the advertised address may bypass that learning entirely.
+No invented native API or user setting substitutes for the missing evidence.
+
+The dedicated alternate-address acceptance fixture uses two actual local clients
+and UDP/TCP over IPv4 with A and AAAA responses. Local names and PTR stay local.
+The **simulated** native mirror validates returned address/expiry and the intended
+exit before a simulated cutover; missing mirror, expired TTL, wrong exit,
+missing v6 evidence, native refusal and post-cutover loss retain/restore the
+original model state. This does not test IPv6 transport on Keenetic or implement
+a firmware configuration writer.

@@ -470,12 +470,21 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 			return
 		}
 	}
-	applyService := func(request serviceOperation) bool {
+	applyService := func(request serviceOperation, admission ...func() bool) bool {
 		if !applyOn.Load() || f.serviceEntry == "" {
 			log.put("WOULD_ROUTE_SERVICE", request.Service, request.Kind)
 			return false
 		}
 		omu.Lock()
+		// The background decision may have waited behind a native writer.
+		// Re-evaluate the exact same admission while owning the old lock.
+		for _, check := range admission {
+			if !check() {
+				omu.Unlock()
+				log.put("SERVICE_ROUTE_HELD", request.Service, "background admission changed")
+				return false
+			}
+		}
 		err := dispatchServiceOperation(f.serviceEntry, request)
 		omu.Unlock()
 		if err != nil {
@@ -533,6 +542,13 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					syncMode()
 				}
 				omu.Unlock()
+				if result.State == "hold" && (result.Reason == "member_present_forwarding_unverified" || result.Reason == "destination_saved_waiting_forwarding_proof" || result.Reason == "native_write_unconfirmed" || result.Reason == "inventory_changed" || result.Reason == "routing_admission_unavailable") {
+					if lastLifecycle != result.Reason {
+						log.put("DOMAIN_LIST_LIFECYCLE_HELD", "-", "reason="+result.Reason)
+						lastLifecycle = result.Reason
+					}
+					return
+				}
 				if result.State == "destination_saved" {
 					log.put("DOMAIN_LIST_DESTINATION_SAVED", "-", result.Reason)
 					refresh() // invalidate the worker model after the native write
@@ -637,6 +653,7 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 			refresh()
 		}
 	}
+	var foregroundChecks atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < f.workers; i++ {
 		wg.Add(1)
@@ -647,7 +664,9 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 				case <-ctx.Done():
 					return
 				case n := <-names:
+					foregroundChecks.Add(1)
 					res := e.Check(ctx, n)
+					foregroundChecks.Add(-1)
 					count("seen", 1)
 					byDomain := perDomain()
 					id, reason, handled := routeCapturedEvidence(res, byDomain, memberCatalog, checkConfiguredDNS)
@@ -719,6 +738,7 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 		rc.TunnelDev = f.tunDev
 		rc.DNSBlock = cfg.DNSBlock
 		prober := adaptive.NewProber(f.timeout, f.dns)
+		prober.ReceiveLimit = 96 << 10
 		var serviceRounds *serviceRecoveryRounds
 		var serviceRouter *router.RCI
 		if serviceInputs != nil {
@@ -728,6 +748,34 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 		memberRouter := router.New(rci.New(f.rciAddr, true), false)
 		var memberChecks adaptive.MemberChecks
 		var vpnDownSaid time.Time
+		var loadPrevious backgroundSample
+		serviceBudget := backgroundBudget{tick: f.reconcileTick, refillAt: time.Now()}
+		var nextEmptyServiceRead time.Time
+		var lastBackgroundReason string
+		backgroundForegroundQuiet := func() bool { return foregroundChecks.Load() == 0 && len(names) == 0 }
+		backgroundPermit := func() bool { return backgroundForegroundQuiet() && backgroundHealth(f.wan) }
+		invalidateBackground := func() {
+			if serviceRounds != nil {
+				serviceRounds.pause()
+			}
+			memberChecks = adaptive.MemberChecks{}
+			omu.Lock()
+			for _, n := range owned.Names {
+				n.Streak, n.LastOK, n.VPNFail, n.LastVPNFail = 0, time.Time{}, 0, time.Time{}
+			}
+			omu.Unlock()
+		}
+		backgroundNotice := func(reason string) {
+			if reason == lastBackgroundReason {
+				return
+			}
+			lastBackgroundReason = reason
+			if reason == "" {
+				log.put("BACKGROUND_RECHECK_READY", "-", "fresh low-load WAN/DNS observation")
+			} else {
+				log.put("BACKGROUND_RECHECK_HOLD", "-", reason)
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -739,11 +787,109 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					return
 				case <-tick.C:
 				}
+				// Read only kernel counters and the existing WAN guard's
+				// completed receipt. First/stale/overloaded sample is HOLD.
+				sample, sampleErr := backgroundReadSample(f.wan, f.lan)
+				reason := "load_sample_unknown"
+				if sampleErr == nil {
+					reason = backgroundLoadReason(loadPrevious, sample, 2*f.reconcileTick)
+					loadPrevious = sample
+				} else {
+					loadPrevious = backgroundSample{}
+				}
+				health := backgroundHealth(f.wan)
+				invalid := !health || reason == "load_sample_unknown" || reason == "load_sample_stale" || reason == "cpu_sample_unknown" || reason == "interface_sample_unknown"
+				if !health {
+					reason = "wan_dns_unverified"
+					// Avoid permanent phase-lock with the once-a-minute WAN
+					// guard. Delay this same ticker, never create another
+					// wake or poll. Ordinary sampling resumes next tick.
+					if !backgroundMarkerAbsent("/tmp/vward-wan-guard.lock.d") {
+						tick.Reset(f.reconcileTick + 17*time.Second)
+					}
+				} else if reason == "" && !backgroundForegroundQuiet() {
+					reason = "foreground_busy"
+				}
+				backgroundNotice(reason)
+				if reason != "" {
+					// A temporary resource pause costs no confirmations; an
+					// invalid health/counter frame invalidates all evidence.
+					// Expiry is also checked before the next permitted round.
+					if invalid {
+						invalidateBackground()
+					}
+					continue
+				}
+				tick.Reset(f.reconcileTick)
+				// The new whole-day work consumes a pre-existing batch's
+				// turn instead of adding probes to it. Reserve before RCI,
+				// including a failed/unavailable read; empty queue backs off.
+				now := time.Now()
+				serviceActive := serviceRounds != nil && !perDomain() && !anyExists(observeIf)
+				if serviceRounds != nil && !serviceActive {
+					serviceRounds.pause()
+				}
+				serviceTurn := serviceActive && !now.Before(nextEmptyServiceRead) && serviceBudget.reserve(now)
+				if serviceTurn {
+					var routes map[string]adaptive.OwnedServiceRoute
+					var selections map[string]serviceSelection
+					model, readErr := serviceRouter.Read([]string{"groups", "routes"})
+					if readErr == nil {
+						selections, readErr = readServiceSelections(own.Default())
+					}
+					if readErr != nil || !backgroundPermit() || perDomain() || anyExists(observeIf) {
+						serviceRounds.pause()
+						nextEmptyServiceRead = now.Add(10 * time.Minute)
+						continue
+					}
+					routes = serviceRounds.recoverable(j, model)
+					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					id, decision, err := serviceRounds.recheck(roundCtx, now, true, routes, selections,
+						func(ctx context.Context, host, path string) adaptive.ProbeResult {
+							if !backgroundPermit() || perDomain() || anyExists(observeIf) {
+								return adaptive.ProbeResult{Verdict: adaptive.Unknown, Why: "background admission changed"}
+							}
+							return prober.ProbeWANFunction(ctx, host, f.wan, path)
+						})
+					cancel()
+					if err != nil {
+						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
+					} else if id == "" {
+						delay := 30 * time.Minute
+						if len(routes) > 0 {
+							delay = 10 * time.Minute
+						}
+						nextEmptyServiceRead = now.Add(delay)
+					} else if decision.Policy == adaptive.ServiceDirect {
+						// This remains only a proposal to the established,
+						// independently verified native writer. No new writer.
+						if !backgroundPermit() || perDomain() || anyExists(observeIf) {
+							serviceRounds.pause()
+							continue
+						}
+						record := routes[id]
+						if applyService(serviceOperation{Kind: "return", Service: id, Tunnel: f.tunDev, Image: &record.Image}, func() bool {
+							syncMode()
+							return applyOn.Load() && backgroundPermit() && !perDomain() && !anyExists(observeIf)
+						}) {
+							refresh()
+						}
+					}
+					continue
+				}
+
 				omu.Lock()
 				// The checks themselves run without the lock held for long: a copy of what is due.
 				snap := &adaptive.Owned{Names: map[string]*adaptive.Name{}}
 				for h, n := range owned.Names {
 					c := *n
+					// Do not combine old confirmations across a long pause.
+					if c.LastOK.After(now) || now.Sub(c.LastOK) > 2*rc.Every {
+						c.Streak, c.LastOK = 0, time.Time{}
+					}
+					if c.LastVPNFail.After(now) || now.Sub(c.LastVPNFail) > 2*rc.Every {
+						c.VPNFail, c.LastVPNFail = 0, time.Time{}
+					}
 					snap.Names[h] = &c
 				}
 				omu.Unlock()
@@ -753,7 +899,18 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					prev[h] = n.Streak
 				}
 				remove, ev := adaptive.Reconcile(ctx, snap, prober, f.wan, rc, time.Now())
+				if ctx.Err() != nil || !backgroundPermit() {
+					// A failed/time-limited round does not lend a successful
+					// prefix to a writer after telemetry became invalid.
+					invalidateBackground()
+					continue
+				}
 				omu.Lock()
+				if !backgroundPermit() {
+					omu.Unlock()
+					invalidateBackground()
+					continue
+				}
 				for h, n := range snap.Names {
 					if cur, ok := owned.Names[h]; ok {
 						cur.Streak, cur.LastOK, cur.Checked = n.Streak, n.LastOK, n.Checked
@@ -815,7 +972,7 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					refresh()
 				}
 				var operations []string
-				if memberCatalog != nil && !perDomain() && applyOn.Load() && f.serviceEntry != "" && f.wan != "" {
+				if memberCatalog != nil && backgroundPermit() && !perDomain() && applyOn.Load() && f.serviceEntry != "" && f.wan != "" {
 					operations = j.SavedMembershipOperations()
 				}
 				if len(operations) != 0 {
@@ -829,12 +986,29 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 						if entry.Host == "" || checkMemberRetirement(own.Default(), etc, entry.Group) != nil {
 							memberChecks = adaptive.MemberChecks{}
 						} else {
-							result := prober.ProbeWANFunction(ctx, entry.Host, f.wan, "/")
+							if !backgroundPermit() {
+								memberChecks = adaptive.MemberChecks{}
+								continue
+							}
+							memberCtx, memberCancel := context.WithTimeout(ctx, 10*time.Second)
+							result := prober.ProbeWANFunction(memberCtx, entry.Host, f.wan, "/")
+							finished := memberCtx.Err() == nil
+							memberCancel()
+							if !finished || !backgroundPermit() {
+								memberChecks = adaptive.MemberChecks{}
+								continue
+							}
 							ready := memberChecks.Observe(entry, time.Now(), result)
 							log.put("SERVICE_LIST_RECHECK", entry.Host,
 								fmt.Sprintf("group=%s direct=%s checks=%d", entry.Group, result.Verdict, memberChecks.Count))
-							if ready {
+							if ready && backgroundPermit() {
 								omu.Lock()
+								syncMode()
+								if !applyOn.Load() || perDomain() || !backgroundPermit() {
+									omu.Unlock()
+									memberChecks = adaptive.MemberChecks{}
+									continue
+								}
 								err := dispatchServiceOperation(f.serviceEntry, serviceOperation{Kind: "member-retire", Checks: &memberChecks})
 								omu.Unlock()
 								memberChecks = adaptive.MemberChecks{}
@@ -851,37 +1025,6 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					memberChecks = adaptive.MemberChecks{}
 				}
 
-				if serviceRounds != nil {
-					now := time.Now()
-					active := serviceRecoveryTime(now) && !anyExists(observeIf) &&
-						(f.perDomainIf == "" || !anyExists([]string{f.perDomainIf}))
-					var routes map[string]adaptive.OwnedServiceRoute
-					var selections map[string]serviceSelection
-					if active {
-						model, readErr := serviceRouter.Read([]string{"groups", "routes"})
-						if readErr == nil {
-							selections, readErr = readServiceSelections(own.Default())
-						}
-						active = readErr == nil
-						if active {
-							routes = serviceRounds.recoverable(j, model)
-						}
-					}
-					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-					id, decision, err := serviceRounds.recheck(roundCtx, now, active, routes, selections,
-						func(ctx context.Context, host, path string) adaptive.ProbeResult {
-							return prober.ProbeWANFunction(ctx, host, f.wan, path)
-						})
-					cancel()
-					if err != nil {
-						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
-					} else if decision.Policy == adaptive.ServiceDirect {
-						record := routes[id]
-						if applyService(serviceOperation{Kind: "return", Service: id, Tunnel: f.tunDev, Image: &record.Image}) {
-							refresh()
-						}
-					}
-				}
 			}
 		}()
 	}

@@ -472,22 +472,28 @@ func newFrontProxy(port int, live *frontLive, filter *globalFilterController, to
 		if r.Addr.Addr().Unmap() != routerLoopback || r.Req.Opcode != dns.OpcodeQuery || len(r.Req.Question) != 1 || r.Req.Question[0].Qclass != dns.ClassINET {
 			return refuse(dns.RcodeRefused)
 		}
+		name := strings.ToLower(r.Req.Question[0].Name)
+		if name == "vward-dns.invalid." || strings.HasSuffix(name, ".vward-dns.invalid.") {
+			if token != "" && name == token+"."+filterStatsName && r.Req.Question[0].Qtype == dns.TypeTXT {
+				state := filter.snapshot()
+				r.Res = globalStatsAnswer(r.Req, meter, state.rules != nil, false, state.generation)
+				return nil
+			}
+			return refuse(dns.RcodeRefused)
+		}
 		route, done, ok := live.read()
 		if !ok {
 			return refuse(dns.RcodeServerFailure)
 		}
 		defer done()
 		state := filter.snapshot()
-		name := strings.ToLower(r.Req.Question[0].Name)
-		if name == "vward-dns.invalid." || strings.HasSuffix(name, ".vward-dns.invalid.") {
-			if token != "" && name == token+"."+filterStatsName && r.Req.Question[0].Qtype == dns.TypeTXT {
-				r.Res = globalStatsAnswer(r.Req, meter, state.rules != nil, false, state.generation)
-				return nil
-			}
-			return refuse(dns.RcodeRefused)
-		}
 		if _, ok := dns.IsDomainName(name); !ok || globalLocalName(name) {
 			return refuse(dns.RcodeRefused)
+		}
+		if state.generation == "hold" {
+			// This loopback listener was asked to filter. A missing policy is
+			// not a block decision, and cannot authorize an unfiltered retry.
+			return refuse(dns.RcodeServerFailure)
 		}
 		blocked := false
 		if state.rules != nil {
