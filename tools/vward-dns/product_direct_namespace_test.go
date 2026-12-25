@@ -14,12 +14,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AdguardTeam/dnsproxy/proxy"
 	"github.com/AdguardTeam/dnsproxy/upstream"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/dnsfilter"
+	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtermeter"
 	"github.com/miekg/dns"
 )
 
@@ -48,10 +50,20 @@ func TestDirectNamespaceClient(t *testing.T) {
 		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(src)}
 	}
 	c := &dns.Client{Net: proto, Dialer: d, Timeout: 2 * time.Second}
-	q := new(dns.Msg).SetQuestion("ads.example.test.", dns.TypeAAAA)
+	name := os.Getenv("VWARD_DIRECT_NAME")
+	if name == "" {
+		name = "ads.example.test."
+	}
+	q := new(dns.Msg).SetQuestion(name, dns.TypeAAAA)
 	q.SetEdns0(1232, false)
 	q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 32, Address: net.IPv4(192, 168, 9, 2)})
 	r, _, e := directNamespaceExchange(context.Background(), c, q, dst)
+	if want == "drop" {
+		if e == nil && r != nil && r.Rcode != dns.RcodeRefused {
+			t.Fatal("foreign interface answered", r)
+		}
+		return
+	}
 	if e != nil || r == nil || strconv.Itoa(r.Rcode) != want {
 		t.Fatal(r, e, want)
 	}
@@ -217,6 +229,99 @@ func TestDirectTwoInterfaceNamespace(t *testing.T) {
 	if e != nil || m.Total != 4 || m.Blocked != 4 || m.UnknownTotal != 0 || len(m.Devices) != 1 || m.Devices[0].ID != 11 || m.Devices[0].Total != 4 {
 		t.Fatal("same explicit MAC, independent live ARP and NDP expected", m, e)
 	}
+	t.Run("stock-ingress", func(t *testing.T) {
+		gate, _, iface, err := loadDirectAll(filepath.Join(dir, "ipv4"), a4, filepath.Join(dir, "ipv6"), a6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := net.ListenPacket("udp4", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nativeCalls atomic.Int32
+		h := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			nativeCalls.Add(1)
+			r := new(dns.Msg).SetReply(q)
+			rr, _ := dns.NewRR(q.Question[0].Name + " 60 IN AAAA 2001:db8::1")
+			r.Answer = []dns.RR{rr}
+			_ = w.WriteMsg(r)
+		})
+		ready := make(chan struct{}, 2)
+		us := &dns.Server{PacketConn: u, Handler: h, NotifyStartedFunc: func() { ready <- struct{}{} }}
+		ts := &dns.Server{Listener: l, Handler: h, NotifyStartedFunc: func() { ready <- struct{}{} }}
+		go us.ActivateAndServe()
+		go ts.ActivateAndServe()
+		<-ready
+		<-ready
+		defer us.Shutdown()
+		defer ts.Shutdown()
+		f := &globalFilterController{state: globalFilterState{generation: strings.Repeat("a", 64), rules: rules}}
+		path := &stockIngressPath{endpoint: l.Addr().String(), owner: func() bool { return true }, admission: func() string { return strings.Repeat("b", 64) }}
+		meter := filtermeter.New(64)
+		ingress, err := newStockIngressProxy(a4, a6, 0, iface, gate, path, f, "", meter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = ingress.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer ingress.Shutdown(ctx)
+		askIngress := func(r peer, v6 bool, proto proxy.Proto, name, want string) {
+			t.Helper()
+			src := r.src4
+			if v6 {
+				src = r.src6
+			}
+			dst := ""
+			for _, addr := range ingress.Addrs(proto) {
+				ap, e := netip.ParseAddrPort(addr.String())
+				if e == nil && ap.Addr().Is6() == v6 {
+					dst = addr.String()
+				}
+			}
+			if dst == "" {
+				t.Fatal("ingress port absent")
+			}
+			cmd := exec.Command("nsenter", "-t", r.pid, "-n", exe, "-test.run=^TestDirectNamespaceClient$", "-test.v")
+			cmd.Env = append(os.Environ(), "VWARD_DIRECT_CLIENT=1", "VWARD_DIRECT_CLIENT_NS="+r.ns, "VWARD_DIRECT_PROTO="+string(proto), "VWARD_DIRECT_SRC="+src, "VWARD_DIRECT_DST="+dst, "VWARD_DIRECT_NAME="+name, "VWARD_DIRECT_WANT="+want)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatal(string(output), err)
+			}
+		}
+		for _, v6 := range []bool{false, true} {
+			for _, proto := range []proxy.Proto{proxy.ProtoUDP, proxy.ProtoTCP} {
+				askIngress(a, v6, proto, "ads.example.test.", strconv.Itoa(dns.RcodeNameError))
+				askIngress(a, v6, proto, "plain.example.test.", strconv.Itoa(dns.RcodeSuccess))
+				askIngress(b, v6, proto, "plain.example.test.", "drop")
+			}
+		}
+		if nativeCalls.Load() != 4 {
+			t.Fatal("native requests", nativeCalls.Load())
+		}
+		token, _ := newReceiptToken()
+		metrics, err := newStockIngressMetricsProxy(meter, f, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = metrics.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer metrics.Shutdown(ctx)
+		reportDir := metricsTestDir(t)
+		release, err := publishReceipt(reportDir, metrics.Addr(proxy.ProtoUDP).String(), token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		m, err := readReport(reportDir)
+		if err != nil || m.Total != 8 || m.Blocked != 4 || m.UnknownTotal != 0 || len(m.Devices) != 1 || m.Devices[0] != (deviceMetrics{11, 8, 4}) {
+			t.Fatal(m, err)
+		}
+	})
 	// A conflicting live L2 entry invalidates the previously corroborated
 	// identity; it cannot inherit either v4 or other v6 device counters.
 	run("ip", "-6", "neigh", "replace", a.src6, "lladdr", "02:00:00:00:00:99", "nud", "reachable", "dev", a.ifname)

@@ -46,7 +46,7 @@ func verifySplitAnswer(key, n string, slot int, q, m *dns.Msg) (string, error) {
 	}
 	s := rr.Txt[0]
 	switch s {
-	case "policy_blocked_qname;fresh_upstream=no", "allowed;fresh_upstream=yes", "policy_blocked_cname;fresh_upstream=yes", "unverified;fresh_upstream=no":
+	case "policy_blocked_qname;fresh_upstream=no", "policy_wait;fresh_upstream=no", "allowed;fresh_upstream=yes", "policy_blocked_cname;fresh_upstream=yes", "unverified;fresh_upstream=no":
 	default:
 		return "", bad
 	}
@@ -162,7 +162,9 @@ func answerSplit(question dns.Question, q *dns.Msg, peer netip.Addr, key, probe 
 	verdict := "unverified;fresh_upstream=no"
 	if rules.BlocksQuery(host) {
 		verdict = "policy_blocked_qname;fresh_upstream=no"
-	} else if !plan.Suspended() && (plan.Select(host) != nil || len(servers) > 0) {
+	} else if plan.Suspended() {
+		verdict = "policy_wait;fresh_upstream=no"
+	} else if plan.Select(host) != nil || len(servers) > 0 {
 		query := new(dns.Msg).SetQuestion(host, dns.TypeA)
 		var reply *dns.Msg
 		var e error

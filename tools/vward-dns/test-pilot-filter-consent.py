@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as t:
  media_current_pid() { [ -n "$MEDIA_PID" ] && kill -0 "$MEDIA_PID" 2>/dev/null; }
  media_health() { [ -s "$ARGV_LOG" ]; }
  media_stop() { :; }
- vward_pid_start_var() { VA_PS=1; }
+ vward_pid_start_var() { kill -0 "$1" 2>/dev/null || return 1; VA_PS=1; }
  MEDIA_PID=
  trap '[ -z "$MEDIA_PID" ] || { kill "$MEDIA_PID" 2>/dev/null || :; wait "$MEDIA_PID" 2>/dev/null || :; }' EXIT
  '''

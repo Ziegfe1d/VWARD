@@ -2542,7 +2542,7 @@ EOF_ISTATS
        [ -e "$MEDIA_DNS_STATE/media-enabled" ] || [ -L "$MEDIA_DNS_STATE/media-enabled" ]; then
         MEDIA_DNS_RESULT="$("$MEDIA_DNS_HELPER" media-status 2>/dev/null)"
         case "$MEDIA_DNS_RESULT" in
-            state=ready|state=preserved|state=migration_required|state=waiting_vpn|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
+            state=ready|state=preserved|state=migration_required|state=waiting_vpn|state=waiting_doh|state=policy_blocked|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
                 MEDIA_DNS=${MEDIA_DNS_RESULT#state=} ;;
             *) MEDIA_DNS=unverified ;;
         esac
@@ -2550,7 +2550,7 @@ EOF_ISTATS
     AUTO_DNS=unverified
     AUTO_DNS_RESULT="$("$MEDIA_DNS_HELPER" auto-status 2>/dev/null)"
     case "$AUTO_DNS_RESULT" in
-        state=off|state=idle|state=ready|state=preserved|state=migration_required|state=waiting_vpn|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
+        state=off|state=idle|state=ready|state=preserved|state=migration_required|state=waiting_vpn|state=waiting_doh|state=policy_blocked|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
             AUTO_DNS=${AUTO_DNS_RESULT#state=} ;;
     esac
     ROUTE_CORE_INIT=${VWARD_ROUTE_INIT:-${VWARD_ROOT_PREFIX:-}/opt/etc/init.d/S91vward-route-engine}

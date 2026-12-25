@@ -601,6 +601,7 @@ func newFrontProxyAt(address netip.Addr, lanDevice string, port int, live *front
 			if source == routerLoopback && token != "" && name == token+"."+filterStatsName && r.Req.Question[0].Qtype == dns.TypeTXT {
 				state := filter.snapshot()
 				r.Res = globalStatsAnswer(r.Req, meter, state.rules != nil, false, state.generation)
+				fitMetricsWire(r)
 				return nil
 			}
 			return refuse(dns.RcodeRefused)

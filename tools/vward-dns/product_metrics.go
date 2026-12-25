@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/AdguardTeam/dnsproxy/proxy"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/dnsfilter"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filtermeter"
 	"github.com/Ziegfe1d/VWARD/tools/vward-dns/internal/filterprofile"
@@ -87,4 +88,14 @@ func globalStatsAnswer(req *dns.Msg, m *filtermeter.Meter, enabled, direct bool,
 	}
 	rr.Txt[0] = fmt.Sprintf("v3 direct=%d generation=%s %s", kind, generation, strings.TrimPrefix(rr.Txt[0], "v2 "))
 	return r
+}
+
+// The proxy's custom request handler is responsible for a valid UDP reply.
+// A large device TXT answer otherwise produces an oversized datagram with
+// no TC bit; the 512-byte private report reader cannot unpack it or retry.
+func fitMetricsWire(r *proxy.DNSContext) {
+	if r != nil && r.Proto == proxy.ProtoUDP && r.Res != nil && r.Res.Len() > 512 {
+		r.Res = new(dns.Msg).SetReply(r.Req)
+		r.Res.Truncated = true
+	}
 }

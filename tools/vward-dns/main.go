@@ -469,9 +469,13 @@ func newProxyWithPeerPolicySource(address netip.Addr, port int, servers []upstre
 	}
 
 	return proxy.New(&proxy.Config{
-		UDPListenAddr:  []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
-		TCPListenAddr:  []*net.TCPAddr{{IP: address.AsSlice(), Port: port}},
-		UpstreamConfig: &proxy.UpstreamConfig{Upstreams: servers},
+		// A scoped listener must exclusively own its two sockets.  The
+		// dependency default enables SO_REUSEPORT, which would permit a stale
+		// old process and its replacement to silently answer the same scope.
+		PlainDNSListenConfig: &net.ListenConfig{},
+		UDPListenAddr:        []*net.UDPAddr{{IP: address.AsSlice(), Port: port}},
+		TCPListenAddr:        []*net.TCPAddr{{IP: address.AsSlice(), Port: port}},
+		UpstreamConfig:       &proxy.UpstreamConfig{Upstreams: servers},
 		// Two sequential timeouts can outlast the downstream DNS forwarder.
 		UpstreamMode:  proxy.UpstreamModeParallel,
 		MaxGoroutines: maxDNSQueries,
@@ -924,6 +928,9 @@ func run(args []string) error {
 	}
 	if len(args) != 0 && args[0] == "doh-plan-check" {
 		return checkScopedDoH(args[1:])
+	}
+	if len(args) > 0 && args[0] == "handover-policy-check" {
+		return handoverPolicyCheck(args[1:])
 	}
 	if len(args) > 0 && args[0] == "scope-health" {
 		return splitHealthCLI(args[1:])

@@ -90,6 +90,8 @@ if sys.argv[1:] == ["--proof-only"]:
     print("DNS_AUTO_PROOF_REFRESH=PASS")
     raise SystemExit(0)
 
+if sys.argv[1:] != ["--legacy-write-suite"]:
+    subprocess.run([sys.executable, str(HERE / "test-pilot-handover.py")], check=True, timeout=600)
 
 with tempfile.TemporaryDirectory() as temp:
     fake = Path(temp)

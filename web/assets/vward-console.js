@@ -3181,7 +3181,7 @@ const RENDER = {
     const autoDnsLabel = {
       off: 'Выключен', idle: 'Ожидает подтверждённых доменов', ready: 'Пересылка подтверждена',
       preserved: 'Прежняя пересылка сохранена', migration_required: 'Ожидает перехода на единый DNS',
-      waiting_vpn: 'Ожидает VPN', recovering: 'Проверяется', recovery_required: 'Требуется восстановление',
+      waiting_vpn: 'Ожидает VPN', waiting_doh: 'Ожидает DoH', policy_blocked: 'Проверочный запрос отфильтрован', recovering: 'Проверяется', recovery_required: 'Требуется восстановление',
       route_unverified: 'Маршрут через VPN не подтверждён', snapshot_changed: 'Ожидает сверки целей',
       resolver_unavailable: 'Нет подтверждённого DNS-ответа', unverified: 'Состояние не подтверждено'
     }[autoDns];
@@ -3192,7 +3192,7 @@ const RENDER = {
     const mediaDnsLabel = {
       ready: 'Подключён', preserved: 'Прежняя пересылка сохранена', migration_required: 'Ожидает перехода на единый DNS',
       off: 'Выключено', route_unverified: 'Маршрут не подтверждён', snapshot_changed: 'Ожидает сверки настроек', resolver_unavailable: 'Нет подтверждённого DNS-ответа',
-      waiting_vpn: 'Ожидает VPN',
+      waiting_vpn: 'Ожидает VPN', waiting_doh: 'Ожидает DoH', policy_blocked: 'Проверочный запрос отфильтрован',
       recovering: 'Проверяется',
       recovery_required: 'Требуется восстановление',
       unverified: 'Состояние не подтверждено'

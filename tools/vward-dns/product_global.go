@@ -176,6 +176,7 @@ func newGuardedGlobalProxyDual(address, address6 netip.Addr, port int, ordinary,
 		if name == "vward-dns.invalid." || strings.HasSuffix(name, ".vward-dns.invalid.") {
 			if peer == routerLoopback && q.Qtype == dns.TypeTXT && token != "" && name == token+"."+filterStatsName {
 				req.Res = globalStatsAnswer(req.Req, meter, rules != nil, direct != nil, generation)
+				fitMetricsWire(req)
 				return nil
 			}
 			return refuse()
@@ -243,8 +244,18 @@ func globalServeCLI(args []string) error {
 	inventory6 := f.String("direct-client-inventory6", "", "optional explicitly trusted IPv6 inventory for the same LAN")
 	allLAN := f.Bool("direct-lan-all", false, "explicit admitted LAN prefix, unknown clients use base filter")
 	nativeLocal := f.Bool("native-local", false, "resolve local names only via verified firmware DNS on direct listener")
+	nativeIngress := f.String("native-ingress", "", "explicit alternate LAN ingress for verified ordinary-only native DNS segment; no redirection")
 	if e := f.Parse(args); e != nil {
 		return e
+	}
+	nativeIngressRequested := false
+	f.Visit(func(v *flag.Flag) {
+		if v.Name == "native-ingress" {
+			nativeIngressRequested = true
+		}
+	})
+	if nativeIngressRequested && *nativeIngress == "" {
+		return errors.New("explicit nonempty native ingress segment required")
 	}
 	if f.NArg() != 0 || *port != globalPort || *statsDir == "" || *ordinaryInterface == "" || *routePolicy == "" {
 		return errors.New("explicit global configuration and reserved optional global port required")
@@ -282,6 +293,9 @@ func globalServeCLI(args []string) error {
 		return errors.New("choose exactly one explicit filter policy mode")
 	}
 
+	if nativeIngressRequested && (!*allLAN || *nativeLocal || !frontName(*nativeIngress) || host6.IsValid() || host == routerLoopback || *vpnTunnel != "" || *vpnScope != "" || *planPath != "" || *catalogPath != "" || *dohEgress != "" || (!*off && *store == "")) {
+		return errors.New("stock ingress requires verified ordinary-only IPv4 LAN, approved filter pack or explicit off, no protected or DoH scope")
+	}
 	guard, e := loadGlobalGuard(*routePolicy, globalRouteArgs{*ordinary, *ordinaryInterface, *vpnTunnel, *vpnScope, *planPath, *catalogPath, *dohEgress})
 	if e != nil {
 		return e
@@ -342,6 +356,12 @@ func globalServeCLI(args []string) error {
 			return err
 		}
 		rules = filter.snapshot().rules
+	}
+	if *nativeIngress != "" {
+		if !guard.current() || (*store != "" && !filter.startConsentCurrent(startupRev, *generation)) {
+			return errors.New("stock ingress policy or filter consent changed")
+		}
+		return serveOrdinaryStockIngress(*nativeIngress, host, *port, strictIface, direct, filter, *statsDir, *ordinary, *ordinaryInterface, guard)
 	}
 	dial, e := globalBoundDialer(*ordinaryInterface, false)
 	if e != nil {
