@@ -214,7 +214,9 @@ def dns_actor(role,state):
                             front_addr=policy.get("front_addr","127.0.0.1")
                             try:
                                 reply=exchange(packet,(front_addr,65155),proto,LAN4 if front_addr==LAN4 else None)
-                            except (OSError, EOFError): reply=response(packet,2)
+                            except (OSError, EOFError) as err:
+                                log(state,"relay-errors",name=name,qt=qt,proto=proto,front=front_addr,error=type(err).__name__,detail=str(err))
+                                reply=response(packet,2)
                             code,rr=parse_reply(packet,reply)
                             log(state,"relays",name=name,qt=qt,proto=proto,peer=peer[0],front=front_addr,rcode=code)
                             if not code and name in NAMES and any(x[1]==qt for x in rr):learner.learn(name,qt,rr,policy)
@@ -312,7 +314,12 @@ def test(helper):
             wire_audit[key]=len(lines)
         def ask(name,qt,proto="udp",ingress="4"):
             r=json.loads(lab.run("client",sys.executable,str(SCRIPT),"query",name,str(qt),proto,ingress))
-            for path,expected in expected_upstream_wires(name,qt,policy).items():audit_tail(path,expected)
+            try:
+                for path,expected in expected_upstream_wires(name,qt,policy).items():audit_tail(path,expected)
+            except AssertionError as err:
+                # Include the observed front response and relay transport error
+                # before the wire-count assertion aborts. Never relax it.
+                raise AssertionError((str(err),"query",name,qt,proto,ingress,"client-response",r,"relay",readlog(state,"relays")[-1:],"relay-errors",readlog(state,"relay-errors")[-2:])) from err
             if name=="printer.home.arpa":
                 audit_tail("relays",[]);audit_tail("local",[{"name":name}])
             else:
@@ -383,6 +390,7 @@ def test(helper):
         # No stray asynchronous probes after the last request or phase.
         time.sleep(.2)
         for key in wire_audit:audit_tail(key,[])
+        assert not readlog(state,"relay-errors"),readlog(state,"relay-errors")
         relay_targets={x["front"] for x in readlog(state,"relays")}
         assert relay_targets=={policy["front_addr"]},"multiple native upstream relay destinations"
         print(f"STOCK_DNS_WIRE_AUDIT=PASS {wire_audit}; no hidden qnames or duplicate upstreams except explicit retries",flush=True)
