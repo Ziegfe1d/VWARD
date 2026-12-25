@@ -5,7 +5,9 @@ REPO=pathlib.Path(__file__).resolve().parents[2]
 FIX=REPO/'tests/updater/fixtures/39.31'
 BLOBS=REPO/'updates/dev/v2/files'
 PUB=REPO/'config/updater/update-public.pem'
-OLD='0.2.0-rc.2.fix.39.31'; NEW='0.2.0-rc.2.fix.40'; FLOOR='2.0.15'; SEQ=2026121802
+OLD='0.2.0-rc.2.fix.39.31'; NEW=(REPO/'VERSION').read_text().strip(); FLOOR='2.0.15'; SEQ=2026121802
+ENGINE_VERSION=next(l.split('=',1)[1] for l in (REPO/'components/update-engine/vward-update-common-base.sh').read_text().splitlines() if l.startswith('VU_ENGINE_VERSION='))
+NEXT_ENGINE='.'.join(ENGINE_VERSION.split('.')[:-1]+[str(int(ENGINE_VERSION.split('.')[-1])+1)])
 
 def canonical(o): return (json.dumps(o,sort_keys=True,separators=(',',':'),ensure_ascii=False)+'\n').encode()
 def run(argv,**kw): return subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60,**kw)
@@ -59,7 +61,7 @@ def generate_root(base,label,old,public):
     (r/'tmp').mkdir(exist_ok=True);(r/'opt/var/log').mkdir(parents=True,exist_ok=True)
     return r,s,cfg
 
-def fixture_manifest(base,old,key,minver,new_engine,preserving=False):
+def fixture_manifest(base,old,key,minver,new_engine,preserving=False,product_version=None):
     fdir=base/'files';fdir.mkdir(exist_ok=True)
     data=b'route-fix40\n'; digest=sha(data); (fdir/digest).write_bytes(data)
     engine=[]
@@ -79,13 +81,18 @@ def fixture_manifest(base,old,key,minver,new_engine,preserving=False):
         package_rows.append(dict(source='files/vward-dns-media.sh',target='/opt/bin/vward-dns-media.sh',sha256=ps,mode='0755',component='runtime',restart_policy='none',config_policy='program-only'))
         v2_rows.append(dict(target='/opt/bin/vward-dns-media.sh',sha256=ps,size=len(pd),mode='0755',component='runtime'))
         payloads.append(('files/vward-dns-media.sh',pd));common['affected_components'].append('runtime')
+    if product_version:
+        vd=(product_version+'\n').encode(); vs=sha(vd); (fdir/vs).write_bytes(vd)
+        package_rows.append(dict(source='files/VERSION',target='/opt/share/vward/VERSION',sha256=vs,mode='0644',component='platform-core',restart_policy='none',config_policy='program-only'))
+        v2_rows.append(dict(target='/opt/share/vward/VERSION',sha256=vs,size=len(vd),mode='0644',component='platform-core'))
+        payloads.append(('files/VERSION',vd)); common['affected_components'].append('platform-core')
     pm=canonical(dict(schema=1,files=package_rows))
     tar=base/'candidate.tar.gz'
     with tarfile.open(tar,'w:gz') as t:
         for name,content in payloads+[('package-manifest.json',pm)]:
-            info=tarfile.TarInfo(name);info.size=len(content);info.mode=0o755 if name.startswith('files/') else 0o644;t.addfile(info,io.BytesIO(content))
+            info=tarfile.TarInfo(name);info.size=len(content);info.mode=0o755 if name.startswith('files/') and name!='files/VERSION' else 0o644;t.addfile(info,io.BytesIO(content))
     m1=dict(common,schema=1,package=dict(url='https://example.invalid/candidate.tar.gz',sha256=sha(tar.read_bytes()),size=tar.stat().st_size,unpacked_size=sum(len(c) for _,c in payloads)+len(pm)))
-    m2=dict(common,schema=2,files_base='https://example.invalid/files/',files=v2_rows,engine=dict(version=FLOOR if new_engine else '2.0.14',files=engine))
+    m2=dict(common,schema=2,files_base='https://example.invalid/files/',files=v2_rows,engine=dict(version=ENGINE_VERSION if new_engine else '2.0.14',files=engine))
     return make_signed(m1,base/'v1.json',key,base),make_signed(m2,base/'v2.json',key,base),fdir,tar
 
 def invoke(r,s,cfg,m1,m2,fdir,tar,mode,manifest,engine=None):
@@ -171,22 +178,22 @@ with tempfile.TemporaryDirectory(prefix='vward-fix40-migration-') as td:
 
     p=run([str(stage/'vward-update.sh'),'--engine-adopt',str(stage),str(m2)],env=env)
     assert p.returncode==0,p.stdout.decode(errors='replace');untouched(r);assert (s/'current').resolve()==s/'slots/B'
-    assert (s/'current'/'vward-update-common-base.sh').read_text().find('VU_ENGINE_VERSION='+FLOOR)>=0
+    assert (s/'current'/'vward-update-common-base.sh').read_text().find('VU_ENGINE_VERSION='+ENGINE_VERSION)>=0
     receipt=s/'current'/'engine-release-manifest.json';assert receipt.read_bytes()==m2.read_bytes()
     print('signed staged adoption, lock conflict, corruption and signature refusal PASS')
     p=invoke(r,s,cfg,m1,m2,fdir,tar,['--engine-revert'],m2)
     assert p.returncode!=0 and (s/'current').resolve()==s/'slots/B';untouched(r);print('unsafe engine revert refused PASS')
     # A previous safe slot at the required floor may still be restored.
     newer_stage=base/'stage-safe-newer';shutil.copytree(stage,newer_stage)
-    common=newer_stage/'vward-update-common-base.sh';common.write_text(common.read_text().replace('VU_ENGINE_VERSION=2.0.15','VU_ENGINE_VERSION=2.0.16'))
-    mnew=json.loads(m2.read_text())['signed'];mnew['engine']['version']='2.0.16';mnew['sequence']=SEQ+1
+    common=newer_stage/'vward-update-common-base.sh';common.write_text(common.read_text().replace('VU_ENGINE_VERSION='+ENGINE_VERSION,'VU_ENGINE_VERSION='+NEXT_ENGINE))
+    mnew=json.loads(m2.read_text())['signed'];mnew['engine']['version']=NEXT_ENGINE;mnew['sequence']=SEQ+1
     row=next(x for x in mnew['engine']['files'] if x['name']==common.name);b=common.read_bytes();row.update(sha256=sha(b),size=len(b))
     safe_next=make_signed(mnew,base/'safe-next.json',key,base)
     p=run([str(newer_stage/'vward-update.sh'),'--engine-adopt',str(newer_stage),str(safe_next)],env=env)
     assert p.returncode==0 and (s/'current').resolve()==s/'slots/A',p.stdout.decode(errors='replace');untouched(r)
     p=invoke(r,s,cfg,m1,m2,fdir,tar,['--engine-revert'],m2)
     assert p.returncode==0 and (s/'current').resolve()==s/'slots/B',p.stdout.decode(errors='replace');untouched(r)
-    print('safe revert 2.0.16 -> 2.0.15 with preservation active PASS')
+    print(f'safe revert {NEXT_ENGINE} -> {ENGINE_VERSION} with preservation active PASS')
     # Power loss before/after atomic current switch in either A/B orientation.
     # Only the exact `ln -sfn .../current` call is fault-injected inside scratch.
     for first in ('A','B'):
@@ -280,4 +287,104 @@ with tempfile.TemporaryDirectory(prefix='vward-fix40-migration-') as td:
     assert (br/'opt/var/lib/vward/updater/legacy-dns-baseline/signed-manifest.json').read_bytes()==b2.read_bytes()
     assert not (br/'suspend-calls').exists()
     print('signed v1 + same-release v2 receipt: active legacy monotonic baseline/apply PASS')
+    # Future installed fixed engine -> a higher signed floor, via ordinary apply
+    # (not explicit --engine-adopt). Exercise both original configured methods.
+    # This is deliberately separate from the unchanged, exact shipped 39.31 cases.
+    nf=NEXT_ENGINE; mnew['min_updater_version']=nf
+    (fdir/sha(common.read_bytes())).write_bytes(common.read_bytes())
+    nv2=make_signed(mnew,base/'future-v2.json',key,base)
+    wnew=json.loads(m1.read_text())['signed'];wnew.update(sequence=mnew['sequence'],min_updater_version=nf)
+    nv1=make_signed(wnew,base/'future-v1.json',key,base)
+    rotated=make_signed(dict(mnew,published_at='2026-12-24T00:00:00Z'),base/'rotated.json',key,base)
+    for method in ('files','full','rotate'):
+        ar,ass,ac=generate_root(base,'auto-floor-'+method,old,public)
+        for row in json.loads(m2.read_text())['signed']['engine']['files']:
+            shutil.copy2(stage/row['name'],ass/'slots/A'/row['name'])
+        arst=ar/'opt/var/lib/vward/dns-pilot/auto'
+        for name in ('media-owned','media-enabled'): (arst/name).unlink()
+        for target in next(x for x in reg['components'] if x['id']=='runtime')['runtime_targets']:
+            f=ar/target.lstrip('/')
+            if not f.exists():write(f,'runtime fixture\n')
+        ac.write_text(ac.read_text().replace('update_method=files','update_method='+('full' if method=='full' else 'files')))
+        ee=dict(os.environ,VWARD_ROOT_PREFIX=str(ar),VWARD_UPDATER_ROOT=str(ass),VWARD_UPDATE_CONFIG=str(ac),
+                VWARD_TEST_MANIFEST=str(nv2),VWARD_TEST_WHOLE_MANIFEST=str(nv1),VWARD_TEST_PACKAGE=str(tar),VWARD_TEST_FILES_DIR=str(fdir))
+        if method=='rotate':
+            fb=base/'rotating-feed';fb.mkdir()
+            executable(fb/'cp','#!/bin/sh\nif [ "$1" = "$VWARD_TEST_MANIFEST" ]; then if [ -e "$R_COUNT" ]; then exec /bin/cp "$R_ROTATED" "$2"; fi; : > "$R_COUNT"; fi\nexec /bin/cp "$@"\n')
+            ee.update(PATH=str(fb)+':'+ee['PATH'],R_COUNT=str(ar/'reads'),R_ROTATED=str(rotated))
+        result=run([str(ass/'current/vward-update.sh'),'--apply'],env=ee)
+        assert (ass/'current').resolve()==ass/'slots/B' and (ass/'current/engine-release-manifest.json').read_bytes()==nv2.read_bytes(),result.stdout.decode(errors='replace')
+        if method=='rotate':
+            assert result.returncode==31 and (ar/'opt/bin/vward-route.sh').read_text()=='route-old\n' and (ar/'opt/share/vward/VERSION').read_text().strip()==OLD,result.stdout.decode(errors='replace')
+            assert not (ar/'opt/var/lib/vward/updater/last-apply.state').exists()
+            print('automatic apply: signed feed rotated during handoff, new slot retained but product untouched PASS')
+        else:
+            assert result.returncode==0 and (ar/'opt/bin/vward-route.sh').read_text()=='route-fix40\n',result.stdout.decode(errors='replace')
+            last=(ar/'opt/var/lib/vward/updater/last-apply.state').read_text().splitlines()
+            assert 'engine_version='+nf in last and ('schema='+('1' if method=='full' else '2')) in last and 'version='+NEW in last,last
+            assert 'installed_version='+NEW in (ar/'opt/var/lib/vward/updater/committed.state').read_text().splitlines()
+            assert not (ar/'suspend-calls').exists()
+            print('automatic signed floor: normal --apply completes under verified new engine, method='+method+' PASS')
+    # Exact published 2.0.15: reproduce fix.40 health failure and rollback,
+    # then admit a fresh signed 40.1 with old quarantine intact. The published
+    # engine bytes are trusted only after production signature and hash checks.
+    old40_path=REPO/'tests/updater/fixtures/40/v2.json'
+    frame=json.loads(old40_path.read_text());old40=frame['signed']
+    proof,signature=base/'40.canonical',base/'40.sig'
+    proof.write_bytes(checked(['jq','-cS','.signed',str(old40_path)]));signature.write_bytes(base64.b64decode(frame['signature']))
+    checked(['openssl','pkeyutl','-verify','-pubin','-inkey',str(PUB),'-rawin','-in',str(proof),'-sigfile',str(signature)])
+    assert old40['version']=='0.2.0-rc.2.fix.40' and old40['sequence']==2026122501 and old40['engine']['version']=='2.0.15'
+    old40_blobs=pathlib.Path(os.environ.get('VWARD_TEST_OLD40_BLOBS',str(BLOBS)))
+    signed_assets={}
+    for row in old40['engine']['files']:
+        blob=old40_blobs/row['sha256']; data=blob.read_bytes()
+        assert len(data)==row['size'] and sha(data)==row['sha256'],row['name']
+        signed_assets[row['name']]=data
+        (bf/row['sha256']).write_bytes(data)
+    # Fixture archives actually replace VERSION, so rollback and commit are
+    # tested at the product-file boundary, not just the committed journal.
+    pd=base/'published-40-fixture';pd.mkdir()
+    p1,p2,pf,pt=fixture_manifest(pd,old,key,FLOOR,True,preserving=True,product_version=old40['version'])
+    nd=base/'published-401-fixture';nd.mkdir()
+    n1base,n2base,nfdir,ntar=fixture_manifest(nd,old,key,FLOOR,True,preserving=True,product_version=NEW)
+    for row in old40['engine']['files']:
+        (pf/row['sha256']).write_bytes(signed_assets[row['name']])
+    for method in ('files','full'):
+        qr,qs,qc=generate_root(base,'published-215-recovery-'+method,old,public)
+        for row in old40['engine']['files']:
+            target=qs/'slots/A'/row['name'];target.write_bytes(signed_assets[row['name']]);target.chmod(int(row['mode'],8))
+        for target in ('/opt/bin/vward-dns-media.sh','/opt/share/vward/dns-media/vward-dns-linux-'+{'x86_64':'amd64','aarch64':'arm64'}[os.uname().machine]):
+            row=select(old,target);dst=qr/target.lstrip('/');dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(check_blob(row),dst);dst.chmod(int(row['mode'],8))
+        qo=qr/'opt/var/lib/vward/dns-pilot/auto'
+        (qo/'media-owned').write_bytes(owner);(qo/'media-enabled').write_bytes(owner)
+        for target in next(x for x in reg['components'] if x['id']=='runtime')['runtime_targets']:
+            f=qr/target.lstrip('/')
+            if not f.exists():write(f,'runtime fixture\n')
+        qc.write_text(qc.read_text().replace('update_method=files','update_method='+method))
+        prior2=json.loads(p2.read_text())['signed']; prior1=json.loads(p1.read_text())['signed']
+        for manifest in (prior1,prior2):
+            manifest.update(version=old40['version'],sequence=old40['sequence'],update_id=old40['update_id'],compatibility={'min_vward':OLD,'max_vward':old40['version']})
+        prior2['engine']=old40['engine']
+        prev2=make_signed(prior2,base/('previous-'+method+'-v2.json'),key,base)
+        prev1=make_signed(prior1,base/('previous-'+method+'-v1.json'),key,base)
+        (qs/'slots/A/engine-release-manifest.json').write_bytes(prev2.read_bytes())
+        qenv=dict(os.environ,VWARD_ROOT_PREFIX=str(qr),VWARD_UPDATER_ROOT=str(qs),VWARD_UPDATE_CONFIG=str(qc),VWARD_TEST_MANIFEST=str(prev2),VWARD_TEST_WHOLE_MANIFEST=str(prev1),VWARD_TEST_PACKAGE=str(pt),VWARD_TEST_FILES_DIR=str(pf))
+        failed=run([str(qs/'current/vward-update.sh'),'--apply'],env=dict(qenv,VWARD_TEST_FORCE_HEALTH_FAIL='1'))
+        assert failed.returncode==41,failed.stdout.decode(errors='replace')
+        qstate=qr/'opt/var/lib/vward/updater/quarantine.state'
+        assert 'sequence=2026122501' in qstate.read_text() and (qr/'opt/share/vward/VERSION').read_text().strip()==OLD
+        assert (qo/'media-owned').read_bytes()==(qo/'media-enabled').read_bytes()==owner
+        next1=json.loads(n1base.read_text())['signed'];next2=json.loads(n2base.read_text())['signed']
+        for manifest in (next1,next2):
+            manifest.update(sequence=2026122502,update_id='vward-'+NEW)
+        n1=make_signed(next1,base/('recovery-'+method+'-v1.json'),key,base)
+        n2=make_signed(next2,base/('recovery-'+method+'-v2.json'),key,base)
+        qenv.update(VWARD_TEST_MANIFEST=str(n2),VWARD_TEST_WHOLE_MANIFEST=str(n1),VWARD_TEST_FILES_DIR=str(nfdir),VWARD_TEST_PACKAGE=str(ntar))
+        success=run([str(qs/'current/vward-update.sh'),'--apply'],env=qenv)
+        assert success.returncode==0,success.stdout.decode(errors='replace')
+        assert (qs/'current').resolve()==qs/'slots/B' and (qs/'current/engine-release-manifest.json').read_bytes()==n2.read_bytes()
+        assert (qr/'opt/share/vward/VERSION').read_text().strip()==NEW
+        assert (qo/'media-owned').read_bytes()==(qo/'media-enabled').read_bytes()==owner
+        assert not (qr/'suspend-calls').exists()
+        print('exact published 2.0.15: quarantine 40 then recover 40.1 under 2.0.16, method='+method+' PASS')
 print('FIX40_ENGINE_MIGRATION=PASS')

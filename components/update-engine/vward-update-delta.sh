@@ -412,10 +412,34 @@ vu_engine_install_from() {
     vu_engine_store_receipt "$next_new" "$manifest" || { rm -rf "${next_new:?}"; return 1; }
     rm -rf "${VU_NEXT_SLOT:?}" && mv "$next_new" "$VU_NEXT_SLOT" || return 1
     vu_journal_set engine_previous_slot "$VU_ACTIVE_SLOT" || return 1
+    # Verified inactive slot is durable. If the machine stops here, only
+    # this signed sequence/id (or newer) may resume the engine handoff.
+    if [ "${bridge_commit_trust:-0}" = 1 ]; then
+        vu_trust_check_and_maybe_advance "$manifest" 1 || return 1
+    fi
     vu_engine_switch_slot "$VU_NEXT_SLOT" || return 1
     vu_journal_set engine_version "$want" || :
     vu_log INFO "Update engine $VU_ENGINE_VERSION -> $want (slot ${VU_NEXT_SLOT##*/})"
 }
+
+# Higher floor: bounded, verified files only, no writes to the product or its
+# pending cache. Distinguish an unavailable transport from bytes that do not
+# match; neither outcome admits the product to the old engine.
+vu_bridge_files() (
+    bf_list=$1 bf_base=$2
+    while IFS="$(printf '\t')" read -r bf_sha bf_size bf_dst; do
+        if [ -n "$VU_ROOT_PREFIX" ] && [ -n "${VWARD_TEST_FILES_DIR:-}" ]; then
+            cp "$VWARD_TEST_FILES_DIR/$bf_sha" "$bf_dst" || exit "$VU_NETWORK_ERROR"
+        else
+            ( ulimit -f "$(((bf_size+511)/512))" &&
+              vu_fetch_bounded "$bf_base$bf_sha" "$bf_dst" "$bf_size" ) || exit "$VU_NETWORK_ERROR"
+        fi
+        [ -f "$bf_dst" ] && [ ! -L "$bf_dst" ] &&
+            [ "$(wc -c < "$bf_dst" | tr -d ' ')" = "$bf_size" ] &&
+            [ "$(sha256sum "$bf_dst" | awk '{print $1}')" = "$bf_sha" ] ||
+            exit "$VU_VERIFY_ERROR"
+    done < "$bf_list"
+)
 
 # vu_engine_update MANIFEST: fetch the engine files a newer signed engine has and
 # install them.  Only the files that differ from the running engine are fetched.
@@ -434,8 +458,15 @@ vu_engine_update() {
             printf '%s\t%s\t%s\n' "$sha" "$size" "$stage/$name" >> "$stage.fetch" || exit 1
         fi
     done || { rm -rf "${stage:?}" "$stage.fetch"; return 1; }
-    vu_v2_fetch "$stage.fetch" "$base" || { rm -rf "${stage:?}" "$stage.fetch" "$stage.fetch.curl"; return 1; }
+    if [ "${2:-}" = prerequisite ]; then
+        vu_bridge_files "$stage.fetch" "$base"
+    else
+        vu_v2_fetch "$stage.fetch" "$base"
+    fi
+    ef_rc=$?
+    [ "$ef_rc" = 0 ] || { rm -rf "${stage:?}" "$stage.fetch" "$stage.fetch.curl"; return "$ef_rc"; }
     rm -f "$stage.fetch" "$stage.fetch.curl"
+    if ! vu_feed_bound; then rm -rf "${stage:?}"; return 1; fi
     vu_engine_install_from "$stage" "$manifest"
     rc=$?
     rm -rf "${stage:?}"
@@ -463,6 +494,10 @@ vu_engine_store_receipt() (
     sync
 )
 
+vu_engine_inventory_complete() {
+    jq -e '(.signed.engine.files | map(.name) | sort) == ["component-registry.json","vward-update-bootstrap.sh","vward-update-common-base.sh","vward-update-common.sh","vward-update-delta.sh","vward-update-hardening.sh","vward-update-health.sh","vward-update-rollback.sh","vward-update-watch.sh","vward-update.sh"]' "$1" >/dev/null
+}
+
 vu_manifest_requires_dns_migration() {
     dm_required=$(jq -r '.signed.min_updater_version' "$1") || return 1
     vu_semver_valid "$dm_required" && ! vu_version_lt "$dm_required" "$VU_DNS_MIGRATION_ENGINE_FLOOR"
@@ -486,7 +521,7 @@ vu_dns_migration_engine_admit() (
             [ "$(jq -r ".signed.$field" "$dm_manifest")" = "$(jq -r ".signed.$field" "$dm_engine_manifest")" ] || exit 1
         done
     else exit 1; fi
-    jq -e '(.signed.engine.files | map(.name) | sort) == ["component-registry.json","vward-update-bootstrap.sh","vward-update-common-base.sh","vward-update-common.sh","vward-update-delta.sh","vward-update-hardening.sh","vward-update-health.sh","vward-update-rollback.sh","vward-update-watch.sh","vward-update.sh"]' "$dm_engine_manifest" >/dev/null || exit 1
+    vu_engine_inventory_complete "$dm_engine_manifest" || exit 1
     [ "$(jq -r '.signed.engine.version' "$dm_engine_manifest")" = "$VU_ENGINE_VERSION" ] || exit 1
     ! vu_version_lt "$VU_ENGINE_VERSION" "$VU_DNS_MIGRATION_ENGINE_FLOOR" || exit 1
     vu_engine_check_dir "$VU_ACTIVE_SLOT" "$dm_engine_manifest" || exit 1

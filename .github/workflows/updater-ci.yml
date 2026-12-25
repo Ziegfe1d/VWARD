@@ -234,6 +234,12 @@ jobs:
         run: tests/updater/run-v2-simulations.sh
       - name: Published 39.31 updater migration to DNS-preserving engine
         run: python3 tests/updater/check-fix40-engine-migration.py
+      - name: Signed engine prerequisite and fallback transport
+        run: python3 tests/updater/check-engine-floor-bridge.py
+      - name: Update job identity and uncertain completion
+        run: |
+          python3 tests/updater/check-update-panel-job.py
+          node tests/updater/check-update-panel-outcome.js
       - name: Cold install signed engine and payload admission
         run: python3 tests/updater/check-fix40-cold-install.py
 

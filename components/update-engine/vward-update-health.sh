@@ -133,12 +133,18 @@ if [ -z "$VU_ROOT_PREFIX" ]; then
         # Right after a restart the Panel may need a few seconds: retry before failing.
         console_try=0
         while :; do
+            console_ping_rc=0
+            console_ping_start=$(date +%s)
             console_ping=$(/opt/bin/curl --fail --silent --show-error \
                 --connect-timeout 2 --max-time 5 \
-                "http://$VWARD_LAN_ADDRESS:$VWARD_CONSOLE_PORT/cgi-bin/api.cgi?action=ping" 2>/dev/null || true)
-            printf '%s\n' "$console_ping" | /opt/bin/jq -e \
+                "http://$VWARD_LAN_ADDRESS:$VWARD_CONSOLE_PORT/cgi-bin/api.cgi?action=ping" 2>/dev/null) || console_ping_rc=$?
+            [ "$console_ping_rc" = 0 ] && printf '%s\n' "$console_ping" | /opt/bin/jq -e \
                 '.ok == true and .service == "vward-console"' >/dev/null 2>&1 && break
             console_try=$((console_try + 1))
+            console_ping_elapsed=$(( $(date +%s) - console_ping_start ))
+            console_ping_reason=transport
+            [ "$console_ping_rc" != 0 ] || console_ping_reason=invalid_response
+            vu_log WARN "Panel API health retry=$console_try rc=$console_ping_rc reason=$console_ping_reason elapsed_seconds=$console_ping_elapsed"
             [ "$console_try" -lt "${VU_CONSOLE_PING_TRIES:-4}" ] ||
                 vu_die "$VU_HEALTH_ERROR" "VWARD Panel API health check failed"
             sleep "${VU_CONSOLE_PING_PAUSE:-5}"

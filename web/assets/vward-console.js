@@ -4367,6 +4367,10 @@ function policyEvent(rest, log) {
   return { tone: fail ? 'warn' : 'ok', text: 'Проверено адресов: ' + fmtInt(f.checked) + (fail ? ', напрямую не открываются: ' + fmtInt(fail) : ' - все открываются') };
 }
 const UPDATER_EV = [
+  [/^Update engine prerequisite: installed=(\S+) required=(\S+)/, 'info', m => 'Сначала обновится модуль обновлений: установлен ' + m[1] + ', требуется ' + m[2]],
+  [/^Update engine migration pending/, 'warn', m => updRc(31, m.input)],
+  [/^Manifest download failed/, 'warn', () => 'Не удалось скачать описание обновления'],
+  [/^Manifest violates version, channel, replay or compatibility policy/, 'warn', () => 'Выпуск отклонён по правилам версии или канала'],
   [/^Update (\S+) committed/, 'ok', m => 'Установлено обновление ' + m[1]], [/^Rollback completed/, 'warn', () => 'Обновление откатили к прежней версии'],
   [/^Update engine (\S+) -> (\S+)/, 'info', m => 'Модуль обновлений обновлён до ' + m[2]], [/^(Manifest unchanged|Feed matches already installed)/, 'info', () => 'Проверка: обновлений нет'],
   [/^Pending \S+ update is waiting for its window/, 'info', () => 'Есть обновление - ждёт времени установки'],
@@ -7119,30 +7123,27 @@ function updPreviewSync(allowOpen = true) {
 /* ---------- Окно установки обновления ---------- */
 // Like Keenetic: a window over the page while an update installs or rolls back,
 // by the button or on schedule; it follows the updater's phases.
-const UPD_STEPS = [['CHECKING', 'Подготовка к установке', 5], ['VERIFIED', 'Проверка подписи', 15], ['BACKING_UP', 'Резервная копия', 30], ['INSTALLING', 'Установка файлов', 55], ['VERIFYING', 'Проверка работы', 80], ['COMMIT_PREPARED', 'Завершение', 92], ['COMMITTED', 'Готово', 100]];
+const UPD_STEPS = {CHECKING:'Подготовка', VERIFIED:'Подпись проверена', BACKING_UP:'Резервная копия', INSTALLING:'Установка файлов', VERIFYING:'Проверка работы', COMMIT_PREPARED:'Завершение установки', ROLLING_BACK:'Возврат прежней версии'};
 const UPD_BUSY = ['BACKING_UP', 'INSTALLING', 'VERIFYING', 'COMMIT_PREPARED', 'ROLLING_BACK'];
 let updOverlay = null;
-// A full-screen window like Keenetic's own: a ring with the percentage and the stage under it.
-// Each stage has its share; inside a stage the ring creeps on so it never looks frozen.
 function updOverlayShow(o) {
   updPreviewClose();
-  updOverlay = Object.assign(updOverlay || { op: 'apply', phase: 'CHECKING', from: plat().version || '', pct: 0 }, o);
+  updOverlay = Object.assign(updOverlay || {op:'apply', from:plat().version || ''}, o);
   let el = $('updOverlay');
   if (!el) { el = document.createElement('div'); el.id = 'updOverlay'; document.body.appendChild(el); }
-  const u = updOverlay, rb = u.op === 'rollback' || u.phase === 'ROLLING_BACK';
-  const i = Math.max(0, UPD_STEPS.findIndex(x => x[0] === u.phase)), step = UPD_STEPS[i], next = UPD_STEPS[i + 1];
-  const base = rb ? 50 : step[2], cap = rb ? 95 : next ? next[2] - 3 : 100;
-  u.pct = u.done ? 100 : Math.min(cap, Math.max(u.pct || 0, base) + (u.pct >= base ? 1 : 0));
-  const head = u.done ? (u.ok ? (rb ? 'Откат выполнен' : 'Обновление установлено') : 'Обновление не установлено') : (rb ? 'Откат обновления VWARD' : 'Обновление VWARD');
-  const stage = u.done ? (u.ok ? 'VWARD ' + verHuman(u.version) + ' работает' : 'Прежняя версия работает') : rb ? 'Возврат прежней версии' : step[1];
-  const text = u.done ? (u.ok ? 'Обновите страницу, чтобы открыть новую версию.' : (u.error || 'Установщик вернул прежнюю версию, всё работает как раньше. Подробности - в «Журналах» → «Обновления».'))
-    : 'Не закрывайте страницу, пока не завершится обновление. Роутер и интернет продолжают работать.';
-  const state = u.done ? (u.ok ? ' ok' : ' crit') : '';
-  el.innerHTML = '<div class="upd-page' + state + '" role="dialog" aria-live="polite" aria-label="' + esc(head) + '">' +
+  const u = updOverlay, rb = u.op === 'rollback' || u.phase === 'ROLLING_BACK', recovery = u.op === 'recover';
+  const head = u.done ? (u.ok ? (rb ? 'Откат выполнен' : recovery ? 'Восстановление завершено' : 'Обновление установлено') : 'Установщик сообщил об ошибке') :
+    rb ? 'Откат обновления VWARD' : 'Обновление VWARD';
+  const stage = u.done ? (u.ok ? (u.version ? 'Версия: ' + verHuman(u.version) : 'Операция завершена') : 'Подробности в журнале обновлений') :
+    u.waiting ? 'Ожидание подтверждения' : (UPD_STEPS[u.phase] || 'Ожидание ответа установщика');
+  const text = u.done ? (u.ok ? 'Можно обновить страницу.' : (u.error || 'Проверьте журнал обновлений.')) :
+    u.waiting ? 'Панель пока не получила результат. Повторно запускать установку не нужно.' : 'Панель показывает этап, который сообщил установщик.';
+  const reprobe = u.waiting ? '<button class="btn primary" type="button" data-act="upd-recheck">Проверить статус</button>' : '';
+  el.innerHTML = '<div class="upd-page' + (u.done ? (u.ok ? ' ok' : ' crit') : '') + '" role="dialog" aria-live="polite" aria-label="' + esc(head) + '">' +
     '<h2>' + esc(head) + '</h2>' + (u.version && !u.done ? '<p class="upd-ver">' + esc((u.from ? verHuman(u.from) + ' → ' : '') + verHuman(u.version)) + '</p>' : '') +
-    '<p class="upd-text">' + esc(text) + '</p>' + ringHtml(u.pct, u.done, u.ok) +
+    '<p class="upd-text">' + esc(text) + '</p>' + (u.done ? ringHtml(100,true,u.ok) : '') +
     '<p class="upd-stage">' + esc(stage) + '</p>' +
-    (u.done ? '<div class="panel-actions">' + (u.ok ? '<button class="btn primary" type="button" data-act="upd-reload">Обновить страницу</button>' : '<button class="btn" type="button" data-act="upd-close">Закрыть</button>') + '</div>' : '') + '</div>';
+    (u.done || u.waiting ? '<div class="panel-actions">' + reprobe + (u.done && u.ok ? '<button class="btn primary" type="button" data-act="upd-reload">Обновить страницу</button>' : '<button class="btn" type="button" data-act="upd-close">Закрыть</button>') + '</div>' : '') + '</div>';
 }
 // The ring with the percentage (a check or a cross when done), for the update and tunnel windows.
 function ringHtml(pct, done, ok) {
@@ -7154,14 +7155,44 @@ function ringHtml(pct, done, ok) {
 }
 function updOverlayClose() { updOverlay = null; const el = $('updOverlay'); if (el) el.remove(); }
 // Updater exit codes that are answers, not failures.
-const UPDATE_RC = { 10: 'Новых обновлений нет', 11: 'Обновление отложено: версия в карантине', 20: 'Обновление найдено, установится в назначенное время',
-  30: 'Настройки обновлений не прочитаны. Файлы VWARD не менялись.', 31: 'Проверка обновления не прошла. Файлы VWARD не менялись: нажмите «Проверить» и повторите.',
-  32: 'Обновление не подходит к этой версии. Файлы VWARD не менялись.', 33: 'Не хватает места или условий для установки. Файлы VWARD не менялись.',
-  34: 'Нет связи с сервером обновлений' };
+const UPDATE_RC = { 10: 'Новых обновлений нет', 11: 'Обновление отложено: версия в карантине', 20: 'Установщик отложил действие',
+  30: 'Не удалось прочитать настройки обновлений.', 31: 'Проверка обновления не прошла. Подробности в журнале обновлений.',
+  32: 'Выпуск отклонён: проверьте версию и канал в журнале обновлений.', 33: 'Установка приостановлена: не выполнено одно из условий безопасности.',
+  34: 'Не удалось загрузить обновление', 40: 'Не удалось завершить установку. Подробности в журнале обновлений.' };
 const UPDATE_RC_OK = { 10: 1, 20: 1 };
-// On «Стабильная» the feed may still hold a build older than the one installed: the
-// sequence/anti-rollback check refuses it (32), which there means «nothing newer yet».
-const updRc = rc => rc === 32 && (cfg().update || {}).feed === 'main' ? 'На канале «Стабильная» нет выпуска новее установленной версии. Файлы VWARD не менялись.' : UPDATE_RC[rc];
+// A return code alone cannot distinguish a replay from a migration prerequisite.
+const updRc = (rc, output = '') => {
+  if (/Another updater process is active/.test(output)) return 'Установщик уже выполняет другое действие.';
+  if (/waiting for its scheduling policy/.test(output)) return 'Установка отложена по расписанию.';
+  if (/Update engine migration pending: engine download failed/.test(output)) return 'Не удалось скачать файлы модуля обновлений.';
+  if (/Update engine migration pending: file verification failed/.test(output)) return 'Файлы модуля обновлений не совпали с подписанным списком. Установка остановлена.';
+  if (/Update engine migration pending: staging or slot switch failed/.test(output)) return 'Не удалось подготовить или переключить модуль обновлений.';
+  if (/Update engine migration pending: active slot not verified/.test(output))
+    return 'Установка приостановлена: новая копия модуля обновлений не подтверждена.';
+  if (/Signed newer engine unavailable/.test(output)) return 'Для этой версии нужен более новый модуль обновлений. Ждём подписанный комплект.';
+  return UPDATE_RC[rc];
+};
+async function updRecheck() {
+  const view=updOverlay;
+  if (!view || !view.waiting) return;
+  let u;
+  try { u=await apiGet('update-data'); } catch (_) { return; }
+  if (view!==updOverlay) return;
+  const r=u.run || {};
+  if (view.runId && r.run_id===view.runId) {
+    if (r.finished && Number.isInteger(r.rc)) {
+      if (r.rc===10 || r.rc===20) { updOverlayClose(); toast(updRc(r.rc, r.output)); return; }
+      updOverlayShow({done:true,waiting:false,ok:r.rc===0,error:updRc(r.rc,r.output),version:(view.op==='rollback' || view.op==='recover') ? '' : view.version});
+    } else updOverlayShow({phase:u.phase,waiting:true});
+  } else if (view.version && view.version!==view.from && !['rollback','recover'].includes(view.op)) {
+    // POST may have reached the installer even though its acknowledgement
+    // was lost. Confirm only the intended installed version, never an old job.
+    let st;
+    try { st=await apiGet('status'); } catch (_) { return; }
+    if (view===updOverlay && st && st.ok && st.platform && st.platform.version===view.version)
+      updOverlayShow({done:true,waiting:false,ok:true,version:view.version});
+  }
+}
 // The id of the block whose long action is running: its button shows the progress.
 let runningId = null;
 async function runLong(resultId, action, fields, dataAction, okMsg) {
@@ -7175,8 +7206,12 @@ async function runLongBody(resultId, action, fields, dataAction, okMsg, show) {
   render();
   let x;
   try { x = await apiPost(action, fields); }
-  catch (e) { if (installing) updOverlayClose(); toast('Ошибка: ' + e.message); return; }
+  catch (e) {
+    if (installing) { updOverlayShow({waiting:true,done:false,runId:null}); return; }
+    toast('Ошибка: ' + e.message); return;
+  }
   if (!x.ok) { if (installing) updOverlayClose(); toast('Не выполнено: ' + errText(x)); return; }
+  if (installing) updOverlayShow({runId:x.run_id || null,waiting:false});
   let run = {};
   const deadline = Date.now() + 15 * 60 * 1000;
   while (Date.now() < deadline) {
@@ -7184,15 +7219,22 @@ async function runLongBody(resultId, action, fields, dataAction, okMsg, show) {
     let u;
     try { u = await apiGet(dataAction); } catch (e) { continue; }
     run = u.run || {};
+    if (dataAction === 'update-data' && (!x.run_id || run.run_id !== x.run_id)) { run = {}; continue; }
     if (installing && u.phase) updOverlayShow({ phase: u.phase });
     if (run.finished) break;
   }
-  const done = !run.finished ? 'Ещё выполняется, проверьте позже' : run.rc === 0 ? okMsg : dataAction === 'update-data' && updRc(run.rc) ? updRc(run.rc) : 'Не выполнено' + (run.rc != null ? ' (код ' + run.rc + ')' : '') + ' - подробности в «Журналах»';
+  const done = !run.finished ? 'Ещё выполняется, проверьте позже' : run.rc === 0 ? okMsg : dataAction === 'update-data' && updRc(run.rc,run.output) ? updRc(run.rc,run.output) : 'Не выполнено' + (run.rc != null ? ' (код ' + run.rc + ')' : '') + ' - подробности в «Журналах»';
   const answered = run.finished && (run.rc === 0 || (dataAction === 'update-data' && UPDATE_RC_OK[run.rc]));
   if (installing) {
-    if (run.finished && run.rc === 0) { await load('status', true); updOverlayShow({ done: true, ok: true, version: (updOverlay && updOverlay.version) || plat().version }); return run; }
-    if (run.finished && run.rc === 20) updOverlayClose();
-    else updOverlayShow({ done: true, ok: false, error: run.finished ? (UPDATE_RC[run.rc] || '') : 'Установка ещё идёт. Проверьте раздел «Обновления» через минуту.' });
+    if (!run.finished || !Number.isInteger(run.rc)) { updOverlayShow({done:false,waiting:true}); return run; }
+    if (run.rc === 0) {
+      await load('status', true);
+      updOverlayShow({done:true,waiting:false,ok:true,version:(fields.op==='rollback' || fields.op==='recover') ? plat().version : (updOverlay && updOverlay.version) || plat().version});
+      return run;
+    }
+    if (run.rc === 10 || run.rc === 20) updOverlayClose();
+    else updOverlayShow({done:true,waiting:false,ok:false,error:updRc(run.rc,run.output)});
+
   }
   // An empty okMsg: the caller reports the outcome itself.
   if (okMsg || !answered) toast(done);
@@ -7503,6 +7545,7 @@ document.addEventListener('click', e => {
   else if (a === 'backup-create') { actionResult = { id: 'backup', text: 'Создаём копию…' }; render(); apiPost('backup-control', { op: 'create' }).then(x => { toast(x.ok ? 'Копия создана' : 'Не выполнено: ' + errText(x)); actionResult = null; return load('backups', true); }, e => { toast('Ошибка: ' + e.message); actionResult = null; }).then(render); }
   else if (a === 'upd-reload') location.reload();
   else if (a === 'upd-close') updOverlayClose();
+  else if (a === 'upd-recheck') updRecheck();
   else if (a === 'tun-close') tunOverlayClose();
   else if (a === 'tun-keep') { const k = TUN_KEEP; if (!k) return; tunOverlayClose(); tunnelJob(k.mode, Object.assign({}, k.fields, { keep: '1' }), k.label); }
   else if (a === 'tc-dup') {
@@ -7952,14 +7995,20 @@ let timer = null;
 // A hidden tab does not poll the router; it catches up as soon as it is shown.
 function tick() {
   if (panelLocked || document.hidden) return;
-  const ph = plat().phase;
-  if (UPD_BUSY.includes(ph)) updOverlayShow({ op: ph === 'ROLLING_BACK' ? 'rollback' : 'apply', phase: ph, done: false });
-  else if (updOverlay && !updOverlay.done && !updOverlay.manual && ph === 'IDLE' && updOverlay.seenBusy) updOverlayShow({ done: true, ok: true, version: plat().version });
-  if (updOverlay && UPD_BUSY.includes(ph)) updOverlay.seenBusy = true;
   if (theme === 'time') applyTheme();
   if (current !== 'logs') refreshPage(false, true);
   if (current === 'd-adaptive' && !ADV.paused) adFeedLoad();
   load('status', true).then(() => {
+    // Background journal phases have no manual job identity. A transient IDLE
+    // or an unavailable status response is not evidence that an install succeeded.
+    if (!S.errors.status && !S.cached.status && (!updOverlay || !updOverlay.manual)) {
+      const ph=plat().phase;
+      if (UPD_BUSY.includes(ph)) updOverlayShow({op:ph==='ROLLING_BACK'?'rollback':'apply',phase:ph,done:false,waiting:false,seenBusy:true});
+      else if (updOverlay && !updOverlay.done && updOverlay.seenBusy) {
+        if (ph==='COMMITTED' || ph==='ROLLED_BACK') updOverlayShow({op:ph==='ROLLED_BACK'?'rollback':'apply',done:true,waiting:false,ok:true,version:plat().version});
+        else updOverlayShow({done:false,waiting:true});
+      }
+    }
     renderNav();
     if (current === 'overview') schedulePageDraw(current);
   });

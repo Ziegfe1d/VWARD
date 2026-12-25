@@ -222,8 +222,20 @@ if '"$_vf_curl" --http1.1 "$@"' not in lib:
 REPO = Path(__file__).resolve().parents[2]
 for path in ("components/tunnel-guard/scripts/vward-tunnel-guard.sh", "components/tunnel-guard/scripts/vward-tunnel-health.sh",
              "components/tunnel-guard/scripts/vward-tunnel-quality.sh", "components/tunnel-guard/scripts/vward-vless-engine.sh",
-             "components/policy-sync/scripts/vward-policy-sync.sh", "components/runtime/scripts/vward-housekeeping.sh", "web/cgi-bin/api.cgi"):
+             "components/policy-sync/scripts/vward-policy-sync.sh", "web/cgi-bin/api.cgi"):
     if "--http1.1" not in (REPO / path).read_text():
         fail(f"{path}: HTTPS probes without --http1.1")
+
+# Engine catch-up now delegates HTTPS downloads to the audited vward_fetch
+# function above, which supplies --http1.1 and the bounded fallback itself.
+# Keep the check on every other direct probe and on the actual delegate.
+house = (REPO / "components/runtime/scripts/vward-housekeeping.sh").read_text()
+start = house.index("        em_fetch() {\n")
+end = house.index("\n        }", start)
+fetch_body = house[start:end]
+if "vward_fetch --fail --silent --show-error --location" not in fetch_body:
+    fail("housekeeping engine catch-up does not delegate to vward_fetch")
+if any(line.lstrip().startswith("curl ") for line in fetch_body.splitlines()):
+    fail("housekeeping engine catch-up launches unguarded curl")
 
 print("FETCH_FALLBACK=PASS")

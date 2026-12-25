@@ -86,6 +86,33 @@ fetch_and_verify_manifest() {
         vu_log WARN "Manifest signature check failed: openssl $(vu_tool_state openssl version) kept_copy=$vmv_kept key=$vmv_key jq $(vu_tool_state jq -n 1)"
         return "$VU_VERIFY_ERROR"
     fi
+    # Only a successfully authenticated offer can request a prerequisite.
+    # A prospective engine passes every *other* normal release check, with
+    # zero trust or pending writes. The old engine never admits this payload.
+    offer_floor=$(jq -r '.signed.min_updater_version' "$manifest")
+    if vu_semver_valid "$offer_floor" && vu_version_lt "$minimum_updater_version" "$offer_floor"; then
+        offer_engine=$(jq -r '.signed.engine.version // empty' "$manifest")
+        if [ "$(vu_manifest_schema "$manifest")" = 2 ] && vu_semver_valid "$offer_engine" &&
+           ! vu_version_lt "$offer_engine" "$offer_floor"; then
+            (vu_release_policy_for_engine "$manifest" 0 "$offer_engine") || return $?
+            vu_engine_inventory_complete "$manifest" &&
+                jq -e 'all(.signed.engine.files[]; .size > 0 and .size <= 4194304) and
+                    ([.signed.engine.files[].size] | add <= 8388608)' "$manifest" >/dev/null ||
+                return "$VU_VERIFY_ERROR"
+            vu_feed_bound || { VU_FEED_BLOCKED=1; return "$VU_COMPAT_ERROR"; }
+            VU_MANIFEST=$manifest
+            return "$VU_ENGINE_REQUIRED"
+        fi
+        vu_log WARN "Signed newer engine unavailable: installed=$VU_ENGINE_VERSION required=$offer_floor"
+        return "$VU_COMPAT_ERROR"
+    fi
+    if [ -n "${VWARD_BRIDGE_EXPECT:-}" ]; then
+        [ "$(vu_signed_hash "$manifest")" = "$VWARD_BRIDGE_EXPECT" ] &&
+            vu_engine_slots && [ "$SELF_DIR" = "$VU_ACTIVE_SLOT" ] &&
+            cmp -s "$manifest" "$VU_ACTIVE_SLOT/engine-release-manifest.json" &&
+            vu_engine_check_dir "$VU_ACTIVE_SLOT" "$manifest" || return "$VU_VERIFY_ERROR"
+        unset VWARD_BRIDGE_EXPECT
+    fi
     persist_trust_now=${persist_trust:-1}
     vu_manifest_check_policy "$manifest" "$persist_trust_now"
     policy_rc=$?
@@ -475,10 +502,28 @@ case "$command" in
         vu_manifest_verify_signature "$adopt_manifest" || vu_die "$VU_VERIFY_ERROR" "Adopt: signature does not verify"
         [ "$(jq -r '.signed.channel' "$adopt_manifest")" = "$channel" ] || vu_die "$VU_COMPAT_ERROR" "Adopt: other channel"
         [ "$(jq -r '.signed.engine.version' "$adopt_manifest")" = "$VU_ENGINE_VERSION" ] || vu_die "$VU_VERIFY_ERROR" "Adopt: engine version differs"
-        # Never from a manifest older than the newest one this router has trusted.
-        highest=$(vu_trust_get highest_seen_sequence 2>/dev/null || vu_committed_get last_sequence 2>/dev/null || printf '0')
-        [ "$(jq -r '.signed.sequence' "$adopt_manifest")" -ge "$highest" ] || vu_die "$VU_COMPAT_ERROR" "Adopt: manifest older than trusted"
+        # Re-read normal compatibility and sequence policy in the candidate.
+        # An already installed release may repair its engine, but never downgrade it.
+        [ "$update_enabled" = 1 ] && ! vu_recovery_phase >/dev/null ||
+            vu_die "$VU_SAFETY_ERROR" "Adopt: updater disabled or recovery required"
+        (vu_manifest_check_policy "$adopt_manifest" 0)
+        case "$?" in
+            "$VU_OK"|"$VU_NO_UPDATE") ;;
+            "$VU_QUARANTINED") vu_die "$VU_QUARANTINED" "Adopt: quarantined release" ;;
+            *) vu_die "$VU_COMPAT_ERROR" "Adopt: incompatible or superseded release" ;;
+        esac
+        vu_trust_check_and_maybe_advance "$adopt_manifest" 0 || vu_die "$VU_COMPAT_ERROR" "Adopt: sequence or release identity changed"
+        ! vu_quarantine_matches "$adopt_manifest" || vu_die "$VU_QUARANTINED" "Adopt: quarantined release"
+        live_ver=$(sed -n 's/^VU_ENGINE_VERSION=//p' "$(vu_updater_root)/current/vward-update-common-base.sh" | head -n 1)
+        if [ -n "$live_ver" ]; then
+            vu_semver_valid "$live_ver" && ! vu_version_lt "$VU_ENGINE_VERSION" "$live_ver" ||
+                vu_die "$VU_COMPAT_ERROR" "Adopt: refusing engine downgrade"
+        fi
         vu_engine_check_dir "$adopt_dir" "$adopt_manifest" || vu_die "$VU_VERIFY_ERROR" "Adopt: engine files differ from the signed list"
+        # A standalone slot adoption is not a product check. Its signed receipt
+        # records the engine sequence; do not advance the product trust floor.
+        # Otherwise a supported engine-only revert strands the previous product.
+        bridge_commit_trust=0
         vu_engine_install_from "$adopt_dir" "$adopt_manifest" || vu_die "$VU_INSTALL_ERROR" "Adopt: engine install failed"
         printf 'ENGINE_ADOPTED=%s\n' "$VU_ENGINE_VERSION"
         exit "$VU_OK" ;;
@@ -517,6 +562,8 @@ case "$command" in
         persist_trust=0
         VWARD_NO_PERSIST_LOG=1
         export VWARD_NO_PERSIST_LOG
+        # Re-read normal compatibility and sequence policy in the candidate.
+        # An already installed release may repair its engine, but never downgrade it.
         [ "$update_enabled" = 1 ] && ! vu_recovery_phase >/dev/null 2>&1 || exit "$VU_NO_UPDATE"
         candidate_dir=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vward-dns-candidate.XXXXXX") || exit "$VU_CONFIG_ERROR"
         candidate_tmp=$candidate_dir/manifest.json
@@ -613,6 +660,31 @@ fetch_and_verify_manifest
 fetch_rc=$?
 case "$fetch_rc" in
     "$VU_OK") ;;
+    "$VU_ENGINE_REQUIRED")
+        vu_log INFO "Update engine prerequisite: installed=$VU_ENGINE_VERSION required=$offer_floor offered=$offer_engine"
+        [ "$command" != --dry-run ] || vu_die "$VU_COMPAT_ERROR" "Dry run: newer update engine required"
+        [ -z "$VU_ENGINE_SWITCHED" ] && [ -z "${VWARD_BRIDGE_EXPECT:-}" ] ||
+            vu_die "$VU_SAFETY_ERROR" "Engine handoff changed; retry with a fresh check"
+        bridge_hash=$(vu_signed_hash "$VU_MANIFEST") || vu_die "$VU_VERIFY_ERROR" "Engine manifest identity unavailable"
+        # Run in a subshell: neither the staging variables nor an alternate
+        # policy version may leak into product apply. Hold the native lock.
+        ( persist_pending=0; bridge_commit_trust=1; vu_engine_update "$VU_MANIFEST" prerequisite )
+        case "$?" in
+            0) ;;
+            "$VU_NETWORK_ERROR") vu_die "$VU_NETWORK_ERROR" "Update engine migration pending: engine download failed" ;;
+            "$VU_VERIFY_ERROR") vu_die "$VU_VERIFY_ERROR" "Update engine migration pending: file verification failed" ;;
+            *) vu_die "$VU_INSTALL_ERROR" "Update engine migration pending: staging or slot switch failed" ;;
+        esac
+        vu_engine_slots && cmp -s "$VU_MANIFEST" "$VU_ACTIVE_SLOT/engine-release-manifest.json" &&
+            vu_engine_check_dir "$VU_ACTIVE_SLOT" "$VU_MANIFEST" ||
+            vu_die "$VU_VERIFY_ERROR" "Update engine migration pending: active slot not verified"
+        # Read the configured feed again under the new lock. Its signed bytes
+        # must still match; a rotated feed cannot turn the check into an apply.
+        vu_feed_bound || feed_blocked
+        trap - EXIT HUP INT TERM
+        cleanup
+        VWARD_BRIDGE_EXPECT=$bridge_hash VWARD_ENGINE_SWITCHED=$offer_engine exec "$(vu_updater_root)/current/vward-update.sh" "$@"
+        ;;
     "$VU_NO_UPDATE") [ "$command" = --dry-run ] || vu_transition IDLE; exit "$VU_NO_UPDATE" ;;
     "$VU_QUARANTINED") [ "$command" = --dry-run ] || vu_transition FAILED; exit "$VU_QUARANTINED" ;;
     "$VU_NETWORK_ERROR") vu_die "$VU_NETWORK_ERROR" "Manifest download failed" ;;

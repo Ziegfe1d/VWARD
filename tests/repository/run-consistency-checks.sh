@@ -350,6 +350,8 @@ python3 tests/repository/check-console-ndm-cache.py || fail "Panel caches Keenet
 python3 tests/repository/check-services-index-payload.py || fail "Service index requests a summary, not domain contents"
 python3 tests/repository/check-release-notes.py || fail "What is new in a version"
 python3 tests/repository/check-console-request.py || fail "Panel request guards and form parsing"
+python3 tests/repository/check-console-ping-budget.py || fail "Panel ping bounded and independent of topology"
+python3 tests/repository/check-console-ping-http.py || fail "Panel ping actual loopback HTTP health"
 python3 tests/repository/check-housekeeping.py || fail "Housekeeping rotates logs and keeps copies to their newest few"
 python3 tests/repository/check-ext-update.py || fail "Updates of other software"
 python3 tests/entware/check-busybox-recovery.py || fail "BusyBox isolated recovery"

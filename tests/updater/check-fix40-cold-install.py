@@ -5,9 +5,10 @@ No VWARD_TEST_MANIFEST/PACKAGE/FILES bypass and no network or router calls.
 import base64, hashlib, io, json, os, pathlib, shutil, subprocess, tarfile, tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 BASE='https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/'
-VERSION='0.2.0-rc.2.fix.40'
+VERSION=(ROOT/'VERSION').read_text().strip()
 FLOOR='2.0.15'
 ENGINE=ROOT/'components/update-engine'
+ENGINE_VERSION=next(l.split('=',1)[1] for l in (ENGINE/'vward-update-common-base.sh').read_text().splitlines() if l.startswith('VU_ENGINE_VERSION='))
 NAMES=['vward-update-bootstrap.sh','vward-update-common-base.sh','vward-update-common.sh','vward-update-delta.sh','vward-update-hardening.sh','vward-update-health.sh','vward-update-rollback.sh','vward-update-watch.sh','vward-update.sh','component-registry.json']
 def canon(x):return (json.dumps(x,sort_keys=True,separators=(',',':'))+'\n').encode()
 def sha(b):return hashlib.sha256(b).hexdigest()
@@ -51,7 +52,7 @@ def fixture(base):
     common=dict(update_id='cold-fix40-fixture',sequence=2026123001,version=VERSION,channel='dev',priority='ROUTINE',published_at='2026-12-23T00:00:00Z',min_updater_version=FLOOR,compatibility=dict(min_vward='0.2.0-rc.2.fix.39.31',max_vward=VERSION),affected_components=sorted(set(r['component'] for r in rows)),affected_services=[],health_profile='default',requires_reboot=False,rollback_policy='automatic',signature=dict(algorithm='Ed25519',key_id='test-key'))
     v1=dict(common,schema=1,package=dict(url=BASE+'packages/candidate.tar.gz',sha256=sha(package.read_bytes()),size=package.stat().st_size,unpacked_size=len(pm)+sum(len(d) for _,d,_ in items)))
     v2rows=[dict(target=r['target'],sha256=r['sha256'],mode=r['mode'],component=r['component'],size=len(d)) for r,(_,d,_) in zip(rows,items)]
-    v2=dict(common,schema=2,files_base=BASE+'v2/files/',files=v2rows,engine=dict(version=FLOOR,files=eng))
+    v2=dict(common,schema=2,files_base=BASE+'v2/files/',files=v2rows,engine=dict(version=ENGINE_VERSION,files=eng))
     write(feed/'update-manifest.json',sign(v1,key,base));write(feed/'v2/manifest.json',sign(v2,key,base))
     return pub,feed
 FAKE_CURL=r'''#!/usr/bin/env python3
