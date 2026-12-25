@@ -118,12 +118,11 @@ func scopeNativeQueryAt(ctx context.Context, a stockPreviewArgs, admit func() bo
 		return nil, errors.New("native preview admission refused")
 	}
 	q := new(dns.Msg).SetQuestion(a.name, a.qtype)
-	var source net.Addr = &net.UDPAddr{IP: routerLoopback.AsSlice()}
-	if a.transport == "tcp" {
-		source = &net.TCPAddr{IP: routerLoopback.AsSlice()}
-	}
-	c := &dns.Client{Net: a.transport, Timeout: 3 * time.Second, Dialer: &net.Dialer{LocalAddr: source}}
-	r, _, e := c.ExchangeContext(ctx, q, endpoint)
+	c := &dns.Client{Net: a.transport, Timeout: 3 * time.Second, Dialer: stockPreviewLocalDialer(routerLoopback, a.transport)}
+	// Bound the entire native wire exchange after the independent admission.
+	wireCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	r, _, e := c.ExchangeContext(wireCtx, q, endpoint)
 	if e != nil || r == nil || r.Id != q.Id || !matchesQuestion(r, q.Question[0]) {
 		return nil, errors.New("native preview query unverified")
 	}
@@ -224,11 +223,28 @@ func runStockLANScopePreview(ctx context.Context, a stockPreviewArgs, dev string
 	// A complete independent native scope is read again inside the single
 	// upstream admission before the actual candidate wire exchange.
 	c := &dns.Client{Net: a.transport, Timeout: 30 * time.Second, Dialer: stockPreviewLocalDialer(a.address, a.transport)}
-	r, _, e := c.ExchangeContext(ctx, q, ep.String())
+	r, _, e := scopePreviewExchange(ctx, c, q, ep.String())
 	if e != nil || r == nil || r.Id != q.Id || !matchesQuestion(r, q.Question[0]) {
 		return nil, errors.New("local preview query unverified")
 	}
 	return r, nil
+}
+
+// Bound the local connection independently; miekg/dns copies a supplied
+// Dialer and its configured Timeout also caps the subsequent DNS read. Keep
+// the existing candidate read budget and use only a child deadline for dial.
+func scopePreviewExchange(ctx context.Context, c *dns.Client, q *dns.Msg, endpoint string) (*dns.Msg, time.Duration, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	co, e := c.DialContext(dialCtx, endpoint)
+	cancel()
+	if e != nil {
+		return nil, 0, e
+	}
+	defer co.Close()
+	if e = ctx.Err(); e != nil {
+		return nil, 0, e
+	}
+	return c.ExchangeWithConnContext(ctx, q, co)
 }
 
 // stockPreviewLocalDialer selects only the local source address, never a

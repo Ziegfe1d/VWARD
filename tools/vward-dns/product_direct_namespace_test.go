@@ -23,6 +23,15 @@ import (
 	"github.com/miekg/dns"
 )
 
+// DNS Client.Timeout is only a connect timeout for miekg/dns's default
+// dialer. A custom dialer (needed to select a source IP) must also have a
+// deadline; otherwise deliberately dropped SYNs can outlive the namespace.
+func directNamespaceExchange(ctx context.Context, c *dns.Client, q *dns.Msg, addr string) (*dns.Msg, time.Duration, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	return c.ExchangeContext(queryCtx, q, addr)
+}
+
 func TestDirectNamespaceClient(t *testing.T) {
 	if os.Getenv("VWARD_DIRECT_CLIENT") != "1" {
 		t.Skip("client child only")
@@ -42,7 +51,7 @@ func TestDirectNamespaceClient(t *testing.T) {
 	q := new(dns.Msg).SetQuestion("ads.example.test.", dns.TypeAAAA)
 	q.SetEdns0(1232, false)
 	q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 32, Address: net.IPv4(192, 168, 9, 2)})
-	r, _, e := c.Exchange(q, dst)
+	r, _, e := directNamespaceExchange(context.Background(), c, q, dst)
 	if e != nil || r == nil || strconv.Itoa(r.Rcode) != want {
 		t.Fatal(r, e, want)
 	}
@@ -237,7 +246,7 @@ func TestStockLANBypassClient(t *testing.T) {
 		local = &net.TCPAddr{IP: net.ParseIP(src)}
 	}
 	c := &dns.Client{Net: proto, Timeout: 300 * time.Millisecond, Dialer: &net.Dialer{LocalAddr: local}}
-	if reply, _, err := c.Exchange(new(dns.Msg).SetQuestion("ordinary.test.", dns.TypeA), dst); err == nil || reply != nil {
+	if reply, _, err := directNamespaceExchange(context.Background(), c, new(dns.Msg).SetQuestion("ordinary.test.", dns.TypeA), dst); err == nil || reply != nil {
 		t.Fatalf("direct bypass reached stock relay: %v %v", reply, err)
 	}
 }
@@ -270,7 +279,7 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 		ask := func(source netip.Addr, name string, qt uint16, want int) *dns.Msg {
 			t.Helper()
 			c := &dns.Client{Net: string(proto), Timeout: time.Second, Dialer: stockPreviewLocalDialer(source, string(proto))}
-			r, _, err := c.Exchange(new(dns.Msg).SetQuestion(name, qt), endpoint)
+			r, _, err := directNamespaceExchange(ctx, c, new(dns.Msg).SetQuestion(name, qt), endpoint)
 			if err != nil || r == nil || r.Rcode != want {
 				t.Fatalf("%s %s %s: %v %v want=%d", source, proto, name, r, err, want)
 			}
@@ -300,7 +309,7 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 				qt   uint16
 			}{{"ordinary.test.", dns.TypeA}, {token + "." + filterStatsName, dns.TypeTXT}} {
 				c := &dns.Client{Net: string(proto), Timeout: 300 * time.Millisecond, Dialer: stockPreviewLocalDialer(source, string(proto))}
-				r, _, e := c.Exchange(new(dns.Msg).SetQuestion(q.name, q.qt), endpoint)
+				r, _, e := directNamespaceExchange(ctx, c, new(dns.Msg).SetQuestion(q.name, q.qt), endpoint)
 				if e == nil && r != nil && r.Rcode != dns.RcodeRefused {
 					t.Fatalf("unexpected local source admitted: %s %v %v", proto, source, r)
 				}
@@ -321,7 +330,7 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 	}
 	live.hold()
 	c := &dns.Client{Net: "tcp", Timeout: time.Second, Dialer: stockPreviewLocalDialer(address, "tcp")}
-	r, _, err := c.Exchange(new(dns.Msg).SetQuestion("x.vpn.test.", dns.TypeA), p.Addr(proxy.ProtoTCP).String())
+	r, _, err := directNamespaceExchange(ctx, c, new(dns.Msg).SetQuestion("x.vpn.test.", dns.TypeA), p.Addr(proxy.ProtoTCP).String())
 	if err != nil || r == nil || r.Rcode != dns.RcodeServerFailure || vpn.calls.Load() != 4 || normal.calls.Load() != 4 {
 		t.Fatal("unverified route forwarded", r, err)
 	}
@@ -346,7 +355,9 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 	normal, vpn = &labOwnershipUpstream{answer: 10}, &labOwnershipUpstream{answer: 11}
 	live.swap(&frontDispatch{native: nativeFrontObservation{Zones: []string{"vpn.test"}}, selection: "none", ordinary: custom(normal), vpn: custom(vpn), expires: time.Now().Add(time.Minute)})
 	defer live.routes.close()
-	single, err := runStockLANScopePreview(ctx, stockPreviewArgs{address: address, name: "x.vpn.test.", qtype: dns.TypeA, transport: "tcp"}, iface, live, filter)
+	scopeCtx, cancelScope := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelScope()
+	single, err := runStockLANScopePreview(scopeCtx, stockPreviewArgs{address: address, name: "x.vpn.test.", qtype: dns.TypeA, transport: "tcp"}, iface, live, filter)
 	if err != nil || single == nil || single.Rcode != dns.RcodeSuccess || len(single.Answer) != 1 || normal.calls.Load() != 0 || vpn.calls.Load() != 1 {
 		t.Fatalf("single=%v err=%v upstream=%d/%d", single, err, normal.calls.Load(), vpn.calls.Load())
 	}
@@ -391,7 +402,7 @@ func runStockLANPreview(ctx context.Context, a stockPreviewArgs, dev string, liv
 		for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
 			c := &dns.Client{Net: string(proto), Timeout: 3 * time.Second, Dialer: stockPreviewLocalDialer(a.address, string(proto))}
 			q := new(dns.Msg).SetQuestion(a.name, qt)
-			r, _, err := c.ExchangeContext(ctx, q, p.Addr(proto).String())
+			r, _, err := directNamespaceExchange(ctx, c, q, p.Addr(proto).String())
 			if err != nil || r == nil || r.Id != q.Id || !matchesQuestion(r, q.Question[0]) {
 				return results, errors.New("local relay query unverified")
 			}

@@ -218,3 +218,84 @@ func TestStockLANLockedKernelFilter(t *testing.T) {
 		t.Fatal("unfiltered socket admitted")
 	}
 }
+
+// A real local exhausted accept queue silently drops new SYNs. The custom
+// DNS client's Timeout does not bound its connect phase; the separate dial
+// deadline must end it before the overall parent/read deadline.
+func TestStockPreviewConnectBudget(t *testing.T) {
+	fd, e := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer unix.Close(fd)
+	if e = unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); e != nil {
+		t.Fatal(e)
+	}
+	if e = unix.Listen(fd, 0); e != nil {
+		t.Fatal(e)
+	}
+	sa, e := unix.Getsockname(fd)
+	if e != nil {
+		t.Fatal(e)
+	}
+	endpoint := fmt.Sprintf("127.0.0.1:%d", sa.(*unix.SockaddrInet4).Port)
+	first, e := net.DialTimeout("tcp4", endpoint, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer first.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	c := &dns.Client{Net: "tcp", Timeout: 30 * time.Second, Dialer: stockPreviewLocalDialer(routerLoopback, "tcp")}
+	start := time.Now()
+	_, _, e = scopePreviewExchange(ctx, c, new(dns.Msg).SetQuestion("example.com.", dns.TypeA), endpoint)
+	if elapsed := time.Since(start); e == nil || elapsed < 2500*time.Millisecond || elapsed > 4500*time.Millisecond {
+		t.Fatalf("connect budget unverified elapsed=%v err=%v", elapsed, e)
+	}
+	nativeCtx, nativeCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer nativeCancel()
+	start = time.Now()
+	_, e = scopeNativeQueryAt(nativeCtx, stockPreviewArgs{name: "example.com.", qtype: dns.TypeA, transport: "tcp"}, func() bool { return true }, endpoint)
+	if elapsed := time.Since(start); e == nil || elapsed < 2500*time.Millisecond || elapsed > 4500*time.Millisecond {
+		t.Fatalf("native total wire budget unverified elapsed=%v err=%v", elapsed, e)
+	}
+}
+
+func TestStockPreviewConnectDoesNotShortenReadBudget(t *testing.T) {
+	l, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	done := make(chan error, 1)
+	go func() {
+		conn, e := l.Accept()
+		if e != nil {
+			done <- e
+			return
+		}
+		defer conn.Close()
+		dc := &dns.Conn{Conn: conn}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		q, e := dc.ReadMsg()
+		if e != nil {
+			done <- e
+			return
+		}
+		// Longer than the connect allowance; still within the candidate read allowance.
+		time.Sleep(3200 * time.Millisecond)
+		done <- dc.WriteMsg(new(dns.Msg).SetReply(q))
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	c := &dns.Client{Net: "tcp", Timeout: 30 * time.Second, Dialer: stockPreviewLocalDialer(routerLoopback, "tcp")}
+	start := time.Now()
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	r, _, e := scopePreviewExchange(ctx, c, q, l.Addr().String())
+	if e != nil || r == nil || r.Id != q.Id || time.Since(start) < 3*time.Second {
+		t.Fatalf("candidate read budget shortened: %v %v elapsed=%v", r, e, time.Since(start))
+	}
+	if e = <-done; e != nil {
+		t.Fatal(e)
+	}
+}

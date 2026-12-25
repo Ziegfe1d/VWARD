@@ -57,9 +57,10 @@ jobs:
           sudo python3 tests/perf/check-viva-network-path.py "$RUNNER_TEMP/vward-dns.test"
       - name: Verify IPv4/IPv6 packet interface identity on an isolated LAN
         id: direct_identity
+        timeout-minutes: 3
         run: |
           (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_direct_namespace -o "$RUNNER_TEMP/vward-direct.test")
-          sudo env VWARD_DIRECT_NS_TEST=1 VWARD_DIRECT_PARENT_NS="$(readlink /proc/self/ns/net)" unshare --net "$RUNNER_TEMP/vward-direct.test" -test.run '^TestDirectTwoInterfaceNamespace$' -test.v
+          sudo env VWARD_DIRECT_NS_TEST=1 VWARD_DIRECT_PARENT_NS="$(readlink /proc/self/ns/net)" timeout -k 5s 75s unshare --net "$RUNNER_TEMP/vward-direct.test" -test.run '^TestDirectTwoInterfaceNamespace$' -test.v -test.timeout=60s
       - name: Verify one-way stock DNS relay and actual Linux route paths
         if: ${{ !cancelled() && (success() || steps.direct_identity.conclusion == 'failure') }}
         timeout-minutes: 8
@@ -94,9 +95,14 @@ jobs:
           go-version: "1.25.1"
           cache: false
       - name: Install BusyBox (decision parity with the shell core on sh and BusyBox)
-        run: sudo apt-get update && sudo apt-get install -y busybox
+        run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux
       - name: "Go routing core - vet, tests, parity with the shell decisions"
         run: cd tools/vward-core && GOTOOLCHAIN=go1.25.1 go vet ./... && GOTOOLCHAIN=go1.25.1 go test -count=1 ./...
+      - name: "Go routing core - actual bridge DNS capture and source admission (isolated Linux)"
+        timeout-minutes: 3
+        run: |
+          (cd tools/vward-core && CGO_ENABLED=0 go test -c -tags vward_capture_namespace -o "$RUNNER_TEMP/vward-capture.test" ./internal/adaptive)
+          sudo env VWARD_CAPTURE_NS_TEST=1 VWARD_CAPTURE_PARENT_NS="$(readlink /proc/self/ns/net)" timeout -k 5s 40s unshare --net "$RUNNER_TEMP/vward-capture.test" -test.run '^TestCaptureOriginKernelNamespace$' -test.v -test.timeout=30s
       - name: "Go routing core - reproducible build equals the pinned sums and the prototype builds"
         run: |
           sh tools/vward-core/build.sh "$PWD/core-out" --check
