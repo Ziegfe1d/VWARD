@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -37,21 +38,23 @@ type directClient struct {
 	mac string
 }
 type directInventory struct {
-	mu      sync.Mutex
-	path    string
-	hash    [32]byte
-	iface   string
-	ifindex int
-	address netip.Addr
-	prefix  netip.Prefix
-	all     bool
-	locals  map[netip.Addr]bool
-	expires time.Time
-	clients map[netip.Addr]directClient
-	relays  map[netip.Addr]bool
-	checked time.Time
-	valid   bool
-	peers   map[netip.Addr]string
+	mu               sync.Mutex
+	path             string
+	hash             [32]byte
+	iface            string
+	ifindex          int
+	address          netip.Addr
+	prefix           netip.Prefix
+	all              bool
+	locals           map[netip.Addr]bool
+	expires          time.Time
+	clients          map[netip.Addr]directClient
+	relays           map[netip.Addr]bool
+	checked          time.Time
+	valid            bool
+	peers            map[netip.Addr]string
+	registry         *directRegistryLive
+	registrySnapshot *directRegistrySnapshot
 }
 
 func readDirectFile(path string) ([]byte, error) {
@@ -171,6 +174,35 @@ func readPinnedDirectInventoryMode(path string, address netip.Addr, all bool) (*
 	if e != nil {
 		return nil, e
 	}
+	var version struct {
+		Schema int `json:"schema"`
+	}
+	if json.Unmarshal(raw, &version) == nil && version.Schema == 2 {
+		if !all || !address.Is4() {
+			return nil, errors.New("owner registry requires explicit IPv4 all-LAN scope")
+		}
+		var r directOwnerRegistry
+		if json.Unmarshal(raw, &r) != nil {
+			return nil, errors.New("invalid owner registry")
+		}
+		p, e := directLocalPrefix(r.Interface, address)
+		if e != nil {
+			return nil, e
+		}
+		approved, e := parseDirectOwnerRegistry(raw, p, address)
+		if e != nil {
+			return nil, e
+		}
+		i, e := net.InterfaceByName(approved.Interface)
+		if e != nil || i.Index <= 0 {
+			return nil, errors.New("registry interface identity unverified")
+		}
+		l := &directRegistryLive{registry: approved, prefix: p, address: address, observe: observeDirectRegistry}
+		if e = l.refresh(context.Background(), time.Now()); e != nil {
+			return nil, e
+		}
+		return &directInventory{path: path, hash: sha256.Sum256(raw), iface: approved.Interface, ifindex: i.Index, address: address, prefix: p, all: true, relays: approved.relaySet, registry: l}, nil
+	}
 	var f directInventoryFile
 	if json.Unmarshal(raw, &f) != nil {
 		return nil, errors.New("invalid direct inventory")
@@ -197,7 +229,7 @@ func readPinnedDirectInventoryMode(path string, address netip.Addr, all bool) (*
 // does not infer a v6 identity from the v4 address or MAC alone: each request
 // still requires that family's current observed neighbor and socket proof.
 func consistentDirectPair(a, b *directInventory) bool {
-	if a == nil || b == nil || a.iface != b.iface || !a.address.Is4() || !b.address.Is6() {
+	if a == nil || b == nil || a.registry != nil || b.registry != nil || a.iface != b.iface || !a.address.Is4() || !b.address.Is6() {
 		return false
 	}
 	ids := map[filtermeter.ID]string{}
@@ -268,11 +300,27 @@ func (d *directInventory) peer(a netip.Addr, transport directTransportEvidence) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
-	r, known := d.clients[a]
-	if (!known && !d.all) || d.relays[a] || a == d.address || a.IsLoopback() || !now.Before(d.expires) {
+	if d.relays[a] || a == d.address || a.IsLoopback() || d.registry == nil && !now.Before(d.expires) {
 		return false, 0
 	}
 	if d.all && !d.strictTransport(a, transport) {
+		return false, 0
+	}
+	if d.registry != nil {
+		snap := d.registry.currentWithRefresh(now, d.valid)
+		if snap != d.registrySnapshot {
+			d.registrySnapshot = snap
+			d.clients = nil
+			if snap != nil {
+				d.clients = snap.clients
+			}
+			// Address refresh is independent of neighbor refresh. Never use the
+			// old cached L2 evidence to authorize a new address.
+			d.checked = time.Time{}
+		}
+	}
+	r, known := d.clients[a]
+	if !known && !d.all {
 		return false, 0
 	}
 	if d.checked.IsZero() || now.Sub(d.checked) >= 2*time.Second || now.Before(d.checked) {
@@ -325,6 +373,12 @@ func (d *directInventory) peer(a netip.Addr, transport directTransportEvidence) 
 	}
 	if !d.valid || (d.all && d.locals[a]) {
 		return false, 0
+	}
+	if d.registry != nil && !known {
+		// The first valid request after a long idle period may arrive with an
+		// expired snapshot. Now that registry ownership and LAN are current,
+		// permit the bounded asynchronous refresh; this request stays unknown.
+		_ = d.registry.current(now)
 	}
 	if !known {
 		return true, 0
@@ -379,6 +433,9 @@ func loadDirectAll(p4 string, a4 netip.Addr, p6 string, a6 netip.Addr) (directPe
 	a.all = true
 	var b *directInventory
 	if a6.IsValid() {
+		if a.registry != nil {
+			return nil, "", "", errors.New("native IPv6 registry identity source unverified")
+		}
 		b, e = readPinnedDirectInventoryMode(p6, a6, true)
 		if e != nil {
 			return nil, "", "", e
@@ -430,6 +487,9 @@ func directProfileIdentity(a, b *directInventory, all bool, id filtermeter.ID) s
 	}
 	for _, v := range []*directInventory{a, b} {
 		if v != nil {
+			if v.registry != nil && v.registry.registry.approved[id] != "" {
+				return digest
+			}
 			for _, row := range v.clients {
 				if row.id == id {
 					return digest

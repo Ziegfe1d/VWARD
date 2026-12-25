@@ -642,3 +642,100 @@ admission requires that exact index and destination plus actual locked socket
 binding; TCP requires verified local/peer sockets and inherited filter lock.
 Unsupported/missing evidence fails closed. The self-test sender is unbound,
 models native-like local sending only, and proves no Keenetic firmware path.
+
+### Explicit stock ingress role (ordinary-only admission)
+
+The internal LAN ingress role filters on the independently admitted original
+client before sending an allowed DNS question to the native resolver. It
+also evaluates the native answer/CNAME under the same device policy. Native
+cache hits therefore do not bypass the selected device filter. The relay
+role never calls back into ingress; a local request arriving at ingress is
+refused except for the private metrics protocol, which has a dedicated
+loopback-only stats endpoint in the explicit runtime. Ingress counts each
+accepted query once; relay counts must not be added to them. Caller ECS,
+cookies and other EDNS options are stripped; DNSSEC DO/CD are preserved for
+public names. If the admitted path or device policy changes during a
+query, no old answer is released.
+
+The operator-only `serve-global -native-ingress SEGMENT` mode (in addition
+to the existing exact LAN inventory and route-policy flags, explicit
+`-direct-lan-all`, approved filter generation or explicit disabled mode)
+can instantiate that runtime on the alternate LAN port. It is intentionally
+not a default or a panel switch: it admits only an independently observed
+profileless IPv4 ordinary-only native plan, no VPN scope, no selected or
+unreadable DoH intent, no foreign DNS profile/name-server and a current
+firmware-owned port 53. Port advertisement and router writes are absent.
+The native observation is renewed on the existing front cadence; a change,
+read failure, missing files or expiration holds/stops the explicit role.
+There is no implication of automatic coverage of clients that still use
+ordinary port 53. This mode does not change or replace any existing scoped
+DNS runtime.
+
+The same ingress and relay implementations can run across a controlled
+stock-like cache in the local wire fixture, including scoped VPN and
+ordinary requests. General production admission still requires a positively
+verified native relay/profile and cache contract (including selected DoH
+and FQDN learning before client delivery), independent IPv4/IPv6 packet
+delivery to the ingress with safe expiry/failure recovery, and a real
+inventory producer. The ordinary-only explicit mode does not relax those
+conditions or assert them for the installed firmware. In particular, a
+NAT redirect with an expiring ipset match does not revoke already existing
+conntrack translations.
+
+All private device-counter DNS responses explicitly set TC rather than
+send an oversized 512-byte UDP response; the existing authenticated local
+report then retries the same TCP endpoint. This also fixes the previous
+failure to report a full 64-device meter on the existing direct listener.
+
+### Durable approved IPv4 device registry
+
+The existing direct inventory schema remains an immutable exact address
+snapshot (including legacy paired IPv4/IPv6 mode). An explicitly enrolled
+version-2 **IPv4 all-LAN** owner registry instead pins the approved identity
+mapping, native segment, interface, local address and prefix. It does not
+contain the temporary DHCP addresses or their expiry. The filter-device-
+profile scope digest therefore survives address renewal and runtime
+restart for the same approved MAC and UID. A different registry, scope or
+UID→MAC mapping cannot inherit the old profile by this mechanism.
+
+The operator enrollment command accepts a private JSON object from standard
+input and creates/extends the existing private store's `DIRECT-REGISTRY`
+file, for example (fictional entries):
+
+```json
+{"schema":2,"segment":"Bridge0","interface":"br0","address":"192.168.9.1","prefix":"192.168.9.0/24","identities":[{"id":11,"mac":"02:00:00:00:00:11"}],"relays":[]}
+```
+
+`filter-direct-registry-enroll -dir PRIVATE_OWNED_DIR -expected none -confirm CONFIRM_APPROVED_DEVICES`
+is initial explicit enrollment. Append-only enrollment uses the exact
+previous registry digest instead of `none`; existing IDs and MACs cannot
+be removed/reassigned or moved to another scope. Every newly approved
+identity must have a unique registered+active native hotspot row and
+matching current ARP entry on the independently verified private segment
+in two observations. Unknown or absent approval is never inferred from an
+ARP row/OUI. Creation/update is exclusive CAS with fsync and independent
+readback; the receipt reports only the digest and count. A change to
+approved registry membership changes its digest intentionally: active
+legacy consumers hold on changed files and new profile scope requires
+explicit approval. Legitimate DHCP renewal does not rewrite it.
+
+Use this owner registry path with the existing explicit
+`-direct-client-inventory ABSOLUTE_PRIVATE_FILE -direct-lan-all` mode.
+Native RCI requests are fixed numeric loopback only, bounded per request
+and limited to a private segment/system-name read and the native hotspot
+registered/active MAC/IP inventory. Runtime refreshes the active address
+mapping asynchronously on demand at 45s (60s maximum positive lease;
+failed source retries at 10s only when receiving admitted traffic). DNS
+handlers do not wait on RCI. There is no daemon/poll when inactive or flash
+write on renewal. Unregistered, inactive, duplicate, stale and conflicting
+rows receive no attributed device identity; unknown valid LAN traffic
+remains on base filtering. Per-request current ingress/kernel-neighbor
+corroboration still applies. A registry ownership or scope change holds.
+Explicitly list known relays; do not enroll a relay as an endpoint.
+
+The native producer is admitted only for the existing verified IPv4
+hotspot address schema. It does not infer a native IPv6 client registration
+from a MAC or IPv4 neighbor. Legacy explicit dual-family inventory stays
+available under its original contract and cannot be mixed into this
+registry mode. This does not activate the pending transparent/native
+protected-path delivery gate or claim all devices on port 53 are observed.

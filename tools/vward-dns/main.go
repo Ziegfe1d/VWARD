@@ -526,8 +526,10 @@ func newProxyWithPeerPolicySource(address netip.Addr, port int, servers []upstre
 						return nil
 					}
 					request.Res = directStatsAnswer(request.Req, meter, rules != nil)
+					fitMetricsWire(request)
 				} else {
 					request.Res = filterStatsAnswer(request.Req, meter, rules != nil)
+					fitMetricsWire(request)
 				}
 				return nil
 			}
@@ -895,6 +897,9 @@ func run(args []string) error {
 		case "front-doh-status":
 			return frontDoHStatus(args[1:])
 		}
+	}
+	if len(args) > 0 && args[0] == "filter-direct-registry-enroll" {
+		return directRegistryEnrollCLI(args[1:], os.Stdin, os.Stdout)
 	}
 	if len(args) > 0 && args[0] == "filter-device-profile" {
 		return deviceProfileCLI(args[1:])

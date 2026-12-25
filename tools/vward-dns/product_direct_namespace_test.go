@@ -322,6 +322,7 @@ func TestDirectTwoInterfaceNamespace(t *testing.T) {
 			t.Fatal(m, err)
 		}
 	})
+	t.Run("registry-renewal", func(t *testing.T) { testRegistryRenewalNamespace(t, a4, a.ifname, a.pid, a.ns, a.src4, a.mac) })
 	// A conflicting live L2 entry invalidates the previously corroborated
 	// identity; it cannot inherit either v4 or other v6 device counters.
 	run("ip", "-6", "neigh", "replace", a.src6, "lladdr", "02:00:00:00:00:99", "nud", "reachable", "dev", a.ifname)
