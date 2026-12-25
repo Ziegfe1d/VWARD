@@ -407,12 +407,91 @@ agh_looping()
     [ "$al_n" -ge 2 ] && [ $((al_now - al_t)) -lt 180 ]
 }
 
+# The current VWARD DNS listeners use these reserved ports. The legacy AGH
+# cleanup owns none of their native rows, even if an old ledger mentions them.
+legacy_dns_endpoint()
+{
+    case "${1##*:}" in 65153|65154|65155) return 1 ;; esac
+    case "$1" in "$LAN":*|127.0.0.1:*) ;; *) return 1 ;; esac
+    case "${1##*:}" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 21 ] && [ "${1##*:}" -le 65535 ] 2>/dev/null && [ "${1##*:}" != 53 ]
+}
+
+legacy_configured_endpoint()
+(
+    legacy_dns_endpoint "$1" || return 1
+    [ -n "$AGH_YAML" ] && [ -f "$AGH_YAML" ] && [ ! -L "$AGH_YAML" ] || return 1
+    lc_port=$(agh_port)
+    [ -n "$lc_port" ] && [ "$1" = "$(agh_dns_host):$lc_port" ] || return 1
+    lc_mode_lib=${VWARD_DNS_MODE_LIB:-/opt/lib/vward/vward-dns-mode.sh}
+    [ -r "$lc_mode_lib" ] || lc_mode_lib="$SELF_DIR/../../runtime/lib/vward-dns-mode.sh"
+    [ -r "$lc_mode_lib" ] && . "$lc_mode_lib" || return 1
+    lc_mode=$(vward_dns_mode_get) || return 1
+    lc_tab=$(printf '\t')
+    case "$lc_mode" in agh"$lc_tab"configured|agh"$lc_tab"default) return 0 ;; esac
+    return 1
+)
+
+legacy_ledger_safe()
+{
+    [ -f "$AGH_BIND" ] && [ ! -L "$AGH_BIND" ] || return 1
+    ll_meta=$(stat -c '%u:%a:%s' "$AGH_BIND" 2>/dev/null) || return 1
+    ll_uid=${ll_meta%%:*}; ll_rest=${ll_meta#*:}; ll_mode=${ll_rest%%:*}; ll_size=${ll_rest#*:}
+    [ "$ll_uid" = "$(id -u)" ] || return 1
+    case "$ll_mode" in 400|440|444|600|640|644) ;; *) return 1 ;; esac
+    [ "$ll_size" -le 65536 ] 2>/dev/null
+}
+
+legacy_recorded_domain()
+{
+    legacy_dns_endpoint "$1" || return 1
+    legacy_ledger_safe || return 1
+    case "$2" in ''|.*|*..*|*[-.]|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+    awk -v n="$1" -v d="$2" '$1 == d && $2 == n && NF == 2 {c++} END {exit !(c == 1)}' "$AGH_BIND"
+}
+
+legacy_candidate()
+{
+    legacy_dns_endpoint "$1" || return 1
+    legacy_configured_endpoint "$1" && return 0
+    legacy_ledger_safe || return 1
+    awk -v n="$1" '$2 == n && NF == 2 {c++} END {exit !c}' "$AGH_BIND"
+}
+
+# Unqualified "no ip name-server ADDRESS:PORT" must never be attempted
+# with another same-endpoint row (even a once-owned domain). A native
+# firmware may interpret omission of DOMAIN as removal of every such row.
+legacy_fresh_nameservers()
+{
+    # Only on a legacy mutation attempt, not the minute status path.
+    # Existing stand-in NDMC is used by the repository fixture. Production
+    # requires the core's bounded complete-native RCI frame: the narrow
+    # nameserver converter can lose malformed/duplicate rows.
+    if [ -n "${VWARD_NDMC:-}" ]; then ndm_running; return; fi
+    /opt/bin/vward-core dns-legacy-scope "$1" 2>/dev/null
+}
+
+legacy_global_only()
+{
+    awk -v n="$1" '$1 == "ip" && $2 == "name-server" && $3 == n {c++; if (NF == 3) g++} END {exit !(c == 1 && g == 1)}'
+}
+
+legacy_global_preflight()
+{
+    # Prior to removal all same-endpoint non-global rows must be uniquely
+    # recorded exact domain rows; no interface-qualified or unknown rows.
+    lg_rows=$(printf '%s\n' "$2" | awk -v n="$1" '$1 == "ip" && $2 == "name-server" && $3 == n {
+        if(NF == 3) g++; else if(NF == 4 && $4 != "on" && $4 != "\"\"") c[$4]++; else bad=1
+    } END {if(g != 1 || bad) exit 1; for(d in c){if(c[d]!=1) exit 1; print d}}') || return 1
+    for lg_d in $lg_rows; do legacy_recorded_domain "$1" "$lg_d" || return 1; done
+}
+
 # agh_unbind: the list domains the route engine bound to AdGuard Home in Keenetic go with it
 # (Keenetic asks the provider's DNS for them again); the route engine binds them anew on use
 # once AdGuard Home is back in the chain. Bindings made by hand («ext») stay.
 agh_unbind()
 {
-    [ -s "$AGH_BIND" ] || return 0
+    [ -s "$AGH_BIND" ] && legacy_ledger_safe || return 0
     au_keep="$AGH_BIND.keep.$$"
     au_input="$AGH_BIND.read.$$"
     (umask 077; cat "$AGH_BIND" > "$au_input" && : > "$au_keep") || {
@@ -425,7 +504,9 @@ $au_line
 EOF_BIND
         case "$au_ns" in
             ''|ext|failed) printf '%s\n' "$au_line" >> "$au_keep" || au_bad=1 ;;
-            *) if ndm "no ip name-server $au_ns $au_d" </dev/null; then
+            *) if [ "$au_ns" != "$1" ] || ! legacy_recorded_domain "$au_ns" "$au_d"; then
+                   printf '%s\n' "$au_line" >> "$au_keep" || au_bad=1
+               elif ndm "no ip name-server $au_ns $au_d" </dev/null; then
                    au_n=$((au_n + 1))
                else
                    printf '%s\n' "$au_line" >> "$au_keep" || au_bad=1
@@ -461,15 +542,18 @@ orphan_listening()
 # bound to it) out, the chain «out» and the bindings forgotten; prints how many lines went.
 ns_release()
 {
-    nr_n=0
-    nr_keep="$AGH_BIND.keep.$$"
-    if [ -f "$AGH_BIND" ]; then
+    nr_n=0 nr_global=0
+    legacy_candidate "$1" || { echo 0; return 0; }
+    nr_keep=
+    if legacy_ledger_safe; then
+        nr_keep=$(umask 077; mktemp "$AGH_BIND.keep.XXXXXX") || { echo 0; return 1; }
         (umask 077; cat "$AGH_BIND" > "$nr_keep") || { rm -f "$nr_keep"; echo 0; return 1; }
     fi
-    for nr_d in $(printf '%s\n' "$2" | awk -v n="$1" '$1 == "ip" && $2 == "name-server" && $3 == n && NF >= 4 && $4 != "on" && $4 != "\"\"" {print $4}'); do
+    for nr_d in $(printf '%s\n' "$2" | awk -v n="$1" '$1 == "ip" && $2 == "name-server" && $3 == n && NF >= 4 {c[$4]++; if(NF == 4 && $4 != "on" && $4 != "\"\"") e[$4]++} END {for (d in c) if (c[d]==1 && e[d]==1) print d}'); do
+        legacy_recorded_domain "$1" "$nr_d" || continue
         if ndm "no ip name-server $1 $nr_d" </dev/null >/dev/null 2>&1; then
             nr_n=$((nr_n + 1))
-            if [ -f "$nr_keep" ]; then
+            if [ -n "$nr_keep" ] && [ -f "$nr_keep" ]; then
                 awk -v n="$1" -v d="$nr_d" '!($1 == d && $2 == n)' "$nr_keep" > "$nr_keep.new" &&
                     mv -f "$nr_keep.new" "$nr_keep" || {
                         rm -f "$nr_keep" "$nr_keep.new"; echo "$nr_n"; return 1;
@@ -479,11 +563,15 @@ ns_release()
             ads_log "DNS_RELEASE_PENDING|domain=$nr_d"
         fi
     done
-    if printf '%s\n' "$2" | chain_line "$1"; then
-        ndm "no ip name-server $1" </dev/null >/dev/null 2>&1 && nr_n=$((nr_n + 1))
+    if legacy_configured_endpoint "$1" && nr_fresh=$(legacy_fresh_nameservers "$1") && printf '%s\n' "$nr_fresh" | legacy_global_only "$1"; then
+        ndm "no ip name-server $1" </dev/null >/dev/null 2>&1 && { nr_n=$((nr_n + 1)); nr_global=1; }
     fi
-    echo out > "$CHAIN_DIR/state"; echo "$3" > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
-    if [ -f "$nr_keep" ]; then
+    if [ "$nr_global" = 1 ]; then
+        echo out > "$CHAIN_DIR/state"; echo "$3" > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
+    elif [ "$nr_n" -gt 0 ]; then
+        echo partial > "$CHAIN_DIR/state"; echo legacy_scope_cleanup > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
+    fi
+    if [ -n "$nr_keep" ] && [ -f "$nr_keep" ]; then
         if ! mv -f "$nr_keep" "$AGH_BIND"; then
             rm -f "$nr_keep"; echo "$nr_n"; return 1
         fi
@@ -541,6 +629,7 @@ orphan_sync()
             if (a[1] == lan || a[1] == "127.0.0.1") print $3}' | awk '!s[$0]++')
     [ -n "$os_list" ] || { rm -f "$CHAIN_DIR"/orphan.*.n; return 0; }
     for os_ns in $os_list; do
+        legacy_candidate "$os_ns" || continue
         os_port=${os_ns##*:} os_f=$CHAIN_DIR/orphan.$os_port.n
         if orphan_listening "$os_port"; then rm -f "$os_f" "$CHAIN_DIR/orphan.$os_port.since" "$CHAIN_DIR/would.absent"; continue; fi
         orphan_settling && continue
@@ -560,9 +649,9 @@ orphan_sync()
         rm -f "$os_f"
         [ "$os_n" = 0 ] && continue
         ndm "system configuration save" </dev/null || :
-        ads_log "DNS_ORPHAN_OUT|ns=$os_ns|lines=$os_n|nothing answers on the router at this port: Keenetic asks the provider's DNS"
+        ads_log "DNS_ORPHAN_OUT|ns=$os_ns|lines=$os_n|recorded legacy rows removed; remaining DNS path not verified"
         ( . "$ADS_DEVICE_PROFILE_LIB" >/dev/null 2>&1 && vward_note warn "DNS AdGuard Home убран из Keenetic" \
-            "На роутере никто не отвечает на порту $os_port, а Keenetic отправлял туда запросы ($os_n строк). Строки убраны: DNS идёт через провайдера. Установите или запустите AdGuard Home - VWARD вернёт его в цепочку сам." d-agh ) || :
+            "На порту $os_port нет ответов. Убраны подтверждённые строки AdGuard Home ($os_n). Остальные строки сохранены; работа DNS требует проверки." d-agh ) || :
     done
 }
 
@@ -642,8 +731,18 @@ chain_line()
 # answers alone); back in by chain_sync after 3 answers in a row.
 chain_take_out()
 {
+    legacy_configured_endpoint "$1" || return 1
+    cto_raw=$(legacy_fresh_nameservers "$1") || return 1
+    if ! legacy_global_preflight "$1" "$cto_raw"; then
+        ads_log "DNS_CHAIN_HOLD|reason=ambiguous_same_endpoint"
+        return 1
+    fi
+    agh_unbind "$1" || return 1
+    if ! cto_fresh=$(legacy_fresh_nameservers "$1") || ! printf '%s\n' "$cto_fresh" | legacy_global_only "$1"; then
+        ads_log "DNS_CHAIN_HOLD|reason=scope_readback_not_exclusive"
+        return 1
+    fi
     ndm "no ip name-server $1" || return 1
-    agh_unbind
     ndm "system configuration save" || :
     rm -f "$CHAIN_DIR/fails" "$CHAIN_DIR/oks"
     echo out > "$CHAIN_DIR/state"; ads_epoch > "$CHAIN_DIR/since"; echo "$2" > "$CHAIN_DIR/reason"
@@ -660,12 +759,12 @@ chain_take_out()
 }
 
 # provider_answers NS: one of Keenetic's other DNS servers answers (the internet is there, only
-# AdGuard Home is not). No other server known: yes (nothing to compare with).
+# AdGuard Home is not). No other server known is not evidence of recovery.
 provider_answers()
 {
     pa_list=$("$NDMC" -c "show ip name-server" 2>/dev/null | awk '$1 == "address:" {print $2}' |
         grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -vx "${1%:*}" | awk '!s[$0]++' | head -n 2)
-    [ -n "$pa_list" ] || return 0
+    [ -n "$pa_list" ] || return 1
     for pa in $pa_list; do
         "$NSLOOKUP" "$PROBE_HOST" "$pa" 2>/dev/null | awk '/^Name:/ {f = 1} f && /^Address/ {n++} END {exit !n}' && return 0
     done
@@ -833,7 +932,7 @@ legacy_restore_ready() (
 # chain_put_in NS: guarded return of a previously selected legacy DNS backend.
 chain_put_in()
 {
-    if ! legacy_restore_ready "$1"; then
+    if ! legacy_configured_endpoint "$1" || ! legacy_restore_ready "$1"; then
         ads_log "DNS_CHAIN_RESTORE_HOLD|reason=legacy_ownership_unverified"
         return 0
     fi
@@ -930,6 +1029,9 @@ if [ -e "${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}/vward.off" ] && [ "
 fi
 
 case "$OP" in
+    chain-assess)
+        [ "$#" = 1 ] || exit 64
+        exec /opt/bin/vward-core dns-chain-assess ;;
     status)
         echo "enforce=$ENFORCE"
         echo "bypass=$BYPASS"
@@ -1004,7 +1106,7 @@ case "$OP" in
         release_all || exit 1
         exit 0 ;;
     set|apply|tick) ;;
-    *) echo "usage: $0 status|set enforce|bypass|chain 0|1|set exclude MACS|apply|tick|orphan|release|chain-out|planned SECONDS|planned-done|hook nat|filter" >&2; exit 64 ;;
+    *) echo "usage: $0 status|chain-assess|set enforce|bypass|chain 0|1|set exclude MACS|apply|tick|orphan|release|chain-out|planned SECONDS|planned-done|hook nat|filter" >&2; exit 64 ;;
 esac
 
 # Fail-open for a redirect into a dead AdGuard Home (the owner's own hook included).

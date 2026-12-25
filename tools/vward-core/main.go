@@ -84,6 +84,25 @@ func main() {
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
 			os.Exit(1)
 		}
+	case "dns-legacy-scope":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		rows, e := domaininventory.LegacyEndpointScope(context.Background(), os.Args[2])
+		if e != nil {
+			os.Exit(1)
+		}
+		for _, row := range rows {
+			fmt.Println(row)
+		}
+	case "dns-chain-assess":
+		if len(os.Args) != 2 {
+			usage()
+		}
+		p := domaininventory.ExistingGlobalChainAssessment(context.Background())
+		if json.NewEncoder(os.Stdout).Encode(p) != nil {
+			os.Exit(1)
+		}
 	case "dns-front-plan":
 		if len(os.Args) != 4 {
 			usage()
@@ -185,6 +204,7 @@ func usage() {
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
+		"       | dns-chain-assess (read-only global DNS assessment; no ownership or write authority)\n"+
 		"       | native-route-observe DEST SOURCE DEV (read-only lookup; not client-path proof)\n"+
 		"       | ru-wan-preview WAN (saved running-config on stdin; no writes)\n"+
 		"       | ru-wan-legacy-preview WAN (offline fixture JSON on stdin; no writes)\n"+

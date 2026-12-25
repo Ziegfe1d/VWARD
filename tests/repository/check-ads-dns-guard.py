@@ -107,7 +107,10 @@ echo "$2" >> "$FAKE_NDMC_LOG"
 case "$2" in
     "show running-config") cat "$FAKE_RC" ;;
     "show ip name-server") printf '  address: 192.168.1.1\n     port: 65053\n  address: 89.207.216.1\n' ;;
-    "no ip name-server "*) grep -vx "ip name-server ${2#no ip name-server }" "$FAKE_RC" > "$FAKE_RC.n"; mv "$FAKE_RC.n" "$FAKE_RC" ;;
+    "no ip name-server "*) ARG=${2#no ip name-server }; case "$ARG" in
+      *" "*) grep -vx "ip name-server $ARG" "$FAKE_RC" > "$FAKE_RC.n" ;;
+      *) awk -v n="$ARG" '!($1=="ip" && $2=="name-server" && $3==n)' "$FAKE_RC" > "$FAKE_RC.n" ;;
+      esac; mv "$FAKE_RC.n" "$FAKE_RC" ;;
     "ip name-server "*) echo "$2" >> "$FAKE_RC" ;;
 esac
 exit 0
@@ -440,11 +443,18 @@ with tempfile.TemporaryDirectory() as tmp:
         binds.write_text("googlevideo.com 192.168.1.1:65053\nyoutube.com 192.168.1.1:65053\nsmart.example ext\nbad.example failed\n")
         rc.write_text(rc.read_text() + "ip name-server 192.168.1.1:65053 googlevideo.com\nip name-server 192.168.1.1:65053 youtube.com\n"
                       "ip name-server 192.168.1.1:65053 smart.example\n")
+        # Firmware may remove every row when DOMAIN is omitted. Preserve
+        # everything until an outside owner resolves the ambiguous scope.
+        before_raw, before_ledger = rc.read_text(), binds.read_text()
+        run("chain-out", shell=shell)
+        if rc.read_text() != before_raw or binds.read_text() != before_ledger or "DNS_CHAIN_HOLD|reason=ambiguous_same_endpoint" not in guardlog():
+            fail(f"{shell[0]} unknown same-endpoint row must prevent unqualified removal")
+        rc.write_text(before_raw.replace("ip name-server 192.168.1.1:65053 smart.example\n", ""))
         out = run("chain-out", shell=shell).stdout
         if inchain() or "chain_state=out" not in out or status().get("chain_reason") != "fast":
             fail(f"{shell[0]} chain-out: out at once: {out!r} {status()}")
         left = rc.read_text()
-        if "googlevideo.com" in left or "youtube.com" in left or "smart.example" not in left or not binds.exists() or binds.read_text() != "smart.example ext\nbad.example failed\n" \
+        if "googlevideo.com" in left or "youtube.com" in left or "smart.example" in left or not binds.exists() or binds.read_text() != "smart.example ext\nbad.example failed\n" \
                 or "AGH_UNBIND|count=2" not in guardlog():
             fail(f"{shell[0]} out of the chain: VWARD's list bindings go, one made by hand stays: {left!r}")
         # Already out: the watcher's next minute does not read Keenetic's configuration again.
@@ -639,8 +649,11 @@ with tempfile.TemporaryDirectory() as tmp:
     (net / "udp").write_text(head + "   0: 00000000:0035 00000000:0000 07\n"); (net / "udp6").write_text(head)
     rc = tmp / "rc"
     rc.write_text("ip name-server 192.168.1.1:65053\nip name-server 192.168.1.1:65053 chatgpt.com\n"
-                  "ip name-server 192.168.1.1:65053 claude.ai\nip name-server 8.8.8.8\nip name-server 192.168.1.1:5353 local.example\n")
-    (tmp / "agh-bindings.txt").write_text("chatgpt.com 192.168.1.1:65053\nclaude.ai 192.168.1.1:65053\nkeep.example ext\n")
+                  "ip name-server 192.168.1.1:65053 claude.ai\nip name-server 8.8.8.8\nip name-server 192.168.1.1:5353 local.example\n"
+                  "ip name-server 127.0.0.1:65155\nip name-server 192.168.1.1:65153 video.example\n"
+                  "ip name-server 192.168.1.1:65154 other.example\nip name-server 192.168.1.1:65053 foreign.example\n"
+                  "ip name-server 192.168.1.1:5454 foreign.example\n")
+    (tmp / "agh-bindings.txt").write_text("chatgpt.com 192.168.1.1:65053\nclaude.ai 192.168.1.1:65053\nkeep.example ext\nvideo.example 192.168.1.1:65153\n")
     etc = tmp / "etc"; etc.mkdir()
     env = os.environ | {"VWARD_ADS_LIB": str(ROOT / "components/ads-privacy-guard/lib/vward-ads-privacy-common.sh"),
         "VWARD_ADS_ETC": str(etc), "VWARD_ADS_STATE": str(tmp / "state"), "VWARD_ADS_LOG_DIR": str(tmp / "log"),
@@ -651,7 +664,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "VWARD_DNS_GUARD_LOCK": str(tmp / "lock"), "VWARD_DNS_GUARD_STATE": str(tmp / "guard.state"),
         "VWARD_DNS_ORPHAN_EVERY_MIN": "0", "VWARD_ROOT_PREFIX": str(tmp), "TMPDIR": str(tmp),
         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"), "VWARD_PROC": str(tmp / "proc")}
-    orphan = lambda: subprocess.run(["sh", str(GUARD), "orphan"], env=env, text=True, capture_output=True, timeout=60)
+    guard_shell = ["busybox", "sh"] if os.environ.get("VWARD_DNS_GUARD_TEST_SHELL") == "busybox" else ["sh"]
+    orphan = lambda: subprocess.run([*guard_shell, str(GUARD), "orphan"], env=env, text=True, capture_output=True, timeout=60)
     # The take-out of before fix.34 (two looks); the observation mode below.
     (etc / "dns-guard.conf").write_text("CHAIN_OBSERVE=0\n")
     # fix.33.2 (WP-B п.5): no look counts in the first 5 minutes after boot, nor while AdGuard Home
@@ -671,16 +685,27 @@ with tempfile.TemporaryDirectory() as tmp:
     (net / "udp").write_text(head + "   0: 0101A8C0:14E9 00000000:0000 07\n")
     orphan()
     lines = rc.read_text().splitlines()
-    if any(":65053" in l for l in lines) or "ip name-server 8.8.8.8" not in lines or "ip name-server 192.168.1.1:5353 local.example" not in lines:
-        fail(f"orphan: the lines into the dead server go, the others stay: {lines}")
-    if (tmp / "agh-bindings.txt").read_text().split("\n")[0] != "keep.example ext" or (tmp / "chain/state").read_text().strip() != "out":
-        fail("orphan: bindings of the dead server forgotten, the chain marked out")
+    if any(l.endswith(" chatgpt.com") or l.endswith(" claude.ai") for l in lines) or not {
+        "ip name-server 192.168.1.1:65053", "ip name-server 192.168.1.1:65053 foreign.example",
+        "ip name-server 8.8.8.8", "ip name-server 192.168.1.1:5353 local.example",
+        "ip name-server 127.0.0.1:65155", "ip name-server 192.168.1.1:65153 video.example",
+        "ip name-server 192.168.1.1:65154 other.example", "ip name-server 192.168.1.1:5454 foreign.example"
+    }.issubset(lines):
+        fail(f"orphan: only recorded legacy domains can go; unowned global / foreign / VWARD rows stay: {lines}")
+    if (tmp / "agh-bindings.txt").read_text().split("\n")[0] != "keep.example ext" or (tmp / "chain/state").read_text().strip() != "partial":
+        fail("orphan: recorded legacy bindings removed; unowned global row is not marked out")
     if "system configuration save" not in (tmp / "ndmc.log").read_text() or "AdGuard Home" not in (tmp / "notes").read_text():
         fail("orphan: saved and told in the bell")
     # Observation (fix.34): a port nothing listens on is a sign; 10 minutes of it decide.
     (etc / "dns-guard.conf").unlink()
     shutil.rmtree(tmp / "chain")
     rc.write_text("ip name-server 192.168.1.1:65053\nip name-server 192.168.1.1:65053 chatgpt.com\nip name-server 8.8.8.8\n")
+    (tmp / "absent.yaml").write_text(YAML.format(up="8.8.8.8"))
+    mode = tmp / "opt/etc/vward/dns-mode.conf"; mode.parent.mkdir(parents=True)
+    mode.write_text("mode=agh\n")
+    legacy = tmp / "opt/bin/AdGuardHome"; legacy.parent.mkdir(parents=True)
+    legacy.write_text("#!/bin/sh\nexit 99\n"); legacy.chmod(0o755)
+    (tmp / "agh-bindings.txt").write_text("chatgpt.com 192.168.1.1:65053\n")
     (net / "udp").write_text(head)
     orphan(); orphan(); orphan()
     logs = lambda: " ".join(f.read_text() for f in (tmp / "log").rglob("*") if f.is_file())
@@ -690,6 +715,32 @@ with tempfile.TemporaryDirectory() as tmp:
     orphan()
     if ":65053" in rc.read_text() or "ip name-server 8.8.8.8" not in rc.read_text():
         fail(f"orphan, observation: 11 minutes of nothing listening: the lines go: {rc.read_text()!r} {logs()[-300:]}")
+    # Explicit release of configured legacy AGH remains scoped; unknown same-port
+    # domain, unrelated local DNS, and VWARD endpoints are never swept.
+    preserved = ["ip name-server 192.168.1.1:65053 foreign.example",
+                 "ip name-server 127.0.0.1:65155",
+                 "ip name-server 192.168.1.1:65153 video.example",
+                 "ip name-server 192.168.1.1:5454 foreign.example"]
+    rc.write_text("\n".join(preserved + ["ip name-server 192.168.1.1:65053",
+                  "ip name-server 192.168.1.1:65053 owned.example"]) + "\n")
+    (tmp / "agh-bindings.txt").write_text("owned.example 192.168.1.1:65053\nvideo.example 192.168.1.1:65153\n")
+    r = subprocess.run([*guard_shell, str(GUARD), "release"], env=env, text=True, capture_output=True, timeout=60)
+    if r.returncode or set(rc.read_text().splitlines()) != set(preserved + ["ip name-server 192.168.1.1:65053"]):
+        fail(f"release: ambiguous same-endpoint foreign row blocks global removal {r.stdout!r} {rc.read_text()!r}")
+    # Once the owner has removed the ambiguous row, configured exact AGH global
+    # may be removed; other endpoints remain untouched.
+    rc.write_text("\n".join(preserved[1:] + ["ip name-server 192.168.1.1:65053"]) + "\n")
+    r = subprocess.run([*guard_shell, str(GUARD), "release"], env=env, text=True, capture_output=True, timeout=60)
+    if r.returncode or rc.read_text().splitlines() != preserved[1:]:
+        fail(f"release: exact configured legacy global not removed {r.stdout!r} {rc.read_text()!r}")
+    # Replaced/untrusted ledger is not ownership evidence.
+    rc.write_text("ip name-server 192.168.1.1:5454 foreign.example\n")
+    (tmp / "agh-bindings.txt").unlink()
+    fake_ledger = tmp / "foreign-ledger"; fake_ledger.write_text("foreign.example 192.168.1.1:5454\n")
+    (tmp / "agh-bindings.txt").symlink_to(fake_ledger)
+    r = subprocess.run([*guard_shell, str(GUARD), "release"], env=env, text=True, capture_output=True, timeout=60)
+    if r.returncode or rc.read_text() != "ip name-server 192.168.1.1:5454 foreign.example\n" or not (tmp / "agh-bindings.txt").is_symlink():
+        fail("release must not trust a symlink ledger")
     sched = (ROOT / "components/ads-privacy-guard/scripts/vward-ads-privacy-scheduler.sh").read_text()
     if sched.index('"$SCH_G" orphan') > sched.index("vward_component_gate ads-privacy-guard"):
         fail("the scheduler looks for dead DNS lines before the ads gate (ads off or never set up)")
