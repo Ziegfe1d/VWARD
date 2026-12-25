@@ -1,0 +1,1121 @@
+#!/bin/sh
+
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+EVENT_LOG="/opt/var/log/vward-route-engine-events.log"
+
+# Entware starts S91 before S92/S93. Device discovery and the route-engine health
+# wait belong to the supervisor on this path, so one slow start cannot hold the
+# init chain before VPN supervision and the Panel. Direct callers still wait.
+entware_start()
+{
+    RE_INITD=${VWARD_INITD:-/opt/etc/init.d}
+    [ -x "$RE_INITD/S92vward-runtime" ] || return 1
+    case "$0" in "$RE_INITD/rc.unslung"|./rc.unslung|rc.unslung) return 0 ;; esac
+    [ -n "${PPID:-}" ] || return 1
+    { tr '\000' '\n' < "/proc/$PPID/cmdline"; } 2>/dev/null | awk -v init="$RE_INITD/rc.unslung" '
+        NR <= 3 && ($0 == init || $0 == "./rc.unslung" || $0 == "rc.unslung") {
+            if (getline && $0 == "start") ok = 1
+            exit
+        }
+        NR >= 3 {exit}
+        END {exit !ok}'
+}
+
+if [ "${1:-}" = start ] && entware_start; then
+    { printf '%s|START_DEFERRED\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$EVENT_LOG"; } 2>/dev/null || :
+    return 0 2>/dev/null || exit 0
+fi
+
+case "${1:-}" in
+    core-status|core-pin|core-check|core-pinned-update) ;;
+    *)
+        VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
+        [ -r "$VWARD_PROFILE_LIB" ] || exit 1
+        . "$VWARD_PROFILE_LIB"
+        vward_profile_load || exit 1
+        ;;
+esac
+
+# Component switch: when route-engine is disabled, start/restart stop it instead.
+route_engine_enabled()
+{
+    vward_component_enabled route-engine
+}
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+COMPONENT_ENABLED=1
+if [ -r "$VWARD_ADMISSION_LIB" ]; then
+    . "$VWARD_ADMISSION_LIB"
+    route_engine_enabled || COMPONENT_ENABLED=0
+fi
+
+PIDFILE="/opt/var/run/vward/route-engine.pid"
+SCRIPT="/opt/bin/vward-route-engine.sh"
+DNSCAP=${VWARD_DNSCAP_BIN:-/opt/share/vward/dnscap/vward-dnscap}
+SENTINEL_CTL=${VWARD_SENTINEL_CTL:-/opt/bin/vward-sentinel.sh}
+LOG="/opt/var/log/vward-route-engine.log"
+UNHEALTHY=""
+
+LIVE_LOCK="/tmp/vward-route-engine.lock"
+CONTROL_LOCK="/tmp/S91vward-route-engine.control.lock"
+PLANNED_FLAG="/tmp/vward-route-engine.restarting"
+CHILD_STATE="/tmp/S91vward-route-engine.tcpdump-missing"
+START_WAIT=12
+START_WAIT_SLOW=${VWARD_ROUTE_ENGINE_START_SLOW:-60}
+STOP_WAIT=6
+CONTROL_WAIT=20
+
+
+# control_owner_alive PID: PID is a running copy of this script. A lock left by a copy that was
+# killed holds a number another process may get later (pids are reused): only a copy of S91
+# keeps the lock.
+control_owner_alive()
+{
+    kill -0 "$1" 2>/dev/null || return 1
+    case "$(tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null)" in
+        *S91vward-route-engine*) return 0 ;;
+    esac
+    return 1
+}
+
+
+control_lock()
+{
+    IFS=' ' read -r CONTROL_ACTUAL_OWNER _ < /proc/self/stat || return 1
+    case "$CONTROL_ACTUAL_OWNER" in ''|*[!0-9]*) return 1 ;; esac
+    N=0
+    EMPTY=0
+
+    while ! mkdir "$CONTROL_LOCK" 2>/dev/null; do
+
+        OLD=$(cat "$CONTROL_LOCK/pid" 2>/dev/null)
+
+        # 11.11: a lock with a dead or foreign owner, or one whose owner never wrote its pid
+        # (killed right after mkdir, /tmp full) for the whole wait, was kept for ever: every
+        # start answered «control busy» and the engine stayed down.
+        if { [ -n "$OLD" ] && ! control_owner_alive "$OLD"; } ||
+           { [ -z "$OLD" ] && [ "$EMPTY" -ge "$CONTROL_WAIT" ]; }; then
+
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|CONTROL_LOCK_STALE|owner=${OLD:-none}" >> "$EVENT_LOG" 2>/dev/null
+            rm -rf "${CONTROL_LOCK:?}"
+            EMPTY=0
+            continue
+        fi
+
+        [ -n "$OLD" ] && EMPTY=0 || EMPTY=$((EMPTY + 1))
+
+        sleep 1
+        N=$((N + 1))
+
+        [ "$N" -gt "$CONTROL_WAIT" ] && return 1
+    done
+
+    if ! printf '%s\n' "$CONTROL_ACTUAL_OWNER" > "$CONTROL_LOCK/pid"; then
+        rm -f "$CONTROL_LOCK/pid"
+        rmdir "$CONTROL_LOCK" 2>/dev/null || :
+        return 1
+    fi
+    return 0
+}
+
+
+control_unlock()
+{
+    [ -n "${CONTROL_ACTUAL_OWNER:-}" ] &&
+        [ "$(cat "$CONTROL_LOCK/pid" 2>/dev/null)" = "$CONTROL_ACTUAL_OWNER" ] || return 0
+    [ "${ER_PLANNED:-0}" = 0 ] || rm -f "$PLANNED_FLAG"
+    rm -rf "${CONTROL_LOCK:?}"
+}
+
+
+# BusyBox "ps w" prints "PID USER VSZ STAT /bin/sh SCRIPT"; some builds add
+# "{comm}" before the command, so the script may be one field later.
+adaptive_live_pids()
+{
+    ps w |
+    awk '
+        $6=="/opt/bin/vward-route-engine.sh" ||
+        ($5 ~ /^[{]/ && $7=="/opt/bin/vward-route-engine.sh") {
+            print $1
+        }
+    '
+}
+
+
+# The engine's own subshells (a probe inside $(...), a pipeline) carry the same
+# command line; only processes whose parent is not the engine are cores.
+adaptive_core_count()
+{
+    # shellcheck disable=SC2046
+    ACC_LIVE=" $(echo $(adaptive_live_pids)) "
+    ACC_N=0
+    for ACC_P in $ACC_LIVE; do
+        # /proc/PID/stat: pid (comm) state ppid ...; read is a builtin.
+        read -r _ _ _ ACC_PP _ 2>/dev/null < "/proc/$ACC_P/stat" || continue
+        case "$ACC_LIVE" in *" $ACC_PP "*) ;; *) ACC_N=$((ACC_N + 1)) ;; esac
+    done
+    echo "$ACC_N"
+}
+
+
+# core_detail: "pid:ppid" of every process the core count looks at (01.11, for the event log only: a
+# second core is then a named process with its parent, not a bare number).
+core_detail()
+{
+    for CD_P in $(adaptive_live_pids); do
+        read -r _ _ _ CD_PP _ 2>/dev/null < "/proc/$CD_P/stat" || continue
+        echo "$CD_P:$CD_PP"
+    done | tr '\n' ','
+}
+
+
+adaptive_tcpdump_pids()
+{
+    ps w |
+    awk -v subnet="$VWARD_LAN_SUBNET" -v address="$VWARD_LAN_ADDRESS" '
+        $5=="tcpdump" &&
+        index($0,"src net " subnet) &&
+        index($0,"dst host " address) {
+            print $1
+            next
+        }
+        # vward-dnscap DEVICE SUBNET DNS, the engine'"'"'s own capture program.
+        ($5 ~ /\/vward-dnscap$/ || $6 ~ /\/vward-dnscap$/) &&
+        index($0," " subnet " ") {
+            print $1
+        }
+    '
+}
+
+
+kill_all_live()
+{
+    for P in $(adaptive_live_pids); do
+        kill "$P" 2>/dev/null
+    done
+
+    N=0
+
+    while [ "$N" -lt "$STOP_WAIT" ]; do
+
+        CNT=$(adaptive_live_pids | wc -l)
+
+        [ "$CNT" -eq 0 ] && return 0
+
+        sleep 1
+        N=$((N + 1))
+    done
+
+    for P in $(adaptive_live_pids); do
+        kill -9 "$P" 2>/dev/null
+    done
+
+    sleep 1
+}
+
+
+kill_adaptive_tcpdump()
+{
+    for P in $(adaptive_tcpdump_pids); do
+        kill "$P" 2>/dev/null
+    done
+
+    sleep 1
+
+    for P in $(adaptive_tcpdump_pids); do
+        kill -9 "$P" 2>/dev/null
+    done
+}
+
+
+
+clean_service()
+{
+    kill_all_live
+    kill_adaptive_tcpdump
+
+    rm -f "$PIDFILE"
+    rm -f "$CHILD_STATE"
+    rm -rf "${LIVE_LOCK:?}"
+}
+
+
+# last_stop: the reason in the engine's STOP line after its last START (fix.33.2), none without one.
+last_stop()
+{
+    tail -n 300 "$EVENT_LOG" 2>/dev/null | awk -F'|' '
+        $2 == "START" {r = "none"}
+        $2 == "STOP" {r = "?"; for (i = 3; i <= NF; i++) if ($i ~ /^reason=/) r = substr($i, 8)
+                      for (i = 3; i <= NF; i++) if ($i ~ /^rc=/) r = r "/" $i}
+        END {print (r == "" ? "none" : r)}'
+}
+
+# stop_request CMD: who asked the engine to stop (the parent of this script), for the event log.
+stop_request()
+{
+    SR_BY=$(tr '\000' ' ' < "/proc/$PPID/cmdline" 2>/dev/null | cut -c1-100)
+    echo "$(date '+%Y-%m-%d %H:%M:%S')|STOP_REQUEST|cmd=$1|by=${SR_BY:-?}" >> "$EVENT_LOG" 2>/dev/null
+}
+
+
+# Core health belongs to the main Live process.
+# tcpdump is a self-healing child owned by vward-route-engine.sh.
+service_healthy()
+{
+    PID=$(cat "$PIDFILE" 2>/dev/null)
+    LOCKPID=$(cat "$LIVE_LOCK/pid" 2>/dev/null)
+
+    UNHEALTHY=no_pidfile
+    [ -n "$PID" ] || return 1
+    UNHEALTHY=lock_mismatch
+    [ "$PID" = "$LOCKPID" ] || return 1
+
+    UNHEALTHY=core_dead
+    kill -0 "$PID" 2>/dev/null || return 1
+
+    LCNT=$(adaptive_core_count)
+
+    UNHEALTHY=cores=$LCNT
+    [ "$LCNT" -eq 1 ] || return 1
+
+    UNHEALTHY=""
+    return 0
+}
+
+
+# tcpdump_starts: tcpdump --version ends well, or is still running after 3 s (then it
+# started); a crash at start (Bus error) or no tcpdump at all: not.
+tcpdump_starts()
+{
+    command -v tcpdump >/dev/null 2>&1 || return 1
+    tcpdump --version >/dev/null 2>&1 </dev/null &
+    TP=$!
+    N=0
+    while kill -0 "$TP" 2>/dev/null && [ "$N" -lt 3 ]; do sleep 1; N=$((N + 1)); done
+    if kill -0 "$TP" 2>/dev/null; then
+        kill "$TP" 2>/dev/null
+        wait "$TP" 2>/dev/null
+        return 0
+    fi
+    wait "$TP"
+}
+
+
+start_service()
+{
+    if service_healthy; then
+
+        PID=$(cat "$PIDFILE")
+        TCNT=$(adaptive_tcpdump_pids | wc -l)
+
+        if [ "$TCNT" -eq 1 ]; then
+            rm -f "$CHILD_STATE"
+            echo "Adaptive Live already running PID=$PID tcpdump=1"
+            return 0
+        fi
+
+        # tcpdump can legitimately disappear briefly while Live
+        # performs its own 2-second self-healing cycle.
+        sleep 3
+
+        if ! service_healthy; then
+            echo "Adaptive Live core became unhealthy during child grace"
+        else
+            TCNT=$(adaptive_tcpdump_pids | wc -l)
+
+            if [ "$TCNT" -eq 1 ]; then
+                rm -f "$CHILD_STATE"
+                echo "Adaptive Live child recovered PID=$PID tcpdump=1"
+                return 0
+            fi
+
+            MISS=$(cat "$CHILD_STATE" 2>/dev/null)
+
+            case "$MISS" in
+                ''|*[!0-9]*) MISS=0 ;;
+            esac
+
+            MISS=$((MISS + 1))
+            echo "$MISS" > "$CHILD_STATE"
+
+            if [ "$MISS" -lt 3 ]; then
+                echo "Adaptive Live core healthy PID=$PID tcpdump=$TCNT child_grace=$MISS/3"
+                return 0
+            fi
+
+            echo "Adaptive Live tcpdump unhealthy for 3 consecutive watchdog checks - restarting"
+            UNHEALTHY=tcpdump=$TCNT
+        fi
+    fi
+
+    # A second core seen once (01.11: WATCHDOG_RESTART cores=2 -> STOP TERM -> START_FAILED, every
+    # ~14 min): looked at again after 2 s, the restart only when it is still there. A real second
+    # engine stays and is restarted as before; a passing one (a subshell between its fork and its
+    # parent's wait, an engine that was ending) no longer costs a restart.
+    case "$UNHEALTHY" in
+        cores=[2-9]*|cores=1[0-9]*)
+            CORES_SEEN=$UNHEALTHY CORES_PROCS=$(core_detail)
+            sleep 2
+            if service_healthy; then
+                echo "$(date '+%Y-%m-%d %H:%M:%S')|WATCHDOG_CORES_TRANSIENT|seen=$CORES_SEEN|procs=$CORES_PROCS" >> "$EVENT_LOG" 2>/dev/null
+                return 0
+            fi
+            ;;
+    esac
+
+    # Why the engine is (re)started, for the event log, with how the engine itself ended (its
+    # STOP line after its last START; none: killed without a word, kill -9 or out of memory).
+    [ -z "$UNHEALTHY" ] || [ "$UNHEALTHY" = no_pidfile ] ||
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|WATCHDOG_RESTART|reason=$UNHEALTHY|last_stop=$(last_stop)|pid=${PID:-}|lock=${LOCKPID:-}|procs=$(core_detail)|by=$(tr '\000' ' ' < "/proc/$PPID/cmdline" 2>/dev/null | cut -c1-60)" >> "$EVENT_LOG" 2>/dev/null
+
+    # Only core failure, duplicate core process, or persistent child
+    # failure reaches this point.
+    clean_service
+
+    mkdir -p "${PIDFILE%/*}" || return 1
+
+    # tcpdump that dies at start (a broken libpcap) and no vward-dnscap yet: fetch it
+    # first, or the startup check below cannot pass. At most 20 s (a boot without the
+    # internet must not wait for the download); a fetch still going finishes on its own and
+    # the engine takes the program at its next capture start.
+    if [ ! -x "$DNSCAP" ] && [ -x "$SENTINEL_CTL" ] && ! tcpdump_starts; then
+        "$SENTINEL_CTL" install-dnscap </dev/null >/dev/null 2>&1 &
+        FP=$!
+        N=0
+        while kill -0 "$FP" 2>/dev/null && [ "$N" -lt 20 ]; do sleep 1; N=$((N + 1)); done
+    fi
+
+    "$SCRIPT" >> "$LOG" 2>&1 &
+    PID=$!
+
+    echo "$PID" > "$PIDFILE"
+
+    N=0
+
+    # The engine's start (restore of AdaptiveAuto: the route-change lock up to 10 s, Keenetic's
+    # configuration 5-14 s on a loaded Viva, up to 8 s of writes) can take longer than START_WAIT.
+    # Killing it then was the loop of 1.11 (START_FAILED wait=12s, STOP TERM, PERSIST_RESTORE_LOCK_FAIL).
+    # After START_WAIT the wait goes on, up to START_WAIT_SLOW, only for an engine that is alive,
+    # holds its own lock and is the only one; anything else fails at START_WAIT as before.
+    while [ "$N" -lt "$START_WAIT_SLOW" ]; do
+
+        kill -0 "$PID" 2>/dev/null || break
+
+        LOCKPID=$(cat "$LIVE_LOCK/pid" 2>/dev/null)
+        LCNT=$(adaptive_core_count)
+        TCNT=$(adaptive_tcpdump_pids | wc -l)
+
+        if [ "$LOCKPID" = "$PID" ] &&
+           [ "$LCNT" -eq 1 ] &&
+           [ "$TCNT" -eq 1 ]; then
+
+            rm -f "$CHILD_STATE"
+
+            [ "$N" -lt "$START_WAIT" ] ||
+                echo "$(date '+%Y-%m-%d %H:%M:%S')|START_SLOW|wait=${N}s" >> "$EVENT_LOG" 2>/dev/null
+            echo "Adaptive Live started PID=$PID tcpdump=1 wait=${N}s"
+            return 0
+        fi
+
+        if [ "$N" -ge "$START_WAIT" ] &&
+           ! { [ "$LOCKPID" = "$PID" ] && [ "$LCNT" -eq 1 ]; }; then
+            break
+        fi
+
+        sleep 1
+        N=$((N + 1))
+    done
+
+    echo "Adaptive Live failed startup health check after ${N}s"
+    kill -0 "$PID" 2>/dev/null && SF_ALIVE=1 || SF_ALIVE=0
+    echo "$(date '+%Y-%m-%d %H:%M:%S')|START_FAILED|wait=${N}s|last_stop=$(last_stop)|alive=$SF_ALIVE|lock=$(cat "$LIVE_LOCK/pid" 2>/dev/null)|pid=$PID|cores=$(adaptive_core_count)|tcpdump=$(adaptive_tcpdump_pids | wc -l)|procs=$(core_detail)" >> "$EVENT_LOG" 2>/dev/null
+
+    clean_service
+    return 1
+}
+stop_service()
+{
+    clean_service
+    echo "Adaptive Live stopped"
+}
+
+
+
+status_service()
+{
+    PID=$(cat "$PIDFILE" 2>/dev/null)
+    LOCKPID=$(cat "$LIVE_LOCK/pid" 2>/dev/null)
+
+    LCNT=$(adaptive_core_count)
+    TCNT=$(adaptive_tcpdump_pids | wc -l)
+
+    if service_healthy; then
+
+        if [ "$TCNT" -eq 1 ]; then
+            echo "Adaptive Live RUNNING PID=$PID"
+            echo "Adaptive process count=1"
+            echo "Adaptive tcpdump count=1"
+            return 0
+        fi
+
+        MISS=$(cat "$CHILD_STATE" 2>/dev/null)
+        [ -n "$MISS" ] || MISS=0
+
+        echo "Adaptive Live RUNNING/DEGRADED PID=$PID"
+        echo "Adaptive process count=1"
+        echo "Adaptive tcpdump count=$TCNT"
+        echo "Adaptive tcpdump missing streak=$MISS/3"
+        return 1
+    fi
+
+    echo "Adaptive Live UNHEALTHY/STOPPED"
+    echo "PIDFILE=${PID:-none}"
+    echo "LOCKPID=${LOCKPID:-none}"
+    echo "Adaptive process count=$LCNT"
+    echo "Adaptive tcpdump count=$TCNT"
+
+    return 1
+}
+# ---- Autopodbor in Go (owner 11.11.2026) -------------------------------------------------
+# When the routing core is installed («S91vward-route-engine core-install»), «vward-core adaptive» runs instead
+# of the shell engine: the only writer of AdaptiveAuto, it also takes names out again (the shell
+# reconciler stands aside). /opt/etc/vward/route-engine/engine.shell keeps the shell engine;
+# core.observe runs it without writing. The Panel's switches are files the core looks at itself
+# (fix.39): adaptive.disabled stops its writes within seconds and without a restart, ads.sandbox
+# is «Реклама и счётчики» in the sandbox. A core that does not start: the shell engine for an
+# hour, then the core again. No core yet: the shell engine, and the core is fetched in the
+# background (at most once an hour). A core of an older build goes on working, started as its
+# own release started it, until the build this release pins is fetched (core_current).
+CORE_BIN=${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}
+CORE_SELF=${VWARD_CORE_SELF:-$0}
+CORE_URL=${VWARD_CORE_URL:-https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/tools/vward-core/dist}
+CORE_LOG=${VWARD_CORE_LOG:-/opt/var/log/vward-core-adaptive.log}
+CORE_FALLBACK=${VWARD_CORE_FALLBACK:-/tmp/vward-core-adaptive.fallback}
+CORE_FETCH_TRY=${VWARD_CORE_FETCH_TRY:-/tmp/vward-core-install.try}
+CORE_ETC=${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}
+VWARD_CORE_PIDFILE=${VWARD_CORE_PIDFILE:-${VWARD_ROOT_PREFIX:-}/opt/var/run/vward/core-adaptive.pid}
+command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() {
+    _vca=; read -r _vca 2>/dev/null < "$VWARD_CORE_PIDFILE" || :
+    case "$_vca" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$_vca" 2>/dev/null || return 1
+    _vcc=; IFS= read -r _vcc 2>/dev/null < "${VWARD_PROC:-/proc}/$_vca/cmdline" || :
+    case "$_vcc" in *vward-core*adaptive*) echo "$_vca"; return 0 ;; esac
+    return 1
+}
+
+# core_sum ARCH: SHA-256 of the unpacked routing core (tools/vward-core/SHA256SUMS, a reproducible
+# build). core_install puts it at CORE_BIN for this processor: downloaded through vward_fetch
+# (curl, or the VLESS module's Xray when curl crashes on HTTPS), checked, run once («version»).
+core_sum()
+{
+    case "$1" in
+        mipsle) echo 1ec4c6583bd8a5ce16b96ff1301632042d958ec4c12f7a221e23a96bc63daf9a ;;
+        mips) echo 48e4645bb63df96930bd3edc43ce07bc4d8ed778883f3a48ca9064b6e379d306 ;;
+        arm64) echo f879eb2643df52c8ad495d6c6d7155c256474b8d53457caf16968735bcf492af ;;
+        *) return 1 ;;
+    esac
+}
+
+core_arch()
+{
+    [ -z "${VWARD_CORE_ARCH:-}" ] || { echo "$VWARD_CORE_ARCH"; return 0; }
+    case "$(uname -m)" in
+        aarch64|arm64) echo arm64 ;;
+        mips*)
+            # Byte 5 of the ELF header of the router's own shell (1 little-, 2 big-endian); no od.
+            CA_E=1; [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" != "$(printf '\002')" ] || CA_E=2
+            if [ "$CA_E" = 2 ]; then echo mips; else echo mipsle; fi ;;
+        *) return 1 ;;
+    esac
+}
+
+core_pin()
+{
+    CP_ARCH=$(core_arch) && core_sum "$CP_ARCH"
+}
+
+core_file_sum()
+{
+    [ -f "$1" ] && sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+# Report only a checked checksum, invalidated before every managed binary replacement.
+core_cached_sum()
+{
+    CC_HAVE=
+    [ -x "$CORE_BIN" ] && [ -r "$CORE_BIN.sum" ] && [ ! "$CORE_BIN.sum" -ot "$CORE_BIN" ] &&
+        IFS= read -r CC_HAVE < "$CORE_BIN.sum" || return 1
+    case "$CC_HAVE" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#CC_HAVE}" -eq 64 ]
+}
+
+core_save_sum()
+{
+    CSS_TMP=$(mktemp "$CORE_BIN.sum.XXXXXX" 2>/dev/null) || return 1
+    if printf '%s\n' "$1" > "$CSS_TMP" && chmod 0644 "$CSS_TMP" && mv -f "$CSS_TMP" "$CORE_BIN.sum"; then
+        return 0
+    fi
+    rm -f "$CSS_TMP"
+    return 1
+}
+
+core_current()
+{
+    CC_WANT=$(core_pin) || return 1
+    core_cached_sum && [ "$CC_HAVE" = "$CC_WANT" ] && return 0
+    [ -x "$CORE_BIN" ] && [ "$(core_file_sum "$CORE_BIN")" = "$CC_WANT" ] || return 1
+    core_save_sum "$CC_WANT" || :
+    return 0
+}
+
+core_status()
+{
+    ST_WANT=$(core_pin) || ST_WANT=
+    ST_DISK=unknown
+    if [ ! -x "$CORE_BIN" ]; then
+        ST_DISK=missing
+    elif [ -n "$ST_WANT" ] && core_cached_sum; then
+        ST_DISK=outdated
+        [ "$CC_HAVE" != "$ST_WANT" ] || ST_DISK=current
+    fi
+
+    ST_RUNNING=not_running
+    if ST_PID=$(vward_core_adaptive_pid); then
+        ST_EXE=${VWARD_PROC:-/proc}/$ST_PID/exe
+        ST_RUNNING=unknown
+        if [ "$ST_EXE" -ef "$CORE_BIN" ]; then
+            ST_RUNNING=$ST_DISK
+        elif [ -n "$ST_WANT" ] && [ -e "$ST_EXE" ] && [ "$ST_DISK" = current ]; then
+            ST_RUNNING=outdated
+        fi
+    fi
+    printf 'expected_sha256=%s\ninstalled=%s\nrunning=%s\n' "$ST_WANT" "$ST_DISK" "$ST_RUNNING"
+}
+
+# A release can be replaced and rolled back to the same digest while a worker
+# downloads. Pin equality alone does not grant that worker a new epoch. Hold
+# the original inodes to prevent reuse, and compare both identity and bytes
+# under the usual updater admission and lifecycle lock before replacing anything.
+core_install_hold_epoch()
+{
+    CI_COMMITTED="${VWARD_UPDATE_STATE_DIR:-${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/updater}/committed.state"
+    [ -f "$CORE_SELF" ] && command exec 8< "$CORE_SELF" || return 1
+    CI_SCRIPT_FD=1
+    CI_SCRIPT_SUM=$(core_file_sum /proc/self/fd/8)
+    [ -n "$CI_SCRIPT_SUM" ] && [ "$CORE_SELF" -ef /proc/self/fd/8 ] || return 1
+    if [ -e "$CI_COMMITTED" ] || [ -L "$CI_COMMITTED" ]; then
+        [ -f "$CI_COMMITTED" ] && [ ! -L "$CI_COMMITTED" ] && command exec 9< "$CI_COMMITTED" || return 1
+        CI_STATE_FD=1
+        CI_STATE_SUM=$(core_file_sum /proc/self/fd/9)
+        [ -n "$CI_STATE_SUM" ] && [ "$CI_COMMITTED" -ef /proc/self/fd/9 ] || return 1
+    fi
+}
+
+core_install_verify_epoch()
+{
+    [ "$CORE_SELF" -ef /proc/self/fd/8 ] && [ "$(core_file_sum "$CORE_SELF")" = "$CI_SCRIPT_SUM" ] || return 1
+    if [ "$CI_STATE_FD" = 1 ]; then
+        [ ! -L "$CI_COMMITTED" ] && [ "$CI_COMMITTED" -ef /proc/self/fd/9 ] &&
+            [ "$(core_file_sum "$CI_COMMITTED")" = "$CI_STATE_SUM" ]
+    else
+        [ ! -e "$CI_COMMITTED" ] && [ ! -L "$CI_COMMITTED" ]
+    fi
+}
+
+core_install_close_epoch()
+{
+    if [ "${CI_SCRIPT_FD:-0}" = 1 ]; then command exec 8<&-; CI_SCRIPT_FD=0; fi
+    if [ "${CI_STATE_FD:-0}" = 1 ]; then command exec 9<&-; CI_STATE_FD=0; fi
+}
+
+core_install_cleanup()
+{
+    core_install_close_epoch
+    [ "${CI_LOCKED:-0}" = 0 ] || control_unlock
+    [ "${CI_ADMITTED:-0}" = 0 ] || vward_admission_leave
+    [ -z "${CI_T:-}" ] || rm -rf "${CI_T:?}"
+}
+
+core_install_error()
+{
+    echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALL_FAILED|$1|arch=$CI_A" >> "$EVENT_LOG" 2>/dev/null
+    echo "error=$1"
+    return 1
+}
+
+# Only an explicitly selected and still idle Shell engine can offer this
+# independently pinned payload. No automatic worker can supply its receipt.
+CORE_PIN_VERSION=0.1.0
+
+core_panel_authority()
+{
+    [ ! -L "$1" ] && [ -O "$1" ] || return 1
+    LC_ALL=C ls -ld "$1" 2>/dev/null |
+        awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}'
+}
+
+core_panel_idle()
+{
+    [ "${COMPONENT_ENABLED:-0}" = 1 ] && route_engine_enabled &&
+        [ -f "$CORE_ETC/engine.shell" ] && core_panel_authority "$CORE_ETC/engine.shell" &&
+        [ ! -e "$VWARD_CORE_PIDFILE" ] && [ ! -L "$VWARD_CORE_PIDFILE" ] &&
+        ! vward_core_adaptive_pid >/dev/null 2>&1 || return 1
+    # A missing pidfile is not proof of idleness if the installed inode runs.
+    for CPL_EXE in "${VWARD_PROC:-/proc}"/[0-9]*/exe; do
+        [ ! "$CORE_BIN" -ef "$CPL_EXE" ] || return 1
+    done
+}
+
+core_panel_stamp()
+(
+    [ -f "$1" ] && core_panel_authority "$1" || exit 1
+    CPS_INODE=$(LC_ALL=C ls -di "$1" 2>/dev/null |
+        awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}') || exit 1
+    CPS_SHA=$(core_file_sum "$1") || exit 1
+    case "$CPS_SHA" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ -n "$CPS_INODE" ] && [ "${#CPS_SHA}" -eq 64 ] || exit 1
+    printf '%s:%s\n' "$CPS_INODE" "$CPS_SHA"
+)
+
+core_panel_snapshot()
+(
+    CPS_CORE=$(core_panel_stamp "$CORE_BIN") && CPS_SCRIPT=$(core_panel_stamp "$CORE_SELF") &&
+        CPS_MODE=$(core_panel_stamp "$CORE_ETC/engine.shell") || exit 1
+    CPS_PATH="${VWARD_UPDATE_STATE_DIR:-${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/updater}/committed.state"
+    CPS_RELEASE=none
+    if [ -e "$CPS_PATH" ] || [ -L "$CPS_PATH" ]; then
+        CPS_RELEASE=$(core_panel_stamp "$CPS_PATH") || exit 1
+    fi
+    printf '%s\n' "$CPS_CORE" "$CPS_SCRIPT" "$CPS_MODE" "$CPS_RELEASE"
+)
+
+core_version_of()
+(
+    [ -f "$1" ] && [ -x "$1" ] && core_panel_authority "$1" && core_panel_authority "${1%/*}" || exit 1
+    command -v timeout >/dev/null 2>&1 || exit 1
+    umask 077
+    CV_TMP=$(mktemp "${TMPDIR:-/tmp}/vward-core-version.XXXXXX") || exit 1
+    trap 'rm -f "$CV_TMP"' EXIT
+    ( ulimit -f 1 && exec timeout -s KILL 2 "$1" version ) >"$CV_TMP" 2>/dev/null || exit 1
+    LC_ALL=C awk -v arch="$2" '
+        NR==1 && $1=="vward-core" && $3=="linux/" arch && length($2)<=23 &&
+            $2 ~ /^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$/ {v=$2}
+        END {if (NR!=1 || v=="") exit 1; print v}
+    ' "$CV_TMP"
+)
+
+core_pinned_update()
+(
+    ! vward_update_pending && core_panel_idle || exit 75
+    CP_ARCH=$(core_arch) && CP_PIN=$(core_sum "$CP_ARCH") || exit 75
+    CP_EPOCH=$(core_panel_snapshot) || exit 75
+    [ "$(core_file_sum "$CORE_BIN")" != "$CP_PIN" ] || exit 75
+    CP_VER=$(core_version_of "$CORE_BIN" "$CP_ARCH") || exit 75
+    LC_ALL=C awk -v have="$CP_VER" -v want="$CORE_PIN_VERSION" 'BEGIN {
+        split(have,a,"."); split(want,b,".");
+        for (i=1;i<=3;i++) {
+            if (("x" a[i]) == ("x" b[i])) continue;
+            if (length(a[i]) != length(b[i])) exit (length(a[i]) >= length(b[i]));
+            exit (("x" a[i]) >= ("x" b[i]));
+        }
+        exit 1
+    }' || exit 75
+    CP_TOKEN=$(printf '%s\n' core-idle-candidate-v1 "$CP_ARCH" "$CP_PIN" "$CORE_PIN_VERSION" "$CP_EPOCH" "$CP_VER" | sha256sum) || exit 75
+    CP_TOKEN=${CP_TOKEN%% *}
+    [ "${#CP_TOKEN}" -eq 64 ] && core_panel_idle && [ "$(core_panel_snapshot)" = "$CP_EPOCH" ] || exit 75
+    printf 'installed=%s\ncandidate=%s\narch=%s\ntoken=%s\n' "$CP_VER" "$CORE_PIN_VERSION" "$CP_ARCH" "$CP_TOKEN"
+)
+
+core_panel_matches()
+{
+    [ "$(core_pinned_update | sed -n 's/^token=//p')" = "$1" ]
+}
+
+core_panel_commit()
+{
+    [ -n "$CI_T" ] && core_panel_matches "$CI_PANEL" || { echo "error=candidate_changed_or_busy"; return 75; }
+    CI_OLD=$(core_file_sum "$CORE_BIN") || { core_install_error backup_failed; return 1; }
+    case "$CI_OLD" in ''|*[!0-9a-f]*) core_install_error backup_failed; return 1 ;; esac
+    [ "${#CI_OLD}" -eq 64 ] || { core_install_error backup_failed; return 1; }
+    CI_PANEL_PRIOR=$CORE_BIN.previous.$CI_OLD
+    if [ ! -e "$CI_PANEL_PRIOR" ] && [ ! -L "$CI_PANEL_PRIOR" ]; then
+        ln "$CORE_BIN" "$CI_PANEL_PRIOR" || { core_install_error backup_failed; return 1; }
+    fi
+    core_panel_stamp "$CI_PANEL_PRIOR" >/dev/null && [ "$(core_file_sum "$CI_PANEL_PRIOR")" = "$CI_OLD" ] &&
+        ln "$CI_T/vward-core" "$CI_T/installed-candidate" || { core_install_error backup_failed; return 1; }
+    sync
+    core_panel_matches "$CI_PANEL" && [ "$(core_file_sum "$CORE_BIN")" = "$CI_OLD" ] ||
+        { echo "error=candidate_changed_or_busy"; return 75; }
+    rm -f "$CORE_BIN.sum" && mv -fT "$CI_T/vward-core" "$CORE_BIN" ||
+        { core_install_error write_failed; return 1; }
+    if [ "$CORE_BIN" -ef "$CI_T/installed-candidate" ] && [ "$(core_file_sum "$CORE_BIN")" = "$CI_WANT" ] &&
+        [ "$(core_version_of "$CORE_BIN" "$CI_A")" = "$CORE_PIN_VERSION" ] && core_panel_idle; then
+        core_save_sum "$CI_WANT" || :
+        sync
+        printf 'result=installed_inactive\n'
+        return 0
+    fi
+    # Never overwrite an unexpected file or touch an engine that started.
+    if core_panel_idle && [ "$CORE_BIN" -ef "$CI_T/installed-candidate" ] &&
+        [ "$(core_file_sum "$CORE_BIN")" = "$CI_WANT" ] &&
+        [ "$(core_file_sum "$CI_PANEL_PRIOR")" = "$CI_OLD" ] &&
+        ln "$CI_PANEL_PRIOR" "$CI_T/rollback" && mv -fT "$CI_T/rollback" "$CORE_BIN" &&
+        [ "$(core_file_sum "$CORE_BIN")" = "$CI_OLD" ]; then
+        core_save_sum "$CI_OLD" || :
+        sync
+        core_install_error readback_failed_rolled_back
+    else
+        core_install_error readback_failed_recovery_retained
+    fi
+}
+
+core_install()
+{
+    CI_PANEL=${2:-}
+    if [ -n "$CI_PANEL" ]; then
+        case "$CI_PANEL" in *[!0-9a-f]*) return 64 ;; esac
+        [ "${#CI_PANEL}" -eq 64 ] || return 64
+        core_panel_matches "$CI_PANEL" || { echo "error=candidate_changed_or_busy"; return 75; }
+    fi
+    CI_A=$(core_arch) && CI_WANT=$(core_sum "$CI_A") || { echo "error=arch_unsupported"; return 1; }
+    if [ -n "${1:-}" ] && [ "$1" != "$CI_WANT" ]; then echo "result=superseded"; return 0; fi
+    ! vward_update_pending || { echo "error=update_pending"; return 1; }
+    CI_T= CI_ADMITTED=0 CI_LOCKED=0 CI_SCRIPT_FD=0 CI_STATE_FD=0
+    trap 'core_install_cleanup' EXIT
+    trap 'exit 1' HUP INT TERM
+    core_install_hold_epoch || { core_install_error release_epoch_unavailable; return 1; }
+    if [ "$(core_file_sum "$CORE_BIN")" != "$CI_WANT" ] || [ ! -x "$CORE_BIN" ]; then
+        CI_DIR=${CORE_BIN%/*}
+        mkdir -p "$CI_DIR" || { core_install_error write_failed; return 1; }
+        CI_T=$(mktemp -d "$CI_DIR/.install.XXXXXX" 2>/dev/null) || { core_install_error write_failed; return 1; }
+        CI_PRIOR=$CORE_BIN.previous.$CI_WANT
+        # A VWARD rollback can use the retained binary when the dev URL serves a newer build.
+        if [ -x "$CI_PRIOR" ] && cp -p "$CI_PRIOR" "$CI_T/vward-core" &&
+            [ "$(core_file_sum "$CI_T/vward-core")" = "$CI_WANT" ]; then
+            :
+        elif ! { command -v vward_fetch >/dev/null 2>&1 && vward_fetch -fsSL --connect-timeout 15 --max-time 300 --max-filesize 16777216 \
+                -o "$CI_T/c.gz" "$CORE_URL/vward-core-linux-$CI_A.gz"; } 2>/dev/null; then
+            core_install_error download_failed; return 1
+        elif ! gunzip -c "$CI_T/c.gz" > "$CI_T/vward-core" 2>/dev/null; then
+            core_install_error package_damaged; return 1
+        elif [ "$(core_file_sum "$CI_T/vward-core")" != "$CI_WANT" ]; then
+            core_install_error checksum_mismatch; return 1
+        fi
+        if ! chmod 0755 "$CI_T/vward-core"; then
+            core_install_error binary_not_runnable; return 1
+        fi
+        if [ -n "$CI_PANEL" ]; then
+            [ "$(core_version_of "$CI_T/vward-core" "$CI_A")" = "$CORE_PIN_VERSION" ] ||
+                { core_install_error candidate_version_mismatch; return 1; }
+        elif ! "$CI_T/vward-core" version >/dev/null 2>&1; then
+            core_install_error binary_not_runnable; return 1
+        fi
+    fi
+
+    # Download outside the updater barrier and S91 control lock. Before moving a
+    # file or restarting, prove that the installed S91 still pins this digest.
+    vward_admission_enter routing-core || { echo "error=update_pending"; return 1; }
+    CI_ADMITTED=1
+    control_lock || { core_install_error control_busy; return 1; }
+    CI_LOCKED=1
+    if ! core_install_verify_epoch || [ "$("$CORE_SELF" core-pin)" != "$CI_WANT" ]; then
+        if [ -n "$CI_PANEL" ]; then echo "error=candidate_changed_or_busy"; return 75; fi
+        echo "result=superseded"; return 0
+    fi
+    if [ -n "$CI_PANEL" ]; then core_panel_commit; return "$?"; fi
+    core_install_close_epoch
+    CI_HAVE=$(core_file_sum "$CORE_BIN")
+    CI_RESULT=unchanged
+    if [ "$CI_HAVE" != "$CI_WANT" ] || [ ! -x "$CORE_BIN" ]; then
+        [ -n "$CI_T" ] || { core_install_error disk_changed; return 1; }
+        CI_SAVED=
+        if [ -x "$CORE_BIN" ] && [ -n "$CI_HAVE" ]; then
+            CI_SAVED=$CORE_BIN.previous.$CI_HAVE
+            if ! { ln "$CORE_BIN" "$CI_T/previous" 2>/dev/null || cp -p "$CORE_BIN" "$CI_T/previous"; } ||
+                ! mv -f "$CI_T/previous" "$CI_SAVED"; then
+                core_install_error backup_failed; return 1
+            fi
+        fi
+        if ! rm -f "$CORE_BIN.sum" || ! mv -f "$CI_T/vward-core" "$CORE_BIN"; then
+            core_install_error write_failed; return 1
+        fi
+        for CI_PRIOR in "$CORE_BIN".previous.*; do
+            [ "$CI_PRIOR" = "$CI_SAVED" ] || rm -f "$CI_PRIOR"
+        done
+        rm -f "$CORE_FALLBACK"
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALLED|arch=$CI_A|sha256=$CI_WANT" >> "$EVENT_LOG" 2>/dev/null
+        CI_RESULT=changed
+    fi
+    core_save_sum "$CI_WANT" || :
+    if [ "$COMPONENT_ENABLED" = 1 ] && route_engine_enabled && [ ! -e "$CORE_ETC/engine.shell" ]; then
+        CI_PID=$(vward_core_adaptive_pid)
+        if { [ "$CI_RESULT" = changed ] || [ -n "$CI_PID" ]; } &&
+            [ ! "${VWARD_PROC:-/proc}/$CI_PID/exe" -ef "$CORE_BIN" ]; then
+            engine_restart >/dev/null || { core_install_error restart_failed; return 1; }
+        fi
+    fi
+    echo "result=$CI_RESULT"
+}
+
+core_fetch_marker()
+{
+    CF_LAST=; { IFS= read -r CF_LAST < "$CORE_FETCH_TRY"; } 2>/dev/null || :
+    if [ "$CF_LAST" = "$CF_PIN" ] && [ -n "$(find "$CORE_FETCH_TRY" -mmin -60 2>/dev/null)" ]; then return 1; fi
+    CF_TMP=$(mktemp "$CORE_FETCH_TRY.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$CF_PIN" > "$CF_TMP" || ! mv -f "$CF_TMP" "$CORE_FETCH_TRY"; then
+        rm -f "$CF_TMP"
+        return 1
+    fi
+}
+
+# A previous release's hourly throttle must not defer a new pin. Stop retrying
+# when either another pin owns the marker or the current S91 supersedes ours.
+core_fetch()
+{
+    [ "${COMPONENT_ENABLED:-1}" = 1 ] && ! vward_update_pending || return 1
+    CF_PIN=$(core_pin) || return 1
+    vward_lock_take "$CORE_FETCH_TRY.lock" || return 1
+    CF_RC=0
+    core_fetch_marker || CF_RC=1
+    vward_lock_release "$CORE_FETCH_TRY.lock" || :
+    [ "$CF_RC" = 0 ] || return 1
+    ( CF_N=0
+      while [ "$CF_N" -lt 6 ]; do
+          IFS= read -r CF_LAST < "$CORE_FETCH_TRY" && [ "$CF_LAST" = "$CF_PIN" ] || break
+          "$CORE_SELF" core-install "$CF_PIN" && break
+          CF_N=$((CF_N + 1))
+          [ "$CF_N" -ge 6 ] || sleep "${VWARD_CORE_FETCH_RETRY:-600}"
+      done </dev/null >/dev/null 2>&1 & )
+}
+
+core_check_running()
+{
+    [ "${COMPONENT_ENABLED:-1}" = 1 ] && [ ! -e "$CORE_ETC/engine.shell" ] &&
+        ! vward_update_pending || { echo "result=deferred"; return 0; }
+    CK_PID=$(vward_core_adaptive_pid) || { echo "result=not_running"; return 0; }
+    CK_PIN=$(core_pin) || { echo "result=arch_unsupported"; return 0; }
+    if core_cached_sum && [ "$CC_HAVE" = "$CK_PIN" ]; then
+        CK_EXE=${VWARD_PROC:-/proc}/$CK_PID/exe
+        if [ "$CK_EXE" -ef "$CORE_BIN" ]; then echo "result=unchanged"; return 0; fi
+        if [ ! -e "$CK_EXE" ]; then echo "result=unknown"; return 0; fi
+        ( "$CORE_SELF" core-install "$CK_PIN" </dev/null >/dev/null 2>&1 & )
+        echo "result=activating"
+    elif core_fetch; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_OUTDATED|expected_sha256=$CK_PIN" >> "$EVENT_LOG" 2>/dev/null
+        echo "result=fetching"
+    else
+        echo "result=fetch_pending"
+    fi
+}
+
+core_wanted()
+{
+    [ ! -e "$CORE_ETC/engine.shell" ] || return 1
+    if [ ! -x "$CORE_BIN" ]; then
+        # Fetched in the background; the shell engine works meanwhile.
+        core_fetch
+        return 1
+    fi
+    # An older build: it works on while the pinned one is fetched (core-install restarts with it).
+    core_current || core_fetch
+    [ -z "$(find "$CORE_FALLBACK" -mmin -60 2>/dev/null)" ]
+}
+
+core_stop()
+{
+    CS_P=$(vward_core_adaptive_pid) || { rm -f "$VWARD_CORE_PIDFILE"; return 0; }
+    kill "$CS_P" 2>/dev/null || :
+    CS_N=0
+    while [ "$CS_N" -lt 8 ] && [ "$(vward_core_adaptive_pid)" = "$CS_P" ]; do
+        sleep 1; CS_N=$((CS_N + 1))
+    done
+    if [ "$(vward_core_adaptive_pid)" = "$CS_P" ]; then
+        kill -9 "$CS_P" 2>/dev/null || :
+        sleep 1
+        [ "$(vward_core_adaptive_pid)" != "$CS_P" ] || return 1
+    fi
+    rm -f "$VWARD_CORE_PIDFILE"
+}
+
+core_start()
+{
+    if CS_P=$(vward_core_adaptive_pid); then
+        echo "Autopodbor (Go) already running PID=$CS_P"
+        return 0
+    fi
+    # One writer of AdaptiveAuto: the shell engine goes first.
+    stop_service >/dev/null 2>&1
+    CS_MODE=--apply
+    if core_current; then
+        # The pinned build reads the Panel's switches itself, while it runs.
+        [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=
+        set -- --observe-if "$CORE_ETC/adaptive.disabled" --ads-sandbox-if "$CORE_ETC/ads.sandbox" --ads-on-if "$CORE_ETC/ads.on" \
+            --dnsblock-off-if "$CORE_ETC/dnsblock.off" \
+            --dns-auto-state "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" --dns-auto-off-if "$CORE_ETC/dns-auto.off" \
+            --service-bindings "$CORE_ETC/service-bindings.json" --per-domain-if "$CORE_ETC/adaptive-per-domain.on" --service-entry "$CORE_SELF"
+    else
+        # An older build knows only the options of its own release.
+        [ ! -e "$CORE_ETC/adaptive.disabled" ] && [ ! -e "$CORE_ETC/core.observe" ] || CS_MODE=
+        set --
+    fi
+    mkdir -p "${VWARD_CORE_PIDFILE%/*}" "${CORE_LOG%/*}" 2>/dev/null
+    "$CORE_BIN" adaptive --lan "${VWARD_LAN_DEVICE:-br0}" --wan "${VWARD_WAN_DEVICE:-}" \
+        --tunnel-dev "${VWARD_TUNNEL_DEVICE:-}" --log "$CORE_LOG" $CS_MODE "$@" </dev/null >> "$CORE_LOG.out" 2>&1 &
+    echo "$!" > "$VWARD_CORE_PIDFILE"
+    sleep 3
+    if CS_P=$(vward_core_adaptive_pid); then
+        rm -f "$CORE_FALLBACK"
+        # «apply» or «observe» (the journal read «mode=apply--apply» until fix.39.1).
+        CS_WORD=observe; [ -z "$CS_MODE" ] || CS_WORD=apply
+        echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_STARTED|pid=$CS_P|mode=$CS_WORD" >> "$EVENT_LOG" 2>/dev/null
+        echo "Autopodbor (Go) started PID=$CS_P"
+        return 0
+    fi
+    rm -f "$VWARD_CORE_PIDFILE"
+    printf '' > "$CORE_FALLBACK" 2>/dev/null
+    echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_START_FAILED|the shell engine for an hour|$(tail -n 2 "$CORE_LOG.out" 2>/dev/null | tr '\n|' '  ' | cut -c1-200)" >> "$EVENT_LOG" 2>/dev/null
+    return 1
+}
+
+# engine_start: the core when wanted (the shell engine when it fails), else the shell engine.
+engine_start()
+{
+    if core_wanted; then
+        core_start && return 0
+    else
+        core_stop || return 1
+    fi
+    start_service
+}
+
+engine_restart()
+{
+    # The supervisor must not start a second writer during a planned restart.
+    printf '' > "$PLANNED_FLAG" 2>/dev/null
+    ER_PLANNED=1
+    ER_RC=0
+    if core_stop; then
+        stop_request restart
+        stop_service
+        sleep 1
+        engine_start || ER_RC=$?
+    else
+        ER_RC=1
+    fi
+    rm -f "$PLANNED_FLAG"
+    ER_PLANNED=0
+    return "$ER_RC"
+}
+
+# Serialize access to native state under the same admission and route lock as
+# configuration operations. The caller chooses one pinned core operation.
+core_service_operation()
+(
+    # Report the gate, not tool output, while preserving the original refusal.
+    csp_defer() { printf 'VWARD_SERVICE_GATE=%s\n' "$1" >&2; exit 75; }
+    command -v vward_admission_enter >/dev/null 2>&1 || csp_defer admission_missing
+    [ "$COMPONENT_ENABLED" = 1 ] || csp_defer component_disabled
+    core_current || csp_defer core_unverified
+    VWARD_ADMISSION_SLOT= VWARD_ADMISSION_OWNED=0
+    vward_admission_enter route-engine self || csp_defer admission_unavailable
+    CSP_LOCK=${VWARD_ROUTE_CHANGE_LOCK:-${VWARD_ROOT_PREFIX:-}/tmp/vward-route-change.lock}
+    CSP_HELD=0
+    trap '[ "$CSP_HELD" = 0 ] || vward_lock_release "$CSP_LOCK"; vward_admission_leave' EXIT
+    vward_lock_take "$CSP_LOCK" || csp_defer route_lock_unavailable
+    CSP_HELD=1
+    [ ! -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] &&
+        [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update-requested" ] &&
+        [ ! -e "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] &&
+        [ ! -L "${VWARD_ROOT_PREFIX:-}/tmp/vward-update.lock" ] || csp_defer update_in_progress
+    case "$1" in
+        plan) "$CORE_BIN" service-route-plan-fresh /opt/share/vward/console/services-catalog.json ;;
+        apply)
+            vward_routing_legacy_recovery_gate || csp_defer recovery_unverified
+            "$CORE_BIN" service-route-apply /opt/share/vward/console/services-catalog.json "$CORE_ETC" "$CSP_LOCK"
+            ;;
+        *) exit 64 ;;
+    esac
+)
+
+
+case "$1" in
+
+    core-install)
+        core_install "${2:-}"
+        ;;
+    core-pinned-update)
+        [ "$#" -eq 1 ] || exit 64
+        core_pinned_update
+        ;;
+
+    core-update-pinned)
+        [ "$#" -eq 2 ] || exit 64
+        case "$2" in ''|*[!0-9a-f]*) exit 64 ;; esac
+        [ "${#2}" -eq 64 ] || exit 64
+        core_install "" "$2"
+        ;;
+
+    core-service-plan)
+        core_service_operation plan
+        ;;
+
+    core-service-apply)
+        core_service_operation apply
+        ;;
+
+    core-check)
+        core_check_running
+        ;;
+
+    core-status)
+        core_status
+        ;;
+
+    core-pin)
+        core_pin
+        ;;
+
+    status)
+        if CS_P=$(vward_core_adaptive_pid); then echo "Autopodbor (Go) running PID=$CS_P"; exit 0; fi
+        status_service
+        ;;
+
+    start|stop|restart)
+
+        if ! control_lock; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|CONTROL_BUSY|cmd=$1|owner=$(cat "$CONTROL_LOCK/pid" 2>/dev/null)" >> "$EVENT_LOG" 2>/dev/null
+            echo "Adaptive control busy"
+            exit 1
+        fi
+
+        trap 'control_unlock' EXIT
+        trap 'exit 1' INT TERM
+
+        if [ "$COMPONENT_ENABLED" = 0 ] && [ "$1" != stop ]; then
+            core_stop || exit 1
+            stop_service >/dev/null 2>&1
+            echo "COMPONENT_DISABLED=route-engine"
+            exit 0
+        fi
+
+        case "$1" in
+            start)
+                engine_start
+                ;;
+            stop)
+                core_stop || exit 1
+                stop_request stop
+                stop_service
+                ;;
+            restart)
+                engine_restart
+                ;;
+        esac
+        ;;
+
+    *)
+        echo "Usage: $0 {start|stop|restart|status|core-pinned-update|core-update-pinned|core-install|core-check|core-status|core-service-plan|core-service-apply}"
+        exit 1
+        ;;
+esac
