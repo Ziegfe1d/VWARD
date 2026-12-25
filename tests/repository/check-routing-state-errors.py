@@ -14,10 +14,26 @@ SHELL = [os.environ['RS6_BUSYBOX'], 'ash'] if os.environ.get('RS6_BUSYBOX') else
 
 
 def function(path, name):
-    m = re.search(r'^' + name + r'\(\)\s*\n?\{\n.*?^\}', path.read_text(), re.M | re.S)
+    # Legacy admission includes a subshell function (its mode-library sourcing
+    # must not alter the caller). Extract brace or subshell bodies.
+    m = re.search(r'^' + name + r'\(\)\s*\n?(?:\{\n.*?^\}|\(\n.*?^\))', path.read_text(), re.M | re.S)
     assert m, name
     return m.group(0) + '\n'
 
+
+# Exercise the real strict legacy admission, not a bypassing ownership stub.
+# The fixture represents old recorded local domain bindings without a current
+# AGH configuration; no global DNS removal is authorized.
+legacy_functions = ''.join(function(DNS, name) for name in (
+    'agh_port', 'agh_dns_host', 'ndm_running', 'legacy_dns_endpoint',
+    'legacy_configured_endpoint', 'legacy_ledger_safe', 'legacy_recorded_domain',
+    'legacy_candidate', 'legacy_fresh_nameservers', 'legacy_global_only',
+))
+endpoint = '127.0.0.1:65053'
+legacy_call = {
+    'agh_unbind': f"agh_unbind '{endpoint}'\n",
+    'ns_release': f"ns_release '{endpoint}' 'ip name-server {endpoint} ok.example\nip name-server {endpoint} bad.example' outage\n",
+}
 
 errors = []
 with tempfile.TemporaryDirectory() as d:
@@ -70,18 +86,21 @@ vward_running_config() {{ {cfg}; }}
         ledger = t / 'bindings'
         original = 'ok.example 127.0.0.1:65053\nbad.example 127.0.0.1:65053\nmanual.example ext\nretry.example failed 42\n'
         ledger.write_text(original)
+        calls.unlink(missing_ok=True)
         script = f'''AGH_BIND="{ledger}"
 CHAIN_DIR="{t}"
-ndm() {{ case "$*" in *bad.example*) return 1 ;; *) return 0 ;; esac; }}
+LAN=192.0.2.1
+AGH_YAML=
+ndm() {{ printf '%s\\n' "$*" >> "{calls}"; case "$*" in *bad.example*) return 1 ;; *) return 0 ;; esac; }}
 ads_log() {{ :; }}
 ads_epoch() {{ echo 123; }}
 chain_line() {{ return 1; }}
 '''
-        script += function(DNS, operation)
-        if operation == 'agh_unbind': script += 'agh_unbind\n'
-        else:
-            script += "ns_release '127.0.0.1:65053' 'ip name-server 127.0.0.1:65053 ok.example\nip name-server 127.0.0.1:65053 bad.example' outage\n"
+        script += legacy_functions + function(DNS, operation) + legacy_call[operation]
         subprocess.run(SHELL + ['-c', script], capture_output=True, text=True, check=True)
+        observed = calls.read_text().splitlines() if calls.exists() else []
+        want_calls = [f'no ip name-server {endpoint} {d}' for d in ('ok.example', 'bad.example')]
+        if sorted(observed) != sorted(want_calls): errors.append(operation + ': exact production removal branch not reached')
         got = ledger.read_text() if ledger.exists() else ''
         if got != original.split('\n', 1)[1]: errors.append(operation + ': unconfirmed/foreign ownership discarded')
     # Real ndm reply validation: rc=0 text errors are refusals. A failed local
@@ -92,23 +111,148 @@ chain_line() {{ return 1; }}
             original = 'ok.example 127.0.0.1:65053\nbad.example 127.0.0.1:65053\nmanual.example ext\nretry.example failed 42\n'
             ledger.write_text(original)
             transport = t / 'ndmc'
-            transport.write_text('#!/bin/sh\ncase "$*" in *bad.example*) echo "error: refused";; *) echo ok;; esac\n')
+            calls.unlink(missing_ok=True)
+            transport.write_text(f'#!/bin/sh\nprintf \"%s\\n\" \"$2\" >> \"{calls}\"\ncase \"$*\" in *bad.example*) echo \"error: refused\";; *) echo ok;; esac\n')
             transport.chmod(0o755)
             script = f'''AGH_BIND="{ledger}"
 CHAIN_DIR="{t}"
 NDMC="{transport}"
 VWARD_KCACHE="{t}/cache"
+LAN=192.0.2.1
+AGH_YAML=
 ads_log() {{ :; }}
 ads_epoch() {{ echo 123; }}
 chain_line() {{ return 1; }}
 '''
-            script += function(DNS, 'ndm') + function(DNS, operation)
+            script += function(DNS, 'ndm') + legacy_functions + function(DNS, operation)
             if fault == 'mv-error': script += 'mv() { return 1; }\n'
-            call = 'agh_unbind\n' if operation == 'agh_unbind' else "ns_release '127.0.0.1:65053' 'ip name-server 127.0.0.1:65053 ok.example\nip name-server 127.0.0.1:65053 bad.example' outage\n"
-            script += call * (2 if fault == 'repeat' else 1)
+            script += legacy_call[operation] * (2 if fault == 'repeat' else 1)
             r = subprocess.run(SHELL + ['-c', script], capture_output=True, text=True)
+            observed = calls.read_text().splitlines() if calls.exists() else []
+            # Refused writes must reach the transport. A second retry must never
+            # re-remove the successful row; only the retained exact binding is retried.
+            want_calls = [f'no ip name-server {endpoint} {d}' for d in ('ok.example', 'bad.example')]
+            if fault == 'repeat': want_calls.append(f'no ip name-server {endpoint} bad.example')
+            if fault == 'mv-error' and operation == 'ns_release':
+                # Its staged ledger update may fail immediately after ok.example
+                # (awk order is unspecified). In this case only that call is required.
+                if f'no ip name-server {endpoint} ok.example' not in observed or any(c not in want_calls for c in observed):
+                    errors.append(operation + '/' + fault + ': exact transport branch not reached')
+            elif sorted(observed) != sorted(want_calls):
+                errors.append(operation + '/' + fault + ': exact transport branch not reached')
             want = original if fault == 'mv-error' else original.split('\n', 1)[1]
             if ledger.read_text() != want: errors.append(operation + '/' + fault + ': lost retry evidence')
             if fault == 'mv-error' and r.returncode == 0: errors.append(operation + ': failed ledger write reported success')
+    # Admission holds must be genuine: no mutation even when a native row is
+    # visible. Exercise the same helpers for reserved listeners, ambiguous
+    # ledger ownership, unsafe file permissions and qualified native scope.
+    for operation in ('agh_unbind', 'ns_release'):
+        for fault in ('reserved', 'duplicate-ledger', 'unsafe-ledger', 'qualified-native'):
+            if fault == 'qualified-native' and operation == 'agh_unbind':
+                # Its production caller handles native preflight separately.
+                continue
+            ledger = t / 'unsafe-bindings'
+            ns = '127.0.0.1:65155' if fault == 'reserved' else endpoint
+            original = f'ok.example {ns}\n'
+            if fault == 'duplicate-ledger': original *= 2
+            ledger.write_text(original)
+            ledger.chmod(0o666 if fault == 'unsafe-ledger' else 0o600)
+            calls.unlink(missing_ok=True)
+            script = f'''AGH_BIND="{ledger}"
+CHAIN_DIR="{t}"
+LAN=192.0.2.1
+AGH_YAML=
+ndm() {{ printf '%s\\n' "$*" >> "{calls}"; return 0; }}
+ads_log() {{ :; }}
+ads_epoch() {{ echo 123; }}
+'''
+            script += legacy_functions + function(DNS, operation)
+            native = f'ip name-server {ns} ok.example' + (' on WAN' if fault == 'qualified-native' else '')
+            script += f"agh_unbind '{ns}'\n" if operation == 'agh_unbind' else f"ns_release '{ns}' '{native}' outage\n"
+            subprocess.run(SHELL + ['-c', script], capture_output=True, text=True, check=True)
+            if calls.exists() or ledger.read_text() != original:
+                errors.append(operation + '/' + fault + ': unproven ownership changed')
+    # Caller-level transaction: the transport really removes an owned native
+    # row and acknowledges it, but a staged or final ledger rename fails. The
+    # failed ledger must not disappear, and its physical removal count must not
+    # be promoted to successful complete release / orphan recovery.
+    for caller in ('release_all', 'orphan_sync'):
+        for fault in ('staged-rename', 'final-rename', 'none'):
+            ct = t / (caller + '-' + fault)
+            ct.mkdir()
+            ledger = ct / 'bindings'
+            original = f'ok.example {endpoint}\n'
+            ledger.write_text(original)
+            rc = ct / 'running-config'
+            owned = f'ip name-server {endpoint} ok.example'
+            foreign = f'ip name-server {endpoint} foreign.example'
+            rc.write_text(owned + '\n' + foreign + '\n')
+            calls = ct / 'calls'; log = ct / 'events'; bell = ct / 'bell'
+            (ct / 'orphan.65053.since').write_text('123\n')
+            (ct / 'orphan.65053.n').write_text('2\n')
+            profile = ct / 'profile.sh'
+            profile.write_text(f'vward_note() {{ printf note >> "{bell}"; }}\n')
+            transport = ct / 'ndmc'
+            transport.write_text(f'''#!/bin/sh
+printf '%s\\n' "$2" >> "{calls}"
+case "$2" in
+    "show running-config") cat "{rc}" ;;
+    "no {owned}") grep -vxF '{owned}' "{rc}" > "{rc}.tmp" && mv "{rc}.tmp" "{rc}" && echo ok ;;
+    "system configuration save") echo ok ;;
+    *) echo "error: unexpected mutation"; exit 1 ;;
+esac
+''')
+            transport.chmod(0o755)
+            script = f'''AGH_BIND="{ledger}"
+CHAIN_DIR="{ct}"
+NDMC="{transport}"
+VWARD_NDMC="{transport}"
+VWARD_KCACHE="{ct}/cache"
+ADS_DEVICE_PROFILE_LIB="{profile}"
+LAN=192.0.2.1
+AGH_YAML=
+CHAIN_OBSERVE=1
+ORPHAN_EVERY=4
+ads_log() {{ printf '%s\\n' "$*" >> "{log}"; }}
+ads_epoch() {{ echo 999; }}
+orphan_listening() {{ return 1; }}
+orphan_settling() {{ return 1; }}
+chain_may_take_out() {{ return 0; }}
+'''
+            script += function(DNS, 'ndm') + legacy_functions + function(DNS, 'ns_release')
+            script += ''.join(function(DNS, name) for name in ('would_take_out', 'chain_out_mark', caller))
+            if fault != 'none':
+                # Only fail the designated ledger rename, not native transport
+                # mutation, rate-limit bookkeeping or any unrelated command.
+                pattern = '"$AGH_BIND".keep.*' if fault == 'staged-rename' else '"$AGH_BIND"'
+                script += f'mv() {{ last=; for arg do last=$arg; done; case "$last" in {pattern}) return 1 ;; esac; command mv "$@"; }}\n'
+            script += caller + '\n'
+            r = subprocess.run(SHELL + ['-c', script], capture_output=True, text=True)
+            actual_calls = calls.read_text().splitlines() if calls.exists() else []
+            if actual_calls != ['show running-config', 'no ' + owned, 'system configuration save'] or rc.read_text() != foreign + '\n':
+                errors.append(caller + '/' + fault + ': physical exact removal/save not observed')
+            events = log.read_text() if log.exists() else ''
+            if fault != 'none':
+                if r.returncode == 0: errors.append(caller + '/' + fault + ': ledger failure reported success')
+                if ledger.read_text() != original: errors.append(caller + '/' + fault + ': retry evidence lost')
+                if 'DNS_RELEASED|' in events or 'DNS_ORPHAN_OUT|' in events or bell.exists():
+                    errors.append(caller + '/' + fault + ': completion announced despite uncertainty')
+                pending = 'DNS_RELEASE_PENDING|' if caller == 'release_all' else f'DNS_ORPHAN_PENDING|ns={endpoint}|'
+                if pending + 'lines=1|reason=legacy_release_incomplete' not in events:
+                    errors.append(caller + '/' + fault + ': partial count/failure not reported')
+                if caller == 'release_all' and r.stdout.strip() != 'released=1':
+                    errors.append(caller + '/' + fault + ': physical count not retained')
+                if (ct / 'state').exists():
+                    errors.append(caller + '/' + fault + ': chain state published before ledger commit')
+                if (ct / 'outs').exists() or not (ct / 'orphan.65053.since').exists() or not (ct / 'orphan.65053.n').exists():
+                    errors.append(caller + '/' + fault + ': retry opportunity consumed')
+            else:
+                if r.returncode != 0 or ledger.exists() or (ct / 'state').read_text() != 'partial\n':
+                    errors.append(caller + '/none: successful exact retirement was not committed')
+                if caller == 'release_all':
+                    if r.stdout.strip() != 'released=1' or 'DNS_RELEASED|lines=1|' not in events:
+                        errors.append(caller + '/none: successful count not reported')
+                elif not (ct / 'outs').exists() or (ct / 'orphan.65053.since').exists() or not bell.exists():
+                    errors.append(caller + '/none: successful recovery not recorded')
 if errors: raise SystemExit('ROUTING_STATE_ERRORS=FAIL: ' + '; '.join(errors))
 print('ROUTING_STATE_ERRORS=PASS')

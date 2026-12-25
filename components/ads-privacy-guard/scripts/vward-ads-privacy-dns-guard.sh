@@ -570,16 +570,18 @@ ns_release()
     if legacy_configured_endpoint "$1" && nr_fresh=$(legacy_fresh_nameservers "$1") && printf '%s\n' "$nr_fresh" | legacy_global_only "$1"; then
         ndm "no ip name-server $1" </dev/null >/dev/null 2>&1 && { nr_n=$((nr_n + 1)); nr_global=1; }
     fi
-    if [ "$nr_global" = 1 ]; then
-        echo out > "$CHAIN_DIR/state"; echo "$3" > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
-    elif [ "$nr_n" -gt 0 ]; then
-        echo partial > "$CHAIN_DIR/state"; echo legacy_scope_cleanup > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
-    fi
     if [ -n "$nr_keep" ] && [ -f "$nr_keep" ]; then
         if ! mv -f "$nr_keep" "$AGH_BIND"; then
             rm -f "$nr_keep"; echo "$nr_n"; return 1
         fi
         [ -s "$AGH_BIND" ] || rm -f "$AGH_BIND"
+    fi
+    # Do not publish completed chain state while the authoritative retry
+    # ledger is still uncommitted. The physical removal count remains useful.
+    if [ "$nr_global" = 1 ]; then
+        echo out > "$CHAIN_DIR/state"; echo "$3" > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
+    elif [ "$nr_n" -gt 0 ]; then
+        echo partial > "$CHAIN_DIR/state"; echo legacy_scope_cleanup > "$CHAIN_DIR/reason"; ads_epoch > "$CHAIN_DIR/since"
     fi
     echo "$nr_n"
 }
@@ -593,10 +595,21 @@ release_all()
     ra_list=$(printf '%s\n' "$ra_rc" | awk -v lan="$LAN" '$1 == "ip" && $2 == "name-server" {
             n = split($3, a, ":"); if (n != 2 || a[2] !~ /^[0-9]+$/ || a[2] == 53) next
             if (a[1] == lan || a[1] == "127.0.0.1") print $3}' | awk '!s[$0]++')
-    ra_n=0
-    for ra_ns in $ra_list; do ra_n=$((ra_n + $(ns_release "$ra_ns" "$ra_rc" released))); done
-    [ "$ra_n" = 0 ] || { ndm "system configuration save" </dev/null >/dev/null 2>&1 || :; ads_log "DNS_RELEASED|lines=$ra_n|AdGuard Home switched off from the Panel"; }
+    ra_n=0 ra_failed=0
+    for ra_ns in $ra_list; do
+        # ns_release prints the physical ACK count even if a later ledger
+        # write fails. The exit status and count are independent evidence.
+        ra_count=$(ns_release "$ra_ns" "$ra_rc" released) || ra_failed=1
+        case "$ra_count" in ''|*[!0-9]*) ra_failed=1; continue ;; esac
+        ra_n=$((ra_n + ra_count))
+    done
+    [ "$ra_n" = 0 ] || { ndm "system configuration save" </dev/null >/dev/null 2>&1 || :; }
     echo "released=$ra_n"
+    if [ "$ra_failed" = 1 ]; then
+        ads_log "DNS_RELEASE_PENDING|lines=$ra_n|reason=legacy_release_incomplete"
+        return 1
+    fi
+    [ "$ra_n" = 0 ] || ads_log "DNS_RELEASED|lines=$ra_n|AdGuard Home switched off from the Panel"
 }
 
 # orphan_settling: a silent port is not a look that counts yet (fix.33.2, WP-B п.5): the first
@@ -632,6 +645,7 @@ orphan_sync()
             n = split($3, a, ":"); if (n != 2 || a[2] !~ /^[0-9]+$/ || a[2] == 53) next
             if (a[1] == lan || a[1] == "127.0.0.1") print $3}' | awk '!s[$0]++')
     [ -n "$os_list" ] || { rm -f "$CHAIN_DIR"/orphan.*.n; return 0; }
+    os_failed=0
     for os_ns in $os_list; do
         legacy_candidate "$os_ns" || continue
         os_port=${os_ns##*:} os_f=$CHAIN_DIR/orphan.$os_port.n
@@ -647,7 +661,17 @@ orphan_sync()
         else
             [ "$(count_up "$os_f")" -ge 2 ] || continue
         fi
-        os_n=$(ns_release "$os_ns" "$os_rc" absent)
+        os_release_failed=0
+        os_n=$(ns_release "$os_ns" "$os_rc" absent) || os_release_failed=1
+        case "$os_n" in ''|*[!0-9]*) os_n=0; os_release_failed=1 ;; esac
+        if [ "$os_release_failed" = 1 ]; then
+            os_failed=1
+            # Save physical ACKed removals but retain the existing retry
+            # markers and hourly budget; do not claim recovery or notify.
+            [ "$os_n" = 0 ] || { ndm "system configuration save" </dev/null || :; }
+            ads_log "DNS_ORPHAN_PENDING|ns=$os_ns|lines=$os_n|reason=legacy_release_incomplete"
+            continue
+        fi
         [ "$os_n" = 0 ] && continue
         rm -f "$os_f" "$CHAIN_DIR/orphan.$os_port.since"
         [ "$CHAIN_OBSERVE" != 1 ] || chain_out_mark
@@ -656,6 +680,7 @@ orphan_sync()
         ( . "$ADS_DEVICE_PROFILE_LIB" >/dev/null 2>&1 && vward_note warn "DNS AdGuard Home убран из Keenetic" \
             "На порту $os_port нет ответов. Убраны подтверждённые строки AdGuard Home ($os_n). Остальные строки сохранены; работа DNS требует проверки." d-agh ) || :
     done
+    [ "$os_failed" = 0 ]
 }
 
 # The observation mode (fix.34). CHAIN_SILENT_MIN of silence in a row take AdGuard Home out, at
@@ -1100,8 +1125,9 @@ case "$OP" in
         # not set up at all): DNS lines into a dead server on the router go.
         ads_lock_acquire "$LOCK" 60 || exit 0
         trap 'ads_lock_release "$LOCK"' EXIT
-        profile_load && orphan_sync
-        exit 0 ;;
+        profile_load || exit 0
+        orphan_sync
+        exit $? ;;
     release)
         pl_n=0; until ads_lock_acquire "$LOCK" 60; do pl_n=$((pl_n + 1)); [ "$pl_n" -lt 10 ] || exit 1; sleep 2; done
         trap 'ads_lock_release "$LOCK"' EXIT

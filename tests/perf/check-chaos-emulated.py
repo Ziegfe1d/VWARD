@@ -177,6 +177,14 @@ def build(tmp, legacy_core=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(core, target)
         target.chmod(0o755)
+        # This host binary is installed for the real legacy DNS scope command.
+        # Preserve the Shell route-engine fixture used by chaos and stress and by
+        # automation's engine-kill (Shell process identity/pidfile). Installing
+        # a runnable core otherwise changes the engine under test to Go.
+        # Use the product's explicit Shell selection, not a fake engine/status.
+        shell_mode = root / "opt/etc/vward/route-engine/engine.shell"
+        shell_mode.parent.mkdir(parents=True, exist_ok=True)
+        shell_mode.touch()
         # Native RCI returns a complete frame. Keep the emulator's raw mutable
         # configuration in one place; the framing is part of the modeled RCI
         # reply, never a fake implementation of core's scope check.
@@ -477,8 +485,16 @@ def guard_state(root):
 
 
 def engine_running(root):
+    # Chaos and stress intentionally exercise the Shell engine watchdog and
+    # its capture process. Go-mode launcher checks belong to the separate core
+    # tests; dns-legacy-scope above still executes the genuine installed core.
+    # The panel-toggles harness also uses this helper, but its build() does not
+    # install a host core and therefore already selects Shell without a marker.
+    if ((root / "opt/share/vward/core/vward-core").is_file() and
+            not (root / "opt/etc/vward/route-engine/engine.shell").is_file()):
+        raise RuntimeError("legacy chaos/stress fixture lost explicit Shell engine selection")
     rc, out, _ = sh(root, "/opt/etc/init.d/S91vward-route-engine status", timeout=30)
-    return "RUNNING" in out
+    return "Adaptive Live RUNNING" in out
 
 
 def main():
