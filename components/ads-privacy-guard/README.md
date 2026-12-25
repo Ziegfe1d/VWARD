@@ -91,26 +91,35 @@ intentional to keep CPU/I/O low on router-class hardware.
   Keenetic rebuilds its firewall; the scheduler reconciles every minute (no process
   when the guard is off).
 
-### Routed domains through Keenetic's DNS
+### Legacy reverse DNS relay (cleanup only)
 
-Keenetic routes a domain (`object-group fqdn` with a `route`) by the addresses it
-learns from DNS answers passing through its own DNS. Devices that ask AdGuard Home
-directly (the redirect of LAN port 53 to AdGuard Home, or the DNS guard) bypass it,
-so Keenetic misses subdomains and rotating CDN addresses and such traffic leaves
-outside the route. `vward-ads-privacy-route-dns.sh` (on by default, switch on the
-Ads page) closes that gap:
-- AdGuard Home gets one row `[/a.com/b.com/]LAN:53` with the domains of every routed
-  Keenetic group: those queries go on to Keenetic's DNS, which learns the addresses
-  before the device connects; devices keep their names and filtering in AdGuard Home;
-- Keenetic's DNS asks AdGuard Home back as the client `Keenetic DNS (VWARD)`
-  (ids: LAN address, 127.0.0.1) with AdGuard Home's servers minus that row, so there
-  is no loop. The client is written first and the chain is tested
-  (`test_upstream_dns`) before the row; on the way out the row goes first;
-- only while Keenetic's DNS asks AdGuard Home (`ip name-server LAN:port`);
-- a domain with its own row in AdGuard Home (Smart DNS) is left to that row;
-- another client holding the router's address: nothing is written;
-- the scheduler checks every 5 minutes (nothing while off and cleaned up). Switch:
-  `route-dns.disabled` in the config directory; status in `/tmp/vward-route-dns.status`.
+Keenetic learns FQDN routing addresses from DNS answers passing through its DNS.
+The old experimental AGH → Keenetic LAN:53 → AGH relay attempted to recover
+this path for direct AGH clients. The dedicated router client and a successful
+pre-insertion upstream probe did not prevent the observed proxy-loop failure
+of 2026-09-27. The reverse row is no longer created by `on`, `apply` or `tick`.
+The legacy switch records requested intent in `route-dns.requested`, never
+reports the reverse relay active (`enabled=0`), and reports explicit status.
+The historical `route-dns.enabled` guard remains until absence of the reverse
+row is observed; only then does the existing fallback policy resume. If an old
+failed `off` already removed the guard but left a corroborated old generated row, cleanup
+restores that effective guard without enabling owner intent. Explicit off
+persists before cleanup, so a failed cleanup cannot restore that intent.
+
+Cleanup withdraws a single old generated row only when the complete current
+native routed scope, the exact old generation, and the dedicated AGH client's
+IDs/upstreams/cache settings agree. It uses the existing shared AGH control
+lock (which serializes VWARD, not independent AGH API clients), fresh native
+and API readback immediately before the unconditional AGH API POST, and a
+post-write exact readback. There is no server-side conditional write; concurrent
+external changes cannot be guaranteed atomic. A lost ACK
+is not a reason to reinstall the dangerous row. Unknown or changed rows are
+held, not deleted; other upstreams and device settings are retained. The old
+dedicated client remains untouched because deleting it by name is not proven
+safe. The scheduler does not repeat completed cleanup or poll native config
+when no candidate exists. This migration removes the known legacy recursion;
+it does not activate a new DNS frontend or prove the independent native route
+learning and current VWARD DNS integration.
 
 ### Device names in AdGuard Home
 

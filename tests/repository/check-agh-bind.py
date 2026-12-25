@@ -111,6 +111,10 @@ esac
         if asked() or lines():
             fail(f"{shell[0]} route-dns on: a binding back would make a circle: {asked()}")
         (t / "route-dns.enabled").unlink()
+        # Retirement migration preserves old requested intent in a separate
+        # file. The old effective guard is gone only after proven cleanup;
+        # requested=1 must not block existing observation or explicit act.
+        (t / "route-dns.requested").write_text("1\n")
 
         # Owner 08.11: observation by default - without dns_bind_act=1 Keenetic is asked nothing.
         run("bind", "rr1---sn-a.googlevideo.com")

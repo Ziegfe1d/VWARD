@@ -265,6 +265,7 @@ const API_ERRORS = {
   reference_preview_changed: 'настройки изменились после предпросмотра; перечитай состояние и повтори выбор',
   jq_broken: 'на роутере не работает программа jq - переустановите её: opkg install --force-reinstall jq',
   upstream_not_encrypted: 'сначала зашифруйте выход AdGuard Home (https://... в «Upstream DNS-серверы»)', invalid_mac: 'неверный MAC-адрес',
+  legacy_loop_retired: 'запрос сохранён, обратный DNS-канал заблокирован для защиты от петли', legacy_cleanup_hold: 'не подтверждена безопасная очистка старой DNS-связи', legacy_cleanup_busy: 'проверка старой DNS-связи уже выполняется',
   chain_failed: 'DNS Keenetic не ответил через AdGuard Home', client_conflict: 'адрес роутера занят другим клиентом AdGuard Home',
   router_unavailable: 'Keenetic не ответил, повторите через минуту', nat_failed: 'роутер не принял правило перенаправления', filter_failed: 'роутер не принял правило блокировки',
   not_upgradable: 'обновление уже не нужно - проверьте ещё раз', ext_update_busy: 'уже идёт проверка или установка',
@@ -7123,7 +7124,7 @@ function aghClientsRows(a) {
 // VPN routes learn every address a device gets for them.
 function routeDnsRows(a) {
   if (!a.agh_connected) return '';
-  const r = a.route_dns || {}, on = r.enabled === '1', n = num(r.domains) || 0, sk = num(r.skipped) || 0;
+  const r = a.route_dns || {}, legacy = r.requested != null, on = legacy ? r.requested === '1' : r.enabled === '1', n = num(r.domains) || 0, sk = num(r.skipped) || 0;
   const hints = {
     ok: fmtInt(n) + ' ' + plural(n, 'домен', 'домена', 'доменов') + ' · маршруты сразу знают адреса устройств' + (sk ? ' · ' + fmtInt(sk) + ' через DoH' : ''),
     not_via_agh: 'не нужно: DNS Keenetic не спрашивает AdGuard Home',
@@ -7132,14 +7133,14 @@ function routeDnsRows(a) {
     chain_failed: 'DNS Keenetic не ответил, отменено; VWARD повторит сам',
     agh_unavailable: 'AdGuard Home не ответил, VWARD повторит сам',
     router_unavailable: 'Keenetic не ответил, VWARD повторит сам'
-  }, hint = r.result === 'dns_lost' ? 'выключено само: DNS Keenetic перестал отвечать' : !on ? 'экспериментально, выключено' : r.result in hints ? hints[r.result] : 'включается…';
+  }, hint = legacy ? ({legacy_loop_retired: 'запрос сохранён; обратный DNS-канал заблокирован во избежание петли', legacy_cleanup_pending: 'ожидается проверка старой DNS-связи', legacy_cleanup_hold: 'очистка приостановлена: нет точного подтверждения старой строки', legacy_cleanup_busy: 'идёт очистка старой DNS-связи', agh_unavailable: 'не получен ответ AdGuard Home', profile_unavailable: 'не удалось определить старую DNS-связь', not_connected: 'старый компонент не подключён', off: 'обратный DNS-канал выключен'})[r.result] || 'обратный DNS-канал запрещён' : r.result === 'dns_lost' ? 'выключено само: DNS Keenetic перестал отвечать' : !on ? 'экспериментально, выключено' : r.result in hints ? hints[r.result] : 'включается…';
   return '<dl class="kv">' + ctrlRow('Домены маршрутов через DNS Keenetic', sw('data-route-dns', on, 'Домены маршрутов через DNS Keenetic', !S.ads), hint) + '</dl>';
 }
 async function routeDnsOp(value) {
   let x;
   try { x = await apiPost('ads-control', { op: 'route-dns', value: value }); } catch (e) { x = { ok: false, error: e.message }; }
   const err = /ERROR=([a-z_]+)/.exec(x.result || '');
-  toast(x.ok ? (value === 'on' ? 'Маршруты по доменам видят адреса устройств' : 'Домены маршрутов снова идут напрямую') : 'Не выполнено: ' + (err ? errText({ error: err[1] }) : errText(x)));
+  toast(x.ok ? (value === 'on' ? 'Маршруты по доменам видят адреса устройств' : 'Обратный DNS-канал выключен') : 'Не выполнено: ' + (err ? errText({ error: err[1] }) : errText(x)));
   await load('ads', true); render();
 }
 async function aghClientsOp(value) {
