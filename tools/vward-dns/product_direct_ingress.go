@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"syscall"
@@ -95,4 +96,55 @@ func directBoundListenConfig(iface string) *net.ListenConfig {
 		}
 		return e
 	}, KeepAliveConfig: net.KeepAliveConfig{Enable: true}}
+}
+
+// stockLANListenConfig is diagnostic-only. Linux local delivery to a LAN
+// address retains the LAN route's owning interface, but skb->dev is lo for
+// actual local traffic. Kernel BPF rejects external packets before userspace;
+// source IP or IP_PKTINFO alone cannot distinguish that path from spoofing.
+func stockLANListenConfig(lanDevice string, loIndex int) (*net.ListenConfig, error) {
+	if lanDevice == "" || loIndex <= 0 || uint64(loIndex) > uint64(^uint32(0)) {
+		return nil, errors.New("invalid stock LAN kernel guard")
+	}
+	lc := directBoundListenConfig(lanDevice)
+	base := lc.Control
+	lc.Control = func(network, address string, c syscall.RawConn) error {
+		if e := base(network, address, c); e != nil {
+			return e
+		}
+		// SKF_AD_OFF + SKF_AD_IFINDEX: actual skb device, not IP_PKTINFO orig_oif.
+		instructions := []unix.SockFilter{{Code: 0x20, K: 0xfffff008}, {Code: 0x15, Jf: 1, K: uint32(loIndex)}, {Code: 0x06, K: 0xffffffff}, {Code: 0x06, K: 0}}
+		var e error
+		if e2 := c.Control(func(fd uintptr) {
+			e = unix.SetsockoptSockFprog(int(fd), unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &unix.SockFprog{Len: uint16(len(instructions)), Filter: &instructions[0]})
+			if e == nil {
+				e = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_LOCK_FILTER, 1)
+			}
+			if e == nil {
+				var locked int
+				locked, e = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_LOCK_FILTER)
+				if e == nil && locked != 1 {
+					e = errors.New("stock LAN socket filter lock unavailable")
+				}
+			}
+		}); e2 != nil {
+			return e2
+		}
+		return e
+	}
+	return lc, nil
+}
+
+// Independent kernel readback on the bound UDP socket and accepted TCP child.
+func stockLANFilterLocked(c syscall.Conn, lanDevice string) bool {
+	if observedBoundInterface(c) != lanDevice {
+		return false
+	}
+	raw, e := c.SyscallConn()
+	if e != nil {
+		return false
+	}
+	var lock int
+	var readErr error
+	return raw.Control(func(fd uintptr) { lock, readErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_LOCK_FILTER) }) == nil && readErr == nil && lock == 1
 }

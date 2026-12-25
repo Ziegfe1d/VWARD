@@ -552,7 +552,7 @@ func newFrontProxy(port int, live *frontLive, filter *globalFilterController, to
 // does not prove that a particular firmware forwards or mirrors DNS answers.
 func newFrontProxyAt(address netip.Addr, lanDevice string, port int, live *frontLive, filter *globalFilterController, token string) (*proxy.Proxy, error) {
 	var listen *net.ListenConfig
-	var loIndex int
+	var lanIndex int
 	if address == routerLoopback {
 		if lanDevice != "" {
 			return nil, errors.New("unexpected stock relay interface")
@@ -568,22 +568,30 @@ func newFrontProxyAt(address netip.Addr, lanDevice string, port int, live *front
 		if err != nil || lo.Index <= 0 || lo.Flags&(net.FlagUp|net.FlagLoopback) != net.FlagUp|net.FlagLoopback {
 			return nil, errors.New("stock relay requires active kernel loopback")
 		}
-		loIndex = lo.Index
-		listen = directBoundListenConfig("lo")
+		lan, err := net.InterfaceByName(lanDevice)
+		if err != nil || lan.Index <= 0 || lan.Index == lo.Index || lan.Flags&net.FlagUp == 0 {
+			return nil, errors.New("stock relay requires active LAN interface")
+		}
+		lanIndex = lan.Index
+		listen, err = stockLANListenConfig(lanDevice, lo.Index)
+		if err != nil {
+			return nil, err
+		}
 	}
 	meter := filtermeter.New(0)
 	return proxy.New(&proxy.Config{PlainDNSListenConfig: listen, UDPListenAddr: []*net.UDPAddr{{IP: address.AsSlice(), Port: port}}, TCPListenAddr: []*net.TCPAddr{{IP: address.AsSlice(), Port: port}}, UpstreamConfig: &proxy.UpstreamConfig{Upstreams: []upstream.Upstream{deniedFrontUpstream{}}}, MaxGoroutines: maxDNSQueries, Logger: slog.New(slog.DiscardHandler), RequestHandler: func(p *proxy.Proxy, r *proxy.DNSContext) error {
 		refuse := func(code int) error { r.Res = new(dns.Msg).SetRcode(r.Req, code); return nil }
 		source := r.Addr.Addr().Unmap()
 		admitted := source == routerLoopback
-		if loIndex > 0 {
+		if lanIndex > 0 {
 			tr := observeDirectTransport(r, address)
-			// Validate the real socket binding, including when UDP packet-info
-			// is supplied; contradictory metadata is never trusted.
+			// The locked BPF checks actual skb ingress independently from
+			// route-derived UDP pktinfo (LAN index). Require BOTH, with no
+			// fallback on absent or contradictory metadata.
 			bound, ok := r.Conn.(syscall.Conn)
-			admitted = (source == routerLoopback || source == address) && ok && observedBoundInterface(bound) == "lo" &&
-				((r.Proto == proxy.ProtoTCP && tr.tcp && tr.iface == "lo") ||
-					(r.Proto == proxy.ProtoUDP && (tr.index == loIndex || (tr.index == 0 && tr.iface == "lo"))))
+			admitted = source == address && ok && stockLANFilterLocked(bound, lanDevice) &&
+				((r.Proto == proxy.ProtoTCP && tr.tcp && tr.iface == lanDevice) ||
+					(r.Proto == proxy.ProtoUDP && tr.index == lanIndex && r.UDPIngressDestination == address))
 		}
 		if !admitted || r.Req.Opcode != dns.OpcodeQuery || len(r.Req.Question) != 1 || r.Req.Question[0].Qclass != dns.ClassINET {
 			return refuse(dns.RcodeRefused)

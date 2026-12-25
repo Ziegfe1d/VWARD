@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sys/unix"
 )
 
 func TestSingleScopeRejectsActiveDoHAndCorruptFilter(t *testing.T) {
@@ -130,7 +132,7 @@ func TestSingleScopeProtectedNativePreflightNeverAdmits(t *testing.T) {
 }
 
 // The only positive LAN relay sender is our own diagnostic process, not native ndnproxy.
-func TestStockPreviewLocalDialerBound(t *testing.T) {
+func TestStockPreviewLocalDialerOrdinary(t *testing.T) {
 	for _, proto := range []string{"tcp", "udp"} {
 		var addr string
 		if proto == "tcp" {
@@ -153,8 +155,66 @@ func TestStockPreviewLocalDialerBound(t *testing.T) {
 			t.Fatal(e)
 		}
 		defer c.Close()
-		if got := observedBoundInterface(c.(syscall.Conn)); got != "lo" {
-			t.Fatalf("%s controlled sender actual bound device=%q", proto, got)
+		if got := observedBoundInterface(c.(syscall.Conn)); got != "" {
+			t.Fatalf("%s ordinary sender must remain unbound; actual bound device=%q", proto, got)
 		}
+	}
+}
+
+func TestStockLANLockedKernelFilter(t *testing.T) {
+	// Real loopback kernel socket proof, not a non-lo firmware assertion.
+	// Independent read-only ioctl works even when the sandbox blocks netlink.
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Skip("local kernel socket unavailable")
+	}
+	defer unix.Close(fd)
+	ifr, err := unix.NewIfreq("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = unix.IoctlIfreq(fd, unix.SIOCGIFINDEX, ifr); err != nil {
+		t.Skip("local kernel interface unavailable")
+	}
+	lc, err := stockLANListenConfig("lo", int(ifr.Uint32()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		if os.Geteuid() != 0 && (errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)) {
+			t.Skipf("unprivileged sandbox disallows BPF lock: %v", err)
+		}
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	sender, err := net.DialTimeout("tcp4", tcp.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	accepted, err := tcp.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accepted.Close()
+	if !stockLANFilterLocked(accepted.(syscall.Conn), "lo") {
+		t.Fatal("TCP child filter guard not inherited")
+	}
+	udp, err := lc.ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	if !stockLANFilterLocked(udp.(syscall.Conn), "lo") || stockLANFilterLocked(udp.(syscall.Conn), "not-lo") {
+		t.Fatal("UDP filter guard not locked or incorrect device admitted")
+	}
+	plain, err := directBoundListenConfig("lo").ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	if stockLANFilterLocked(plain.(syscall.Conn), "lo") {
+		t.Fatal("unfiltered socket admitted")
 	}
 }

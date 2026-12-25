@@ -76,15 +76,12 @@ def read_exact(sock,size):
         if not b: raise EOFError("short DNS TCP frame")
         data+=b
     return data
-def exchange(packet,endpoint,proto,source=None,controlled_lo=False,timeout=4):
+def exchange(packet,endpoint,proto,source=None,timeout=4):
     family=socket.AF_INET6 if ":" in endpoint[0] else socket.AF_INET
     with socket.socket(family,socket.SOCK_DGRAM if proto=="udp" else socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        if controlled_lo:
-            # Explicitly controlled LOCAL sender, not native ndnproxy. Linux
-            # otherwise selects the LAN address's owning device in this case.
-            assert source==LAN4 and endpoint==(LAN4,65155)
-            s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b"lo\0")
+        # Ordinary sender: no SO_BINDTODEVICE. The guarded LAN candidate must
+        # distinguish kernel ingress itself, not ask the stock-like client to cooperate.
         if source: s.bind((source,0))
         s.connect(endpoint)
         if proto=="udp": s.send(packet);return s.recv(65535)
@@ -218,7 +215,7 @@ def dns_actor(role,state):
                         else:
                             front_addr=policy.get("front_addr","127.0.0.1")
                             try:
-                                reply=exchange(packet,(front_addr,65155),proto,LAN4 if front_addr==LAN4 else None,controlled_lo=front_addr==LAN4)
+                                reply=exchange(packet,(front_addr,65155),proto,LAN4 if front_addr==LAN4 else None)
                             except (OSError, EOFError) as err:
                                 log(state,"relay-errors",name=name,qt=qt,proto=proto,front=front_addr,error=type(err).__name__,detail=str(err))
                                 reply=response(packet,2)
@@ -253,15 +250,50 @@ def data_actor(role,state,proto):
                 for s in rs:
                     packet,peer=s.recvfrom(128)
                     if packet==b"path":s.sendto(role.encode(),peer)
-def unbound_stock_probe(state,proto):
-    # Negative control: ordinary stock-like sender does not bind to lo.
-    # It must NOT reach a candidate handler or upstream in the Linux lab.
-    native_guard(state,"router")
+def external_lan_probe(state,proto):
+    # Genuine client veth ingress must not reach the candidate DNS handler.
+    native_guard(state,"client")
     try:
-        r=exchange(query("catalog.vpn.example",1),(LAN4,65155),proto,LAN4,timeout=1)
-    except (TimeoutError,ConnectionRefusedError) as err:
+        r=exchange(query("catalog.vpn.example",1),(LAN4,65155),proto,CLIENT4,timeout=1)
+    except (TimeoutError,ConnectionRefusedError,ConnectionResetError) as err:
         print(json.dumps({"proto":proto,"negative":type(err).__name__}));return
-    raise AssertionError(("unbound stock-like DNS unexpectedly reached candidate",proto,r.hex()))
+    raise AssertionError(("external LAN DNS unexpectedly reached candidate",proto,r.hex()))
+
+def checksum_ipv4(data):
+    if len(data)%2:data+=b"\0"
+    val=sum(struct.unpack("!%dH"%(len(data)//2),data))
+    while val>>16:val=(val&65535)+(val>>16)
+    return ~val&65535
+
+def spoof_baseline_actor(state):
+    # No product handler, no IP routing/DNS upstream. Prove the same synthetic
+    # spoof really reaches a LAN-bound unguarded socket before testing rejection.
+    native_guard(state,"router")
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b"lan0\0")
+        s.bind((LAN4,65156))
+        s.settimeout(4)
+        print("ready",flush=True)
+        for _ in range(2):
+            packet,peer=s.recvfrom(1024)
+            assert packet==query("catalog.vpn.example",1),packet.hex()
+            log(state,"spoof-baseline",source=peer[0],source_port=peer[1],query_id=34567,name="catalog.vpn.example")
+
+def spoof_lan_dns(state,router_mac,client_mac,source,port):
+    # Test-only forged IPv4/UDP DNS inside the verified disposable client veth.
+    # No reply expected. Hard-coded allowed addresses/ports and DNS question.
+    native_guard(state,"client")
+    assert source in (LAN4,"127.0.0.1") and port in (65155,65156)
+    payload=query("catalog.vpn.example",1)
+    udp=struct.pack("!HHHH",34567,port,8+len(payload),0)+payload
+    header=struct.pack("!BBHHHBBH4s4s",0x45,0,20+len(udp),1234,0,64,17,0,socket.inet_aton(source),socket.inet_aton(LAN4))
+    header=header[:10]+struct.pack("!H",checksum_ipv4(header))+header[12:]
+    dstmac=bytes.fromhex(router_mac.replace(":",""));srcmac=bytes.fromhex(client_mac.replace(":",""))
+    assert len(dstmac)==len(srcmac)==6
+    frame=dstmac+srcmac+b"\x08\x00"+header+udp
+    with socket.socket(socket.AF_PACKET,socket.SOCK_RAW) as s:
+        s.bind(("eth0",0))
+        assert s.send(frame)==len(frame)
 
 def client_query(name,qt,proto,ingress):
     packet=query(name,qt);r=exchange(packet,((LAN4 if ingress=="4" else LAN6),53),proto)
@@ -328,13 +360,30 @@ def test(helper):
             if phase_count==1 and policy["front_addr"]==LAN4:
                 before={k:readlog(state,k) for k in ("wan","vpn","relays")}
                 assert handler_log.read_bytes()==b""
+                # Permit the two specific synthetic spoof sources solely in
+                # the isolated router, so kernel routing cannot mask BPF rejection.
+                for iface in ("all","lan0"):
+                    for key,value in (("rp_filter","0"),("accept_local","1"),("route_localnet","1")):
+                        lab.run("router","sysctl","-qw",f"net.ipv4.conf.{iface}.{key}={value}")
+                router_mac=json.loads(lab.ip("router","-j","link","show","dev","lan0"))[0]["address"]
+                client_mac=json.loads(lab.ip("client","-j","link","show","dev","eth0"))[0]["address"]
+                baseline=actor("router","spoof-baseline",str(state))
+                for source in (LAN4,"127.0.0.1"):
+                    lab.run("client",sys.executable,str(SCRIPT),"spoof-lan-dns",str(state),router_mac,client_mac,source,"65156")
+                baseline.wait(timeout=5)
+                assert baseline.returncode==0,"spoof unguarded delivery baseline failed"
+                rows=readlog(state,"spoof-baseline")
+                assert sorted(rows,key=lambda x:x["source"])==sorted([{"source":s,"source_port":34567,"query_id":34567,"name":"catalog.vpn.example"} for s in (LAN4,"127.0.0.1")],key=lambda x:x["source"]),rows
                 negatives=[]
                 for proto in ("tcp","udp"):
-                    negatives.append(json.loads(lab.run("router",sys.executable,str(SCRIPT),"unbound-stock-probe",str(state),proto)))
-                assert handler_log.read_bytes()==b"","unbound sender reached candidate handler"
-                assert all(readlog(state,k)==v for k,v in before.items()),"unbound sender reached an upstream"
-                print(f"STOCK_LAN_UNBOUND_NEGATIVE=PASS {negatives}: no candidate handler, no upstream; native stock compatibility UNVERIFIED",flush=True)
-                print("STOCK_LAN_CONTROLLED_RELAY: following positives use explicit sender SO_BINDTODEVICE lo, NOT native stock behavior",flush=True)
+                    negatives.append(json.loads(lab.run("client",sys.executable,str(SCRIPT),"external-lan-probe",str(state),proto)))
+                for source in (LAN4,"127.0.0.1"):
+                    lab.run("client",sys.executable,str(SCRIPT),"spoof-lan-dns",str(state),router_mac,client_mac,source,"65155")
+                time.sleep(.2)
+                assert handler_log.read_bytes()==b"","external/spoof sender reached candidate handler"
+                assert all(readlog(state,k)==v for k,v in before.items()),"external/spoof sender reached an upstream"
+                print(f"STOCK_LAN_EXTERNAL_NEGATIVE=PASS {negatives}; SPOOF_BASELINE_DELIVERED={rows}; product handler and upstream zero for both spoof sources",flush=True)
+                print("STOCK_LAN_UNBOUND_RELAY: following positives use ordinary unbound local stock-like sender guarded by candidate kernel BPF; native firmware UNVERIFIED",flush=True)
         wire_audit={"wan":0,"vpn":0,"relays":0,"local":0}
         def audit_tail(key,expected):
             lines=readlog(state,key)
@@ -378,7 +427,7 @@ def test(helper):
                     for dproto in ("tcp","udp"):
                         for ingress in ("4","6"):
                             frame(name,qt,dproto,ingress,"vpn" if protected(name,zones) else "wan");total+=2
-        relay_kind="controlled_local_lo_sender" if policy["front_addr"]==LAN4 else "stock_style_loopback_model"
+        relay_kind="stock_like_unbound_local_secure_filter" if policy["front_addr"]==LAN4 else "stock_style_loopback_model"
         print(f"STOCK_DNS_ROUTE_MODELED=PASS {total} actual client TCP/UDP FIB flows; all reply A/AAAA/CNAME/TTL; relay={relay_kind}",flush=True)
         # Truncation forces the production interface-bound DNS upstream TCP retry.
         phase(["vpn.example"])
@@ -431,7 +480,9 @@ if __name__=="__main__":
     match sys.argv[1:]:
         case ["dns",role,state]:dns_actor(role,Path(state))
         case ["data",role,state,proto]:data_actor(role,Path(state),proto)
-        case ["unbound-stock-probe",state,proto]:unbound_stock_probe(Path(state),proto)
+        case ["external-lan-probe",state,proto]:external_lan_probe(Path(state),proto)
+        case ["spoof-baseline",state]:spoof_baseline_actor(Path(state))
+        case ["spoof-lan-dns",state,rmac,cmac,source,port]:spoof_lan_dns(Path(state),rmac,cmac,source,int(port))
         case ["query",name,qt,proto,ingress]:client_query(name,int(qt),proto,ingress)
         case ["flow",address,"tcp"]:labmod.tcp_connect(address)
         case ["flow",address,"udp"]:labmod.udp_connect(address)
