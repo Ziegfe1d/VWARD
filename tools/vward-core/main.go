@@ -96,11 +96,29 @@ func main() {
 			fmt.Println(row)
 		}
 	case "dns-chain-assess":
-		if len(os.Args) != 2 {
+		var p domaininventory.GlobalChainAssessment
+		switch len(os.Args) {
+		case 2:
+			p = domaininventory.ExistingGlobalChainAssessment(context.Background())
+		case 4:
+			p = domaininventory.ExistingGlobalChainAssessmentLAN(context.Background(), os.Args[2], os.Args[3])
+		default:
 			usage()
 		}
-		p := domaininventory.ExistingGlobalChainAssessment(context.Background())
 		if json.NewEncoder(os.Stdout).Encode(p) != nil {
+			os.Exit(1)
+		}
+	case "dns-front-lan-plan":
+		var p domaininventory.FrontPlan
+		switch len(os.Args) {
+		case 4:
+			p = domaininventory.ExistingFrontLANPlan(context.Background(), os.Args[2], os.Args[3])
+		case 5:
+			p = domaininventory.ExistingFrontLANScopePlan(context.Background(), os.Args[2], os.Args[3], os.Args[4])
+		default:
+			usage()
+		}
+		if json.NewEncoder(os.Stdout).Encode(p) != nil || p.State != "observed" {
 			os.Exit(1)
 		}
 	case "dns-front-plan":
@@ -204,7 +222,8 @@ func usage() {
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
-		"       | dns-chain-assess (read-only global DNS assessment; no ownership or write authority)\n"+
+		"       | dns-chain-assess [native-segment LAN-IPv4] (read-only global DNS assessment; no ownership or write authority)\n"+
+		"       | dns-front-lan-plan SEGMENT LAN-IPv4 [QNAME] (read-only preview plan)\n"+
 		"       | native-route-observe DEST SOURCE DEV (read-only lookup; not client-path proof)\n"+
 		"       | ru-wan-preview WAN (saved running-config on stdin; no writes)\n"+
 		"       | ru-wan-legacy-preview WAN (offline fixture JSON on stdin; no writes)\n"+

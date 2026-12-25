@@ -555,3 +555,35 @@ exit before a simulated cutover; missing mirror, expired TTL, wrong exit,
 missing v6 evidence, native refusal and post-cutover loss retain/restore the
 original model state. This does not test IPv6 transport on Keenetic or implement
 a firmware configuration writer.
+
+### Single-scope native/VWARD DNS comparison (manual diagnostic only)
+
+The `front-native-owner` command distinguishes observed stock ndnproxy port-53
+socket ownership from the configured port numbers. The `front-lan-preview`
+command is a separately admitted diagnostic, not an installer or an automatic
+migration. It requires the already assigned private LAN address and segment,
+one explicitly selected public name, query type (`A` or `AAAA`), and transport
+(`udp` or `tcp`), with `CONFIRM_DNS_QUERY SINGLE_SCOPE`. No existing service,
+profile, DNS binding or route is changed by the command. A stock DNS request may
+itself populate the native cache/FQDN runtime state, and may entail native
+recursion or retry; this is not a read-only configuration observation.
+
+The program independently observes the complete native DNS/routing scope and
+current intent before sending the selected name. Unknown/ambiguous native rows,
+protected routes, selected DoH intent, broken filter consent, local/private
+names and unexpected alias/address answers hold the comparison. The candidate
+uses the existing VWARD request handler on a local-only ephemeral socket. It
+admits at most one matching query on the observed WAN interface and does not
+perform a broad health probe, another domain lookup or a hidden retry/fallback.
+The comparison of two public address sets is merely an observation, not proof
+that the stock FQDN learner has installed the routes before client delivery.
+The operation returns no authority to activate an upstream or remove old rows.
+No peer identity is inferred from router-forwarded DNS.
+
+The isolated CI network tests use an explicit stock resolver and FQDN learner
+model with real Linux TCP/UDP/DNS sockets and routing; they are not an execution
+of proprietary Keenetic firmware. Required production handoff, TTL ordering,
+independent DNS recovery with storage absent and exact per-device attribution
+remain separate unverified requirements. The existing production front, direct
+listener and per-service DoH/route/list/filter configurations remain unchanged.
+No automatic activation or extra background polling is introduced.

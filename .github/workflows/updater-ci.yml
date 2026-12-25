@@ -54,6 +54,12 @@ jobs:
         run: |
           (cd tools/vward-dns && CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/vward-dns.test")
           sudo python3 tests/perf/check-viva-network-path.py "$RUNNER_TEMP/vward-dns.test"
+      - name: Verify one-way stock DNS relay and actual Linux route paths
+        timeout-minutes: 8
+        run: |
+          sudo timeout -k 10s 210s python3 tests/perf/check-stock-dns-route-path.py "$RUNNER_TEMP/vward-dns.test"
+          (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_stock_route_lan -o "$RUNNER_TEMP/vward-stock-route-lan.test")
+          sudo env VWARD_STOCK_ROUTE_FRONT_ADDR=192.168.90.1 timeout -k 10s 210s python3 tests/perf/check-stock-dns-route-path.py "$RUNNER_TEMP/vward-stock-route-lan.test"
       - name: Verify IPv4/IPv6 packet interface identity on an isolated LAN
         run: |
           (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_direct_namespace -o "$RUNNER_TEMP/vward-direct.test")

@@ -56,6 +56,10 @@ type nativeFrontObservation struct {
 	VPNTunnel          string   `json:"vpn_tunnel"`
 	VPNDevice          string   `json:"vpn_device"`
 	Zones              []string `json:"zones"`
+	LANDevice          string   `json:"lan_device,omitempty"`
+	LANAddress         string   `json:"lan_address,omitempty"`
+	ScopeQuery         string   `json:"scope_query,omitempty"`
+	ScopeDNSHash       string   `json:"scope_dns_hash,omitempty"`
 	ClientPathVerified bool     `json:"client_path_verified"`
 	WriteAuthorized    bool     `json:"write_authorized"`
 }
@@ -84,13 +88,31 @@ func readNativeFront(ctx context.Context, owner frontOwner) (nativeFrontObservat
 	if !frontName(owner.Segment) || !frontName(owner.Profile) {
 		return nativeFrontObservation{}, no
 	}
+	return readNativeFrontPlan(ctx, []string{"dns-front-plan", owner.Segment, owner.Profile}, netip.Addr{}, "")
+}
+
+func readNativeLANFront(ctx context.Context, segment string, address netip.Addr) (nativeFrontObservation, error) {
+	if !frontName(segment) || !address.Is4() || !address.IsPrivate() {
+		return nativeFrontObservation{}, errors.New("invalid LAN selection")
+	}
+	return readNativeFrontPlan(ctx, []string{"dns-front-lan-plan", segment, address.String()}, address, "")
+}
+
+func readNativeLANScopeFront(ctx context.Context, segment string, address netip.Addr, q string) (nativeFrontObservation, error) {
+	if !frontName(segment) || !address.Is4() || !address.IsPrivate() || !validHost(q) || globalLocalName(q) {
+		return nativeFrontObservation{}, errors.New("invalid single scope")
+	}
+	return readNativeFrontPlan(ctx, []string{"dns-front-lan-plan", segment, address.String(), q}, address, q)
+}
+func readNativeFrontPlan(ctx context.Context, args []string, address netip.Addr, scope string) (nativeFrontObservation, error) {
+	no := errors.New("native profile or complete routing configuration unverified")
 	var coreStat unix.Stat_t
 	if unix.Lstat(frontCore, &coreStat) != nil || coreStat.Mode&unix.S_IFMT != unix.S_IFREG || coreStat.Mode&0022 != 0 || coreStat.Mode&0100 == 0 || coreStat.Uid != uint32(os.Geteuid()) {
 		return nativeFrontObservation{}, no
 	}
 	c, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(c, frontCore, "dns-front-plan", owner.Segment, owner.Profile)
+	cmd := exec.CommandContext(c, frontCore, args...)
 	var out frontLimited
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
@@ -119,6 +141,23 @@ func readNativeFront(ctx context.Context, owner frontOwner) (nativeFrontObservat
 		}
 	}
 	if !validFrontOrdinary(p) {
+		return p, no
+	}
+	if scope != "" {
+		if p.ScopeQuery != scope || !digestOK(p.ScopeDNSHash) || len(p.Zones) > 1 || (len(p.Zones) == 1 && p.Zones[0] != scope) {
+			return p, no
+		}
+	} else if p.ScopeQuery != "" || p.ScopeDNSHash != "" {
+		return p, no
+	}
+	if address.IsValid() {
+		if p.LANAddress != address.String() || p.LANDevice == p.OrdinaryDevice || p.LANDevice == p.VPNDevice {
+			return p, no
+		}
+		if _, err := directLocalPrefix(p.LANDevice, address); err != nil {
+			return p, no
+		}
+	} else if p.LANAddress != "" || p.LANDevice != "" {
 		return p, no
 	}
 	return p, nil
@@ -504,15 +543,54 @@ func (deniedFrontUpstream) Exchange(*dns.Msg) (*dns.Msg, error) {
 }
 
 func newFrontProxy(port int, live *frontLive, filter *globalFilterController, token string) (*proxy.Proxy, error) {
+	return newFrontProxyAt(routerLoopback, "", port, live, filter, token)
+}
+
+// A LAN-addressed stock relay is intentionally local-process-only. Merely
+// binding to the router's LAN address would also let clients bypass native :53.
+// This constructor does not authorize or configure a native upstream, and
+// does not prove that a particular firmware forwards or mirrors DNS answers.
+func newFrontProxyAt(address netip.Addr, lanDevice string, port int, live *frontLive, filter *globalFilterController, token string) (*proxy.Proxy, error) {
+	var listen *net.ListenConfig
+	var loIndex int
+	if address == routerLoopback {
+		if lanDevice != "" {
+			return nil, errors.New("unexpected stock relay interface")
+		}
+	} else {
+		if !address.Is4() || !address.IsPrivate() || address.Is4In6() {
+			return nil, errors.New("stock relay requires local private IPv4 address")
+		}
+		if _, err := directLocalPrefix(lanDevice, address); err != nil {
+			return nil, err
+		}
+		lo, err := net.InterfaceByName("lo")
+		if err != nil || lo.Index <= 0 || lo.Flags&(net.FlagUp|net.FlagLoopback) != net.FlagUp|net.FlagLoopback {
+			return nil, errors.New("stock relay requires active kernel loopback")
+		}
+		loIndex = lo.Index
+		listen = directBoundListenConfig("lo")
+	}
 	meter := filtermeter.New(0)
-	return proxy.New(&proxy.Config{UDPListenAddr: []*net.UDPAddr{{IP: routerLoopback.AsSlice(), Port: port}}, TCPListenAddr: []*net.TCPAddr{{IP: routerLoopback.AsSlice(), Port: port}}, UpstreamConfig: &proxy.UpstreamConfig{Upstreams: []upstream.Upstream{deniedFrontUpstream{}}}, MaxGoroutines: maxDNSQueries, Logger: slog.New(slog.DiscardHandler), RequestHandler: func(p *proxy.Proxy, r *proxy.DNSContext) error {
+	return proxy.New(&proxy.Config{PlainDNSListenConfig: listen, UDPListenAddr: []*net.UDPAddr{{IP: address.AsSlice(), Port: port}}, TCPListenAddr: []*net.TCPAddr{{IP: address.AsSlice(), Port: port}}, UpstreamConfig: &proxy.UpstreamConfig{Upstreams: []upstream.Upstream{deniedFrontUpstream{}}}, MaxGoroutines: maxDNSQueries, Logger: slog.New(slog.DiscardHandler), RequestHandler: func(p *proxy.Proxy, r *proxy.DNSContext) error {
 		refuse := func(code int) error { r.Res = new(dns.Msg).SetRcode(r.Req, code); return nil }
-		if r.Addr.Addr().Unmap() != routerLoopback || r.Req.Opcode != dns.OpcodeQuery || len(r.Req.Question) != 1 || r.Req.Question[0].Qclass != dns.ClassINET {
+		source := r.Addr.Addr().Unmap()
+		admitted := source == routerLoopback
+		if loIndex > 0 {
+			tr := observeDirectTransport(r, address)
+			// Validate the real socket binding, including when UDP packet-info
+			// is supplied; contradictory metadata is never trusted.
+			bound, ok := r.Conn.(syscall.Conn)
+			admitted = (source == routerLoopback || source == address) && ok && observedBoundInterface(bound) == "lo" &&
+				((r.Proto == proxy.ProtoTCP && tr.tcp && tr.iface == "lo") ||
+					(r.Proto == proxy.ProtoUDP && (tr.index == loIndex || (tr.index == 0 && tr.iface == "lo"))))
+		}
+		if !admitted || r.Req.Opcode != dns.OpcodeQuery || len(r.Req.Question) != 1 || r.Req.Question[0].Qclass != dns.ClassINET {
 			return refuse(dns.RcodeRefused)
 		}
 		name := strings.ToLower(r.Req.Question[0].Name)
 		if name == "vward-dns.invalid." || strings.HasSuffix(name, ".vward-dns.invalid.") {
-			if token != "" && name == token+"."+filterStatsName && r.Req.Question[0].Qtype == dns.TypeTXT {
+			if source == routerLoopback && token != "" && name == token+"."+filterStatsName && r.Req.Question[0].Qtype == dns.TypeTXT {
 				state := filter.snapshot()
 				r.Res = globalStatsAnswer(r.Req, meter, state.rules != nil, false, state.generation)
 				return nil
@@ -529,7 +607,7 @@ func newFrontProxy(port int, live *frontLive, filter *globalFilterController, to
 			return refuse(dns.RcodeRefused)
 		}
 		if state.generation == "hold" {
-			// This loopback listener was asked to filter. A missing policy is
+			// This local relay listener was asked to filter. A missing policy is
 			// not a block decision, and cannot authorize an unfiltered retry.
 			return refuse(dns.RcodeServerFailure)
 		}
@@ -779,7 +857,19 @@ func frontUpdateCheckDir(dir string) error {
 	} else if e != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&07777 != 0700 || st.Uid != uint32(os.Geteuid()) {
 		return errors.New("front runtime unverified")
 	}
-	fd, e := unix.Open(filepath.Join(dir, "listener.lock"), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	// The diagnostic owns a separate ephemeral lock; it must not block the
+	// production listener's supervisor or recovery. Update request is published
+	// before this check, and both starters check that barrier before and after
+	// acquiring their own lock, so checking each independently is sufficient.
+	for _, name := range []string{"listener.lock", "preview.lock"} {
+		if e := frontUpdateCheckLock(dir, name); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func frontUpdateCheckLock(dir, name string) error {
+	fd, e := unix.Open(filepath.Join(dir, name), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if errors.Is(e, unix.ENOENT) {
 		return nil
 	}
@@ -787,11 +877,15 @@ func frontUpdateCheckDir(dir string) error {
 		return e
 	}
 	defer unix.Close(fd)
+	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&07777 != 0600 || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) {
 		return errors.New("front lock unverified")
 	}
 	if e = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); e != nil {
-		return errors.New("front listener active or unverified")
+		if name == "listener.lock" {
+			return errors.New("front listener active or unverified")
+		}
+		return errors.New("front preview active or unverified")
 	}
 	return nil
 }

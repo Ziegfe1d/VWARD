@@ -35,3 +35,16 @@ func TestFrontPlanDHCPSource(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewNativeRoutePlanWithoutNewProfile(t *testing.T) {
+	noProfile := strings.Replace(nativeFrontFixture, " filter engine public\n filter profile MyFilter\n filter profile MyFilter dns53 upstream 127.0.0.1:65155\n filter assign interface profile Bridge0 MyFilter\n", "", 1)
+	p, err := parseFrontRoutes(noProfile, "Bridge0", "")
+	if err != nil || p.tunnel != "OpkgTun0" || len(p.zones) != 1 || p.zones[0] != "youtube.com" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	for _, raw := range []string{nativeFrontFixture, noProfile + "ip name-server 192.168.1.1:65155\n!\n", noProfile + "ip name-server 192.168.1.1:65153 youtube.com\n!\n", strings.Replace(noProfile, " route object-group Yt OpkgTun0 auto reject", " filter profile Foreign\n route object-group Yt OpkgTun0 auto reject", 1)} {
+		if _, err := parseFrontRoutes(raw, "Bridge0", ""); err == nil {
+			t.Fatal("unverified native DNS accepted")
+		}
+	}
+}

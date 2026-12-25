@@ -270,3 +270,50 @@ func TestStockFrontMetricsHoldAndRelayAttribution(t *testing.T) {
 	filter.replace(globalFilterState{generation: "off"})
 	check(false)
 }
+
+func TestStockFrontUpdateLockChecksSeparatePreview(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "runtime")
+	if e := os.Mkdir(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	preview, e := os.OpenFile(filepath.Join(dir, "preview.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer preview.Close()
+	if e = unix.Flock(int(preview.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
+		t.Fatal(e)
+	}
+	if e = frontUpdateCheckDir(dir); e == nil {
+		t.Error("active preview lock ignored when listener lock absent")
+	}
+	listener, e := os.OpenFile(filepath.Join(dir, "listener.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer listener.Close()
+	if e = unix.Flock(int(listener.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
+		t.Fatal("preview prevented separate production lock", e)
+	}
+	if e = unix.Flock(int(listener.Fd()), unix.LOCK_UN); e != nil {
+		t.Fatal(e)
+	}
+	if e = frontUpdateCheckDir(dir); e == nil {
+		t.Error("active preview lock ignored with unlocked listener")
+	}
+	if e = unix.Flock(int(preview.Fd()), unix.LOCK_UN); e != nil {
+		t.Fatal(e)
+	}
+	if e = frontUpdateCheckDir(dir); e != nil {
+		t.Fatal("idle locks block updater", e)
+	}
+	if e = os.Remove(filepath.Join(dir, "preview.lock")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink("/dev/null", filepath.Join(dir, "preview.lock")); e != nil {
+		t.Fatal(e)
+	}
+	if e = frontUpdateCheckDir(dir); e == nil {
+		t.Fatal("unverified preview lock accepted")
+	}
+}

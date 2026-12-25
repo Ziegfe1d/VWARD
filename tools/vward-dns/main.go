@@ -872,6 +872,10 @@ const componentVersion = "0.1.0"
 func run(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "front-lan-preview":
+			return frontLANPreviewCLI(args[1:], os.Stdout)
+		case "front-native-owner":
+			return frontNativeOwnerCLI(args[1:], os.Stdout)
 		case "front-direct-preview":
 			return directPreviewCLI(args[1:], os.Stdout)
 		case "front-opt-in":

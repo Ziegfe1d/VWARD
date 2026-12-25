@@ -24,7 +24,7 @@ func TestGlobalChainAssessmentNeverAuthorizes(t *testing.T) {
 		{"profiles", "dns-proxy\n filter engine public\n!\n", commonPorts, "mixed_or_foreign_native_dns", false, false, 0, 0},
 		{"readback", "", commonPorts, "running_saved_unverified", true, false, 0, 0},
 		{"boot_without_opt", "", commonPorts, "running_saved_unverified", true, true, 0, 0},
-		{"unknown_port", "", strings.Replace(commonPorts, "= 53", "= 54", 1), "stock_port53_unverified", false, false, 0, 0},
+		{"unknown_port", "", strings.Replace(commonPorts, "= 53", "= 54", 1), "stock_port53_config_unverified", false, false, 0, 0},
 		{"provider_missing", "", commonPorts, "provider_sources_unverified", false, true, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,7 +42,7 @@ func TestGlobalChainAssessmentNeverAuthorizes(t *testing.T) {
 				}
 				return parseFrontDHCP(nativeDHCPFixture)
 			})
-			if out.State != "hold" || out.WriteAuthorized || out.OwnershipVerified || out.ProviderPathVerified || out.RecoveryAction != "preserve_native" || out.Reason != tc.want || out.ExactGlobalRows != tc.global || out.ScopedOrForeignRows != tc.foreign || (tc.pairErr && calls != 1) || (!tc.pairErr && calls != 3) {
+			if out.State != "hold" || out.WriteAuthorized || out.NativePort53Observed || out.OwnershipVerified || out.ProviderPathVerified || out.RecoveryAction != "preserve_native" || out.Reason != tc.want || out.ExactGlobalRows != tc.global || out.ScopedOrForeignRows != tc.foreign || (tc.pairErr && calls != 1) || (!tc.pairErr && calls != 3) {
 				t.Fatalf("%+v calls=%d", out, calls)
 			}
 		})
@@ -83,5 +83,24 @@ func TestLegacyEndpointRowsNoDroppedOrAmbiguousScope(t *testing.T) {
 	}
 	if _, e := legacyEndpointRows(raw, "127.0.0.1:65155"); e == nil {
 		t.Fatal("reserved endpoint")
+	}
+}
+
+func TestGlobalChainLANExactCandidateNeverAuthorizes(t *testing.T) {
+	raw := strings.Replace(nativeFrontFixture, " filter engine public\n filter profile MyFilter\n filter profile MyFilter dns53 upstream 127.0.0.1:65155\n filter assign interface profile Bridge0 MyFilter\n", "", 1)
+	ep := "192.168.1.1:65155"
+	calls := 0
+	pair := func(context.Context) (string, error) { calls++; return raw + "ip name-server " + ep + "\n!\n", nil }
+	ports := func(context.Context) (string, error) { return "dns_tcp_port = 53\ndns_udp_port = 53\n", nil }
+	provider := func(context.Context) (frontDHCP, error) { return parseFrontDHCP(nativeDHCPFixture) }
+	out := assessGlobalChainAt(context.Background(), ep, pair, ports, provider)
+	if out.Endpoint != ep || out.ExactGlobalRows != 1 || out.ScopedOrForeignRows != 0 || out.State != "hold" || out.WriteAuthorized || out.NativePort53Observed || out.OwnershipVerified || out.ProviderPathVerified || out.RecoveryAction != "preserve_native" {
+		t.Fatalf("%+v", out)
+	}
+	for _, bad := range []string{"192.168.1.1:53", "8.8.8.8:65155", "0.0.0.0:65155", "[::ffff:192.168.1.1]:65155", "192.168.1.1:065155"} {
+		out = assessGlobalChainAt(context.Background(), bad, pair, ports, provider)
+		if out.State != "hold" || out.Reason != "invalid_endpoint" || out.WriteAuthorized || calls != 1 {
+			t.Fatalf("%s: %+v calls=%d", bad, out, calls)
+		}
 	}
 }

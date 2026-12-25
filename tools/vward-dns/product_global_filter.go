@@ -27,6 +27,7 @@ type globalFilterController struct {
 	retryAfter          time.Time
 	componentMarker     string
 	stockOptional       bool
+	previewReadOnly     bool
 	guardDir, guardMode string // independent local continuity receipt, serialized by updateMu
 	guardRetry          time.Time
 	refreshFailed       bool // guarded by mu
@@ -57,7 +58,10 @@ func newStockFrontFilter(store string) *globalFilterController {
 const stockFilterGuard = "filter-required.v1"
 
 func newStockFrontFilterAt(store, guardDir string) *globalFilterController {
-	f := &globalFilterController{guardDir: guardDir, state: globalFilterState{generation: "off"}, store: store, componentMarker: nativeMarkerForStore(store), stockOptional: true}
+	return newStockFrontFilterAtMode(store, guardDir, false)
+}
+func newStockFrontFilterAtMode(store, guardDir string, previewReadOnly bool) *globalFilterController {
+	f := &globalFilterController{guardDir: guardDir, previewReadOnly: previewReadOnly, state: globalFilterState{generation: "off"}, store: store, componentMarker: nativeMarkerForStore(store), stockOptional: true}
 	if guardDir != "" {
 		r, n, e := filterpack.PrivateInput(guardDir, stockFilterGuard, 4)
 		switch {
@@ -90,6 +94,10 @@ func newStockFrontFilterAt(store, guardDir string) *globalFilterController {
 // transition, retaining the registered listener's conservative state on error.
 func (f *globalFilterController) rememberMode(mode string) error {
 	if f.guardDir == "" || f.guardMode == mode {
+		return nil
+	}
+	if f.previewReadOnly {
+		f.guardMode = mode
 		return nil
 	}
 	if time.Now().Before(f.guardRetry) {

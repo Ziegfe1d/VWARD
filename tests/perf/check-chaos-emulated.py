@@ -185,6 +185,10 @@ def build(tmp, legacy_core=False):
         shell_mode = root / "opt/etc/vward/route-engine/engine.shell"
         shell_mode.parent.mkdir(parents=True, exist_ok=True)
         shell_mode.touch()
+        # Legacy shell emulator has fake curl/ndmc, not a TCP RCI server.
+        # Keep panel writes on its real Shell path as well; the installed core
+        # remains executable for the independently tested DNS scope reader.
+        (shell_mode.parent / "core.panel.off").touch()
         # Native RCI returns a complete frame. Keep the emulator's raw mutable
         # configuration in one place; the framing is part of the modeled RCI
         # reply, never a fake implementation of core's scope check.

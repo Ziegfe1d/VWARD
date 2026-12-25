@@ -2,6 +2,8 @@ package domaininventory
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"net/netip"
 	"os/exec"
 	"strings"
@@ -20,6 +22,7 @@ type GlobalChainAssessment struct {
 	ScopedOrForeignRows     int    `json:"scoped_or_foreign_rows"`
 	OtherNativeDNS          bool   `json:"other_native_dns"`
 	NativePort53Observed    bool   `json:"native_port53_observed"`
+	NativePort53Configured  bool   `json:"native_port53_configured"`
 	ProviderSourcesObserved bool   `json:"provider_sources_observed"`
 	ProviderPathVerified    bool   `json:"provider_path_verified"`
 	OwnershipVerified       bool   `json:"ownership_verified"`
@@ -30,7 +33,16 @@ type GlobalChainAssessment struct {
 const globalChainEndpoint = "127.0.0.1:65155"
 
 func assessGlobalChain(ctx context.Context, pair func(context.Context) (string, error), ports func(context.Context) (string, error), provider func(context.Context) (frontDHCP, error)) GlobalChainAssessment {
-	out := GlobalChainAssessment{State: "hold", Reason: "running_saved_unverified", Endpoint: globalChainEndpoint, RecoveryAction: "preserve_native"}
+	return assessGlobalChainAt(ctx, globalChainEndpoint, pair, ports, provider)
+}
+
+func assessGlobalChainAt(ctx context.Context, endpoint string, pair func(context.Context) (string, error), ports func(context.Context) (string, error), provider func(context.Context) (frontDHCP, error)) GlobalChainAssessment {
+	out := GlobalChainAssessment{State: "hold", Reason: "running_saved_unverified", Endpoint: endpoint, RecoveryAction: "preserve_native"}
+	ep, err := netip.ParseAddrPort(endpoint)
+	if err != nil || ep.String() != endpoint || ep.Port() != 65155 || !ep.Addr().Is4() || (!ep.Addr().IsPrivate() && endpoint != globalChainEndpoint) {
+		out.Reason = "invalid_endpoint"
+		return out
+	}
 	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 	raw, e := pair(ctx)
@@ -55,7 +67,7 @@ func assessGlobalChain(ctx context.Context, pair func(context.Context) (string, 
 			}
 		}
 		if len(f) >= 2 && f[0] == "ip" && f[1] == "name-server" {
-			if outer && len(f) == 3 && f[2] == globalChainEndpoint {
+			if outer && len(f) == 3 && f[2] == endpoint {
 				out.ExactGlobalRows++
 			} else {
 				out.ScopedOrForeignRows++
@@ -72,7 +84,8 @@ func assessGlobalChain(ctx context.Context, pair func(context.Context) (string, 
 		}
 	}
 	p, e := ports(ctx)
-	out.NativePort53Observed = e == nil && stockPorts53(p)
+	out.NativePort53Configured = e == nil && stockPorts53(p)
+	// CLI config is not independent listener/inode ownership evidence.
 	_, e = provider(ctx)
 	out.ProviderSourcesObserved = e == nil
 	switch {
@@ -80,8 +93,8 @@ func assessGlobalChain(ctx context.Context, pair func(context.Context) (string, 
 		out.Reason = "duplicate_global_row"
 	case out.ScopedOrForeignRows > 0 || out.OtherNativeDNS:
 		out.Reason = "mixed_or_foreign_native_dns"
-	case !out.NativePort53Observed:
-		out.Reason = "stock_port53_unverified"
+	case !out.NativePort53Configured:
+		out.Reason = "stock_port53_config_unverified"
 	case out.ExactGlobalRows == 1:
 		out.Reason = "existing_global_row_ownership_and_fallback_unverified"
 	case !out.ProviderSourcesObserved:
@@ -135,6 +148,87 @@ func ExistingGlobalChainAssessment(ctx context.Context) GlobalChainAssessment {
 	return assessGlobalChain(ctx, func(c context.Context) (string, error) {
 		return NativeConfigurationPair(c, func() (string, error) { return NativeRunningConfiguration(c) })
 	}, readStockPorts, readFrontDHCP)
+}
+
+// ExistingGlobalChainAssessmentLAN evaluates an explicitly selected native LAN
+// endpoint. This is diagnostic only: a matching row, local interface and
+// listening native port do not establish forwarding, TTL handoff or fallback.
+func ExistingGlobalChainAssessmentLAN(ctx context.Context, segment, address string) GlobalChainAssessment {
+	ip, err := netip.ParseAddr(address)
+	out := GlobalChainAssessment{State: "hold", Reason: "lan_endpoint_unverified", RecoveryAction: "preserve_native"}
+	if err != nil || !ip.Is4() || !ip.IsPrivate() || ip.String() != address || !frontSegment.MatchString(segment) {
+		return out
+	}
+	out.Endpoint = netip.AddrPortFrom(ip, 65155).String()
+	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+	if frontPrivateLANDevice(ctx, segment, ip) == "" {
+		return out
+	}
+	return assessGlobalChainAt(ctx, out.Endpoint, func(c context.Context) (string, error) {
+		return NativeConfigurationPair(c, func() (string, error) { return NativeRunningConfiguration(c) })
+	}, readStockPorts, readFrontDHCP)
+}
+
+// Independent current native segment identity and kernel assignment, not a
+// statement about DNS forwarding or whether the segment has IPv6 clients.
+func frontPrivateLANDevice(ctx context.Context, segment string, ip netip.Addr) string {
+	if !frontSegment.MatchString(segment) || !ip.Is4() || !ip.IsPrivate() {
+		return ""
+	}
+	b, err := frontRCI(ctx, "show/interface/system-name", segment)
+	if err != nil {
+		return ""
+	}
+	var dev string
+	if json.Unmarshal(b, &dev) != nil {
+		var names map[string]any
+		if json.Unmarshal(b, &names) != nil {
+			return ""
+		}
+		a, _ := names["system-name"].(string)
+		c, _ := names["name"].(string)
+		if a != "" && c != "" && a != c {
+			return ""
+		}
+		dev = a
+		if dev == "" {
+			dev = c
+		}
+	}
+	if !frontDev.MatchString(dev) {
+		return ""
+	}
+	b, err = frontRCI(ctx, "show/interface", segment)
+	if err != nil {
+		return ""
+	}
+	var state struct {
+		State    string `json:"state"`
+		Link     string `json:"link"`
+		Security string `json:"security-level"`
+	}
+	if json.Unmarshal(b, &state) != nil || state.State != "up" || state.Link != "up" || state.Security != "private" {
+		return ""
+	}
+	i, err := net.InterfaceByName(dev)
+	if err != nil || i.Flags&net.FlagUp == 0 || i.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 || len(i.HardwareAddr) != 6 {
+		return ""
+	}
+	aa, err := i.Addrs()
+	if err != nil {
+		return ""
+	}
+	matches := 0
+	for _, a := range aa {
+		if p, e := netip.ParsePrefix(a.String()); e == nil && p.Addr() == ip && p.Bits() >= 16 && p.Bits() <= 30 {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return ""
+	}
+	return dev
 }
 
 // LegacyEndpointScope supplies the existing AGH guard only the exact matching

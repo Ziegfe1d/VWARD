@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -214,4 +215,180 @@ func TestDirectTwoInterfaceNamespace(t *testing.T) {
 	if ok, id := gate(netip.MustParseAddr(a.src6), directTransportEvidence{index: idxA.Index}); ok || id != 0 {
 		t.Fatal("contradictory live NDP identity admitted", ok, id)
 	}
+	// Use the very same isolated physical interfaces to prove that the local
+	// stock relay is inaccessible directly from LAN peers. Native firmware
+	// forwarding/cache/FQDN semantics are deliberately not asserted here.
+	t.Run("stock-lan-relay", func(t *testing.T) {
+		testStockLANRelayNamespace(t, a4, a.ifname, a.pid, a.ns, a.src4)
+	})
+}
+
+func TestStockLANBypassClient(t *testing.T) {
+	if os.Getenv("VWARD_STOCK_CLIENT") != "1" {
+		t.Skip("client child only")
+	}
+	actual, err := os.Readlink("/proc/self/ns/net")
+	if err != nil || actual == os.Getenv("VWARD_DIRECT_PARENT_NS") || actual != os.Getenv("VWARD_DIRECT_CLIENT_NS") {
+		t.Fatal("wrong client namespace")
+	}
+	proto, src, dst := os.Getenv("VWARD_DIRECT_PROTO"), os.Getenv("VWARD_DIRECT_SRC"), os.Getenv("VWARD_DIRECT_DST")
+	var local net.Addr = &net.UDPAddr{IP: net.ParseIP(src)}
+	if proto == "tcp" {
+		local = &net.TCPAddr{IP: net.ParseIP(src)}
+	}
+	c := &dns.Client{Net: proto, Timeout: 300 * time.Millisecond, Dialer: &net.Dialer{LocalAddr: local}}
+	if reply, _, err := c.Exchange(new(dns.Msg).SetQuestion("ordinary.test.", dns.TypeA), dst); err == nil || reply != nil {
+		t.Fatalf("direct bypass reached stock relay: %v %v", reply, err)
+	}
+}
+
+func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns, src string) {
+	normal, vpn := &labOwnershipUpstream{answer: 10}, &labOwnershipUpstream{answer: 11}
+	custom := func(u upstream.Upstream) *proxy.CustomUpstreamConfig {
+		return proxy.NewCustomUpstreamConfig(&proxy.UpstreamConfig{Upstreams: []upstream.Upstream{u}}, false, 0, false)
+	}
+	live := &frontLive{}
+	live.swap(&frontDispatch{native: nativeFrontObservation{Zones: []string{"vpn.test"}}, selection: "none", ordinary: custom(normal), vpn: custom(vpn), expires: time.Now().Add(time.Minute)})
+	rules, _ := dnsfilter.Parse(strings.NewReader("block exact ads.example.test\n"))
+	filter := &globalFilterController{state: globalFilterState{rules: rules, generation: "manual"}}
+	token, _ := newReceiptToken()
+	p, err := newFrontProxyAt(address, iface, 0, live, filter, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err = p.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Shutdown(ctx)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proto := range []proxy.Proto{proxy.ProtoUDP, proxy.ProtoTCP} {
+		endpoint := p.Addr(proto).String()
+		ask := func(source netip.Addr, name string, qt uint16, want int) *dns.Msg {
+			t.Helper()
+			var local net.Addr = &net.UDPAddr{IP: source.AsSlice()}
+			if proto == proxy.ProtoTCP {
+				local = &net.TCPAddr{IP: source.AsSlice()}
+			}
+			c := &dns.Client{Net: string(proto), Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: local}}
+			r, _, err := c.Exchange(new(dns.Msg).SetQuestion(name, qt), endpoint)
+			if err != nil || r == nil || r.Rcode != want {
+				t.Fatalf("%s %s %s: %v %v want=%d", source, proto, name, r, err, want)
+			}
+			return r
+		}
+		for _, name := range []string{"ordinary.test.", "x.vpn.test."} {
+			for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+				r := ask(address, name, qt, dns.RcodeSuccess)
+				if len(r.Answer) == 0 {
+					t.Fatal("missing answer", r)
+				}
+			}
+		}
+		ask(address, "ads.example.test.", dns.TypeA, dns.RcodeNameError)
+		ask(address, "printer.home.arpa.", dns.TypeA, dns.RcodeRefused)
+		ask(address, token+"."+filterStatsName, dns.TypeTXT, dns.RcodeRefused)
+		ask(routerLoopback, token+"."+filterStatsName, dns.TypeTXT, dns.RcodeSuccess)
+		ask(netip.MustParseAddr("127.0.0.2"), "ordinary.test.", dns.TypeA, dns.RcodeRefused)
+		cmd := exec.Command("nsenter", "-t", pid, "-n", exe, "-test.run=^TestStockLANBypassClient$", "-test.v")
+		cmd.Env = append(os.Environ(), "VWARD_STOCK_CLIENT=1", "VWARD_DIRECT_CLIENT_NS="+ns, "VWARD_DIRECT_PROTO="+string(proto), "VWARD_DIRECT_SRC="+src, "VWARD_DIRECT_DST="+endpoint)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatal(string(output), err)
+		}
+	}
+	r, _, err := (&dns.Client{Net: "tcp", Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: routerLoopback.AsSlice()}}}).Exchange(new(dns.Msg).SetQuestion(token+"."+filterStatsName, dns.TypeTXT), p.Addr(proxy.ProtoTCP).String())
+	if err != nil || r == nil || len(r.Answer) != 1 {
+		t.Fatal(r, err)
+	}
+	stats, err := parseScopedOrGlobalStats(r.Answer[0].(*dns.TXT).Txt)
+	if err != nil || stats.Identity != "unverified" || stats.Total != 10 || stats.UnknownTotal != 10 || stats.Blocked != 2 || stats.UnknownBlocked != 2 || len(stats.Devices) != 0 || normal.calls.Load() != 4 || vpn.calls.Load() != 4 {
+		t.Fatalf("stats=%+v err=%v upstream=%d/%d", stats, err, normal.calls.Load(), vpn.calls.Load())
+	}
+	live.hold()
+	c := &dns.Client{Net: "tcp", Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: address.AsSlice()}}}
+	r, _, err = c.Exchange(new(dns.Msg).SetQuestion("x.vpn.test.", dns.TypeA), p.Addr(proxy.ProtoTCP).String())
+	if err != nil || r == nil || r.Rcode != dns.RcodeServerFailure || vpn.calls.Load() != 4 || normal.calls.Load() != 4 {
+		t.Fatal("unverified route forwarded", r, err)
+	}
+	// The packaged preview calls precisely this bounded real-socket routine.
+	// Exercise it with the isolated protected upstream, never a fake production
+	// owner or a real firmware binding.
+	live = &frontLive{}
+	normal, vpn = &labOwnershipUpstream{answer: 10}, &labOwnershipUpstream{answer: 11}
+	live.swap(&frontDispatch{native: nativeFrontObservation{Zones: []string{"vpn.test"}}, selection: "none", ordinary: custom(normal), vpn: custom(vpn), expires: time.Now().Add(time.Minute)})
+	defer live.routes.close()
+	res, err := runStockLANPreview(ctx, stockPreviewArgs{address: address, name: "x.vpn.test."}, iface, live, filter)
+	if err != nil || len(res) != 4 || normal.calls.Load() != 0 || vpn.calls.Load() != 4 {
+		t.Fatalf("%+v %v upstream=%d/%d", res, err, normal.calls.Load(), vpn.calls.Load())
+	}
+	for _, r := range res {
+		if r.Rcode != dns.RcodeSuccess || r.Answers != 1 {
+			t.Fatalf("%+v", r)
+		}
+	}
+	// Production single-query local socket path, one explicit A/TCP query.
+	live = &frontLive{}
+	normal, vpn = &labOwnershipUpstream{answer: 10}, &labOwnershipUpstream{answer: 11}
+	live.swap(&frontDispatch{native: nativeFrontObservation{Zones: []string{"vpn.test"}}, selection: "none", ordinary: custom(normal), vpn: custom(vpn), expires: time.Now().Add(time.Minute)})
+	defer live.routes.close()
+	single, err := runStockLANScopePreview(ctx, stockPreviewArgs{address: address, name: "x.vpn.test.", qtype: dns.TypeA, transport: "tcp"}, iface, live, filter)
+	if err != nil || single == nil || single.Rcode != dns.RcodeSuccess || len(single.Answer) != 1 || normal.calls.Load() != 0 || vpn.calls.Load() != 1 {
+		t.Fatalf("single=%v err=%v upstream=%d/%d", single, err, normal.calls.Load(), vpn.calls.Load())
+	}
+}
+
+// Exercise the real request handler over local TCP/UDP. The endpoint is an
+// ephemeral, loopback-device-only socket, not configured at :53 or :65155. It accepts
+// ONLY the expressly requested diagnostic name and the two address qtypes.
+// A result is a resolver preview, not a native binding or a client route.
+func runStockLANPreview(ctx context.Context, a stockPreviewArgs, dev string, live *frontLive, filter *globalFilterController) ([]stockPreviewQuery, error) {
+	p, e := newFrontProxyAt(a.address, dev, 0, live, filter, "")
+	if e != nil {
+		return nil, e
+	}
+	handler := p.RequestHandler
+	p.RequestHandler = func(p *proxy.Proxy, r *proxy.DNSContext) error {
+		if r.Req == nil {
+			return errors.New("missing preview question")
+		}
+		if len(r.Req.Question) != 1 || !strings.EqualFold(r.Req.Question[0].Name, a.name) || (r.Req.Question[0].Qtype != dns.TypeA && r.Req.Question[0].Qtype != dns.TypeAAAA) {
+			r.Res = new(dns.Msg).SetRcode(r.Req, dns.RcodeRefused)
+			return nil
+		}
+		return handler(p, r)
+	}
+	if e = p.Start(ctx); e != nil {
+		return nil, e
+	}
+	defer func() {
+		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = p.Shutdown(c)
+	}()
+	for _, proto := range []proxy.Proto{proxy.ProtoUDP, proxy.ProtoTCP} {
+		ep, err := netip.ParseAddrPort(p.Addr(proto).String())
+		if err != nil || ep.Addr().Unmap() != a.address || ep.Port() == 53 || ep.Port() == 65155 || ep.Port() == 0 {
+			return nil, errors.New("unexpected preview listener endpoint")
+		}
+	}
+	results := []stockPreviewQuery{}
+	for _, proto := range []proxy.Proto{proxy.ProtoUDP, proxy.ProtoTCP} {
+		var source net.Addr = &net.UDPAddr{IP: a.address.AsSlice()}
+		if proto == proxy.ProtoTCP {
+			source = &net.TCPAddr{IP: a.address.AsSlice()}
+		}
+		for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+			c := &dns.Client{Net: string(proto), Timeout: 3 * time.Second, Dialer: &net.Dialer{LocalAddr: source}}
+			q := new(dns.Msg).SetQuestion(a.name, qt)
+			r, _, err := c.ExchangeContext(ctx, q, p.Addr(proto).String())
+			if err != nil || r == nil || r.Id != q.Id || !matchesQuestion(r, q.Question[0]) {
+				return results, errors.New("local relay query unverified")
+			}
+			results = append(results, stockPreviewQuery{Transport: string(proto), Type: dns.TypeToString[qt], Rcode: r.Rcode, Answers: len(r.Answer)})
+		}
+	}
+	return results, nil
 }
