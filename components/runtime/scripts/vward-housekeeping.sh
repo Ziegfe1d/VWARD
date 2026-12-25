@@ -387,16 +387,13 @@ engine_move()
     [ -r "$EM_ROOT/current/vward-update-common-base.sh" ] || return 0
     # Engine 2 that fell behind its release: an engine that once replaced itself left «already
     # replaced» to crond, and every later run skipped the newer engine (Viva 2026-10-12: 2.0.7
-    # after fix.26). Checked every 6 hours; the same signed move, only when the release's engine
-    # is newer.
+    # after fix.26). Checked hourly; the same signed move, only when the release's engine
+    # is newer. A signed floor triggers the main updater immediately. A lagging
+    # installation on this maintenance path retries at the next hourly run.
     EM_CUR=$(sed -n 's/^VU_ENGINE_VERSION=//p' "$EM_ROOT/current/vward-update-common-base.sh" | head -n 1)
     EM_STAMP=$R/opt/var/lib/vward/engine-catchup.stamp
-    # curl crashed on HTTPS within the hour: no download now (the HTTPS repair below comes first),
-    # the check waits for the next hour.
-    EM_TLS_FLAG=${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}
-    [ -z "$(find "$EM_TLS_FLAG" -mmin -60 2>/dev/null)" ] || [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ] || return 0
     if [ -n "$EM_CUR" ]; then
-        [ -z "$(find "$EM_STAMP" -mmin -360 2>/dev/null)" ] || return 0
+        [ -z "$(find "$EM_STAMP" -mmin -55 2>/dev/null)" ] || return 0
     fi
     EM_CONF=${VWARD_UPDATE_CONFIG:-$R/opt/etc/vward/update.conf}
     em_get() { sed -n "s/^$1=//p" "$EM_CONF" 2>/dev/null | tail -n 1 | tr -d '"'; }
@@ -409,20 +406,26 @@ engine_move()
     (
         em_fetch() {
             # em_fetch URL|NAME OUTPUT MAX_BYTES
-            if [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ]; then cp "$VWARD_ENGINE_MOVE_SOURCE/$1" "$2"; return; fi
-            # One agent tries a curl not known to work first (vward_tls_take); a crash noted there stops here.
-            # Not given within 20 s (2): the move is tried again later, never with curl unowned.
-            ! command -v vward_tls_take >/dev/null 2>&1 || vward_tls_take 20 || exit 3
-            curl --http1.1 -fsS --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-filesize "$3" -o "$2" "$1" 2>/dev/null
-            em_rc=$?
-            ! command -v vward_tls_done >/dev/null 2>&1 || vward_tls_done "$em_rc"
-            # A crash (a signal of curl's own fault) is remembered for the HTTPS repair and stops
-            # the rest of the move.
-            case "$em_rc" in 132|134|135|136|139) : > "$EM_TLS_FLAG" 2>/dev/null; exit 3 ;; esac
-            return "$em_rc"
+            if [ -n "$R" ] && [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ]; then cp "$VWARD_ENGINE_MOVE_SOURCE/$1" "$2"; return; fi
+            case "$1" in https://*) ;; *) return 1 ;; esac
+            # One owner of TLS and retry: vward_fetch keeps the curl crash
+            # flag intact and selects the configured certificate-checking fallback.
+            # Enforce a kernel file-size bound even when a fallback checks length
+            # only after download. POSIX ulimit units vary; exact bytes below.
+            (
+                command -v vward_fetch >/dev/null 2>&1 || {
+                    em_profile=${VWARD_PROFILE_LIB:-$R/opt/lib/vward/vward-device-profile.sh}
+                    [ -r "$em_profile" ] && . "$em_profile" || exit 1
+                }
+                command -v vward_fetch >/dev/null 2>&1 || exit 1
+                ulimit -f "$((($3+511)/512))" || exit 1
+                vward_fetch --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+                    --connect-timeout 15 --max-time 120 --max-filesize "$3" --output "$2" "$1"
+            ) && [ -f "$2" ] && [ "$(wc -c < "$2" | tr -d ' ')" -le "$3" ]
+
         }
-        if [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ]; then src=manifest.json; else src=$EM_URL; fi
-        em_fetch "$src" "$EM_T/manifest.json" 262144 || exit 3
+        if [ -n "$R" ] && [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ]; then src=manifest.json; else src=$EM_URL; fi
+        em_fetch "$src" "$EM_T/manifest.json" 262144 || { echo "step=manifest_download" > "$EM_T/why"; exit 3; }
         # Why a move stops (rc 4) goes into the journal: which step, and whether jq and openssl run
         # at all (11.11.2026: «engine_move=failed rc=4» three times a day, the cause unknown).
         em_why() { em_s=runs; "$@" </dev/null >/dev/null 2>&1 || em_s="rc=$?"; printf '%s' "$em_s"; }
@@ -432,6 +435,13 @@ engine_move()
             { echo "step=signature openssl=$(em_why openssl version) jq=$(em_why jq -n 1)" > "$EM_T/why"; exit 4; }
         jq -e --arg ch "$EM_CHANNEL" '.signed.schema == 2 and .signed.channel == $ch' "$EM_T/manifest.json" >/dev/null ||
             { echo "step=schema_or_channel channel=$EM_CHANNEL" > "$EM_T/why"; exit 4; }
+        jq -e '.signed.engine.files | type == "array" and length > 0 and length <= 32 and
+            ([.[].name] | length == (unique | length)) and
+            all(.[]; (.size | type == "number" and . > 0 and . == floor and . <= 4194304)
+              and (.sha256 | type == "string" and length == 64 and
+                (explode | all(. >= 48 and . <= 57 or . >= 97 and . <= 102)))) and
+            ([.[].size] | add <= 8388608)' "$EM_T/manifest.json" >/dev/null ||
+            { echo "step=engine_inventory" > "$EM_T/why"; exit 4; }
         if [ -n "$EM_CUR" ]; then
             em_new=$(jq -r '.signed.engine.version // empty' "$EM_T/manifest.json")
             case "$em_new" in [0-9]*.[0-9]*.[0-9]*) ;; *) exit 6 ;; esac
@@ -441,9 +451,9 @@ engine_move()
         case "$base" in https://*/) ;; *) echo "step=files_base" > "$EM_T/why"; exit 4 ;; esac
         jq -r '.signed.engine.files[] | [.name, .sha256, (.size | tostring)] | @tsv' "$EM_T/manifest.json" |
         while IFS="$(printf '\t')" read -r name sha size; do
-            case "$name" in ''|*[!A-Za-z0-9._-]*) echo "step=file_name" > "$EM_T/why"; exit 4 ;; esac
-            if [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ]; then src=files/$sha; else src=$base$sha; fi
-            em_fetch "$src" "$EM_T/$name" "$((size + 1))" || exit 3
+            case "$name" in ''|.|..|manifest.json|signed|sig|why|*[!A-Za-z0-9._-]*) echo "step=file_name" > "$EM_T/why"; exit 4 ;; esac
+            if [ -n "$R" ] && [ -n "${VWARD_ENGINE_MOVE_SOURCE:-}" ]; then src=files/$sha; else src=$base$sha; fi
+            em_fetch "$src" "$EM_T/$name" "$((size + 1))" || { echo "step=asset_download file=$name" > "$EM_T/why"; exit 3; }
             [ "$(wc -c < "$EM_T/$name" | tr -d ' ')" = "$size" ] && [ "$(sha256sum "$EM_T/$name" | awk '{print $1}')" = "$sha" ] ||
                 { echo "step=file_checksum file=$name" > "$EM_T/why"; exit 4; }
         done || exit $?
@@ -452,7 +462,7 @@ engine_move()
     )
     EM_RC=$?
     EM_WHY=; [ ! -r "$EM_T/why" ] || read -r EM_WHY < "$EM_T/why" || :
-    # Checked: the next check in 6 hours. Not downloaded (the network, curl): the next hour
+    # Checked: the next hourly check. Not downloaded (the network, curl): the next hour
     # (Viva 2026-10-13: the first check after fix.27 met curl 77 and then waited 6 hours).
     if [ -n "$EM_CUR" ] && [ "$EM_RC" != 3 ]; then
         mkdir -p "${EM_STAMP%/*}" 2>/dev/null; : > "$EM_STAMP" 2>/dev/null
@@ -460,7 +470,8 @@ engine_move()
     rm -rf "${EM_T:?}"
     case "$EM_RC" in
         0) echo "ENGINE_MOVED|v2"; echo "$(date '+%Y-%m-%d %H:%M:%S')|engine_move=done${EM_CUR:+ from=$EM_CUR}" >> "$HOUSE_LOG" ;;
-        3|6) : ;;
+        3) echo "$(date '+%Y-%m-%d %H:%M:%S')|engine_move=retry rc=3 ${EM_WHY:-step=transport}" >> "$HOUSE_LOG" ;;
+        6) : ;;
         *) echo "$(date '+%Y-%m-%d %H:%M:%S')|engine_move=failed rc=$EM_RC${EM_WHY:+ $EM_WHY}" >> "$HOUSE_LOG" ;;
     esac
     return 0

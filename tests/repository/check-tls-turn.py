@@ -124,7 +124,7 @@ for shell in SHELLS:
 
         # 6. Result codes: crash -> broken (no .ok); network/external -> no broken.
         for rc, broken, ok in ((28, 0, 1), (35, 0, 1), (52, 0, 1), (60, 0, 1), (132, 1, 0), (134, 1, 0),
-                               (135, 1, 0), (136, 1, 0), (139, 1, 0), (137, 0, 0), (141, 0, 0), (143, 0, 0)):
+                               (135, 1, 0), (136, 1, 0), (138, 1, 0), (139, 1, 0), (137, 0, 0), (141, 0, 0), (143, 0, 0)):
             for f in ("tls.broken", "tls.ok"):
                 (t / f).unlink(missing_ok=True)
             sh(shell, t, f'vward_tls_take; vward_tls_done {rc}')

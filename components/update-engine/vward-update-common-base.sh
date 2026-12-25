@@ -6,6 +6,8 @@ VU_OK=0
 VU_NO_UPDATE=10
 VU_QUARANTINED=11
 VU_DEFERRED=20
+# Internal handoff only; never authorizes a product install.
+VU_ENGINE_REQUIRED=21
 VU_CONFIG_ERROR=30
 VU_VERIFY_ERROR=31
 VU_COMPAT_ERROR=32
@@ -53,7 +55,7 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.15
+VU_ENGINE_VERSION=2.0.16
 # Signed releases with the legacy-DNS migration require this engine floor.
 VU_DNS_MIGRATION_ENGINE_FLOOR=2.0.15
 minimum_updater_version=$VU_ENGINE_VERSION
@@ -655,7 +657,7 @@ vu_manifest_static_policy() {
     [ "$(jq -r '.signed.affected_services | length' "$manifest")" -eq 0 ] || return "$VU_COMPAT_ERROR"
     required_updater=$(jq -r '.signed.min_updater_version' "$manifest")
     vu_semver_valid "$required_updater" || return "$VU_COMPAT_ERROR"
-    vu_version_lt "$minimum_updater_version" "$required_updater" && return "$VU_COMPAT_ERROR"
+    vu_version_lt "${2:-$minimum_updater_version}" "$required_updater" && return "$VU_COMPAT_ERROR"
     min=$(jq -r '.signed.compatibility.min_vward' "$manifest")
     max=$(jq -r '.signed.compatibility.max_vward' "$manifest")
     vu_product_version_valid "$min" && vu_product_version_valid "$max" || return "$VU_COMPAT_ERROR"
@@ -722,10 +724,14 @@ vu_quarantine_store() {
     rm -f "$snapshot"
 }
 
-vu_manifest_check_policy() {
+# Product admission always uses the executing engine's own version.
+vu_manifest_check_policy() { vu_release_policy_for_engine "$1" "${2:-1}" "$minimum_updater_version"; }
+
+# Internal to the signed engine bridge as well as ordinary product admission.
+vu_release_policy_for_engine() {
     manifest=$1
     persist_trust=${2:-1}
-    vu_manifest_static_policy "$manifest"
+    vu_manifest_static_policy "$manifest" "$3"
     rc=$?
     [ "$rc" -eq "$VU_OK" ] || return "$rc"
 

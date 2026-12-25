@@ -263,7 +263,8 @@ vward_tls_done()
 {
     _vt_flag=${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}
     case "$1" in
-        132|134|135|136|139) : > "$_vt_flag" 2>/dev/null; rm -f "${_vt_flag%.broken}.ok" ;;
+        # MIPS SIGBUS=10 (shell status 138), unlike most Linux architectures.
+        132|134|135|136|138|139) : > "$_vt_flag" 2>/dev/null; rm -f "${_vt_flag%.broken}.ok" ;;
         *) [ "$1" -ge 126 ] 2>/dev/null || : > "${_vt_flag%.broken}.ok" 2>/dev/null ;;
     esac
     _vward_tls_give

@@ -341,7 +341,11 @@ ACTION="$(qget action)"
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 VWARD_RCI_BASE=http://127.0.0.1:79/rci
 PROFILE_READY=false
-if [ "$ACTION" != diagnostic-report ] &&
+# Ping tests the local CGI API, not discovery of the routing topology. In
+# particular, the updater has already loaded the device profile and a second
+# blocking profile read here can outlive its five-second health request.
+# Host and method guards below still apply.
+if [ "$ACTION" != diagnostic-report ] && [ "$ACTION" != ping ] &&
    [ "$ACTION:${REQUEST_METHOD:-GET}" != smartdns-server:GET ] && [ -r "$VWARD_PROFILE_LIB" ]; then
     . "$VWARD_PROFILE_LIB"
     vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
@@ -557,8 +561,8 @@ run_detached(){
   rd_dir=$1 rd_busy=$2; shift 2
   (umask 077; mkdir -p "$rd_dir") || { rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
   [ -d "$rd_dir" ] && [ ! -L "$rd_dir" ] && [ -O "$rd_dir" ] || { rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
-  if [ "$rd_dir" = "$CONTROL_RUN_DIR" ]; then
-    # All control launchers share the lease: old PID check and new PID
+  if [ "$rd_dir" = "$CONTROL_RUN_DIR" ] || [ "$rd_dir" = "$UPDATE_RUN_DIR" ]; then
+    # All control and update launchers share the lease: old PID check and new PID
     # publication is one election, even for simultaneous browser requests.
     rd_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
     if [ ! -r "$rd_lib" ]; then rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; fi
@@ -623,18 +627,27 @@ run_detached(){
   rd_pid_start="$(detached_pid_start "$rd_pid")"
   printf 'pid=%s\npid_start=%s\n' "$rd_pid" "$rd_pid_start" >> "$rd_meta"
   if [ -z "$rd_receipt" ]; then
-    printf '{"ok":true,"action":"%s","started":true}\n' "$LABEL"
+    if [ "$rd_dir" = "$UPDATE_RUN_DIR" ]; then
+        printf '{"ok":true,"action":"%s","started":true,"run_id":"%s/%s"}\n' "$LABEL" "$START" "$rd_pid"
+    else
+        printf '{"ok":true,"action":"%s","started":true}\n' "$LABEL"
+    fi
   else
     printf '{"ok":true,"action":"%s","receipt":"%s","started":true}\n' "$LABEL" "$rd_receipt"
   fi
   exit 0
 }
 run_json(){
-  rj_rc="$(sed -n 's/^rc=//p' "$1/run.meta" 2>/dev/null)"
+  # Read the job's identity and exit code together; an updater launch can
+  # replace the current job while the browser is polling. Do not mix receipts.
+  rj_pid= rj_label= rj_receipt= rj_rc= rj_started=
+  while IFS='=' read -r rj_key rj_value; do
+    case "$rj_key" in
+      rc) rj_rc=$rj_value ;; pid) rj_pid=$rj_value ;; label) rj_label=$rj_value ;;
+      receipt) rj_receipt=$rj_value ;; started) rj_started=$rj_value ;;
+    esac
+  done 2>/dev/null < "$1/run.meta" || :
   case "$rj_rc" in ''|*[!0-9]*) rj_rc=null ;; esac
-  rj_pid="$(sed -n 's/^pid=//p' "$1/run.meta" 2>/dev/null)"
-  rj_label="$(sed -n 's/^label=//p' "$1/run.meta" 2>/dev/null)"
-  rj_receipt="$(sed -n 's/^receipt=//p' "$1/run.meta" 2>/dev/null)"
   rj_active=false rj_interrupted=false rj_members='[]'
   [ "$rj_rc" = null ] && detached_any_live "$1" && rj_active=true
   if [ -n "$rj_receipt" ]; then
@@ -649,11 +662,12 @@ run_json(){
     fi
   fi
   "$JQ" -nc --arg label "$rj_label" \
-    --arg started "$(sed -n 's/^started=//p' "$1/run.meta" 2>/dev/null)" \
-    --argjson running "$rj_active" --argjson rc "$rj_rc" --arg receipt "$rj_receipt" \
+    --arg started "$rj_started" \
+    --arg pid "$rj_pid" --argjson running "$rj_active" --argjson rc "$rj_rc" --arg receipt "$rj_receipt" \
     --argjson interrupted "$rj_interrupted" --argjson members "${rj_members:-[]}" \
     --arg output "$(tail -n 40 "$1/run.log" 2>/dev/null | grep -v '^  \[')" \
     '{label:$label,started:$started,running:$running,finished:($rc != null),rc:$rc,output:$output}
+      + (if ($label | startswith("update-")) and $started != "" and $pid != "" then {run_id:($started + "/" + $pid)} else {} end)
       + (if $receipt == "" then {} else {receipt:$receipt,interrupted:$interrupted,members:$members} end)'
 }
 
