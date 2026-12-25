@@ -19,6 +19,7 @@ descendant ($(...) of the owner), never in its parent.
    function whose curl would then run in the caller.
 """
 import os
+from collections import Counter
 import re
 import shutil
 import subprocess
@@ -139,6 +140,7 @@ def functions(text):
 
 
 sites = 0
+owners = Counter()
 for path in list(ROOT.glob("components/**/*.sh")) + list(ROOT.glob("components/**/*.cgi")):
     text = path.read_text(errors="replace")
     if "vward_tls_take" not in text:
@@ -163,6 +165,7 @@ for path in list(ROOT.glob("components/**/*.sh")) + list(ROOT.glob("components/*
         if not enclosing:
             continue
         name, opener, s, e = max(enclosing, key=lambda f: f[2])
+        owners[str(rel), name] += 1
         body = "\n".join(l.split("#", 1)[0] for l in lines[i:e])
         check(f"{rel}:{i+1} curl in the owner ({name})", re.search(r'(^|[\s(]|")(curl|"\$_vf_curl")\s', body) is not None,
               "the curl guarded by this turn must run in the same function")
@@ -172,7 +175,28 @@ for path in list(ROOT.glob("components/**/*.sh")) + list(ROOT.glob("components/*
             # A subshell-bodied function: its curl must not be left to the caller.
             check(f"{rel}:{i+1} subshell function keeps curl", "curl" in body, name)
 
-check("static sites found", sites >= 6, f"only {sites} vward_tls_take call sites")
+# Housekeeping no longer owns its own turn: the signed engine downloader delegates
+# to vward_fetch, which owns the turn and the fallback. The real transport/guard
+# interaction is also exercised by tests/updater/check-engine-floor-bridge.py.
+# Require the exact owner inventory, not a smaller minimum count.
+expected_owners = Counter({
+    ("components/route-engine/scripts/vward-route-engine.sh", "probe"): 1,
+    ("components/route-engine/scripts/vward-route-engine.sh", "list_watch_check"): 1,
+    ("components/route-reconciler/scripts/vward-route-reconciler.sh", "probe_run"): 1,
+    ("components/runtime/lib/vward-runtime-admission.sh", "vward_isp_control"): 1,
+    ("components/runtime/lib/vward-device-profile.sh", "vward_fetch"): 1,
+})
+check("exact static owners", sites == sum(expected_owners.values()) and owners == expected_owners,
+      f"missing={expected_owners - owners}; unexpected={owners - expected_owners}")
+house = (ROOT / "components/runtime/scripts/vward-housekeeping.sh").read_text()
+hlines, hfuncs = functions(house)
+em = [f for f in hfuncs if f[0] == "em_fetch"]
+check("housekeeping download function", len(em) == 1)
+if len(em) == 1:
+    _, _, start, end = em[0]
+    body = "\n".join(l.split("#", 1)[0] for l in hlines[start + 1:end])
+    check("housekeeping delegates to shared TLS owner", re.search(r"(?m)^\s*vward_fetch\s+--fail\b", body) is not None)
+    check("housekeeping does not launch a separate curl", re.search(r"(?m)^\s*curl\s", body) is None)
 
 if fails:
     raise SystemExit("TLS_TURN_OWNER=FAIL\n" + "\n".join(fails))
