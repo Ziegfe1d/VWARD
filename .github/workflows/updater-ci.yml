@@ -177,6 +177,7 @@ jobs:
           sudo env "PATH=$PATH" VWARD_CHROMIUM="$(command -v google-chrome || command -v chromium)" \
             python3 tests/perf/check-panel-toggles-emulated.py
           NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-filter-intent-panel.cjs
+          NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-portable-live-panel.cjs
 
       - name: Resource budget on the router emulator
         run: |
@@ -260,20 +261,10 @@ jobs:
           test "$tracked_count" = "$manifest_count"
           printf 'SHA256 coverage: %s/%s tracked files\n' "$manifest_count" "$tracked_count"
 
-  dns-transparent-experiment:
-    # Draft probe only: an isolated Linux result is not a firmware/admission proof.
-    if: github.event_name == 'pull_request' && github.head_ref == 'codex/fix40-dns-stock-chain-preview'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install isolated DNS transport lab tools
-        run: sudo apt-get update && sudo apt-get install -y iproute2 iptables ipset util-linux python3
-      - name: Observed dual-stack TPROXY lease behavior (disposable namespace)
-        run: |
-          parent=$(readlink /proc/self/ns/net)
-          sudo env VWARD_TPROXY_PARENT_NS="$parent" timeout -k 5s 90s unshare --net python3 tools/vward-dns/test-stock-tproxy-namespace.py
-
+  # The draft-only TPROXY experiment was falsified on C23/C24; automatic
+  # per-device interception was explicitly deferred on 25.12.2026. Preserve
+  # its manual test and failed-run evidence; it is not an implemented release
+  # path and must not be activated by this workflow.
   dispatch-transition:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-transition]')
     needs:

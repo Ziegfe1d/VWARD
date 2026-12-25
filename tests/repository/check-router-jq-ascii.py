@@ -113,4 +113,22 @@ for i in invalid+["i"*129,"a+","a:b","a/b"]:
 for n in [-1,0,1.5,9007199254740992]:
     body,kw=view(seq=n);bad(preview,body,**kw)
     body,kw=view(size=n);bad(preview,body,**kw)
+portable=between(console,"ps_validate='","'\n")+" valid"
+assert ok(portable,['a.example','b.example'],args={'kind':'force-vpn'}) is True
+for x in invalid+['1.1.1.1','a.1x','a.x','a.example-','A.example','a..example']:
+    bad(portable,[x],args={'kind':'force-vpn'})
+assert ok(portable,[{'id':'steam','enabled':True}],args={'kind':'categories'}) is True
+for x in invalid+['A','a_b','a.b','-foo','a'*41]:
+    bad(portable,[{'id':x,'enabled':True}],args={'kind':'categories'})
+assert ok(portable,['some-ip.category_1'],args={'kind':'ip-exclusions'}) is True
+for x in invalid+['-foo','A','a/b','a'*65]:
+    bad(portable,[x],args={'kind':'ip-exclusions'})
+# Actual receipt validator is shared with the general metrics CGI.
+receipt=between(api.split('ads_filter_receipt_key() (',1)[1], 'key=$("$JQ" -er \'', "' \"$r\"")
+valid_receipt={'PID':5,'Start':'123','Endpoint':'127.0.0.1:65153'}
+assert ok(receipt,valid_receipt)=='5 123 127.0.0.1:65153'
+for x in invalid+['1'*21,'123abc']:
+    bad(receipt,valid_receipt|{'Start':x})
+for x in invalid+['127.0.0.1:a','127.0.0.1:123456','127.0.0.1:54:5','http://127.0.0.1:53']:
+    bad(receipt,valid_receipt|{'Endpoint':x})
 print("ROUTER_JQ_ASCII=PASS (actual filters; regex functions disabled; strict Unicode/control/length/numeric boundary rejection)")

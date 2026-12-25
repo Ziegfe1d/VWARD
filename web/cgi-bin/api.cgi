@@ -351,7 +351,7 @@ fi
 [ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
 
 case "$ACTION" in
-    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-intent|doh-service|smartdns-server|portable-import|portable-list-plan) ;;
+    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-intent|doh-service|smartdns-server|portable-import|portable-list-plan|portable-settings) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -1548,8 +1548,8 @@ fi
 
 # No discovery, no network configuration, no fallback to another DNS process. Only
 # the explicitly registered local VWARD listener can answer its private challenge.
-ads_filter_metrics() (
-  fm_dir=${VWARD_FILTER_STATS_DIR:-/tmp/vward-filter-metrics}
+ads_filter_metrics_one() (
+  fm_dir=$1
   [ -f "$fm_dir/filter-receipt" ] && [ ! -L "$fm_dir/filter-receipt" ] || { echo null; return; }
   fm_bin=$(part_dns_binary) || { echo null; return; }
   [ -f "$fm_bin" ] && [ -x "$fm_bin" ] && [ -O "$fm_bin" ] && [ ! -L "$fm_bin" ] &&
@@ -1573,6 +1573,90 @@ ads_filter_metrics() (
         | {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked,devices:[$d[]|{id,total,blocked}]} + $generation + {coverage:"listener_only"}
       else error end' "$fm_tmp" 2>/dev/null) || { echo null; return; }
   printf '%s\n' "$value"
+)
+
+# A scoped receipt is current only when it matches the controller's own
+# runtime PID/start record and exact role port. The report command separately
+# authenticates that process/executable and its private DNS challenge. Never
+# export the receipt identity or token in the panel.
+ads_filter_receipt_key() (
+  role=$1; dir=$2; r="$dir/filter-receipt"
+  [ -f "$r" ] && [ ! -L "$r" ] && [ -O "$r" ] &&
+      [ "$(wc -c < "$r" 2>/dev/null)" -le 512 ] || return 1
+  key=$("$JQ" -er 'select((.PID|type)=="number" and .PID>=2 and .PID<=2147483647 and (.PID|floor)==.PID
+      and (.Start|type=="string" and length>=1 and length<=20 and all(explode[];.>=48 and .<=57))
+      and (.Endpoint|type=="string" and (split(":")|length==2 and (.[0]|length>=7 and length<=15 and all(explode[];(.>=48 and .<=57) or .==46)) and (.[1]|length>=1 and length<=5 and all(explode[];.>=48 and .<=57)))))
+      | "\(.PID) \(.Start) \(.Endpoint)"' "$r" 2>/dev/null) || return 1
+  # The fields are bounded numeric values and an IPv4 address:port above.
+  set -- $key; [ "$#" -eq 3 ] || return 1
+  case "$role" in
+    media|auto)
+      case "$role:$3" in media:*:65153|auto:*:65154) ;; *) return 1 ;; esac
+      pidfile="${dir%/filter-metrics}/pid"
+      [ -f "$pidfile" ] && [ ! -L "$pidfile" ] && [ -O "$pidfile" ] &&
+          LC_ALL=C ls -ld "$pidfile" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' &&
+          [ "$(wc -c < "$pidfile" 2>/dev/null)" -le 64 ] &&
+          read -r pid start extra < "$pidfile" &&
+          [ -z "$extra" ] && [ "$pid $start" = "$1 $2" ] || return 1 ;;
+  esac
+  printf '%s\n' "$key"
+)
+
+ads_filter_metrics() (
+  # Explicit single receipt override is also used for isolated direct
+  # listener diagnostics. The normal panel knows exactly three runtime paths.
+  if [ -n "${VWARD_FILTER_STATS_DIR:-}" ]; then
+    ads_filter_metrics_one "$VWARD_FILTER_STATS_DIR"; return
+  fi
+  fm_root=${VWARD_ROOT_PREFIX:-}
+  umask 077
+  reports=$(mktemp -d "${TMPDIR:-/tmp}/vward-filter-reports.XXXXXX") || { echo null; return; }
+  trap 'rm -rf "${reports:?}"' EXIT
+  expected=0
+  for role in stock media auto; do
+    case "$role" in
+      stock) dir="$fm_root/tmp/vward-filter-metrics" ;;
+      *) dir="$fm_root/tmp/vward-dns-$role/filter-metrics" ;;
+    esac
+    [ -e "$dir/filter-receipt" ] || [ -L "$dir/filter-receipt" ] || continue
+    expected=$((expected + 1))
+    (
+      before=$(ads_filter_receipt_key "$role" "$dir") || exit 0
+      report=$(ads_filter_metrics_one "$dir")
+      after=$(ads_filter_receipt_key "$role" "$dir") || exit 0
+      [ "$before" = "$after" ] || exit 0
+      set -- $before
+      # PID+start identifies one process even if it has several sockets.
+      # Do not expose this key outside the private temporary aggregation.
+      "$JQ" -cn --arg role "$role" --arg process "$1 $2" --argjson report "$report" '
+        select($report!=null and (if $role=="stock" then $report.scope=="global_listener" else $report.scope=="scoped_listener" end))
+        | {role:$role,process:$process,report:$report}' 2>/dev/null
+    ) > "$reports/$role" &
+  done
+  [ "$expected" -gt 0 ] || { echo null; return; }
+  # At most three independent two-second local challenges, in parallel.
+  wait
+  "$JQ" -cs --argjson expected "$expected" '
+    def count: type=="number" and .>=0 and .<=9007199254740991 and floor==.;
+    # Scoped endpoints are leaf resolvers, never another scoped endpoint as upstream.
+    # Do NOT aggregate a potentially overlapping stock/general path with
+    # either scoped path. Prefer current verified scoped role reports, and
+    # show the reduced coverage explicitly rather than double count.
+    (map(select(.role!="stock"))) as $scoped
+    | (if ($scoped|length)>0 then $scoped else . end | unique_by(.process)) as $r
+    | if ($r|length)==0 then null
+      elif $expected==1 then $r[0].report
+      else
+        ($r|map(.report|select(.enabled==true))) as $a
+        | (($a|map(.total)|add)//0) as $total
+        | (($a|map(.blocked)|add)//0) as $blocked
+        | if ($total|count) and ($blocked|count) and $blocked<=$total then
+          {scope:"multiple_listeners",coverage:"listener_only",identity:"unverified",enabled:(($a|length)>0),
+           total:$total,blocked:$blocked,unknown_total:$total,unknown_blocked:$blocked,
+           sources_expected:$expected,sources_observed:($r|length),active_sources:($a|length),
+           held_sources:($r|map(.report|select(.generation=="hold"))|length)}
+          else null end
+      end' "$reports"/* 2>/dev/null || echo null
 )
 
 # On demand on the existing sources screen only. Bounded ephemeral input.
@@ -1823,14 +1907,18 @@ if [ "$ACTION" = tunnel-conf ]; then
       # The servers of a VLESS tunnel's subscription with the time each takes to answer.
       [ -n "$TNAME" ] || { echo '{"ok":false,"error":"invalid_tunnel"}'; exit 0; }
       # «Обновить» (fresh=1) fetches the subscription again; a look reads the copy of 6 hours.
-      TFRESH=; [ "$(form_value fresh)" != 1 ] || TFRESH=fresh
+      TFRESH=; [ "$(form_value probe)" != 1 ] || TFRESH=probe
+      [ "$(form_value fresh)" != 1 ] || TFRESH=fresh
       TOUT="$("$CONFIG_HELPER" vless-server servers "$TNAME" $TFRESH 2>/dev/null)"
       case "$(printf '%s\n' "$TOUT" | tail -n 1)" in
         result=checked)
           printf '%s\n' "$TOUT" | sed -n 's/^info\.server\.\([0-9]*\)=/\1|/p' | "$JQ" -Rn --argjson cur "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.current=\([0-9]*\)$/\1/p' | head -n 1 | grep . || echo 0)" \
+              --arg stale "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.subscription_stale=//p' | head -n 1)" \
+              --arg available "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.available=\([0-9][0-9]*\)$/\1/p' | head -n 1)" \
+              --arg sub "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.subscription=//p' | head -n 1)" \
               --arg revision "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.revision=\([0-9a-f]*\)$/\1/p' | head -n 1)" \
               --arg off "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.countries\.off=//p' | head -n 1)" --arg cross "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.countries\.cross=//p' | head -n 1)" '
-            {ok: true, current: $cur, revision: $revision, countries: {off: ($off | split(" ") | map(select(length == 2))), cross: ($cross == "1")}, servers: [inputs | split("|") | {n: (.[0] | tonumber), name: .[1], host: .[2], port: (.[3] | tonumber? // null), ms: (.[4] | tonumber? // null), current: (.[5] == "1"), why: (.[6] // "")}]}' ;;
+            {ok: true, current: $cur, revision: $revision, subscription: (try ($sub|fromjson) catch null), subscription_stale: ($stale=="1"), available: (try ($available|tonumber) catch null), countries: {off: ($off | split(" ") | map(select(length == 2))), cross: ($cross == "1")}, servers: [inputs | split("|") | {n: (.[0] | tonumber), name: .[1], host: .[2], port: (.[3] | tonumber? // null), ms: (.[4] | tonumber? // null), current: (.[5] == "1"), why: (.[6] // "")}]}' ;;
         error=*) E="$(printf '%s\n' "$TOUT" | tail -n 1)"; E=${E#error=}; case "$E" in *[!a-z0-9_]*) E=helper_failed;; esac; printf '{"ok":false,"error":"%s"}\n' "$E" ;;
         *) echo '{"ok":false,"error":"helper_failed"}' ;;
       esac ;;
@@ -4396,6 +4484,17 @@ if [ "$ACTION" = list-data ]; then
     exit 0
 fi
 
+# Portable sections are read from the same locked writer, never raw config.
+if [ "$ACTION" = portable-settings ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    PS_SECTION=$(qget section)
+    case "$PS_SECTION" in force-vpn|categories|ip-exclusions|auto-mode) ;; *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0;; esac
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    "$CONFIG_HELPER" portable-settings "$PS_SECTION" export 2>/dev/null | tail -n 1 | "$JQ" -ce 'select(.ok == true and (.document|type)=="object")' || echo '{"ok":false,"error":"portable_provenance_unavailable"}'
+    exit 0
+fi
+
 # Explicit adoption is required; names, route/watch state, and unknown groups are not proof.
 if [ "$ACTION" = portable-import ]; then
     header_json
@@ -4429,7 +4528,8 @@ if [ "$ACTION" = portable-import ]; then
     [ -z "$PI_CONFIRM" ] || printf '%s\n' "$PI_CONFIRM" | grep -Eq '^[a-f0-9]{64}$' ||
         { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
     [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
-    PI_OUT=$(printf '%s' "$PI_REQ" | "$JQ" -rj .source | "$CONFIG_HELPER" portable-import "$PI_TARGET" "$PI_CONFIRM" 2>/dev/null)
+    case "$PI_TARGET" in settings:force-vpn|settings:categories|settings:ip-exclusions|settings:auto-mode) PI_OPERATION=portable-settings; PI_TARGET=${PI_TARGET#settings:};; *) PI_OPERATION=portable-import;; esac
+    PI_OUT=$(printf '%s' "$PI_REQ" | "$JQ" -rj .source | "$CONFIG_HELPER" "$PI_OPERATION" "$PI_TARGET" "$PI_CONFIRM" 2>/dev/null)
     PI_LAST=$(printf '%s\n' "$PI_OUT" | tail -n 1)
     case "$PI_LAST" in
       error=*) PI_ERR=${PI_LAST#error=}; case "$PI_ERR" in ''|*[!a-z0-9_]*) PI_ERR=helper_failed ;; esac

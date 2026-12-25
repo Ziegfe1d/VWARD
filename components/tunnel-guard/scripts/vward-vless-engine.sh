@@ -300,27 +300,140 @@ stubs_drop() {
            print }' "$1" > "$1.real" && mv -f "$1.real" "$1"
 }
 
+# The fetcher may return no headers (Entware fallback). Parse only the final,
+# completely framed 2xx block, never an intermediate redirect or HTTP trailer.
+# No raw header, source address, credentials or profile links enter the API.
+subscription_source() { tr -d '\r' < "$1" | awk '!/^#/ && NF {sub(/^[ \t]+/,""); sub(/[ \t]+$/,""); print; exit}'; }
+subscription_metadata() (
+    umask 077
+    sm_hdr=$1 sm_out=$2 sm_src=$3
+    : > "$sm_out.fields"
+    if [ -s "$sm_hdr" ] && [ "$(wc -c < "$sm_hdr")" -le 65536 ]; then
+        LC_ALL=C awk '
+            {sub(/\r$/,"")}
+            /^HTTP\/[0-9.]+ [1-5][0-9][0-9]([ \t]|$)/ {
+                for (k in val) delete val[k]; for (k in seen) delete seen[k]
+                active=($2~/^2/); open=1; ended=0; lastkey=""; next }
+            !open {next}
+            /^$/ {open=0; ended=1; next}
+            !active {next}
+            /^[ \t]/ {if (lastkey!="") delete val[lastkey]; next}
+            {lastkey=""; p=index($0,":"); if(p<2) next; k=tolower(substr($0,1,p-1))
+             if(k!~/^(profile-title|profile-update-interval|support-url|announce|profile-web-page-url|subscription-userinfo)$/) next
+             lastkey=k
+             if(seen[k]++) {delete val[k]; next}
+             v=substr($0,p+1); sub(/^[ \t]+/,"",v); sub(/[ \t]+$/,"",v)
+             if(length(v)>0 && length(v)<=1024 && v!~/[[:cntrl:]]/) val[k]=v }
+            END {if(active && ended) for(k in val) print k "\t" val[k]}' "$sm_hdr" > "$sm_out.fields"
+    fi
+    # Compare display text with all substantial URL path/query/credential tokens.
+    # Do not place the source URL in jq argv, the sidecar or the CGI output.
+    printf '%s' "$sm_src" > "$sm_out.source"
+    "$JQ" -Rnc --rawfile source "$sm_out.source" --argjson updated "$(date +%s)" '
+      def digits: length>0 and all(explode[]; .>=48 and .<=57);
+      def decimal($max): select(digits and length<=16) | tonumber | select(.<=$max);
+      def decoded: if startswith("base64:") then .[7:] as $in | (try ($in|@base64d) catch null)
+        | select(type=="string" and (@base64)==$in) else . end;
+      def safechars: all(explode[]; .>=32 and (. < 127 or . > 159) and (. < 8203 or . > 8207)
+        and (. < 8232 or . > 8238) and (. < 8294 or . > 8297) and .!=65279 and .!=65533);
+      def sourceparts:
+        ($source|split("//")[1:]|join("//")|split("?")) as $u |
+        ($u[0]|split("/")) as $path |
+        [$u[1:][], $path[1:][], ($path[0]|split("@")|.[:-1][])] | [.[] | split("&")[] | split("=")[] | split(":")[] | select(length>=6)];
+      def nonsecret: . as $v | select(($v|contains($source)|not) and (sourceparts | all(.[]; . as $token | $v | contains($token) | not)));
+      def textfield($max): decoded | select(length>0 and length<=$max and safechars)
+        | nonsecret | select((ascii_downcase | contains("://") or contains("www.") or contains("token=") or contains("password="))|not);
+      def link: select(length<=256 and startswith("https://") and safechars) | nonsecret
+        | . as $v | .[8:] | split("/") as $parts | $parts[0] as $host |
+        select(($host|split(".")|length)>=2 and ($host|split(".")|all(.[]; length>0 and length<=63 and (startswith("-")|not) and (endswith("-")|not)
+           and all(explode[]; (.>=65 and .<=90) or (.>=97 and .<=122) or (.>=48 and .<=57) or .==45)))
+           and ($host|split(".")|last|ascii_downcase | length>=2 and all(explode[]; .>=97 and .<=122)))
+        | select(all($parts[1:][]; length<=48 and .!="." and .!=".." and
+             all(explode[]; (.>=65 and .<=90) or (.>=97 and .<=122) or (.>=48 and .<=57) or .==45 or .==95 or .==46)))
+        | select(if ($host|ascii_downcase)=="t.me" then (($parts|length)==2 and ($parts[1]|length)>=4 and
+               ($parts[1]|length)<=32 and ($parts[1]|ascii_downcase|startswith("joinchat")|not) and
+               ($parts[1]|explode|all(.[]; (.>=65 and .<=90) or (.>=97 and .<=122) or (.>=48 and .<=57) or .==95)))
+             else all($parts[1:][]; (ascii_downcase|IN("","support","help","contact","contacts","status","news","faq","account","profile","en","ru")))
+             end)
+        | $v;
+      def message: decoded | select(length>0 and length<=384 and safechars) | nonsecret
+        | select((ascii_downcase | contains("token=") or contains("password="))|not)
+        | select(split(" ")| all(.[]; if contains("://") then ([link]|length)==1 else true end));
+      def amount($key;$max): (.userinfo // "" |split(";")|map(split("=") | select(length==2) |
+           map(split(" ")|map(select(length>0))|join(" ")) )|map(select(.[0]==$key))) as $a |
+           select(($a|length)==1) | $a[0][1] | decimal($max);
+      reduce inputs as $line ({}; ($line | split("\t")) as $p | .[$p[0]]=$p[1]) |
+      .userinfo=.["subscription-userinfo"] |
+      {updated:$updated,title:([.["profile-title"] // ""|textfield(64)][0]),
+       announce:([.announce // ""|message][0]),support:([.["support-url"] // ""|link][0]),
+       web:([.["profile-web-page-url"] // ""|link][0]),
+       hours:([.["profile-update-interval"] // ""|decimal(720)|select(.>0)][0]),
+       upload:([amount("upload";4503599627370495)][0]),download:([amount("download";4503599627370495)][0]),
+       total:([amount("total";9007199254740991)][0]),expire:([amount("expire";253402300799)|select(.>0)][0])}
+       | with_entries(select(.value!=null))' < "$sm_out.fields" > "$sm_out"
+    sm_rc=$?
+    rm -f "$sm_out.fields" "$sm_out.source"
+    return "$sm_rc"
+)
+# Key includes the private source, never sent to the panel. A recycled slot or
+# changed subscription cannot accidentally display the previous owner's data.
+remember_subscription() (
+    [ -s "$3.meta" ] || return 0
+    umask 077
+    ss=$(subscription_source "$2"); [ -n "$ss" ] || return 0
+    [ "$(printf '%s' "$ss" | sha256sum | cut -d' ' -f1)" = "$(cat "$3.origin" 2>/dev/null)" ] || return 0
+    { cat "$3.origin"; cat "$3.meta"; } > "$3.record" && replace_private "$3.record" "$ENGINE_ETC/v$1.subscription" || return 1
+    # Notify once for this expiry, not for each poll. Keep a single small receipt
+    # per slot in runtime storage (never one filename per provider timestamp).
+    exp=$("$JQ" -r '.expire // empty' "$3.meta")
+    [ -n "$exp" ] && awk -v e="$exp" -v now="$(date +%s)" 'BEGIN{exit !(e>now && e-now<=259200)}' || return 0
+    mkdir -p "$ENGINE_RUN" || return 0
+    gate="$ENGINE_RUN/v$1.warn.lock"; sent="$ENGINE_RUN/v$1.warned"
+    if ! mkdir "$gate" 2>/dev/null; then
+        [ -z "$(find "$gate" -mmin +5 2>/dev/null)" ] || rmdir "$gate" 2>/dev/null
+        return 0
+    fi
+    trap 'rmdir "$gate" 2>/dev/null || :' EXIT
+    receipt="$(cat "$3.origin") $exp"
+    [ "$(cat "$sent" 2>/dev/null)" != "$receipt" ] || return 0
+    [ -n "${4:-}" ] && printf '%s\n' "$receipt" > "$3.receipt" && replace_private "$3.receipt" "$sent" || return 0
+    bell warn "Скоро истекает подписка VLESS" "До окончания подписки туннеля «{t}» осталось не более трёх суток." "$4" || :
+)
+public_subscription() (
+    file="$ENGINE_ETC/v$1.subscription"
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$ENGINE_ETC/v$1.src" ] && [ "$(wc -c < "$file")" -le 4096 ] || exit 0
+    ss=$(subscription_source "$ENGINE_ETC/v$1.src"); case "$ss" in https://*|http://*) ;; *) exit 0;; esac
+    { read -r hash && IFS= read -r record; } < "$file" || exit 0
+    [ "$hash" = "$(printf '%s' "$ss" | sha256sum | cut -d' ' -f1)" ] || exit 0
+    printf 'info.subscription=%s\n' "$record"
+)
+
 # links FILE OUT: the vless:// and trojan:// links of FILE, or of the subscription it names
 # (base64 or plain), the provider's notes left out (stubs_drop). 4: the subscription ran out -
 # only notes came, or its own «subscription-userinfo» says the date is past.
 links() {
     lk_exp= lk_title=
-    src=$(tr -d '\r' < "$1" | grep -v '^#' | awk 'NF {sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); print; exit}')
+    src=$(subscription_source "$1")
+    rm -f "$2.meta" "$2.origin"
     case "$src" in
         vless://*|trojan://*) tr -d '\r' < "$1" | awk '/^(vless|trojan):\/\// {print $1}' > "$2" ;;
         https://*|http://*)
+            [ "${#src}" -le 4096 ] || return 2
             printf '%s\n' "$src" | grep -Eq '^https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$' || return 2
             rm -f "$2.hdr"
-            get -fsSL --connect-timeout 10 --max-time 30 --max-filesize 1048576 -A "VWARD" \
-                -D "$2.hdr" -o "$2.raw" "$src" 2>/dev/null || { rm -f "$2.hdr"; return 3; }
-            lk_exp=$(tr -d '\r' < "$2.hdr" 2>/dev/null | awk 'tolower($1) == "subscription-userinfo:" {
-                n = split($0, a, ";"); for (i = 1; i <= n; i++) if (a[i] ~ /expire=[0-9]+/) { sub(/.*expire=/, "", a[i]); e = a[i] + 0 } }
-                END { if (e) print e }')
-            # The subscription's own name («profile-title», plain or «base64:…»): the tunnel's
-            # name in Keenetic, not the first server's (owner 2026-10-18).
-            lk_title=$(tr -d '\r' < "$2.hdr" 2>/dev/null | awk 'tolower($1) == "profile-title:" {sub(/^[^:]*:[ \t]*/, ""); print; exit}')
-            case "$lk_title" in base64:*) lk_title=$(printf '%s' "${lk_title#base64:}" | { base64 -d 2>/dev/null || openssl base64 -d -A 2>/dev/null; }) ;; esac
-            lk_title=$(printf '%s' "$lk_title" | tr -d '|"\\\000-\037' | cut -c1-48)
+            # Keep the subscription address out of native curl argv; its config and
+            # any redirect headers are inside the private scratch directory.
+            (umask 077; printf 'url = "%s"\n' "$src" > "$2.fetch") || return 3
+            case "$src" in https:*) lk_proto='=https' ;; *) lk_proto='=http,https' ;; esac
+            (ulimit -f 2048 || exit 1
+             get -fsSL --proto "$lk_proto" --max-redirs 5 --connect-timeout 10 --max-time 30 --max-filesize 1048576 -A "VWARD" \
+                -D "$2.hdr" -o "$2.raw" --config "$2.fetch") 2>/dev/null || { rm -f "$2.hdr" "$2.fetch"; return 3; }
+            rm -f "$2.fetch"
+            if subscription_metadata "$2.hdr" "$2.meta" "$src"; then
+                printf '%s' "$src" | sha256sum | cut -d' ' -f1 > "$2.origin"
+                lk_exp=$("$JQ" -r '.expire // empty' "$2.meta")
+                lk_title=$("$JQ" -r '.title // empty' "$2.meta" | tr -d '|"\\')
+            else rm -f "$2.meta" "$2.hdr"; return 3; fi
             rm -f "$2.hdr"
             if grep -Eq '(vless|trojan)://' "$2.raw"; then tr -d '\r' < "$2.raw"
             else tr -d '\r\n ' < "$2.raw" | { base64 -d 2>/dev/null || openssl base64 -d -A 2>/dev/null; } | tr -d '\r'; fi |
@@ -333,7 +446,7 @@ links() {
     stubs_drop "$2"
     # Only notes, or the date past: the subscription ran out (a date of 0 is «no end»).
     [ -s "$2" ] || return 4
-    case "${lk_exp:-}" in ''|0|*[!0-9]*) ;; *) [ "$lk_exp" -gt "$(date +%s)" ] || return 4 ;; esac
+    case "${lk_exp:-}" in ''|0|*[!0-9]*) ;; *) awk -v e="$lk_exp" -v now="$(date +%s)" 'BEGIN {exit !(e>now)}' || return 4 ;; esac
     lk_exp=
     [ "$lk_n" -gt 0 ]
 }
@@ -890,6 +1003,7 @@ op_add() {
 # is: when it stops answering, failover moves the tunnel to another server of it.
     (umask 077; grep -v '^#server=' "$file" > "$ENGINE_ETC/v$n.src" && cp "$TMPD/links" "$ENGINE_ETC/v$n.links" &&
         echo "${idx:-1}" > "$ENGINE_ETC/v$n.idx") 2>/dev/null || rm -f "$ENGINE_ETC/v$n.src"
+    remember_subscription "$n" "$ENGINE_ETC/v$n.src" "$TMPD/links" "$name" || :
     log "added $name slot=$n server=$host:$port"
     printf 'info.name=%s\n' "$name"
     [ "$nohs" = 0 ] || printf 'info.handshake=none\n'
@@ -904,7 +1018,7 @@ op_remove() {
     stop_one "$n"
     ndm "no interface $1" && ndm "system configuration save" || die router_rejected
     rm -f "$ENGINE_ETC/v$n.json" "$ENGINE_ETC/v$n.off" "$ENGINE_RUN/v$n.err" "$ENGINE_ETC/v$n.src" "$ENGINE_ETC/v$n.links" \
-        "$ENGINE_ETC/v$n.idx" "$ENGINE_ETC/v$n.applied" "$ENGINE_ETC/v$n.countries" "$ENGINE_RUN/v$n.fails" "$ENGINE_RUN/v$n.failover.at"
+        "$ENGINE_ETC/v$n.idx" "$ENGINE_ETC/v$n.applied" "$ENGINE_ETC/v$n.subscription" "$ENGINE_RUN/v$n.warned" "$ENGINE_ETC/v$n.countries" "$ENGINE_RUN/v$n.fails" "$ENGINE_RUN/v$n.failover.at"
     awk -F'\t' -v p="$1" '$2 != p' "$TUNNELS" > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
     log "removed $1"
     echo "result=changed"
@@ -1286,6 +1400,7 @@ expired_wait() {
     [ -n "$(find "$ENGINE_RUN/v$1.expired" -mmin +"${VWARD_VLESS_EXPIRED_EVERY:-30}" 2>/dev/null)" ] || return 0
     ew_t=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || return 0
     links "$ENGINE_ETC/v$1.src" "$ew_t/links"; ew_rc=$?
+    case "$ew_rc" in 0|4) remember_subscription "$1" "$ENGINE_ETC/v$1.src" "$ew_t/links" "$2" || :;; esac
     case "$ew_rc" in
         0) cache_links "$1" "$ew_t/links" "$2" || { rm -rf "${ew_t:?}"; return 0; }
            rm -rf "${ew_t:?}"; sub_state "$1" "$2" 0; return 1 ;;
@@ -1301,14 +1416,20 @@ tunnel_links() {
     n=$(printf '%s' "$row" | cut -f1)
     [ -s "$ENGINE_ETC/v$n.src" ] || [ -s "$ENGINE_ETC/v$n.links" ] || die no_source 64
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
-    tl_rc=1
+    tl_rc=1 tl_refresh_failed=0
     # The Panel's server list reads the copy made within 6 hours (TL_CACHED=1): the subscription is
     # fetched again only when older or asked for («Обновить»), not on every look - up to 30 s and a
     # write to the USB drive each time (owner 12.11.2026, the servers did not load in 20 s).
+    if [ "${TL_PROBE:-0}" = 1 ]; then
+        tl_rev=$(snapshot_links "$n" "$TMPD/links" 2>/dev/null) || die subscription_unavailable
+        return 0
+    fi
     if [ "${TL_CACHED:-0}" = 1 ] && [ -s "$ENGINE_ETC/v$n.links" ] && [ -n "$(find "$ENGINE_ETC/v$n.links" -mmin -360 2>/dev/null)" ]; then
         tl_rev=$(snapshot_links "$n" "$TMPD/links") && return 0
     fi
     [ ! -s "$ENGINE_ETC/v$n.src" ] || { links "$ENGINE_ETC/v$n.src" "$TMPD/links"; tl_rc=$?; }
+    case "$tl_rc" in 0|4) remember_subscription "$n" "$ENGINE_ETC/v$n.src" "$TMPD/links" "$1" || die write_failed;; esac
+    case "$tl_rc" in 0|4) : ;; *) tl_refresh_failed=1 ;; esac
     sub_state "$n" "$1" "$tl_rc"
     [ "$tl_rc" != 0 ] || cache_links "$n" "$TMPD/links" "$1" || die write_failed
     tl_rev=$(snapshot_links "$n" "$TMPD/links" 2>/dev/null) || die subscription_unavailable
@@ -1318,14 +1439,14 @@ tunnel_links() {
 # country flag), address, the time a TCP connection to it takes from the router (empty: it does
 # not answer), and which one the tunnel uses now. Never the ids or the subscription's address.
 op_list() {
-    TL_CACHED=1; [ "${2:-}" != fresh ] || TL_CACHED=0
+    TL_PROBE=0; TL_CACHED=1; case "${2:-}" in fresh) TL_CACHED=0 ;; probe) TL_PROBE=1 ;; esac
     tunnel_links "$1"
     cur=0
     if [ ! -d "$ENGINE_RUN/v$n.failover" ]; then
         applied_facts "$n"
         cur=$(find_applied "$1" "$TMPD/links" "$TMPD/match") || cur=0
     fi
-    brief "$TMPD/links" 0 | awk -F '\t' -v cur="$cur" '$1 <= 50 || $1 == cur' > "$TMPD/brief"
+    brief "$TMPD/links" 0 | awk -F '\t' -v cur="$cur" -v count="$TMPD/available" '{n++} $1 <= 50 || $1 == cur {print} END {print n+0 > count}' > "$TMPD/brief"
     tab=$(printf '\t') last=0 k=0
     while IFS= read -r srv; do
         j=${srv%%"$tab"*} srv=${srv#*"$tab"}
@@ -1353,6 +1474,9 @@ op_list() {
         printf 'info.server.%s=%s|%s|%s|%s|%s|%s\n' "$j" "$nm" "$h" "$pt" "$ms" "$([ "$j" = "$cur" ] && echo 1 || echo 0)" "$why"
     done < "$TMPD/brief"
     i=$last
+    printf 'info.available=%s\n' "$(cat "$TMPD/available")"
+    [ "$tl_refresh_failed" = 0 ] || echo info.subscription_stale=1
+    public_subscription "$n"
     co_cross=$(countries_get "$n" cross)
     printf 'info.current=%s\ninfo.revision=%s\ninfo.servers=%s\ninfo.countries.off=%s\ninfo.countries.cross=%s\n' "$cur" "$tl_rev" "$i" "$(countries_get "$n" off)" "${co_cross:-0}"
     echo "result=checked"
@@ -1432,6 +1556,8 @@ op_failover() {
     slot_operation_lock "$n" "$1" || { echo "result=unchanged"; return 0; }
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     links "$ENGINE_ETC/v$n.src" "$TMPD/links"; fo_rc=$?
+    # The optional display metadata must never stop recovery of a working VPN.
+    case "$fo_rc" in 0|4) remember_subscription "$n" "$ENGINE_ETC/v$n.src" "$TMPD/links" "$1" || log "subscription metadata unavailable during failover";; esac
     sub_state "$n" "$1" "$fo_rc"
     if [ "$fo_rc" = 4 ]; then
         # Every server refuses an expired subscription: none is tried, the tunnel stays as it is.
@@ -1800,7 +1926,7 @@ op_adoption_retire() {
         adoption_journal "$1" "$2" && [ -f "$av_off" ] && [ ! -L "$av_off" ] && [ -O "$av_off" ] &&
           [ "$(cat "$av_off")" = "$av_token" ] || die adoption_unverified 75
         (umask 077; : > "$av_inventory.new") || die write_failed
-        for av_suffix in json applied off src links idx countries; do
+        for av_suffix in json applied off src links idx countries subscription; do
             av_leaf=v$av_slot.$av_suffix; av_path=$ENGINE_ETC/$av_leaf
             [ -e "$av_path" ] || [ -L "$av_path" ] || continue
             [ -f "$av_path" ] && [ ! -L "$av_path" ] && [ -O "$av_path" ] || die adoption_unverified 75
@@ -1816,15 +1942,15 @@ op_adoption_retire() {
     awk -v slot="v$av_slot." '
         NF!=2||length($1)!=64||$1~/[^0-9a-f]/||seen[$2]++ {bad=1}
         index($2,slot)!=1 {bad=1}
-        {k=substr($2,length(slot)+1); if(k!~/^(json|applied|off|src|links|idx|countries)$/)bad=1; req[k]=1}
-        END{exit !(NR>=3&&NR<=7&&!bad&&req["json"]&&req["applied"]&&req["off"])}' "$av_inventory" || die adoption_unverified 75
+        {k=substr($2,length(slot)+1); if(k!~/^(json|applied|off|src|links|idx|countries|subscription)$/)bad=1; req[k]=1}
+        END{exit !(NR>=3&&NR<=8&&!bad&&req["json"]&&req["applied"]&&req["off"])}' "$av_inventory" || die adoption_unverified 75
     while read -r av_hash av_leaf; do
         av_path=$ENGINE_ETC/$av_leaf
         [ -e "$av_path" ] || [ -L "$av_path" ] || continue
         [ -f "$av_path" ] && [ ! -L "$av_path" ] && [ -O "$av_path" ] &&
           [ "$(sha256_of "$av_path")" = "$av_hash" ] || die adoption_unverified 75
     done < "$av_inventory"
-    for av_suffix in json applied off src links idx countries; do
+    for av_suffix in json applied off src links idx countries subscription; do
         av_leaf=v$av_slot.$av_suffix; av_path=$ENGINE_ETC/$av_leaf
         [ -e "$av_path" ] || [ -L "$av_path" ] || continue
         av_hash=$(awk -v n="$av_leaf" '$2==n{print $1}' "$av_inventory")

@@ -165,6 +165,8 @@ if command -v busybox >/dev/null 2>&1; then
 fi
 python3 tests/repository/check-awg-engine.py || fail "Tunnel engine (AmneziaWG)"
 python3 tests/repository/check-vless-engine.py || fail "VLESS engine (Xray)"
+python3 tests/repository/check-vless-subscription-profile.py || fail "VLESS subscription metadata real CGI/engine"
+node tests/repository/check-vless-subscription-ui.js || fail "VLESS subscription header UI"
 python3 tests/repository/check-vless-switch-interruption.py || fail "VLESS interrupted switch restores only the verified prior slot"
 python3 tests/repository/check-vless-wan-proof.py || fail "No automatic restart with unknown or non-independent WAN"
 python3 tests/repository/check-diag-running.py || fail "Panel diagnostics see running scripts with any grep"
@@ -314,6 +316,8 @@ python3 tests/repository/check-console-portable-import-preview.py || fail "Panel
 python3 tests/repository/check-console-portable-import.py || fail "Panel settings: confirmed native import transaction"
 python3 tests/repository/check-console-portable-import-stock.py || fail "Stock portable import applies only after confirmation and independent readback"
 python3 tests/repository/check-console-portable-import-preview-ui.py || fail "Panel settings: portable import preview interactivity"
+python3 tests/repository/check-console-portable-settings.py || fail "Secret-free portable settings with explicit preview and confirmation"
+node tests/repository/check-portable-visual.cjs || fail "Portable local appearance preview and rollback"
 python3 tests/repository/check-console-cleanup.py || fail "Cleanup and settings reset"
 python3 tests/repository/check-console-list-edit.py || fail "Clearing and deleting lists"
 python3 tests/repository/check-console-ai.py || fail "AI services and Smart DNS without AdGuard Home"

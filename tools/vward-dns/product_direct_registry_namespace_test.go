@@ -29,7 +29,7 @@ import (
 // The native RCI schema is modeled by a real loopback HTTP server; producer,
 // local interface/ARP reads, durable enrollment, registry lease, filters,
 // client sockets and metrics are actual implementation entrypoints.
-func testRegistryRenewalNamespace(t *testing.T, router netip.Addr, iface, pid, ns, src, mac string) {
+func testRegistryRenewalNamespace(t *testing.T, router netip.Addr, iface, peerIf, pid, ns, src, mac string) {
 	t.Helper()
 	ctx := context.Background()
 	here, e := os.Readlink("/proc/self/ns/net")
@@ -185,8 +185,8 @@ func testRegistryRenewalNamespace(t *testing.T, router netip.Addr, iface, pid, n
 			t.Fatal(string(out), e)
 		}
 	}
-	cli("ip", "addr", "add", fmt.Sprintf("%s/%d", alias, prefix.Bits()), "dev", "vwardpeer")
-	defer cli("ip", "addr", "del", fmt.Sprintf("%s/%d", alias, prefix.Bits()), "dev", "vwardpeer")
+	cli("ip", "addr", "add", fmt.Sprintf("%s/%d", alias, prefix.Bits()), "dev", peerIf)
+	defer cli("ip", "addr", "del", fmt.Sprintf("%s/%d", alias, prefix.Bits()), "dev", peerIf)
 	cli("ping", "-I", alias.String(), "-c", "1", "-W", "2", router.String())
 	hotspot.Store(alias.String())
 	ask(alias.String(), proxy.ProtoTCP, dns.RcodeSuccess) // before native lease refresh, unknown gets base

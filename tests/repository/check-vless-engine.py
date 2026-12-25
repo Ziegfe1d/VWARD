@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "$*" >> "{tmp}/curl.log"
 out=; dev=; url=; format=
 hdr=
-while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -D) hdr=$2; shift ;; -w) format=$2; shift ;; --interface) dev=$2; shift ;; http*|telnet://*) url=$1 ;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -D) hdr=$2; shift ;; --config) url=$(sed -n 's/^url = "\\(.*\\)"$/\\1/p' "$2"); shift ;; -w) format=$2; shift ;; --interface) dev=$2; shift ;; http*|telnet://*) url=$1 ;; esac; shift; done
 [ "$url" != http://1.1.1.1/cdn-cgi/trace ] || [ ! -e "{tmp}/primary-unverified.$dev" ] || exit 132
 case "$url" in
     telnet://*) exit 1 ;;
@@ -487,7 +487,13 @@ exit 2
         fail("the subscription is kept root-only with the server's number")
     (tmp / "ok.203.0.113.11").unlink()
     (tmp / "ok.203.0.113.12").write_text(""); (tmp / "ok.203.0.113.13").write_text("")
+    # An unexpected directory at the optional metadata path must not stop actual failover.
+    meta = etc / f"v{sn}.subscription"
+    meta.unlink(missing_ok=True); meta.mkdir(); (meta / "keep").write_text("foreign")
     out = engine("failover", tn)
+    if (meta / "keep").read_text() != "foreign":
+        fail("failover altered an unexpected metadata directory")
+    shutil.rmtree(meta)
     if out != ["info.server=3", "info.host=203.0.113.13:443", "result=changed"]:
         fail(f"failover to the other German server: {out}")
     if f"{tn}\t203.0.113.13:443\tde-vless" not in (etc / "tunnels.tsv").read_text() or (etc / f"v{sn}.idx").read_text().strip() != "3":

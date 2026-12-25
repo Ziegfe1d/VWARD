@@ -613,7 +613,7 @@ routing_operation_check() {
         list-domain)
             routing_scope_check group "${ARG1:-}"
             routing_scope_check domain "${ARG3:-}" ;;
-        portable-import|list|domain-category|service|service-category|services-refresh|service-recover|ai|policy-group|ip-category|\
+        portable-settings|portable-import|list|domain-category|service|service-category|services-refresh|service-recover|ai|policy-group|ip-category|\
         smartdns-server|smartdns-store|smartdns-keenetic|smartdns-guard|adaptive-mode|classifier|\
         tunnel|tunnel-delete|tunnel-subnet|tunnel-conf|vless-server|tunnel-guard|tunnel-auto|\
         tunnel-return|tunnel-fallback|backup-restore|reset|cleanup|agh-component|module-component|\
@@ -963,6 +963,84 @@ op_portable_import() {
         portable_list_plan_json) || die portable_plan_invalid 64
     printf '%s\n' "$pi_plan" | "$CORE_BIN" portable-import "$pi_confirm" "$pi_owner" "$CORE_JOURNAL" ||
         die helper_failed
+}
+
+# Portable v1 settings are intentionally one local policy per transaction. Never
+# import tunnel IDs, service claims, DNS endpoints, native snapshots or secrets.
+op_portable_settings() {
+    ps_kind=$1 ps_token=$2
+    case "$ps_kind" in force-vpn) ps_file=$FORCE_FILE;; categories) ps_file=$CATEGORY_FILE;; ip-exclusions) ps_file=$IP_EXCLUDED;; auto-mode) ps_file=$ADAPTIVE_PER_DOMAIN;; *) die invalid_operation 64;; esac
+    edit_lock
+    routing_recovery_check
+    # Existing pending native/DoH state must not be bypassed by local import.
+    service_pending_check
+    [ ! -L "$ps_file" ] || die portable_provenance_unavailable 75
+    if [ -e "$ps_file" ]; then
+        [ -f "$ps_file" ] && [ -O "$ps_file" ] && [ -r "$ps_file" ] && [ "$(wc -c < "$ps_file")" -le 131072 ] || die portable_provenance_unavailable 75
+        case $(ls -ldn "$ps_file" | cut -c1-10) in -rw-------|-rw-r-----|-rw-r--r--|-r--------|-r--r--r--) ;; *) die portable_provenance_unavailable 75;; esac
+        ps_stamp=$(sha256sum < "$ps_file") || die portable_provenance_unavailable 75
+    else ps_stamp=absent; fi
+    case "$ps_kind" in
+      force-vpn) ps_rows=$(awk '{sub(/#.*/,"");if(NF>1)bad=1;if(NF==1)print tolower($1)} END{exit bad}' "$ps_file" 2>/dev/null) || { [ ! -e "$ps_file" ] || die portable_provenance_unavailable 75; }; ps_current=$(printf '%s\n' "$ps_rows" | "$JQ" -Rsc '[split("\n")[]|select(length>0)]|sort|unique') || die portable_provenance_unavailable 75;;
+      ip-exclusions)
+        ps_index="$POLICY_STATE/catalog.index"
+        [ -f "$ps_index" ] && [ ! -L "$ps_index" ] && [ -O "$ps_index" ] && [ "$(wc -c < "$ps_index")" -le 262144 ] || die config_unavailable 75
+        ps_catalog_stamp=$(sha256sum < "$ps_index") || die config_unavailable 75
+        ps_known=$(awk -F'|' 'NF>=2 {print $1}' "$ps_index" | "$JQ" -Rsc '[split("\n")[]|select(length>0)]|sort|unique') || die config_unavailable 75
+        ps_rows=''; [ ! -e "$ps_file" ] || ps_rows=$(cat "$ps_file") || die portable_provenance_unavailable 75
+        ps_current=$(printf '%s\n' "$ps_rows" | "$JQ" -Rsc '[split("\n")[]|select(length>0)]|sort|unique') || die portable_provenance_unavailable 75;;
+      categories) [ -f "$ps_file" ] || die config_unavailable 75
+        ps_current=$(awk -F'|' 'NF>=5 && $1!~/^[[:space:]]*#/ {print $1 "\t" $5}' "$ps_file" | "$JQ" -Rn '[inputs|split("\t")|{id:.[0],enabled:(if .[1]=="1" then true elif .[1]=="0" then false else error("invalid") end)}]|sort_by(.id)') || die portable_provenance_unavailable 75;;
+      auto-mode) ps_current=false; [ ! -e "$ps_file" ] || ps_current=true;;
+    esac
+    ps_validate='def lower: .>=97 and .<=122; def digit: .>=48 and .<=57; def alnum: lower or digit; def domain_label: length>=1 and length<=63 and (explode|(.[0]|alnum) and (.[-1]|alnum) and all(.[];alnum or .==45)); def domain: type=="string" and length>=4 and length<=253 and (split(".")|length>=2 and all(.[];domain_label) and (last|length>=2 and (explode|.[0]|lower))); def category($max;$extended): type=="string" and length>=1 and length<=$max and (explode|(.[0]|alnum) and all(.[];alnum or .==45 or ($extended and (.==46 or .==95)))); def valid: if $kind=="force-vpn" then type=="array" and length<=500 and all(.[];domain) and length==(unique|length) elif $kind=="ip-exclusions" then type=="array" and length<=500 and all(.[];category(64;true)) and length==(unique|length) elif $kind=="categories" then type=="array" and length<=100 and all(.[];type=="object" and keys==["enabled","id"] and (.id|category(40;false)) and (.enabled|type=="boolean")) and length==([.[].id]|unique|length) else type=="boolean" end;'
+    printf '%s' "$ps_current" | "$JQ" -e --arg kind "$ps_kind" "$ps_validate valid" >/dev/null || die portable_provenance_unavailable 75
+    if [ "$ps_token" = export ]; then
+        "$JQ" -cn --arg k "$ps_kind" --argjson v "$ps_current" '{ok:true,document:{format:"vward-portable-settings",version:1,section:$k,value:$v}}'; return
+    fi
+    ps_source=$(head -c 132097) || die invalid_body 64
+    [ "${#ps_source}" -le 131072 ] || die invalid_body 64
+    ps_canon=$(printf '%s' "$ps_source" | "$JQ" -ces --arg kind "$ps_kind" "$ps_validate if length==1 then first else error(\"invalid\") end | select(keys==[\"format\",\"section\",\"value\",\"version\"] and .format==\"vward-portable-settings\" and .version==1 and .section==\$kind and (.value|valid))") || die invalid_body 64
+    [ "$ps_source" = "$ps_canon" ] || die invalid_body 64
+    ps_value=$(printf '%s' "$ps_canon" | "$JQ" -c .value)
+    case "$ps_kind" in
+      ip-exclusions) ps_value=$("$JQ" -cn --argjson a "$ps_current" --argjson b "$ps_value" --argjson known "$ps_known" 'select(($b-$known)==[]) | $a+$b|sort|unique|select(length<=500)') || die invalid_category 64;;
+      force-vpn) ps_value=$("$JQ" -cn --argjson a "$ps_current" --argjson b "$ps_value" '$a+$b|sort|unique|select(length<=500)') || die list_full 64;;
+      categories) ps_value=$("$JQ" -cn --argjson a "$ps_current" --argjson b "$ps_value" 'select(($b|map(.id))-($a|map(.id))==[]) | $a|map(.id as $i | ($b[]|select(.id==$i)) // .)') || die invalid_category 64;;
+    esac
+    ps_digest=$(printf '%s\n' "$ps_kind" "$ps_stamp" "${ps_catalog_stamp:-}" "$ps_canon" "$ps_value" | sha256sum) || die helper_failed
+    ps_digest=${ps_digest%% *}
+    if [ -z "$ps_token" ]; then
+       "$JQ" -cn --arg token "$ps_digest" --argjson before "$ps_current" --argjson after "$ps_value" '{ok:true,result:"preview",token:$token,before:$before,after:$after}'; return
+    fi
+    [ "$ps_digest" = "$ps_token" ] || die portable_provenance_changed 75
+    [ "$ps_current" != "$ps_value" ] || { echo '{"ok":true,"result":"unchanged"}';return; }
+    # Never introduce force entries when the last tunnel is paused or absent.
+    [ "$ps_kind" != force-vpn ] || { load_profile; ps_profile=${VWARD_DEVICE_CONFIG:-$ETC/device.conf}; [ ! -e "${ps_profile%/*}/first-tunnel.paused" ] && [ ! -L "${ps_profile%/*}/first-tunnel.paused" ] || die vpn_waiting 75; }
+    # Single atomic target; the existing backup/verification path remains the recovery source.
+    backup_file "$ps_file" || die backup_failed
+    case "$ps_kind" in
+      ip-exclusions) new_tmp "$ps_file" || die write_failed
+        printf '%s' "$ps_value" | "$JQ" -r '.[]' > "$TMPFILE" || die write_failed;;
+      force-vpn) new_tmp "$ps_file" || die write_failed
+        # Preserve every existing comment, rule and order; only append absent valid rules.
+        { [ ! -f "$ps_file" ] || cat "$ps_file"; printf "\n"; "$JQ" -nr --argjson a "$ps_current" --argjson b "$ps_value" '$b-$a|.[]'; } > "$TMPFILE" || die write_failed;;
+      categories) new_tmp "$ps_file" || die write_failed
+        ps_rows=$(printf '%s' "$ps_value" | "$JQ" -r '.[]|[.id,(if .enabled then "1" else "0" end)]|@tsv') || die write_failed
+        awk -F'|' -v OFS='|' -v changes="$ps_rows" 'BEGIN{n=split(changes,a,"\n");for(i=1;i<=n;i++){split(a[i],v,"\t");m[v[1]]=v[2]}} NF>=5 && $1 in m {$5=m[$1]} {print}' "$ps_file" > "$TMPFILE" || die write_failed;;
+      auto-mode) [ "$ps_value" = true ] || { [ ! -L "$ps_file" ] && [ "$(sha256sum < "$ps_file")" = "$ps_stamp" ] || die portable_provenance_changed 75; rm -f "$ps_file" || die write_failed; [ ! -e "$ps_file" ] || die verification_failed; rm -rf "${VWARD_CONSOLE_CACHE_DIR:-/tmp/vward-console-cache}" 2>/dev/null; audit "portable settings $ps_kind changed"; echo '{"ok":true,"result":"changed"}';return; }
+        new_tmp "$ps_file" || die write_failed; printf '%s\n' per-domain > "$TMPFILE" || die write_failed;;
+    esac
+    ps_expected=$(sha256sum < "$TMPFILE") || die write_failed
+    # Compare exact source again immediately before replacing.
+    ps_now=absent; [ ! -e "$ps_file" ] || ps_now=$(sha256sum < "$ps_file") || die portable_provenance_changed 75
+    [ "$ps_now" = "$ps_stamp" ] && [ ! -L "$ps_file" ] || die portable_provenance_changed 75
+    [ "$ps_kind" != ip-exclusions ] || { [ ! -L "$ps_index" ] && [ "$(sha256sum < "$ps_index")" = "$ps_catalog_stamp" ] || die portable_provenance_changed 75; }
+    install_tmp "$ps_file" 0644 || die write_failed
+    [ "$(sha256sum < "$ps_file")" = "$ps_expected" ] || die verification_failed
+    rm -rf "${VWARD_CONSOLE_CACHE_DIR:-/tmp/vward-console-cache}" 2>/dev/null
+    audit "portable settings $ps_kind changed"
+    echo '{"ok":true,"result":"changed"}'
 }
 
 # ---------- Operations ----------
@@ -4147,7 +4225,7 @@ op_vless_server() {
     [ -x "$VLESS_ENGINE" ] || die engine_unavailable
     case "$2" in OpkgTun[0-9]) ;; *) die invalid_tunnel 64 ;; esac
     case "$1" in
-        servers) case "${3:-}" in ""|fresh) ;; *) die invalid_value 64 ;; esac
+        servers) case "${3:-}" in ""|fresh|probe) ;; *) die invalid_value 64 ;; esac
                 vs_out=$("$VLESS_ENGINE" list "$2" ${3:-} 2>/dev/null) ;;
         # A country on or off, or failover between countries (fix.28.2).
         countries) case "$3:$4" in cross:0|cross:1|--:0|--:1|[A-Z][A-Z]:0|[A-Z][A-Z]:1) ;; *) die invalid_value 64 ;; esac
@@ -8464,6 +8542,7 @@ case "$OP" in
     tunnel-state) op_tunnel_state "$ARG1" "$ARG2" ;;
     tunnel-subnet) op_tunnel_subnet "$ARG1" "$ARG2" "$ARG3" ;;
     list-domain) op_list_domain "$ARG1" "$ARG2" "$ARG3" ;;
+    portable-settings) op_portable_settings "$ARG1" "$ARG2" ;;
     portable-import) op_portable_import "$ARG1" "$ARG2" ;;
     service) op_service "$ARG1" "$ARG2" "$ARG3" "$ARG4" ;;
     service-category) op_service_category "$ARG1" "$ARG2" ;;

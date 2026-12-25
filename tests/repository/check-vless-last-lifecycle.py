@@ -36,6 +36,9 @@ for scenario in os.environ.get("VWARD_TEST_VLESS_CASES","good,pause_lost,resume_
         (ve/"v0.json").write_text(json.dumps({"inbounds":[{"tag":"tun","protocol":"tun","settings":{"name":"opkgtun0"}}],"outbounds":[{"tag":"vless","protocol":"vless"}]}))
         (ve/"v0.applied").write_text(hashlib.sha256((ve/"v0.json").read_bytes()).hexdigest()+"\nfixture.invalid:443\nFixture\n")
         (ve/"tunnels.tsv").write_text("0\tOpkgTun0\tfixture.invalid:443\tFixture\n")
+        # New private subscription metadata must survive pause/resume and be removed on retirement.
+        (ve/"v0.subscription").write_text("a"*64+'\n{"title":"Fixture"}\n')
+        (ve/"v0.subscription").chmod(0o600)
         # tiny real process; no network, no router/production processes
         c=t/"xray.c"; c.write_text('#include <unistd.h>\nint main(void){for(;;)pause();}\n')
         subprocess.run(["cc",str(c),"-o",str(share/"xray")],check=True)
@@ -80,6 +83,7 @@ for scenario in os.environ.get("VWARD_TEST_VLESS_CASES","good,pause_lost,resume_
             assert r.returncode==0 and (etc/"first-tunnel.paused").is_dir(),(scenario,r.stdout,r.stderr,(t/"writes").read_text())
             p.wait(timeout=5)
             assert (ve/"v0.off").read_text()==token+"\n"
+            assert (ve/"v0.subscription").is_file()
             assert (t/"writes").read_text().splitlines().count("interface OpkgTun0 down")==1
             r=provider();assert r.returncode==0 and r.stdout.strip()=="provider-only:eth2.4:",(r.stdout,r.stderr)
             r=engine("supervise");assert r.returncode!=0 and "vpn_waiting" in r.stdout,(r.stdout,r.stderr)
@@ -127,6 +131,7 @@ for scenario in os.environ.get("VWARD_TEST_VLESS_CASES","good,pause_lost,resume_
             assert r.returncode==0 and not (etc/"first-tunnel.pending").exists() and not (etc/"first-tunnel.paused").exists(),(scenario,r.stdout,r.stderr,(t/"writes").read_text())
             assert (t/"saved").read_text()==ns["BASE"] and not (ve/"v0.json").exists() and not (ve/"v0.applied").exists() and not (ve/"v0.off").exists()
             assert (ve/"tunnels.tsv").read_text()=="" and dev.read_text()=="VWARD_SETUP_WAITING_VPN=1\n"
+            assert not (ve/"v0.subscription").exists(), "orphan private subscription metadata after last VLESS retirement"
             assert (t/"writes").read_text().splitlines().count("no interface OpkgTun0")==1
             r=provider();assert r.returncode==0 and r.stdout.strip()=="provider-only:eth2.4:",(r.stdout,r.stderr)
             print(scenario,"verified paused delete / independent saved cleanup / provider-only PASS",flush=True)

@@ -584,6 +584,8 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .fix-steps li.ok::marker{color:var(--ok)}
 .fix-steps li.crit{color:var(--crit)}
 /* VLESS servers by country (fix.28.2) */
+.vless-quota{display:block;width:100%;max-width:12rem;height:0.4rem;margin-top:0.25rem;accent-color:var(--accent)}
+.vless-announce{overflow-wrap:anywhere}
 .vhead{display:flex;align-items:center;gap:8px;padding:10px 8px 10px 16px}
 .vhead .row-main{flex:1;min-width:0;cursor:pointer}
 .vhead .row-main b{display:block}

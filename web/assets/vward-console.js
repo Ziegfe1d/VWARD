@@ -93,6 +93,7 @@ const ICON_PATHS = {
   info: '<circle cx="12" cy="12" r="8"/><path d="M12 11v5"/><path d="M12 8h.01"/>',
   help: '<circle cx="12" cy="12" r="8.5"/><path d="M9.7 9.6a2.4 2.4 0 1 1 3.4 2.2c-.7.3-1.1.9-1.1 1.6v.4"/><path d="M12 16.8h.01"/>',
   pulse: '<path d="M3.5 12h4l2-5 4 10 2-5h5"/>',
+  telegram: '<path d="m3 11 17-7-3 16-6-5-3 3 .6-5.7L17 7l-10 5.2z"/>',
   external: '<path d="M14 4.5h5.5V10"/><path d="M19.5 4.5 11 13"/><path d="M18 13.5V18a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 18V8a1.5 1.5 0 0 1 1.5-1.5H11"/>'
 };
 function iconSvg(name, cls) { return '<svg class="icon' + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + (ICON_PATHS[name] || ICON_PATHS.platform) + '</svg>'; }
@@ -3275,17 +3276,33 @@ const RENDER = {
     const where = !pub.ok ? '—' : pub.mode === 'staged' ? 'не отправляются' : isTrue(s.AUTO_PUBLISH) ? 'автоматически' : 'после подтверждения';
     const recent = a.recent || [], fm = a.filter_metrics;
     const countOk = n => Number.isSafeInteger(n) && n >= 0;
-    const basicObserved = fm && fm.enabled === true && countOk(fm.total) && countOk(fm.blocked) && fm.blocked <= fm.total &&
+    const countObserved = fm && !S.cached.ads && !S.errors.ads && fm.coverage === 'listener_only' && countOk(fm.total) && countOk(fm.blocked) && fm.blocked <= fm.total &&
       countOk(fm.unknown_total) && countOk(fm.unknown_blocked) && fm.unknown_total <= fm.total && fm.unknown_blocked <= fm.unknown_total && fm.unknown_blocked <= fm.blocked;
+    const basicObserved = countObserved && fm.enabled === true && !off;
     const generalObserved = basicObserved && fm.scope === 'global_listener' && /^[a-f0-9]{64}$/.test(fm.generation || '');
+    const multi = countObserved && fm.scope === 'multiple_listeners' && fm.identity === 'unverified' &&
+      fm.unknown_total === fm.total && fm.unknown_blocked === fm.blocked &&
+      countOk(fm.sources_expected) && fm.sources_expected >= 2 && fm.sources_expected <= 3 &&
+      countOk(fm.sources_observed) && fm.sources_observed >= 1 && fm.sources_observed <= fm.sources_expected &&
+      countOk(fm.active_sources) && fm.active_sources <= fm.sources_observed &&
+      countOk(fm.held_sources) && fm.held_sources <= fm.sources_observed - fm.active_sources &&
+      fm.enabled === (fm.active_sources > 0) && (fm.enabled || fm.total === 0);
+    const partialSources = multi && (fm.sources_observed < fm.sources_expected || fm.active_sources < fm.sources_observed);
     const devices = basicObserved && (fm.scope === 'direct_scoped_listener' || generalObserved) && fm.identity === 'direct_binding_partial' && Array.isArray(fm.devices) ? fm.devices : [];
     const directObserved = basicObserved && (fm.scope === 'direct_scoped_listener' || generalObserved) && fm.identity === 'direct_binding_partial' && Array.isArray(fm.devices) && devices.length <= 64 &&
       devices.every(d => d && countOk(d.id) && d.id > 0 && d.id <= 4294967295 && countOk(d.total) && d.total > 0 && countOk(d.blocked) && d.blocked <= d.total) &&
       new Set(devices.map(d => d.id)).size === devices.length && devices.reduce((n,d)=>n+d.total,0) === fm.total-fm.unknown_total && devices.reduce((n,d)=>n+d.blocked,0) === fm.blocked-fm.unknown_blocked;
-    const observed = basicObserved && (directObserved || ((fm.scope === 'scoped_listener' || generalObserved) && fm.identity === 'unverified' && fm.unknown_total === fm.total && fm.unknown_blocked === fm.blocked));
-    const filterHeld = fm && fm.scope === 'global_listener' && fm.coverage === 'listener_only' && fm.generation === 'hold' && fm.enabled === false && fm.identity === 'unverified';
-    const now = filterHeld ? ['warn','Набор правил недоступен. VWARD DNS не пересылает запросы без проверки.'] : legacy ? adsNow(a, s, j, sc, off, runMode) :
-      ['', off ? 'Компонент выключен' : observed ? 'VWARD DNS фильтрует поступившие запросы' : 'Работа фильтра не подтверждена'];
+    const observed = basicObserved && (directObserved || ((fm.scope === 'scoped_listener' || generalObserved || multi) && fm.identity === 'unverified' && fm.unknown_total === fm.total && fm.unknown_blocked === fm.blocked));
+    const hasDirectDevices = directObserved && devices.length > 0;
+    const filterHeld = !off && countObserved && fm.enabled === false && fm.identity === 'unverified' &&
+      ((fm.scope === 'global_listener' && fm.generation === 'hold') || (multi && fm.held_sources > 0));
+    const filterPartHeld = !off && multi && fm.enabled && fm.held_sources > 0;
+    const reportedOff = !off && countObserved && fm.enabled === false && !filterHeld &&
+      ((fm.scope === 'global_listener' && fm.generation === 'off') || fm.scope === 'scoped_listener' || fm.scope === 'direct_scoped_listener' ||
+        (multi && fm.sources_observed === fm.sources_expected));
+    const now = off ? ['', 'Компонент выключен'] : filterHeld ? ['warn','Набор правил недоступен. VWARD DNS не пересылает запросы без проверки.']
+      : filterPartHeld ? ['warn','Часть фильтров VWARD DNS недоступна'] : reportedOff ? ['', 'Фильтр VWARD DNS выключен'] : legacy ? adsNow(a, s, j, sc, off, runMode) :
+      ['', observed ? (partialSources ? 'VWARD DNS: подтверждена часть слушателей' : fm.total === 0 ? 'Фильтр включён, запросов пока нет' : 'VWARD DNS фильтрует поступившие запросы') : 'Работа фильтра не подтверждена'];
     // Order (owner 2026-11-01): VWARD's own check first, then lists and rules, then the blocking
     // check, AdGuard Home - an external program - last.
     return loadError(['ads']) + chainNotice() +
@@ -3295,9 +3312,13 @@ const RENDER = {
           ['Последняя проверка', sc.last_run ? fmtStamp(String(sc.last_run).replace(' ', 'T')) : 'ещё не было', '', 'a-ads', '',
             sc.last_run && sc.unique_allowed != null ? fmtInt(sc.unique_allowed) + ' ' + plural(num(sc.unique_allowed) || 0, 'домен', 'домена', 'доменов') + ' из ' + fmtInt(sc.allowed_records) + ' ' + plural(num(sc.allowed_records) || 0, 'запроса', 'запросов', 'запросов') + ', новых ' + fmtInt(sc.candidates) : ''],
           ['Домены в списке блокировки', fmtInt(c.blocked), '', 'd-blocked', '', 'признаны рекламой или трекерами'],
-          observed ? ['Устройство не определено', fmtInt(fm.unknown_blocked) + ' из ' + fmtInt(fm.unknown_total) + blockedShare(fm.unknown_blocked, fm.unknown_total), '', null, '', 'Только запросы, поступившие в VWARD DNS с момента запуска. Охват всей сети не подтверждён.'] : null,
-          ...(directObserved ? devices.slice().sort((x,y)=>x.id-y.id).map(d=>['Устройство №'+d.id,fmtInt(d.blocked)+' из '+fmtInt(d.total)+blockedShare(d.blocked,d.total),'',null,'','Подтверждённое прямое TCP-подключение в пределах локального DNS']) : []),
-          !observed && !legacy && !off ? ['Статистика по устройствам', 'Источник запроса не подтверждён'] : null,
+          observed ? ['Заблокировано VWARD DNS', fmtInt(fm.blocked) + ' из ' + fmtInt(fm.total) + blockedShare(fm.blocked, fm.total), '', null, '',
+            'С запуска; не вся сеть'] : null,
+          observed && multi ? ['Подтверждённые отчёты', fmtInt(fm.sources_observed) + ' из ' + fmtInt(fm.sources_expected), partialSources ? 'warn' : '', null, '',
+            'Включённых фильтров в подсчёте: ' + fmtInt(fm.active_sources) + '. Неподтверждённые и пересекающиеся пути не суммируются.'] : null,
+          observed && hasDirectDevices ? ['Устройство не определено', fmtInt(fm.unknown_blocked) + ' из ' + fmtInt(fm.unknown_total) + blockedShare(fm.unknown_blocked, fm.unknown_total)] : null,
+          ...(observed && hasDirectDevices ? devices.slice().sort((x,y)=>x.id-y.id).map(d=>['Устройство №'+d.id,fmtInt(d.blocked)+' из '+fmtInt(d.total)+blockedShare(d.blocked,d.total),'',null,'','Подтверждённые прямые DNS-запросы этого устройства']) : []),
+          !hasDirectDevices && !legacy && !off ? ['Статистика по устройствам', 'Источник запроса не подтверждён'] : null,
           ['На проверке', fmtInt(c.review), num(c.review) ? 'warn' : '', 'd-review', '', 'спорные: решение за вами'],
           ['Разрешено', fmtInt(c.allow), '', 'd-allowed', '', 'признаны безопасными'],
           legacy ? ['Правила в AdGuard Home', where, pending ? 'warn' : '', 'd-adspub', '', pending ? 'не опубликовано: ' + pending : ''] : null]) +
@@ -5507,11 +5528,57 @@ function vRow(name, s, off) {
     '<span class="pill ' + (s.current ? 'info' : off ? '' : s.ms != null ? 'ok' : 'crit') + '"' + (s.current || s.ms != null || off ? '' : ' title="' + esc(VSRV_WHY[s.why] || VSRV_WHY.timeout) + '"') + '>' +
     (s.current ? 'Подключён' : off ? 'Страна выключена' : s.ms != null ? s.ms + ' мс' : VSRV_SHORT[s.why] || 'Нет ответа') + '</span></li>';
 }
+function vlessSubscriptionHeader(m, now = Date.now()) {
+  if (!m || typeof m !== 'object') return '';
+  const count = v => Number.isSafeInteger(v) && v >= 0;
+  const stamp = v => count(v) && v > 0 && v <= 253402300799;
+  const rows = [];
+  if (typeof m.title === 'string' && m.title) rows.push(ctrlRow('Подписка', esc(m.title)));
+  if (stamp(m.updated)) rows.push(ctrlRow('Обновлено', esc(fmtTime(m.updated * 1000))));
+  if (count(m.hours) && m.hours) rows.push(ctrlRow('Интервал провайдера', m.hours + ' ч'));
+  const used = count(m.upload) && count(m.download) && count(m.upload + m.download) ? m.upload + m.download : null;
+  if (used !== null) {
+    const limit = count(m.total) ? (m.total ? fmtBytes(m.total) : '∞') : null;
+    rows.push(ctrlRow('Использовано', esc(fmtBytes(used) + (limit === null ? '' : ' / ' + limit)) +
+      (m.total > 0 && count(m.total) ? '<progress class="vless-quota" max="' + m.total + '" value="' +
+        Math.min(used, m.total) + '" aria-label="Использовано трафика"></progress>' : '')));
+  } else {
+    if (count(m.upload)) rows.push(ctrlRow('Отправлено', esc(fmtBytes(m.upload))));
+    if (count(m.download)) rows.push(ctrlRow('Получено', esc(fmtBytes(m.download))));
+    if (count(m.total)) rows.push(ctrlRow('Лимит', m.total ? esc(fmtBytes(m.total)) : '∞'));
+  }
+  if (stamp(m.expire)) {
+    const date = new Date(m.expire * 1000), left = date.getTime() - now;
+    const when = date.toLocaleString('ru-RU', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
+    rows.push(ctrlRow('Срок подписки', esc(when) + (left <= 0 ? ' <span class="pill crit">Истекла</span>' :
+      left <= 3 * 86400000 ? ' <span class="pill warn">До 3 дней</span>' : '')));
+  }
+  function link(raw, label) {
+    if (typeof raw !== 'string' || raw.length > 256 || !/^https:\/\/[a-z\d.-]+(?:\/[a-z\d._/-]*)?$/i.test(raw)) return '';
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'https:' || !u.hostname.includes('.') || u.username || u.password || u.search || u.hash || u.port) return '';
+      return '<a class="kv-ext" href="' + esc(u.href) + '" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">' +
+        esc(label) + ico(u.hostname === 't.me' ? 'telegram' : 'external', 'chev') + '</a>';
+    } catch (_) { return ''; }
+  }
+  const support = link(m.support, 'Открыть'), web = link(m.web, 'Открыть');
+  if (support) rows.push(ctrlRow('Поддержка', support));
+  if (web) rows.push(ctrlRow('Страница провайдера', web));
+  // Provider text is inert, including when it contains markup.
+  return (rows.length ? '<dl class="kv">' + rows.join('') + '</dl>' : '') +
+    (typeof m.announce === 'string' && m.announce ? '<p class="panel-desc vless-announce">' + m.announce.split(/(\s+)/).map(word =>
+      word.startsWith('https://') ? (link(word, word) || esc(word)) : esc(word)).join('') + '</p>' : '');
+}
 function vlessServersPanel(name) {
   const v = VSRV[name];
   // Shown at once when the tunnel's page opens: no button first (owner 2026-10-17).
   if (!v) { setTimeout(() => { if (!VSRV[name]) vlessServers(name); }, 0); return panel('Серверы', empty('Проверка серверов…')); }
-  const head = '<div class="panel-actions">' + btn('vless-servers', 'download', v.busy ? 'Проверяем…' : 'Обновить серверы', '', ' data-name="' + esc(name) + '"' + (v.busy ? ' disabled' : '')) + '</div>';
+  const sub = v.data && v.data.subscription;
+  const named = ' data-name="' + esc(name) + '"' + (v.busy ? ' disabled' : '');
+  const allShown = v.data && v.data.available === (v.data.servers || []).length;
+  const head = '<div class="panel-actions">' + btn('vless-servers', 'download', v.busy ? 'Проверяем…' : sub ? 'Обновить сейчас' : 'Обновить серверы', '', named) +
+    (sub ? btn('vless-server-probe', 'pulse', allShown ? 'Проверить все серверы' : 'Проверить показанные серверы', '', named) : '') + '</div>';
   if (v.busy && !v.data) return panel('Серверы', empty('Проверка серверов…'));
   if (v.error) return panel('Серверы', '<p class="field-warn">' + esc(v.error) + '</p>' + head);
   const d = v.data, off = new Set((d.countries && d.countries.off) || []), all = d.servers || [];
@@ -5540,7 +5607,7 @@ function vlessServersPanel(name) {
     }).join('');
   }
   const currentNote = all.length && !d.current ? '<p class="result-note">Текущий сервер не удалось сопоставить со списком подписки.</p>' : '';
-  return panel('Серверы', view + currentNote + body + head,
+  return panel('Серверы', vlessSubscriptionHeader(sub) + (sub && d.subscription_stale ? '<p class="field-warn">Не удалось обновить подписку. Показаны сохранённые данные.</p>' : '') + (sub ? head : '') + view + currentNote + body + (sub ? '' : head),
     { maturity: 'beta', desc: 'Нажмите на сервер, чтобы подключиться. Выключенную страну VWARD сам не выбирает.' });
 }
 async function vlessCountry(name, code, on) {
@@ -5556,7 +5623,7 @@ async function vlessCountry(name, code, on) {
 async function vlessServers(name, fresh) {
   VSRV[name] = Object.assign(VSRV[name] || {}, { busy: true, error: '' }); render();
   let r;
-  try { r = await apiPost('tunnel-conf', fresh ? { op: 'servers', name: name, fresh: '1' } : { op: 'servers', name: name }); } catch (e) { r = { ok: false, error: e.message }; }
+  try { r = await apiPost('tunnel-conf', fresh === 'probe' ? { op: 'servers', name: name, probe: '1' } : fresh ? { op: 'servers', name: name, fresh: '1' } : { op: 'servers', name: name }); } catch (e) { r = { ok: false, error: e.message }; }
   VSRV[name] = r.ok ? { data: r } : { error: errText(r) };
   render();
 }
@@ -5658,6 +5725,66 @@ function portablePlanPanel(x) {
   return '<div class="panel-actions">' + btn('portable-plan-targets', 'list', 'Список назначения', '', x.busy ? ' disabled' : '') +
     '</div>' + options + plan;
 }
+const PORTABLE_SECTIONS = {'force-vpn':'Принудительные VPN-домены (только добавление)',categories:'Категории автоподбора','ip-exclusions':'Исключения IP-категорий (только добавление)','auto-mode':'Режим автоподбора',visual:'Внешний вид панели'};
+// These are display preferences only; never export arbitrary localStorage.
+const PORTABLE_VISUAL_KEYS = {theme:'vward-theme',tabs:'vward-tabs',cardOrder:'vward-card-order',hiddenCards:'vward-card-hidden',cardView:'vward-card-view',logOrder:'vward-log-order',logCount:'vward-log-n',logView:'vward-log-view'};
+function portableVisualCurrent() { return {theme,tabs:[...tabIds],cardOrder:[...cardOrder],hiddenCards:[...hiddenCards],cardView,logOrder:logNewest?'newest':'oldest',logCount:logN,logView:logImportant?'important':'all'}; }
+function portableVisualValid(v) {
+  const list=(a,allowed,max)=>Array.isArray(a)&&a.length<=max&&a.every(x=>typeof x==='string'&&allowed.includes(x))&&new Set(a).size===a.length;
+  return portableKeys(v,Object.keys(PORTABLE_VISUAL_KEYS))&&['system','time','light','dark'].includes(v.theme)&&list(v.tabs,PAGES.map(p=>p.id).filter(k=>k!=='logs'),TAB_MAX)&&v.tabs.length>0&&list(v.cardOrder,CARD_IDS,CARD_IDS.length)&&v.cardOrder.length===CARD_IDS.length&&list(v.hiddenCards,CARD_IDS,CARD_IDS.length)&&['grid','list'].includes(v.cardView)&&['newest','oldest'].includes(v.logOrder)&&LOG_STEPS.includes(v.logCount)&&['important','all'].includes(v.logView);
+}
+function portableVisualSnapshot() { return Object.fromEntries(Object.entries(PORTABLE_VISUAL_KEYS).map(([field,key])=>[field,localStorage.getItem(key)])); }
+function portableVisualWrite(v,before) {
+  if(!portableVisualValid(v)||JSON.stringify(portableVisualSnapshot())!==JSON.stringify(before))throw Error('Настройки изменились.');
+  // Recheck each write and restore the exact previous raw values on failure.
+  const changed=[];
+  try { for(const [field,key] of Object.entries(PORTABLE_VISUAL_KEYS)) {
+    if(localStorage.getItem(key)!==before[field])throw Error();
+    const val=JSON.stringify(v[field]);changed.push([field,key,val]);localStorage.setItem(key,val);
+    if(localStorage.getItem(key)!==val)throw Error();
+  }} catch(e) { let restored=true;for(const [field,key,val] of changed.reverse()) {
+    try {const actual=localStorage.getItem(key);if(actual===before[field])continue;if(actual!==val){restored=false;continue;}if(before[field]===null)localStorage.removeItem(key);else localStorage.setItem(key,before[field]);if(localStorage.getItem(key)!==before[field])restored=false;}catch(err){restored=false;}
+  } throw Error(restored?'Настройки не сохранены.':'Сохранение прервано; проверьте настройки вида.'); }
+  theme=v.theme;tabIds=[...v.tabs];cardOrder=[...v.cardOrder];hiddenCards=[...v.hiddenCards];cardView=v.cardView;logNewest=v.logOrder==='newest';logN=v.logCount;logImportant=v.logView==='important';applyTheme();
+}
+function portableSettingsValidate(o) {
+  if (!portableKeys(o,['format','version','section','value']) || o.format !== 'vward-portable-settings' || o.version !== 1 || !Object.prototype.hasOwnProperty.call(PORTABLE_SECTIONS,o.section)) throw Error('Неподдерживаемый формат настроек.');
+  const v=o.value;
+  if(o.section==='visual'&&!portableVisualValid(v) || o.section==='ip-exclusions'&&(!Array.isArray(v)||v.length>500||!v.every(x=>typeof x==='string'&&/^[a-z0-9][a-z0-9._-]{0,63}$/.test(x))||new Set(v).size!==v.length))throw Error('Неподдерживаемые значения настроек.');
+  if (o.section==='force-vpn' && (!Array.isArray(v)||v.length>500||!v.every(portableDomain)||new Set(v).size!==v.length) || o.section==='categories' && (!Array.isArray(v)||v.length>100||!v.every(x=>portableKeys(x,['id','enabled'])&&/^[a-z0-9][a-z0-9-]{0,39}$/.test(x.id)&&typeof x.enabled==='boolean')||new Set(v.map(x=>x.id)).size!==v.length) || o.section==='auto-mode' && typeof v!=='boolean') throw Error('Неподдерживаемые значения настроек.');
+  return o;
+}
+async function portableSettingsExport(section) {
+  if (!Object.prototype.hasOwnProperty.call(PORTABLE_SECTIONS,section)) return;
+  if(section==='visual'){try{const file=portableSettingsValidate({format:'vward-portable-settings',version:1,section,value:portableVisualCurrent()});download('vward-settings-visual-'+today()+'.json',JSON.stringify(file,null,2)+'\n','application/json;charset=utf-8');portableState={info:'Файл экспорта подготовлен.'};}catch(e){portableState={info:'Экспорт настроек вида недоступен.'};}render();return;}
+  const ticket=++portableEpoch; portableState={busy:true,info:'Читаем настройки…'}; render();
+  try { const r=await apiGet('portable-settings',{section}); if(ticket!==portableEpoch)return;
+    if(!r||!r.ok)throw Error(); const file=portableSettingsValidate(r.document);
+    download('vward-settings-'+section+'-'+today()+'.json',JSON.stringify(file,null,2)+'\n','application/json;charset=utf-8'); portableState={info:'Файл экспорта подготовлен.'};
+  } catch(e) { if(ticket!==portableEpoch)return; portableState={info:'Экспорт настроек недоступен.'}; }
+  render();
+}
+async function portableSettingsApply(apply) {
+  const x=portableState; if(!x||!x.settings||x.busy||(apply&&!x.token))return;
+  const settings=x.settings;
+  if(settings.section==='visual'){try{if(apply){portableVisualWrite(settings.value,x.visualBefore);portableState={info:'Настройки вида сохранены.'};}else portableState={settings,token:'visual',before:portableVisualCurrent(),after:settings.value,visualBefore:portableVisualSnapshot(),info:'Предпросмотр готов. Настройки не изменены.'};}catch(e){portableState={settings,info:e.message||'Настройки вида не сохранены.'};}render();return;}
+  const ticket=++portableEpoch;
+  portableState={settings,busy:true,info:apply?'Сохраняем настройки…':'Сравниваем настройки…'}; render();
+  try { const r=await apiJson(await apiFetch(API+'?action=portable-import',{method:'POST',headers:{'Content-Type':'application/json','X-VWARD-Request':'console'},body:JSON.stringify({confirm:apply?x.token:'',source:JSON.stringify(settings),target:'settings:'+settings.section})}));
+    if(ticket!==portableEpoch)return; if(!r||!r.ok)throw Error();
+    if(!apply&&r.result==='preview'&&/^[a-f0-9]{64}$/.test(r.token)) {
+      portableSettingsValidate({...settings,value:r.before});portableSettingsValidate({...settings,value:r.after});
+      portableState={settings,token:r.token,before:r.before,after:r.after,info:'Предпросмотр готов. Настройки не изменены.'};
+    } else if(apply&&['changed','unchanged'].includes(r.result)) { portableState={info:r.result==='changed'?'Настройки сохранены.':'Настройки не изменились.'};  }
+    else throw Error();
+  } catch(e) { if(ticket!==portableEpoch)return;portableState={settings,info:'Настройки не подтверждены. Повторите сверку.'}; }
+  render();
+}
+function portableSettingsPanel(x) {
+  if(!x.settings)return '';
+  const show=v=>typeof v==='boolean'?(v?'По доменам':'По сервису'):JSON.stringify(v,null,2);
+  return '<p class="panel-desc">'+esc(PORTABLE_SECTIONS[x.settings.section])+'</p>'+(x.settings.section==='ip-exclusions'?'<p class="panel-desc">Эти категории перестанут получать VPN-маршруты при следующей сверке. Прежние исключения остаются.</p>':'')+(x.token?'<details open><summary>Было → станет</summary><pre>'+esc(show(x.before))+'</pre><pre>'+esc(show(x.after))+'</pre></details>'+btn('portable-settings-confirm','save','Подтвердить и применить',''):btn('portable-settings-plan','save','Сверить перед импортом','',x.busy?' disabled':''));
+}
 function portableBackups() {
   const x = portableState || {};
   const options = x.names && x.names.length ?
@@ -5665,9 +5792,9 @@ function portableBackups() {
       x.names.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('') + '</select></label>' : '';
   return '<div class="field"><p class="panel-desc"><b>Перенос настроек</b> ' + maturityTag('preview') + '. JSON содержит только правила включения и исключения одного ручного списка, явно взятого под управление VWARD. «Мои домены», списки сервисов и автоподбора не экспортируются. Старые списки без подтверждения происхождения здесь не показываются. Импорт добавляет правила только после подтверждения. Маршрут не меняется.</p>' +
     '<div class="panel-actions">' + btn('portable-list-load', 'save', 'Экспорт списков', '', x.busy ? ' disabled' : '') + '</div>' +
-    options + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
+    options + '<p class="panel-desc">Отдельные настройки: только перечисленные локальные правила, без ключей, серверов и привязок туннелей.</p><div class="panel-actions">'+Object.entries(PORTABLE_SECTIONS).map(([k,v])=>btn('portable-settings-export','save',v,'',' data-v="'+k+'"'+(x.busy?' disabled':''))).join('')+'</div>' + '<label>Импорт настроек (проверка файла) <input class="input" type="file" accept=".json,application/json" data-portable-file></label>' +
     (x.info ? '<p class="panel-desc" role="status">' + esc(x.info) + '</p>' : '') +
-    (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
+    portableSettingsPanel(x) + (x.preview ? '<p class="panel-desc">Версия ' + x.preview.version + ' · ' + esc(x.preview.list.name) +
       ' · доменов: ' + x.preview.list.include.length + ' · исключений: ' + x.preview.list.exclude.length +
       '.</p>' + portablePlanPanel(x) + (x.plan && !x.busy && x.plan.add.include.length + x.plan.add.exclude.length ?
         (x.plan.token ? btn('portable-confirm-import', 'save', 'Подтвердить и применить', '') : btn('portable-prepare-import', 'save', 'Сверить перед импортом', '')) :
@@ -5805,7 +5932,14 @@ async function portablePreviewFile(file) {
   if (!file) { render(); return; }
   try {
     if (file.size > PORTABLE_LIMIT) throw Error('Файл превышает 128 КБ.');
-    const preview = portableParse(await file.text());
+    const raw=await file.text();
+    const data=JSON.parse(raw);
+    if(data && data.format==='vward-portable-settings') {
+      const settings=portableSettingsValidate(data);
+      if(raw.replace(/[ \t\r\n]+/g,'')!==JSON.stringify(settings)) throw Error('Файл содержит неоднозначные поля.');
+      if(ticket!==portableEpoch)return;portableState={settings,info:'Файл проверен. Выполните сверку.'};render();return;
+    }
+    const preview = portableParse(raw);
     if (ticket !== portableEpoch) return;
     portableState = { preview, info: 'Файл проверен. Выберите список назначения.' };
   } catch (e) {
@@ -7334,6 +7468,7 @@ document.addEventListener('click', e => {
   else if (a === 'site-do') { if (t.dataset.how === 'block') { confirm = { id: 'site-block', dom: t.dataset.dom }; render(); } else siteDo(t.dataset.how, t.dataset.dom); }
   else if (a === 'site-move') { const m = RPROBE && RPROBE.move; t.disabled = true; cfgSet({ op: 'domain-list', target: t.dataset.list, value: t.dataset.to }, 'Список идёт через ' + tunLabel(t.dataset.to), ['lists']).then(x => { if (RPROBE) RPROBE.move = null; if (x && x.ok && m) siteCheck(RPROBE.value); }); }
   else if (a === 'tunnel-up' || a === 'tunnel-restart') tunnelState(a === 'tunnel-up' ? 'up' : 'restart', t.dataset.name);
+  else if (a === 'vless-server-probe') vlessServers(t.dataset.name, 'probe');
   else if (a === 'vless-servers') vlessServers(t.dataset.name, true);
   else if (a === 'ai-check') aiCheck(t.dataset.ai, t.dataset.dom);
   else if (a === 'ai-answer') aiAnswer(t.dataset.way);
@@ -7359,6 +7494,9 @@ document.addEventListener('click', e => {
   }
   else if (a === 'portable-prepare-import') portablePrepareOrApply(false);
   else if (a === 'portable-confirm-import') portablePrepareOrApply(true);
+  else if (a === 'portable-settings-export') portableSettingsExport(t.dataset.v);
+  else if (a === 'portable-settings-plan') portableSettingsApply(false);
+  else if (a === 'portable-settings-confirm') portableSettingsApply(true);
   else if (a === 'portable-list-load') portableLoadLists();
   else if (a === 'portable-plan-targets') portablePlanTargets();
   else if (a === 'backup-delete-all') { confirm = { id: 'backup-delete-all', name: '' }; render(); }
