@@ -1662,7 +1662,7 @@ if [ "$ACTION" = ads-data ]; then
       read_first "$CH_DIR/reason" CH_REASON
       read_first "$CH_DIR/since" CH_SINCE
       # Published state contains only a public, fixed reason and epoch.
-      case "$CH_REASON" in update|loop|silent|fast|loop_upstream|silent_10min|absent|released) ;; *) CH_REASON=unknown ;; esac
+      case "$CH_REASON" in update|loop|silent|fast|loop_upstream|silent_10min|absent|released|legacy_restore_unverified) ;; *) CH_REASON=unknown ;; esac
       case "$CH_SINCE" in ''|*[!0-9]*) CH_SINCE= ;; esac
       [ "${#CH_SINCE}" -le 12 ] || CH_SINCE=
     fi
@@ -2897,14 +2897,15 @@ if [ "$ACTION" = "diagnostics" ]; then
                 *:loop) DNS_DETAIL="AdGuard Home выведен из цепочки$CH_AT: перезапускался по кругу. Реклама и Smart DNS не работают; вернётся сам, когда заработает" ;;
                 *:silent|*:fast) DNS_DETAIL="AdGuard Home выведен из цепочки$CH_AT: не отвечал. Реклама и Smart DNS не работают; вернётся сам, когда заработает" ;;
                 *:loop_upstream) DNS_STATUS=FAIL DNS_DETAIL="AdGuard Home не возвращается в цепочку: он отправляет запросы обратно роутеру (петля). Укажите в AdGuard Home внешние серверы" ;;
+                *:legacy_restore_unverified) DNS_DETAIL="Не удалось подтвердить безопасный возврат старого DNS-компонента. Автоматический возврат приостановлен" ;;
                 *) DNS_DETAIL="AdGuard Home не в цепочке: VWARD вернёт его, когда он ответит 3 раза подряд (до 3 минут). Пока реклама и Smart DNS не работают" ;;
             esac
         fi
         # Conditional loops: a setting that sends some queries back, a loop only while Keenetic
         # forwards them to AdGuard Home (in its chain). Out of the chain they resolve on the
         # router and are not named. No warning only with proof that nothing comes back: bootstrap
-        # unused (every server an address), private resolvers off, or the router's own AdGuard Home
-        # client with its own servers (domain_client) - see vward_agh_dns_loops.
+        # unused (every server an address), private resolvers off. The dedicated client
+        # did not prevent the historic reverse relay failure; report domain_client as a risk.
         AGH_SHORT=""
         if [ -n "$KN_TO_AGH" ]; then
             AGH_SET="Это настройка, а не замеченный сбой"
@@ -2912,6 +2913,7 @@ if [ "$ACTION" = "diagnostics" ]; then
             case "$AGH_LOOPS" in *" bootstrap "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }bootstrap-серверы AdGuard Home ведут на роутер, а его серверы заданы именами: пока AdGuard Home узнаёт их адреса, возможна петля. $AGH_SET; укажите внешние bootstrap-серверы" ;; esac
             case "$AGH_LOOPS" in *" private "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }обратные (PTR) запросы домашней сети AdGuard Home задаёт роутеру: для адресов, которых Keenetic не знает, запрос может вернуться в AdGuard Home. $AGH_SET" ;; esac
             case "$AGH_LOOPS" in *" domain "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }строки для отдельных доменов в AdGuard Home ведут на роутер, а запросы самого роутера не выделены в AdGuard Home отдельным клиентом: запросы этих доменов пойдут по кругу" ;; esac
+            case "$AGH_LOOPS" in *" domain_client "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }обратная DNS-связь сохраняется даже при настройке отдельного клиента; отдельный клиент не гарантирует защиту от петли. $AGH_SET" ;; esac
             case "$AGH_LOOPS" in *" domain_local "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }локальные зоны (lan, local, обратные зоны) AdGuard Home отправляет роутеру: имена, которых Keenetic не знает, могут вернуться в AdGuard Home. $AGH_SET" ;; esac
         fi
         if [ -n "$AGH_SHORT" ] && [ "$DNS_STATUS" != FAIL ]; then

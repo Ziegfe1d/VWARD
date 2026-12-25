@@ -153,7 +153,8 @@ with tempfile.TemporaryDirectory() as tmp:
     bindir = tmp / "bin"; bindir.mkdir()
     for name, body in (("iptables", FAKE_IPTABLES), ("curl", FAKE_CURL), ("netstat", FAKE_NETSTAT), ("control", FAKE_CONTROL), ("nslookup", FAKE_NSLOOKUP), ("ndmc", FAKE_NDMC), ("pidof", FAKE_PIDOF)):
         f = bindir / name; f.write_text(body); f.chmod(0o755)
-    (tmp / "profile.sh").write_text(FAKE_PROFILE)
+    shared_profile = f'. "{ROOT}/components/runtime/lib/vward-device-profile.sh"\n' + FAKE_PROFILE
+    (tmp / "profile.sh").write_text(shared_profile)
     etc = tmp / "etc"; etc.mkdir()
     auth = etc / "agh-api.auth"; auth.write_text("admin:pw\n"); auth.chmod(0o600)
     lib = (ROOT / "components/ads-privacy-guard/lib/vward-ads-privacy-common.sh").read_text()
@@ -194,6 +195,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "VWARD_DNS_CHAIN_PAUSE": "0", "VWARD_AGH_BINDINGS": str(tmp / "agh-bindings.txt"), "FAKE_RC": str(tmp / "rc"), "FAKE_ISP_ANSWER": str(tmp / "isp-answer"), "FAKE_NDMC_LOG": str(tmp / "ndmc.log"), "FAKE_AGH_PID": str(tmp / "agh.pid"),
         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
         "VWARD_DNS_MODE_LIB": str(ROOT / "components/runtime/lib/vward-dns-mode.sh"),
+        "VWARD_ROUTER_ADDRS": "192.168.1.1",
     }
     shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
     requested = os.environ.get("VWARD_DNS_GUARD_TEST_SHELL")
@@ -222,6 +224,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return dict(l.split("=", 1) for l in run("status").stdout.splitlines() if "=" in l)
 
     for shell in shells:
+        (tmp / "profile.sh").write_text(shared_profile)
         for f in (fw, tmp / "guard.state", etc / "dns-guard.conf", tmp / "control.log", tmp / "fw.json.log"):
             f.unlink(missing_ok=True)
         shutil.rmtree(hooks, ignore_errors=True)
@@ -495,14 +498,17 @@ with tempfile.TemporaryDirectory() as tmp:
             run("tick", shell=shell)
         if inchain() or status().get("chain_reason") != "loop_upstream":
             fail(f"{shell[0]} an upstream back to the router: never into the chain: {status()}")
-        # fix.37: the guard decides by the rule the Panel shows (vward_agh_dns_loops in the device
-        # library): «main»/«fallback» keep AdGuard Home out; bootstrap/PTR/per-domain rows never do.
-        # Without the library (an older install) its own reading stays (fallback counted too).
+        # On an already active chain the historical main/fallback decision is
+        # unchanged. Restoration is a new back-edge, so require a separate
+        # strict pre-write check of active conditional reverse paths as well.
+        # Without the library an old main/fallback warning still works; an
+        # otherwise unknown restoration must be held, never treated as clear.
         profile = tmp / "profile.sh"
-        stub = profile.read_text()
+        stub = FAKE_PROFILE
         def loop_case(text, shared, extra=None):
             profile.write_text((f'. "{ROOT}/components/runtime/lib/vward-device-profile.sh"\n' if shared else "") + stub)
             shutil.rmtree(chaindir, ignore_errors=True)
+            rc.write_text("ip name-server 1.1.1.1\n")
             yaml.write_text(text)
             for _ in range(4):
                 run("tick", shell=shell, extra=extra)
@@ -520,17 +526,56 @@ with tempfile.TemporaryDirectory() as tmp:
                       {"VWARD_ROUTER_ADDRS": "192.168.1.1 10.1.30.1"})
         if r != (False, "loop_upstream"):
             fail(f"{shell[0]} an upstream on the router's guest address: kept out: {r}")
+        reverse = good_yaml.replace("upstream_dns:", "upstream_dns:\n    - '[/example.com/]192.168.1.1:53'", 1)
+        client = "clients:\n  persistent:\n    - name: Keenetic DNS (VWARD)\n      ids:\n        - 192.168.1.1\n        - 127.0.0.1\n      upstreams:\n        - https://dns.quad9.net/dns-query\n"
         for name, text in (
                 ("bootstrap", good_yaml + "  bootstrap_dns:\n    - 192.168.1.1\n"),
                 ("PTR", good_yaml + "  local_ptr_upstreams:\n    - 192.168.1.1\n"),
-                ("per-domain", good_yaml.replace("upstream_dns:", "upstream_dns:\n    - '[/example.com/]192.168.1.1:53'", 1))):
+                ("per-domain", reverse),
+                ("domain_client", reverse+client),
+                ("client_reverse", good_yaml+client.replace("https://dns.quad9.net/dns-query", "192.168.1.1:53"))):
+            before=len(ndlog.read_text().splitlines())
             r = loop_case(text, True)
-            if r[0] is not True:
-                fail(f"{shell[0]} a {name} row to the router is not a loop of every query: AdGuard Home goes back in: {r}")
+            if r != (False,"loop_upstream") or any(l.startswith("ip name-server ") for l in ndlog.read_text().splitlines()[before:]):
+                fail(f"{shell[0]} {name}: reverse relay must never be recreated: {r}")
+        # Positive: ordinary/scoped nonreverse DoH is preserved. Idle bootstrap
+        # and explicitly disabled private-PTR forwarding are not active loops.
+        for name,text in (("nonreverse DoH", good_yaml+client),
+                          ("bootstrap idle", "dns:\n  port: 65053\n  upstream_dns:\n    - 9.9.9.9\n  bootstrap_dns:\n    - 192.168.1.1\n"),
+                          ("private PTR off", good_yaml+"  local_ptr_upstreams:\n    - 192.168.1.1\n  use_private_ptr_resolvers: false\n")):
+            r=loop_case(text,True)
+            if r[0] is not True: fail(f"{shell[0]} safe {name} restore blocked: {r}")
+        for name,text,shared,extra in (("file upstream",good_yaml+"  upstream_dns_file: /owner/private.txt\n",True,None),
+                          ("inline unsupported",good_yaml.replace("upstream_dns:","upstream_dns: [1.1.1.1]",1),True,None),
+                          ("duplicate key",good_yaml+"  upstream_dns: []\n",True,None),
+                          ("alternate root key",good_yaml+"'dns': {}\n",True,None),
+                          ("alternate root spacing",good_yaml+"dns : {}\n",True,None),
+                          ("alternate DNS key",good_yaml+"  upstream_dns : []\n",True,None),
+                          ("merge key",good_yaml+"  <<: *owner\n",True,None),
+                          ("missing classifier",good_yaml,False,None),
+                          ("unknown local addresses",good_yaml,True,{"VWARD_ROUTER_ADDRS":"", "VWARD_IP":"/nonexistent"})):
+            r=loop_case(text,shared,extra)
+            if r!=(False,"legacy_restore_unverified"): fail(f"{shell[0]} unknown {name} must hold: {r}")
+        # Planned restoration used to bypass even the main/fallback check.
+        # All new back-edges pass the same central guard.
+        profile.write_text(shared_profile)
+        for name,text in (("domain_client",reverse+client),("main",good_yaml.replace("upstream_dns:","upstream_dns:\n    - 192.168.1.1",1))):
+            rc.write_text("ip name-server 1.1.1.1\n"); yaml.write_text(text)
+            shutil.rmtree(chaindir,ignore_errors=True); chaindir.mkdir(); (chaindir/"state").write_text("out\n"); (chaindir/"reason").write_text("update\n")
+            before=ndlog.read_text(); run("planned-done",shell=shell)
+            if inchain() or status().get("chain_reason")!="loop_upstream" or any(l.startswith("ip name-server ") for l in ndlog.read_text()[len(before):].splitlines()):
+                fail(f"{shell[0]} planned {name}: reverse relay recreated")
+        # The new check is pre-write only, not authority to tear down a
+        # responding, already connected chain based on a conditional setting.
+        yaml.write_text(reverse+client); rc.write_text("ip name-server 1.1.1.1\n"+NS+"\n")
+        before=ndlog.read_text(); run("tick",shell=shell)
+        if not inchain() or any(l.startswith("no ip name-server ") for l in ndlog.read_text()[len(before):].splitlines()):
+            fail(f"{shell[0]} conditional config must not force active-chain takeout")
         # Back to the state the next steps expect: out of the chain for a loop upstream.
         if loop_case(good_yaml.replace("upstream_dns:", "upstream_dns:\n    - 192.168.1.1", 1), False) != (False, "loop_upstream"):
             fail(f"{shell[0]} restoring the loop_upstream state")
         yaml.write_text(good_yaml)
+        profile.write_text(shared_profile)
         # CHAIN=0: the owner keeps the line as it is.
         if "DNS_GUARD=PASS" not in run("set", "chain", "0", shell=shell).stdout:
             fail(f"{shell[0]} set chain 0")

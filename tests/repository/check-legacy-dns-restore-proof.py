@@ -30,7 +30,8 @@ with tempfile.TemporaryDirectory(prefix="vward-legacy-dns-held-") as tmp:
     chain=t/"chain"; chain.mkdir(mode=0o700)
     config=t/"guard.conf"; config.write_text("CHAIN=1\n")
     profile=t/"profile.sh"
-    profile.write_text("vward_profile_load() { VWARD_LAN_ADDRESS=192.0.2.1; VWARD_LAN_SUBNET=192.0.2.0/24; VWARD_ADGUARD_CONFIG=$FAKE_YAML; }\n")
+    profile.write_text(f'. "{project}/components/runtime/lib/vward-device-profile.sh"\n' +
+                       "vward_profile_load() { VWARD_LAN_ADDRESS=192.0.2.1; VWARD_LAN_SUBNET=192.0.2.0/24; VWARD_ADGUARD_CONFIG=$FAKE_YAML; }\n")
     net=t/"net"; pid=t/"pid"; log=t/"commands"; view=t/"running"
     stub(t/"netstat",'cat "$FIXTURE_NET"')
     stub(t/"pidof",'cat "$FIXTURE_PID"')
@@ -45,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="vward-legacy-dns-held-") as tmp:
          VWARD_ADS_DEVICE_PROFILE_LIB=str(profile), VWARD_DNS_GUARD_CONF=str(config), VWARD_DNS_GUARD_LOCK=str(t/"lock"),
          VWARD_DNS_CHAIN_STATE=str(chain), VWARD_DNS_PLANNED_WAIT="1", VWARD_NETSTAT=str(t/"netstat"),
          VWARD_PIDOF=str(t/"pidof"), VWARD_NSLOOKUP=str(t/"nslookup"), VWARD_NDMC=str(t/"ndmc"),
-         FAKE_YAML=str(yaml), FIXTURE_NET=str(net),FIXTURE_PID=str(pid),FIXTURE_CMDS=str(log),FIXTURE_RUNNING=str(view))
+         VWARD_ROUTER_ADDRS="192.0.2.1", FAKE_YAML=str(yaml), FIXTURE_NET=str(net),FIXTURE_PID=str(pid),FIXTURE_CMDS=str(log),FIXTURE_RUNNING=str(view))
     view.write_text("ip name-server 192.0.2.53\n!\n")
     def check(name, mode, installed, sockets, expected, tracked=False, endpoint_record=endpoint, wrong_exe=False):
         mode_file.unlink(missing_ok=True)

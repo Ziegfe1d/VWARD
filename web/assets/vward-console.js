@@ -975,7 +975,7 @@ const LOG_ACTORS = { 'panel-owner': 'Пользователь VWARD', 'component
   'maintenance-agent': 'Агент обслуживания', 'realtime-agent': 'Контроль состояния', 'vward-off': 'Отключение VWARD', unknown: 'неизвестен' };
 const wbr = h => h.replace(/([.\-\/])(?=[A-Za-z0-9А-Яа-я])/g, '$1<wbr>');
 // Reasons the DNS guard writes (DNS_CHAIN_OUT reason=…, WOULD_TAKE_OUT …): words, not codes.
-const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запросы обратно роутеру', loop: 'AdGuard Home перезапускался по кругу', silent: 'AdGuard Home не отвечал',
+const LOG_VALUES = { loop_upstream: 'AdGuard Home отправляет запросы обратно роутеру', legacy_restore_unverified: 'безопасный возврат DNS не подтверждён', loop: 'AdGuard Home перезапускался по кругу', silent: 'AdGuard Home не отвечал',
   silent_10min: 'AdGuard Home не отвечал 10 минут', fast: 'AdGuard Home не отвечал 15 с', update: 'плановый перезапуск AdGuard Home', keenetic_busy: 'Keenetic был занят',
   provider_silent: 'DNS провайдера тоже не отвечал', hourly_limit: 'уже выводился в этот час',
   adapter_cycle: 'интерфейс туннеля включился снова', both_probes_failed: 'оба контрольных адреса через туннель без ответа' };
@@ -2277,7 +2277,7 @@ function legacyAdsDNS() {
 }
 
 const CHAIN_WHY = { update: 'VWARD обновляет его', loop: 'он перезапускается по кругу', silent: 'он не отвечает', fast: 'он перестал отвечать',
-  loop_upstream: 'его серверы DNS указывают обратно на роутер (петля)', silent_10min: 'он не отвечал 10 минут подряд', absent: 'на его порту никто не отвечает',
+  loop_upstream: 'его серверы DNS указывают обратно на роутер (петля)', legacy_restore_unverified: 'безопасный возврат приостановлен', silent_10min: 'он не отвечал 10 минут подряд', absent: 'на его порту никто не отвечает',
   released: 'он выключен в Панели' };
 function chainNotice(a = S.ads) {
   const g = (a && a.dns_guard) || {};

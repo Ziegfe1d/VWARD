@@ -964,6 +964,32 @@ chain_put_in()
         ads_log "DNS_CHAIN_RESTORE_HOLD|reason=legacy_ownership_unverified"
         return 0
     fi
+    # Both periodic and planned restoration enter here. Ordinary health does
+    # not test conditional DNS rows after the back-edge is added. In particular
+    # the old dedicated AGH client did NOT prevent Keenetic's fix.16 proxy loop.
+    (
+        . "$ADS_DEVICE_PROFILE_LIB" >/dev/null 2>&1 || exit 2
+        command -v vward_agh_dns_restore_check >/dev/null 2>&1 || exit 2
+        if [ -n "${VWARD_ROUTER_ADDRS:-}" ]; then addrs=$VWARD_ROUTER_ADDRS
+        else
+            # Unlike the informational observer, require actual successful
+            # local-address inventory before a mutation (never LAN-only guess).
+            addr_raw=$("${VWARD_IP:-ip}" -o addr show 2>/dev/null) || exit 2
+            observed=$(printf '%s\n' "$addr_raw" | awk '{for(i=1;i<NF;i++)if($i=="inet" || $i=="inet6"){a=$(i+1);sub(/\/.*/,"",a);if(a!="")print a}}' | awk 'NF && !seen[$0]++ {printf "%s%s",(n++?" ":""),$1}')
+            case " $observed " in *" $LAN "*) ;; *) exit 2 ;; esac
+            addrs="$LAN $observed"
+        fi
+        case " $addrs " in *" $LAN "*) ;; *) exit 2 ;; esac
+        vward_agh_dns_restore_check "$AGH_YAML" "$addrs"
+    )
+    loop_rc=$?
+    if [ "$loop_rc" != 0 ]; then
+        loop_reason=legacy_restore_unverified
+        [ "$loop_rc" != 1 ] || loop_reason=loop_upstream
+        echo "$loop_reason" > "$CHAIN_DIR/reason"; echo out > "$CHAIN_DIR/state"
+        ads_log "DNS_CHAIN_RESTORE_HOLD|reason=$loop_reason"
+        return 0
+    fi
     if ndm "ip name-server $1"; then
         ndm "system configuration save" || :
         rm -f "$CHAIN_DIR/fails" "$CHAIN_DIR/oks" "$CHAIN_DIR/reason" "$CHAIN_DIR/restore.endpoint"

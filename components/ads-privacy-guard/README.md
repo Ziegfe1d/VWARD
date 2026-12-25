@@ -121,6 +121,15 @@ when no candidate exists. This migration removes the known legacy recursion;
 it does not activate a new DNS frontend or prove the independent native route
 learning and current VWARD DNS integration.
 
+The legacy DNS guard also checks the same reversal risk before either periodic
+or planned restoration of AGH as a native upstream. Main/fallback, active
+bootstrap/PTR, domain rows (including a dedicated client) and client upstreams
+back to native DNS refuse restoration. Unknown or file-backed configuration
+and unavailable local address inventory hold restoration; idle bootstrap and
+explicitly disabled private PTR resolvers do not block a verified ordinary
+restore. This pre-write gate does not tear down an existing working chain
+merely because a conditional setting exists.
+
 ### Device names in AdGuard Home
 
 `vward-ads-privacy-clients.sh` names in AdGuard Home the devices Keenetic has

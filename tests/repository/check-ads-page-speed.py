@@ -66,6 +66,8 @@ def check_overview_response(shell: list[str], fixture: Path) -> None:
     assert summary() == (expected | {"paused": True, "component_enabled": False, "native_filter_enabled": False,
                                     "dns_guard": {"chain_state": "out", "chain_reason": "silent_10min",
                                                   "chain_since": "1796110000"}})
+    (chain / "reason").write_text("legacy_restore_unverified\n")
+    assert summary()["dns_guard"] == {"chain_state":"out", "chain_reason":"legacy_restore_unverified", "chain_since":"1796110000"}
     (chain / "reason").write_text("PRIVATE_NATIVE_SCOPE_TOKEN\n")
     (chain / "since").write_text("PRIVATE_EPOCH_TOKEN\n")
     sanitized = summary()

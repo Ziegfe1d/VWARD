@@ -154,7 +154,7 @@ def sh(root, command, timeout=JOB_TIMEOUT, background=False):
            # existing tool overrides keep the emulator's socket/DNS observation
            # on its modeled tools, never host network or host socket luck.
            "VWARD_NSLOOKUP=/opt/bin/nslookup", "VWARD_NETSTAT=/opt/bin/netstat",
-           "VWARD_PIDOF=/opt/bin/pidof",
+           "VWARD_PIDOF=/opt/bin/pidof", "VWARD_IP=/opt/sbin/ip",
            "chroot", str(root), "/bin/sh", "-c", command]
     if background:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)

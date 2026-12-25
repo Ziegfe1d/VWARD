@@ -7,6 +7,9 @@ case "$a" in
     *'addr show dev nwg1'*|*'address show dev nwg1'*) printf '9: nwg1: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420\n    inet 10.8.0.2/32 scope global nwg1\n' ;;
     *'addr show dev eth2.2'*) printf '4: eth2.2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet 203.0.113.10/24 scope global eth2.2\n' ;;
     *'-o -4 addr show'*) printf '3: br0    inet 192.0.2.1/24 brd 192.0.2.255 scope global br0\n4: eth2.2    inet 203.0.113.10/24 scope global eth2.2\n9: nwg1    inet 10.8.0.2/32 scope global nwg1\n' ;;
+    # Complete address inventory demanded by the real legacy DNS restore gate.
+    # Do not let the generic LAN-only observation stand in for all interfaces.
+    *'-o addr show'*|*'-o address show'*) printf '1: lo    inet 127.0.0.1/8 scope host lo\n1: lo    inet6 ::1/128 scope host \n3: br0    inet 192.0.2.1/24 scope global br0\n4: eth2.2    inet 203.0.113.10/24 scope global eth2.2\n9: nwg1    inet 10.8.0.2/32 scope global nwg1\n' ;;
     *'addr'*) printf '3: br0: <UP>\n    inet 192.0.2.1/24 scope global br0\n' ;;
     *'link show'*) printf '9: %s: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN\n' "${a##* }" ;;
     *'neigh'*) : ;;

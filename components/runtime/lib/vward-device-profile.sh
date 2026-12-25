@@ -1402,7 +1402,7 @@ vward_agh_dns_loops()
 {
     _vp_y=${1:-$VWARD_ADGUARD_CONFIG}
     [ -n "$_vp_y" ] && [ -r "$_vp_y" ] || return 0
-    awk -v addrs="${2:-${VWARD_LAN_ADDRESS:-}}" '
+    awk -v addrs="${2:-${VWARD_LAN_ADDRESS:-}}" -v restore="${3:-}" '
         function unq(a) { gsub(/["\047]/, "", a); gsub(/^[ \t]+|[ \t]+$/, "", a); return a }
         function hostport(a,    i, n) {
             H = a; P = ""
@@ -1466,18 +1466,18 @@ vward_agh_dns_loops()
             if (substr(v, 1, 1) == "[" && substr(v, 1, 2) != "[/") { sub(/^\[/, "", v); sub(/\][ \t]*$/, "", v); n = split(v, w, /,/)
                 for (t = 1; t <= n; t++) client_val(k, w[t]); return }
             if (k == "ids") { if (v == lan) cid = 1; if (index(v, "/")) cidr = 1 }
-            if (k == "upstreams") { if (entry("client", v)) cbad = 1; else if (v != "#") cup = 1 }
+            if (k == "upstreams") { if (entry("client", v)) { cbad = 1; crev = 1 } else if (v != "#") cup = 1 }
         }
         BEGIN { n = split(addrs, A, /[ \t\n]+/); lan = ""
             for (i = 1; i <= n; i++) if (A[i] != "") { if (lan == "") lan = A[i]; RA[A[i]] = 1 }
             ptr = 1 }
         /^[^ #]/ { if (cl) client_end(); d = ($1 == "dns:"); c = ($1 == "clients:"); cl = 0; k = ""; next }
-        c && /^  [a-z_]+:/ { if (cl) client_end(); cl = ($1 == "persistent:"); next }
+        c && /^  [a-z_][a-z0-9_]*:/ { if (cl) client_end(); cl = ($1 == "persistent:"); next }
         cl && /^    - / { client_end(); sub(/^    - /, "      ") }
-        cl && /^      [a-z_]+:/ { ck = $1; sub(/:$/, "", ck); v = $0; sub(/^ *[a-z_]+:[ \t]*/, "", v); client_val(ck, v); next }
+        cl && /^      [a-z_][a-z0-9_]*:/ { ck = $1; sub(/:$/, "", ck); v = $0; sub(/^ *[a-z_][a-z0-9_]*:[ \t]*/, "", v); client_val(ck, v); next }
         cl && ck != "" && $1 == "-" { v = $0; sub(/^[ \t]*-[ \t]*/, "", v); client_val(ck, v); next }
-        d && /^  [a-z_]+:/ {
-            k = ""; v = $0; sub(/^  [a-z_]+:[ \t]*/, "", v)
+        d && /^  [a-z_][a-z0-9_]*:/ {
+            k = ""; v = $0; sub(/^  [a-z_][a-z0-9_]*:[ \t]*/, "", v)
             if ($1 == "upstream_dns:") k = "main"; else if ($1 == "fallback_dns:") k = "fallback"
             else if ($1 == "bootstrap_dns:") k = "bootstrap"; else if ($1 == "local_ptr_upstreams:") k = "private"
             else if ($1 == "use_private_ptr_resolvers:" && unq(v) == "false") ptr = 0
@@ -1495,10 +1495,103 @@ vward_agh_dns_loops()
             bypass = (lan != "" && nlan == 1 && good == 1 && !cidr)
             if ((dpub || dloc) && bypass) print "domain_client"
             else { if (dpub) print "domain"; if (dloc) print "domain_local" }
+            if (restore == "restore" && crev) print "client_reverse"
         }
     ' "$_vp_y" 2>/dev/null
+    _vp_status=$?
+    [ "${3:-}" != restore ] || return "$_vp_status"
     return 0
 }
+
+# A bounded, stable AGH-generated YAML snapshot for mutation admission only.
+# The historical informational classifier is deliberately permissive; never
+# interpret its empty output on unreadable or unsupported input as a proof.
+# For restoration admit only the known generated block-list representation of
+# DNS/client upstreams (empty [] and quoted empty file setting supported).
+# Nonempty file-backed upstreams or unsupported relevant YAML are HOLD.
+# rc 0: no represented active reverse path; 1: known reverse path; 2: unknown.
+vward_agh_dns_restore_check() (
+    y=$1; addresses=$2
+    [ -f "$y" ] && [ ! -L "$y" ] && [ -r "$y" ] && [ -n "$addresses" ] || exit 2
+    size=$(wc -c < "$y") || exit 2
+    [ "$size" -gt 0 ] && [ "$size" -le 262144 ] || exit 2
+    snap=$(umask 077; mktemp "${TMPDIR:-/tmp}/vward-agh-restore.XXXXXX") || exit 2
+    trap 'rm -f "$snap"' EXIT
+    trap 'exit 2' HUP INT TERM
+    head -c 262145 "$y" > "$snap" && [ "$(wc -c < "$snap")" = "$size" ] &&
+        [ "$(tail -c 1 "$snap" | wc -l)" = 1 ] && cmp -s "$y" "$snap" || exit 2
+    LC_ALL=C awk '
+        function trim(s) { sub(/^[ ]+/,"",s); sub(/[ ]+$/,"",s); return s }
+        function scalar(s,    q) {
+            s=trim(s); if(s=="")return 0
+            q=substr(s,1,1)
+            if(q=="\047" || q=="\042") {if(length(s)<2 || substr(s,length(s),1)!=q)return 0; s=substr(s,2,length(s)-2)}
+            else if(s~/[ ]/)return 0
+            if(s=="" || s~/[\047\042\\\t\r]/ || s~/^[&*!>{|]/ || (substr(s,1,1)=="[" && substr(s,1,2)!="[/" && s!~ /^\[[0-9A-Fa-f:]+\](:[0-9]+)?$/))return 0
+            if(substr(s,1,2)=="[/" && index(s,"/]")<4)return 0
+            return 1
+        }
+        function listval(line,    v) { v=line; sub(/^[ ]*-[ ]+/,"",v); return scalar(v) }
+        /^[ ]*(#|$)/ {next}
+        length($0)>8192 || NR>16384 || /\r/ {bad=1; next}
+        /^[^ ]/ {
+            # AGH emits canonical plain root keys. Refuse alternate key
+            # spellings, document/merge/anchor syntax, or a root sequence
+            # pretending to be the DNS/client mapping. Unrelated root lists
+            # may use indentationless sequence entries.
+            if($0~/^- /){if(d||c)bad=1; next}
+            if($0!~/^[a-z_][a-z0-9_]*:/)bad=1
+            d=($0=="dns:"); c=($0=="clients:"); p=0; dk=ck=""
+            if($0~/^dns:/){dn++;if(!d)bad=1}
+            if($0~/^clients:/){cn++;if(!c && $0!="clients: {}")bad=1}
+            next
+        }
+        d && /^  [a-z_][a-z0-9_]*:/ {
+            dk=""; key=$1; sub(/:$/,"",key); val=$0; sub(/^  [a-z_][a-z0-9_]*:[ ]*/,"",val); val=trim(val)
+            if(key=="upstream_dns" || key=="fallback_dns" || key=="bootstrap_dns" || key=="local_ptr_upstreams") {
+                if(ds[key]++ || (val!="" && val!="[]"))bad=1
+                if(val=="")dk=key
+            } else if(key=="upstream_dns_file") {if(ds[key]++ || (val!="" && val!="\042\042" && val!="\047\047"))bad=1}
+            else if(key=="use_private_ptr_resolvers") {if(ds[key]++ || val!~/^(true|false)$/)bad=1}
+            next
+        }
+        d && /^  [^ -]/ {bad=1;next}
+        d && dk!="" {
+            if($0!~/^[ ]+-[ ]+/ || !listval($0))bad=1
+            else if(dk=="upstream_dns")up++
+            next
+        }
+        d && /(^|[ ])(upstream_dns|fallback_dns|bootstrap_dns|local_ptr_upstreams|upstream_dns_file|use_private_ptr_resolvers):/ {bad=1;next}
+        c && /^  persistent:/ {pn++;val=$0;sub(/^  persistent:[ ]*/,"",val);p=(val=="");if(val!="" && val!="[]")bad=1;next}
+        c && /^  [a-z_][a-z0-9_]*:/ {p=0;ck="";next}
+        c && /^  [^ -]/ {bad=1;next}
+        p && /^    - / {delete cs; clients++; ck=""; sub(/^    - /,"      ")}
+        p && /^      [a-z_][a-z0-9_]*:/ {
+            ck="";key=$1;sub(/:$/,"",key);val=$0;sub(/^      [a-z_][a-z0-9_]*:[ ]*/,"",val);val=trim(val)
+            if(key=="ids" || key=="upstreams") {
+                if(!clients || cs[key]++ || (val!="" && val!="[]"))bad=1
+                if(val=="")ck=key
+            }
+            if(key=="upstream_dns_file")bad=1
+            next
+        }
+        p && /^      [^ -]/ {bad=1;next}
+        p && ck!="" {if($0!~/^[ ]+-[ ]+/ || !listval($0))bad=1;next}
+        c && /(^|[ ])(persistent|upstreams|upstream_dns_file):/ {bad=1;next}
+        END {exit !(dn==1 && cn<=1 && pn<=1 && ds["upstream_dns"]==1 && up>0 && !bad)}
+    ' "$snap" || exit 2
+    kinds=$(vward_agh_dns_loops "$snap" "$addresses" restore) || exit 2
+    cmp -s "$y" "$snap" || exit 2
+    reverse=0
+    for k in $kinds; do
+        case "$k" in
+            main|fallback|bootstrap|private|domain|domain_local|domain_client|client_reverse) reverse=1 ;;
+            bootstrap_idle|private_off) ;;
+            *) exit 2 ;;
+        esac
+    done
+    exit "$reverse"
+)
 
 # Smart DNS domains kept in AdGuard Home: per-domain upstreams of the form
 # [/a.com/b.com/]https://... (or tls://, quic://, sdns://), from upstream_dns
