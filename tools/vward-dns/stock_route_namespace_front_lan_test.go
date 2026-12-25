@@ -25,8 +25,21 @@ func stockRouteNamespaceFront(l *frontLive, f *globalFilterController) (*proxy.P
 			return nil, err
 		}
 		handler := p.RequestHandler
+		// Fresh file per isolated phase; it is an observation of handler entry,
+		// not a product metric or artificial acceptance hook.
+		path := os.Getenv("VWARD_STOCK_ROUTE_HANDLER_LOG")
+		if path == "" {
+			return nil, errors.New("missing isolated handler observation log")
+		}
+		entries, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0600)
+		if err != nil {
+			return nil, err
+		}
 		var first atomic.Int32
 		p.RequestHandler = func(p *proxy.Proxy, r *proxy.DNSContext) error {
+			if _, e := entries.WriteString("1\n"); e != nil {
+				return e
+			}
 			// Test-only, bounded observation of actual kernel transport and
 			// response. Delegate unchanged to the production handler.
 			if first.Add(1) > 4 {

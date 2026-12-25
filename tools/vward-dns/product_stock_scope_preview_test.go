@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -124,5 +126,35 @@ func TestSingleScopeProtectedNativePreflightNeverAdmits(t *testing.T) {
 	var b [512]byte
 	if n, _, e := udp.ReadFromUDP(b[:]); e == nil || n != 0 {
 		t.Fatal("protected native DNS wire leaked", n, e)
+	}
+}
+
+// The only positive LAN relay sender is our own diagnostic process, not native ndnproxy.
+func TestStockPreviewLocalDialerBound(t *testing.T) {
+	for _, proto := range []string{"tcp", "udp"} {
+		var addr string
+		if proto == "tcp" {
+			l, e := net.Listen("tcp4", "127.0.0.1:0")
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer l.Close()
+			addr = l.Addr().String()
+		} else {
+			l, e := net.ListenPacket("udp4", "127.0.0.1:0")
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer l.Close()
+			addr = l.LocalAddr().String()
+		}
+		c, e := stockPreviewLocalDialer(netip.MustParseAddr("127.0.0.1"), proto).DialContext(context.Background(), proto+"4", addr)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		if got := observedBoundInterface(c.(syscall.Conn)); got != "lo" {
+			t.Fatalf("%s controlled sender actual bound device=%q", proto, got)
+		}
 	}
 }

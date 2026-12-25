@@ -219,16 +219,25 @@ func runStockLANScopePreview(ctx context.Context, a stockPreviewArgs, dev string
 	if e != nil || ep.Addr().Unmap() != a.address || ep.Port() == 53 || ep.Port() == 65155 || ep.Port() == 0 {
 		return nil, errors.New("unexpected preview listener endpoint")
 	}
-	var source net.Addr = &net.UDPAddr{IP: a.address.AsSlice()}
-	if a.transport == "tcp" {
-		source = &net.TCPAddr{IP: a.address.AsSlice()}
-	}
+	// Only our diagnostic sender binds lo; this is not evidence that the native
+	// resolver can reach this listener. Never relax the listener's ingress guard.
 	// A complete independent native scope is read again inside the single
 	// upstream admission before the actual candidate wire exchange.
-	c := &dns.Client{Net: a.transport, Timeout: 30 * time.Second, Dialer: &net.Dialer{LocalAddr: source}}
+	c := &dns.Client{Net: a.transport, Timeout: 30 * time.Second, Dialer: stockPreviewLocalDialer(a.address, a.transport)}
 	r, _, e := c.ExchangeContext(ctx, q, ep.String())
 	if e != nil || r == nil || r.Id != q.Id || !matchesQuestion(r, q.Question[0]) {
 		return nil, errors.New("local preview query unverified")
 	}
 	return r, nil
+}
+
+// stockPreviewLocalDialer belongs only to the controlled local preview actor.
+// A normal unbound native socket aimed at a non-lo local address retains the
+// owning interface in the Linux local route and cannot reach this lo listener.
+func stockPreviewLocalDialer(address netip.Addr, transport string) *net.Dialer {
+	var source net.Addr = &net.UDPAddr{IP: address.AsSlice()}
+	if transport == "tcp" {
+		source = &net.TCPAddr{IP: address.AsSlice()}
+	}
+	return &net.Dialer{LocalAddr: source, Control: directBoundListenConfig("lo").Control}
 }

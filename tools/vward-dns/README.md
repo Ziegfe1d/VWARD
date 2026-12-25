@@ -587,3 +587,12 @@ independent DNS recovery with storage absent and exact per-device attribution
 remain separate unverified requirements. The existing production front, direct
 listener and per-service DoH/route/list/filter configurations remain unchanged.
 No automatic activation or extra background polling is introduced.
+
+Controlled local comparison is distinct from native forwarding. On a real
+isolated Linux bridge, an ordinary sender using the bridge's own LAN IPv4
+address could not reach a listener bound to `lo` at that address (TCP refusal,
+UDP timeout); an explicitly `lo`-bound sender reached the same listener. The
+manual VWARD self-test therefore binds only its own candidate query to `lo`.
+The listener guard remains unchanged. This does not demonstrate that stock
+ndnproxy can reach the LAN endpoint on Keenetic. CI distinguishes the ordinary
+stock-like sender's no-wire negative from the controlled positive relay model.

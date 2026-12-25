@@ -269,17 +269,26 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 		endpoint := p.Addr(proto).String()
 		ask := func(source netip.Addr, name string, qt uint16, want int) *dns.Msg {
 			t.Helper()
-			var local net.Addr = &net.UDPAddr{IP: source.AsSlice()}
-			if proto == proxy.ProtoTCP {
-				local = &net.TCPAddr{IP: source.AsSlice()}
-			}
-			c := &dns.Client{Net: string(proto), Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: local}}
+			c := &dns.Client{Net: string(proto), Timeout: time.Second, Dialer: stockPreviewLocalDialer(source, string(proto))}
 			r, _, err := c.Exchange(new(dns.Msg).SetQuestion(name, qt), endpoint)
 			if err != nil || r == nil || r.Rcode != want {
 				t.Fatalf("%s %s %s: %v %v want=%d", source, proto, name, r, err, want)
 			}
 			return r
 		}
+		// A stock-like native sender does not explicitly bind lo. For a LAN
+		// address on a non-lo interface it must not enter the guarded listener.
+		var nativeSource net.Addr = &net.UDPAddr{IP: address.AsSlice()}
+		if proto == proxy.ProtoTCP {
+			nativeSource = &net.TCPAddr{IP: address.AsSlice()}
+		}
+		beforeOrd, beforeVPN := normal.calls.Load(), vpn.calls.Load()
+		nc := &dns.Client{Net: string(proto), Timeout: 300 * time.Millisecond, Dialer: &net.Dialer{LocalAddr: nativeSource}}
+		nr, _, ne := nc.Exchange(new(dns.Msg).SetQuestion("ordinary.test.", dns.TypeA), endpoint)
+		if (ne == nil && nr != nil) || normal.calls.Load() != beforeOrd || vpn.calls.Load() != beforeVPN {
+			t.Fatalf("unbound native-like sender reached LAN listener: %s %v %v", proto, nr, ne)
+		}
+		t.Logf("%s unbound native-like sender not admitted; controlled actor only", proto)
 		for _, name := range []string{"ordinary.test.", "x.vpn.test."} {
 			for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				r := ask(address, name, qt, dns.RcodeSuccess)
@@ -299,7 +308,7 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 			t.Fatal(string(output), err)
 		}
 	}
-	r, _, err := (&dns.Client{Net: "tcp", Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: routerLoopback.AsSlice()}}}).Exchange(new(dns.Msg).SetQuestion(token+"."+filterStatsName, dns.TypeTXT), p.Addr(proxy.ProtoTCP).String())
+	r, _, err := (&dns.Client{Net: "tcp", Timeout: time.Second, Dialer: stockPreviewLocalDialer(routerLoopback, "tcp")}).Exchange(new(dns.Msg).SetQuestion(token+"."+filterStatsName, dns.TypeTXT), p.Addr(proxy.ProtoTCP).String())
 	if err != nil || r == nil || len(r.Answer) != 1 {
 		t.Fatal(r, err)
 	}
@@ -308,7 +317,7 @@ func testStockLANRelayNamespace(t *testing.T, address netip.Addr, iface, pid, ns
 		t.Fatalf("stats=%+v err=%v upstream=%d/%d", stats, err, normal.calls.Load(), vpn.calls.Load())
 	}
 	live.hold()
-	c := &dns.Client{Net: "tcp", Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: &net.TCPAddr{IP: address.AsSlice()}}}
+	c := &dns.Client{Net: "tcp", Timeout: time.Second, Dialer: stockPreviewLocalDialer(address, "tcp")}
 	r, _, err = c.Exchange(new(dns.Msg).SetQuestion("x.vpn.test.", dns.TypeA), p.Addr(proxy.ProtoTCP).String())
 	if err != nil || r == nil || r.Rcode != dns.RcodeServerFailure || vpn.calls.Load() != 4 || normal.calls.Load() != 4 {
 		t.Fatal("unverified route forwarded", r, err)
@@ -376,12 +385,8 @@ func runStockLANPreview(ctx context.Context, a stockPreviewArgs, dev string, liv
 	}
 	results := []stockPreviewQuery{}
 	for _, proto := range []proxy.Proto{proxy.ProtoUDP, proxy.ProtoTCP} {
-		var source net.Addr = &net.UDPAddr{IP: a.address.AsSlice()}
-		if proto == proxy.ProtoTCP {
-			source = &net.TCPAddr{IP: a.address.AsSlice()}
-		}
 		for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
-			c := &dns.Client{Net: string(proto), Timeout: 3 * time.Second, Dialer: &net.Dialer{LocalAddr: source}}
+			c := &dns.Client{Net: string(proto), Timeout: 3 * time.Second, Dialer: stockPreviewLocalDialer(a.address, string(proto))}
 			q := new(dns.Msg).SetQuestion(a.name, qt)
 			r, _, err := c.ExchangeContext(ctx, q, p.Addr(proto).String())
 			if err != nil || r == nil || r.Id != q.Id || !matchesQuestion(r, q.Question[0]) {

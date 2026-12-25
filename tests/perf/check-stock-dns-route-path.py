@@ -76,10 +76,15 @@ def read_exact(sock,size):
         if not b: raise EOFError("short DNS TCP frame")
         data+=b
     return data
-def exchange(packet,endpoint,proto,source=None):
+def exchange(packet,endpoint,proto,source=None,controlled_lo=False,timeout=4):
     family=socket.AF_INET6 if ":" in endpoint[0] else socket.AF_INET
     with socket.socket(family,socket.SOCK_DGRAM if proto=="udp" else socket.SOCK_STREAM) as s:
-        s.settimeout(4)
+        s.settimeout(timeout)
+        if controlled_lo:
+            # Explicitly controlled LOCAL sender, not native ndnproxy. Linux
+            # otherwise selects the LAN address's owning device in this case.
+            assert source==LAN4 and endpoint==(LAN4,65155)
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b"lo\0")
         if source: s.bind((source,0))
         s.connect(endpoint)
         if proto=="udp": s.send(packet);return s.recv(65535)
@@ -213,7 +218,7 @@ def dns_actor(role,state):
                         else:
                             front_addr=policy.get("front_addr","127.0.0.1")
                             try:
-                                reply=exchange(packet,(front_addr,65155),proto,LAN4 if front_addr==LAN4 else None)
+                                reply=exchange(packet,(front_addr,65155),proto,LAN4 if front_addr==LAN4 else None,controlled_lo=front_addr==LAN4)
                             except (OSError, EOFError) as err:
                                 log(state,"relay-errors",name=name,qt=qt,proto=proto,front=front_addr,error=type(err).__name__,detail=str(err))
                                 reply=response(packet,2)
@@ -248,6 +253,16 @@ def data_actor(role,state,proto):
                 for s in rs:
                     packet,peer=s.recvfrom(128)
                     if packet==b"path":s.sendto(role.encode(),peer)
+def unbound_stock_probe(state,proto):
+    # Negative control: ordinary stock-like sender does not bind to lo.
+    # It must NOT reach a candidate handler or upstream in the Linux lab.
+    native_guard(state,"router")
+    try:
+        r=exchange(query("catalog.vpn.example",1),(LAN4,65155),proto,LAN4,timeout=1)
+    except (TimeoutError,ConnectionRefusedError) as err:
+        print(json.dumps({"proto":proto,"negative":type(err).__name__}));return
+    raise AssertionError(("unbound stock-like DNS unexpectedly reached candidate",proto,r.hex()))
+
 def client_query(name,qt,proto,ingress):
     packet=query(name,qt);r=exchange(packet,((LAN4 if ingress=="4" else LAN6),53),proto)
     code,rr=parse_reply(packet,r)
@@ -294,18 +309,32 @@ def test(helper):
         for node in ("wan","vpn"):
             for proto in ("tcp","udp"):actor(node,"data",node,str(state),proto)
         current=None
+        phase_count=0
+        handler_log=None
         def reset():
             (state/"reset").touch()
             until=time.monotonic()+3
             while (state/"reset").exists() and time.monotonic()<until:time.sleep(.02)
             assert not (state/"reset").exists(),"mirror reset timed out"
         def phase(zones,mode="good",rotation=0,**extras):
-            nonlocal current,policy
+            nonlocal current,policy,phase_count,handler_log
             if current is not None:current.terminate();current.wait(timeout=4)
             reset()
             policy={"zones":zones,"mode":mode,"rotation":rotation,"front_addr":os.environ.get("VWARD_STOCK_ROUTE_FRONT_ADDR","127.0.0.1"),**extras}
             store(state/"policy.json",policy)
-            current=lab.start(lab.prefix("router")+[str(helper),"-test.run=^TestStockRouteNamespaceResolver$"],"stock-front",env=dict(os.environ,VWARD_STOCK_ROUTE_LAB="1",VWARD_STOCK_ROUTE_PARENT_NS=parent,VWARD_STOCK_ROUTE_ROUTER_NS=ns["router"],VWARD_STOCK_ROUTE_ZONES=" ".join(zones)))
+            phase_count+=1
+            handler_log=state/f"candidate-handler-{phase_count}.log"
+            current=lab.start(lab.prefix("router")+[str(helper),"-test.run=^TestStockRouteNamespaceResolver$"],"stock-front",env=dict(os.environ,VWARD_STOCK_ROUTE_LAB="1",VWARD_STOCK_ROUTE_PARENT_NS=parent,VWARD_STOCK_ROUTE_ROUTER_NS=ns["router"],VWARD_STOCK_ROUTE_ZONES=" ".join(zones),VWARD_STOCK_ROUTE_HANDLER_LOG=str(handler_log)))
+            if phase_count==1 and policy["front_addr"]==LAN4:
+                before={k:readlog(state,k) for k in ("wan","vpn","relays")}
+                assert handler_log.read_bytes()==b""
+                negatives=[]
+                for proto in ("tcp","udp"):
+                    negatives.append(json.loads(lab.run("router",sys.executable,str(SCRIPT),"unbound-stock-probe",str(state),proto)))
+                assert handler_log.read_bytes()==b"","unbound sender reached candidate handler"
+                assert all(readlog(state,k)==v for k,v in before.items()),"unbound sender reached an upstream"
+                print(f"STOCK_LAN_UNBOUND_NEGATIVE=PASS {negatives}: no candidate handler, no upstream; native stock compatibility UNVERIFIED",flush=True)
+                print("STOCK_LAN_CONTROLLED_RELAY: following positives use explicit sender SO_BINDTODEVICE lo, NOT native stock behavior",flush=True)
         wire_audit={"wan":0,"vpn":0,"relays":0,"local":0}
         def audit_tail(key,expected):
             lines=readlog(state,key)
@@ -349,7 +378,8 @@ def test(helper):
                     for dproto in ("tcp","udp"):
                         for ingress in ("4","6"):
                             frame(name,qt,dproto,ingress,"vpn" if protected(name,zones) else "wan");total+=2
-        print(f"STOCK_DNS_ROUTE_MODELED=PASS {total} actual client TCP/UDP FIB flows; all reply A/AAAA/CNAME/TTL",flush=True)
+        relay_kind="controlled_local_lo_sender" if policy["front_addr"]==LAN4 else "stock_style_loopback_model"
+        print(f"STOCK_DNS_ROUTE_MODELED=PASS {total} actual client TCP/UDP FIB flows; all reply A/AAAA/CNAME/TTL; relay={relay_kind}",flush=True)
         # Truncation forces the production interface-bound DNS upstream TCP retry.
         phase(["vpn.example"])
         before=len(readlog(state,"vpn"))
@@ -401,6 +431,7 @@ if __name__=="__main__":
     match sys.argv[1:]:
         case ["dns",role,state]:dns_actor(role,Path(state))
         case ["data",role,state,proto]:data_actor(role,Path(state),proto)
+        case ["unbound-stock-probe",state,proto]:unbound_stock_probe(Path(state),proto)
         case ["query",name,qt,proto,ingress]:client_query(name,int(qt),proto,ingress)
         case ["flow",address,"tcp"]:labmod.tcp_connect(address)
         case ["flow",address,"udp"]:labmod.udp_connect(address)
