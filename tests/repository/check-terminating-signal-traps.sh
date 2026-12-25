@@ -15,6 +15,8 @@ BAD="$WORK/combined-traps.txt"
 : > "$BAD"
 for FILE in $FILES; do
     awk '
+        # Resetting signal dispositions is not installing a cleanup handler.
+        /^[[:space:]]*trap[[:space:]]+-[[:space:]]+(EXIT|HUP|INT|TERM|0|1|2|15)([[:space:]]+(EXIT|HUP|INT|TERM|0|1|2|15))*[[:space:]]*$/ { next }
         /trap / && /EXIT|[[:space:]]0([[:space:]]|$)/ && /INT|TERM|HUP|[[:space:]][12]([[:space:]]|$)|[[:space:]]15([[:space:]]|$)/ {
             print FILENAME ":" FNR ":" $0
         }
@@ -41,6 +43,21 @@ PROBE_OUT="$(sh "$WORK/probe.sh" 2>&1)"
 PROBE_RC=$?
 [ "$PROBE_RC" -eq 73 ] || fail "terminating signal probe rc=$PROBE_RC"
 [ "$PROBE_OUT" = CLEANUP ] || fail "terminating signal probe continued or cleaned incorrectly: $PROBE_OUT"
+
+# The engine handoff resets traps before explicit cleanup and exec. A reset
+# must retain the default terminating action; it is not a combined handler.
+cat > "$WORK/reset-probe.sh" <<'SH'
+#!/bin/sh
+trap 'echo OLD_CLEANUP' EXIT
+trap 'echo OLD_SIGNAL' HUP INT TERM
+trap - EXIT HUP INT TERM
+kill -TERM "$$"
+echo CONTINUED
+SH
+RESET_OUT="$(sh "$WORK/reset-probe.sh" 2>/dev/null)"
+RESET_RC=$?
+[ "$RESET_RC" -eq 143 ] || fail "reset signal probe rc=$RESET_RC"
+[ -z "$RESET_OUT" ] || fail "reset signal probe continued or invoked old trap: $RESET_OUT"
 
 # Exercise the real setup proof (a subshell), not only the generic trap above.
 # Signal the proof itself from its child; $$ inside a subshell may refer to
