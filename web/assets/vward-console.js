@@ -6161,8 +6161,22 @@ function patchContent(html, whole, background) {
   // A refresh of the same page keeps its height while the blocks are swapped: a page that
   // shrank for a moment brought the phone's address bar back and moved the bottom bar.
   if (!whole) box.style.minHeight = box.offsetHeight + 'px';
-  if (whole || fresh.length !== old.length) box.replaceChildren(t.content);
-  else fresh.forEach((n, i) => { if (!dirty.includes(old[i]) && !old[i].isEqualNode(n)) old[i].replaceWith(n); });
+  // A native file chooser can remain open while a background API reply redraws
+  // the backup card. Keep its actual input node so the returning change event
+  // still reaches the document. Explicit renders (including import/cancel) reset it.
+  const keepPortableFile = (before, after) => {
+    if (!background || whole) return;
+    const existing = before.querySelector('input[type="file"][data-portable-file]');
+    const replacement = after.querySelector('input[type="file"][data-portable-file]');
+    if (existing && replacement) replacement.replaceWith(existing);
+  };
+  if (whole || fresh.length !== old.length) {
+    keepPortableFile(box, t.content); box.replaceChildren(t.content);
+  } else fresh.forEach((n, i) => {
+    if (!dirty.includes(old[i]) && !old[i].isEqualNode(n)) {
+      keepPortableFile(old[i], n); old[i].replaceWith(n);
+    }
+  });
   // A new page slides in a little; a refresh of the same page never moves.
   if (whole) { box.classList.remove('page-enter'); void box.offsetWidth; box.classList.add('page-enter'); }
   if (waited.size) box.querySelectorAll('.card[data-card]').forEach(c => { if (waited.has(c.dataset.card) && !c.matches('.skel, .stale')) { c.classList.add('fade-in'); c.addEventListener('animationend', () => c.classList.remove('fade-in'), { once: true }); } });
