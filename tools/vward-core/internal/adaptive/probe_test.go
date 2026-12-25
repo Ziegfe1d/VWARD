@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -87,9 +88,9 @@ func TestProbeRegionRedirect(t *testing.T) {
 func TestGeoBlockPage(t *testing.T) {
 	for loc, want := range map[string]bool{
 		"https://www.anthropic.com/app-unavailable-in-region": true,
-		"/unsupported_country":                                 true,
-		"https://example.com/login?next=/":                     false,
-		"https://www.google.com/":                              false,
+		"/unsupported_country":                                true,
+		"https://example.com/login?next=/":                    false,
+		"https://www.google.com/":                             false,
 	} {
 		if GeoBlockPage(loc) != want {
 			t.Fatalf("%s: want %v", loc, want)
@@ -108,33 +109,61 @@ func TestProbeDNSBlocked(t *testing.T) {
 	}
 }
 
-// «tls: no application protocol» (tunnel.googlezip.net, owner's journal 12.11.2026): the server
-// answered the handshake and refused only the protocol offered - it is reached, it opens.
+// A TLS alert proves a peer answered, not that the requested HTTPS name works.
 func TestProbeNoApplicationProtocol(t *testing.T) {
-	needRoot(t)
-	// A certificate from a test server; the listener itself speaks only a protocol the check does not offer.
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	if _, err := net.InterfaceByName("lo"); err != nil {
+		t.Skip("loopback interface unavailable in host sandbox; run in isolated guest")
+	}
+	const host = "example.com"
+	ctx := context.Background()
+	// The test certificate covers host. First exercise a server that speaks only
+	// a protocol the probe does not offer.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.ServerName != host || r.Host != host {
+			t.Errorf("wrong SNI/Host for ordinary probe: %q, %q", r.TLS.ServerName, r.Host)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
 	defer srv.Close()
-	l, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: srv.TLS.Certificates, NextProtos: []string{"spdy/3"}})
+	listener, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: srv.TLS.Certificates, NextProtos: []string{"vward-fixture-unoffered"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer listener.Close()
 	go func() {
 		for {
-			c, err := l.Accept()
+			c, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			go func() { c.(*tls.Conn).Handshake(); c.Close() }()
+			c.(*tls.Conn).Handshake()
+			c.Close()
 		}
 	}()
-	_, port, _ := net.SplitHostPort(l.Addr().String())
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
 	p := NewProber(2*time.Second, "")
 	p.Port = port
-	p.Lookup = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.ParseIP("127.0.0.1")}, nil }
-	if r := p.Probe(context.Background(), "tunnel.googlezip.net", "lo"); r.Verdict != Open || r.Why != "tls: no application protocol" {
-		t.Fatalf("a server that refuses only the protocol opens: %+v", r)
+	p.Lookup = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.IPv4(127, 0, 0, 1)}, nil }
+	if r := p.Probe(ctx, host, "lo"); r.Verdict != Unknown || r.Why != "tls: no application protocol" {
+		t.Errorf("the TLS alert alone does not confirm HTTPS: %+v", r)
+	}
+	cfg := DefaultConfig()
+	cfg.WanDev, cfg.TunnelDev = "lo", ""
+	if r := New(cfg, p).Check(ctx, host); r.Outcome != ProbeUnknown {
+		t.Errorf("direct service status misclassified the TLS alert: %+v", r)
+	}
+	// With two earlier positive direct checks, a third alert still must not
+	// retire the existing route.
+	owned := &Owned{Names: map[string]*Name{host: {Streak: 2}}}
+	remove, events := Reconcile(ctx, owned, p, "lo", DefaultReconcile(), time.Now())
+	if len(remove) != 0 || len(events) != 1 || events[0].Event != "DIRECT_UNKNOWN" || owned.Names[host].Streak != 0 {
+		t.Errorf("TLS alert removed or confirmed an existing route: remove=%v events=%v", remove, events)
+	}
+	// The same lookup and expected name with a compatible local listener do
+	// get a genuine HTTP answer and keep the ordinary positive verdict.
+	_, p.Port, _ = net.SplitHostPort(srv.Listener.Addr().String())
+	if r := New(cfg, p).Check(ctx, host); r.Outcome != DirectOK || r.Why != "http 204" {
+		t.Errorf("verified HTTP positive changed: %+v", r)
 	}
 }
 
@@ -170,5 +199,28 @@ func TestWANFunctionUsesItsOwnDNSAndRequestPath(t *testing.T) {
 	}
 	if result := p.ProbeWANFunction(context.Background(), "example.com", "lo", "//example.net"); result.Verdict != Unknown || calls != 1 {
 		t.Fatalf("invalid path probed: %+v, calls=%d", result, calls)
+	}
+}
+
+func TestBackgroundProbeLimitsIncomingTLS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://example.com/"+strings.Repeat("x", 200<<10))
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	p := NewProber(3*time.Second, "")
+	p.Port = port
+	p.Lookup = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.IPv4(127, 0, 0, 1)}, nil }
+	control := p.probeAt(context.Background(), "site.example.com", "", "/", []net.IP{net.IPv4(127, 0, 0, 1)})
+	if control.Verdict != Open || !strings.Contains(control.Why, "http 302") {
+		t.Fatalf("unlimited positive control failed: %+v", control)
+	}
+	p.ReceiveLimit = 96 << 10
+	// This tests the real HTTPS reader on loopback, not native interface
+	// admission (the surrounding host sandbox may deny NETLINK_ROUTE).
+	got := p.probeAt(context.Background(), "site.example.com", "", "/", []net.IP{net.IPv4(127, 0, 0, 1)})
+	if got.Verdict != Unknown || !strings.Contains(got.Why, "background byte budget") {
+		t.Fatalf("oversized TLS data accepted: %+v", got)
 	}
 }

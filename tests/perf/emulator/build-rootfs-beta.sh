@@ -23,11 +23,16 @@ show() { git -C "$REPO" show "origin/beta:$1"; }
 mkdir -p "$ROOT"/bin "$ROOT"/sbin "$ROOT"/usr/bin "$ROOT"/usr/sbin "$ROOT"/tmp "$ROOT"/proc "$ROOT"/dev \
     "$ROOT"/opt/bin "$ROOT"/opt/sbin "$ROOT"/opt/lib "$ROOT"/opt/etc/init.d "$ROOT"/opt/etc/keenetic-apps \
     "$ROOT"/opt/etc/adaptive-route "$ROOT"/opt/etc/AdGuardHome/data "$ROOT"/opt/etc/vward \
-    "$ROOT"/opt/share/keenetic-apps/www/cgi-bin "$ROOT"/opt/share/vward/updater/slot-a \
+    "$ROOT"/opt/share/keenetic-apps/www/cgi-bin "$ROOT"/opt/share/vward/updater/slots/A \
     "$ROOT"/opt/var/log "$ROOT"/opt/var/run "$ROOT"/opt/var/lib/vward/updater "$ROOT"/opt/var/lib/adaptive-live \
     "$ROOT"/opt/var/lib/wg-failopen "$ROOT"/opt/var/lib/wg-health "$ROOT"/opt/var/lib/vpn-subnets \
     "$ROOT"/opt/var/spool/cron/crontabs "$ROOT"/emu "$ROOT"/sys/class/net "$ROOT"/etc "$ROOT"/root
 chmod 1777 "$ROOT/tmp"
+# On the router crontab's default spool is Entware's. Host BusyBox is built
+# for /var/spool/cron; make its default and explicit -c point at the same data.
+mkdir -p "$ROOT/var/spool"
+ln -s /opt/var/spool/cron "$ROOT/var/spool/cron"
+
 
 copy_bin() {
     cp "$1" "$ROOT$2"
@@ -97,15 +102,16 @@ printf 'AGH_ADDR=192.0.2.1\nAGH_PORT=3000\n' > "$ROOT/opt/etc/adaptive-route/ada
 : > "$ROOT/opt/var/lib/adaptive-live/adaptive-persist.txt"
 : > "$ROOT/opt/var/lib/wg-failopen/state"
 
-# Update Engine: shared canonical paths between beta and dev, already installed.
-cp "$REPO"/components/update-engine/vward-update*.sh "$ROOT/opt/share/vward/updater/slot-a/"
-chmod 755 "$ROOT"/opt/share/vward/updater/slot-a/*.sh
-ln -s slot-a "$ROOT/opt/share/vward/updater/current"
-cp "$REPO/config/updater/update-public.pem" "$ROOT/opt/etc/vward/update-public.pem"
+# Use beta's actual installed updater and its A/B layout, not the candidate.
+for name in $(git -C "$REPO" ls-tree --name-only origin/beta:components/updater | grep '^vward-update.*[.]sh$'); do
+    install_from_beta "components/updater/$name" "/opt/share/vward/updater/slots/A/$name"
+done
+install_from_beta config/components/component-registry.json /opt/share/vward/updater/slots/A/component-registry.json 0644
+ln -s slots/A "$ROOT/opt/share/vward/updater/current"
+install_from_beta config/updater/update-public.pem /opt/etc/vward/update-public.pem 0644
 # Every optional part on (lightened VWARD keeps them off by default): the cutover is checked with all.
 mkdir -p "$ROOT/opt/etc/vward/components" && : > "$ROOT/opt/etc/vward/components/all.on"
-cp "$REPO/config/updater/update.conf.production" "$ROOT/opt/etc/vward/update.conf"
-sed -i "s#/VWARD/dev/updates/#/VWARD/beta/updates/#" "$ROOT/opt/etc/vward/update.conf"
+install_from_beta config/updater/update.conf.production /opt/etc/vward/update.conf 0600
 printf 'installed_version=%s\ninstalled_update_id=vward-0.1.9-beta\nlast_sequence=2026091701\nmanifest_hash=beta\nlast_health_check=beta\n' \
     "$(sed -n 1p "$ROOT/opt/share/vward/VERSION")" > "$ROOT/opt/var/lib/vward/updater/committed.state"
 

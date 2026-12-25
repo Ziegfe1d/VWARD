@@ -98,7 +98,7 @@ func commitServiceRoute(r exec.Router, j *journal.Journal, op, service, tunnel s
 			// Remove only the automatically managed members and route.
 			// Empty groups are left for the separate list lifecycle.
 			return plan.Build(m, plan.Desired{Groups: []plan.Group{{Name: group, SetExclude: true}},
-				OwnedGroups: map[string]bool{group: true}}, nil)
+				OwnedGroups: map[string]bool{group: true}, GlobalExclusiveGroups: map[string]bool{group: true}}, nil)
 		}
 		if decision.Policy == ServicePerDomain && record != nil {
 			return BuildServiceModeWithdrawal(m, service, *record)
@@ -160,9 +160,9 @@ func ServiceRouteImageFor(model *ndm.Model, group string) ServiceRouteImage {
 	}
 }
 
-// BuildServiceRoute plans an isolated group for one service. The route with
-// empty options is the candidate exclusive syntax for the fixture. A live
-// caller must establish support on the target firmware and serialize writes.
+// BuildServiceRoute plans a global Default-policy group for one service.
+// The caller still needs target firmware/egress evidence and serialized writes;
+// the documented options alone do not prove the actual traffic path.
 func BuildServiceRoute(model *ndm.Model, service, tunnel string, decision ServicePolicyDecision, owned *ServiceRouteImage) (*plan.Plan, error) {
 	return buildServiceRoute(model, ServiceRouteGroup(service), tunnel, decision, owned)
 }
@@ -178,7 +178,7 @@ func VerifySelectedServiceRoute(model *ndm.Model, group, tunnel string, decision
 	}
 	current := model.Groups[group]
 	routes := model.RoutesOf(group)
-	if current == nil || len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != "" {
+	if current == nil || len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != ndm.GlobalDNSRouteExclusiveOptions {
 		return fmt.Errorf("service route: selected group lacks a verified exclusive route")
 	}
 	for _, name := range decision.Domains {
@@ -225,7 +225,7 @@ func buildServiceRoute(model *ndm.Model, group, tunnel string, decision ServiceP
 		if current == nil || owned == nil || *owned != ServiceRouteImageFor(model, group) {
 			return nil, fmt.Errorf("service route: %s has no matching ownership record", group)
 		}
-		if len(routes) > 1 || (len(routes) == 1 && routes[0].Options != "") {
+		if len(routes) > 1 || (len(routes) == 1 && routes[0].Options != ndm.GlobalDNSRouteExclusiveOptions) {
 			return nil, fmt.Errorf("service route: %s has an unsupported existing policy", group)
 		}
 		if len(current.Other) != 0 {
@@ -277,7 +277,7 @@ func buildServiceRoute(model *ndm.Model, group, tunnel string, decision ServiceP
 			}
 		}
 		desired.Target, desired.Include, desired.Exclude = model.Interfaces[i], decision.Domains, decision.Exclude
-		desired.SetExclude = true
+		desired.Options, desired.SetExclude = ndm.GlobalDNSRouteExclusiveOptions, true
 	case decision.Policy == ServiceDirect && !decision.RequireVPN:
 		desired.Delete = true
 		if current == nil {
@@ -286,7 +286,7 @@ func buildServiceRoute(model *ndm.Model, group, tunnel string, decision ServiceP
 	default:
 		return &plan.Plan{}, nil
 	}
-	want := plan.Desired{Groups: []plan.Group{desired}, OwnedGroups: map[string]bool{group: true}}
+	want := plan.Desired{Groups: []plan.Group{desired}, OwnedGroups: map[string]bool{group: true}, GlobalExclusiveGroups: map[string]bool{group: true}}
 	result, err := plan.Build(model, want, nil)
 	if err != nil {
 		return nil, err

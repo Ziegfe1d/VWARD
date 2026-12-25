@@ -76,7 +76,9 @@ func loadServiceInputs(catalogPath, bindingsPath string) (*serviceInputs, error)
 			return nil, fmt.Errorf("invalid, duplicate or excessive service binding %q", service.ID)
 		}
 		input := adaptive.ServicePolicyInput{Service: service.ID, Dependencies: service.Dependencies}
-		input.Policy = adaptive.ServiceTrustedVPN
+		// Validate the full explicitly selectable scope, while auto mode still
+		// holds RU dependencies. This does not select or enable a service.
+		input.Policy = adaptive.ServiceManualVPN
 		decision, err := index.Decide(input)
 		if err != nil {
 			return nil, err
@@ -143,41 +145,110 @@ func readServiceSelections(paths own.Paths) (map[string]serviceSelection, error)
 	return selections, scanner.Err()
 }
 
-// trusted checks the existing panel selections against the running native
-// routes and their ownership proofs.
-func (s *serviceInputs) trusted(paths own.Paths, model *ndm.Model, tunnel string) (map[string]adaptive.ServicePolicyDecision, error) {
+// A panel reference is not proof of route ownership. Keep the two kinds
+// of work separate: verify a trusted policy, or complete an existing auto
+// list without touching its route. S91 re-reads both inputs before writing.
+type selectionPlan struct {
+	trusted    map[string]adaptive.ServicePolicyDecision
+	operations map[string]serviceOperation
+	refused    map[string]error
+}
+
+func (s *serviceInputs) selectionPlan(paths own.Paths, model *ndm.Model, tunnel string) (selectionPlan, error) {
+	plan := selectionPlan{
+		trusted:    make(map[string]adaptive.ServicePolicyDecision),
+		operations: make(map[string]serviceOperation),
+		refused:    make(map[string]error),
+	}
 	selections, err := readServiceSelections(paths)
 	if err != nil {
-		return nil, err
+		return selectionPlan{}, err
 	}
-	results := make(map[string]adaptive.ServicePolicyDecision)
 	for id, selection := range selections {
-		group, pin := selection.group, selection.pin
 		input, found := s.byID[id]
 		if !found {
 			continue
 		}
-		target := pin
-		if pin == "auto" {
+		routes := model.RoutesOf(selection.group)
+		req := serviceOperation{Kind: "selected", Service: id, Tunnel: tunnel, Group: selection.group}
+		target := selection.pin
+		if target == "auto" {
 			target = tunnel
 		}
-		routes := model.RoutesOf(group)
-		if len(routes) != 1 || !strings.EqualFold(routes[0].Target, target) ||
-			!adaptive.IsDNSAutoTunnel(strings.ToLower(target)) ||
-			!selectedServiceCanExtend(paths, model, id, selection, target) {
+		req.Tunnel = target
+		if len(routes) != 1 {
+			plan.refused[id] = fmt.Errorf("group %s has %d routes, expected one via %s", selection.group, len(routes), target)
+			continue
+		}
+		route := routes[0]
+		if !strings.EqualFold(route.Target, target) || !adaptive.IsDNSAutoTunnel(strings.ToLower(target)) {
+			plan.refused[id] = fmt.Errorf("group %s routes via %s, expected VPN %s", selection.group, route.Target, target)
+			continue
+		}
+		completeNeeded := true
+		if selection.pin == "auto" && route.Options == "auto" {
+			req.Kind = "complete"
+			mandatory := input
+			mandatory.Policy = adaptive.ServiceTrustedVPN
+			mandatory.Dependencies = slices.DeleteFunc(slices.Clone(input.Dependencies), func(d adaptive.ServiceDependency) bool { return !d.Required && !d.Excluded })
+			decision, e := s.catalog.Decide(mandatory)
+			completeNeeded = e != nil || !selectedMembershipCovered(model.Groups[selection.group], decision)
+			if completeNeeded {
+				plan.operations[id] = req
+			}
+		}
+		if !selectedServiceCanExtend(paths, model, id, selection, target) {
+			if req.Kind != "complete" {
+				plan.refused[id] = fmt.Errorf("group %s lacks proof for exclusive routing via %s", selection.group, target)
+			}
 			continue
 		}
 		input.Policy = adaptive.ServiceTrustedVPN
-		if pin != "auto" {
+		if selection.pin != "auto" {
 			input.Policy = adaptive.ServiceManualVPN
 		}
 		decision, err := s.catalog.Decide(input)
 		if err != nil {
-			return nil, err
+			return selectionPlan{}, err
 		}
-		results[id] = decision
+		plan.trusted[id] = decision
+		if req.Kind == "complete" {
+			if completeNeeded {
+				plan.operations[id] = req
+			}
+		} else if !selectedMembershipCovered(model.Groups[selection.group], decision) {
+			plan.operations[id] = req
+		}
 	}
-	return results, nil
+	return plan, nil
+}
+
+// A narrow snapshot can establish that no membership insertion is needed.
+// This only suppresses periodic writer dispatch; it cannot establish saved
+// state, path readiness, or permit a change on the router.
+func selectedMembershipCovered(g *ndm.Group, d adaptive.ServicePolicyDecision) bool {
+	if g == nil || len(g.Other) != 0 || d.Incomplete || len(d.Domains) == 0 {
+		return false
+	}
+	under := func(host string, parents []string) bool {
+		for _, p := range parents {
+			if host == p || strings.HasSuffix(host, "."+p) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, h := range d.Domains {
+		if !under(h, g.Include) || under(h, g.Exclude) {
+			return false
+		}
+	}
+	for _, h := range d.Exclude {
+		if under(h, g.Include) && !under(h, g.Exclude) {
+			return false
+		}
+	}
+	return true
 }
 
 func selectedServiceCanExtend(paths own.Paths, model *ndm.Model, id string, selection serviceSelection, target string) bool {
@@ -190,7 +261,7 @@ func selectedServiceCanExtend(paths own.Paths, model *ndm.Model, id string, sele
 		return false
 	}
 	routes := model.RoutesOf(selection.group)
-	if len(routes) != 1 || routes[0].Options != "" {
+	if len(routes) != 1 || routes[0].Options != ndm.GlobalDNSRouteExclusiveOptions {
 		return false
 	}
 	_, err := os.Lstat(filepath.Join(paths.Etc, "services/owned", selection.group))
@@ -203,24 +274,25 @@ type serviceRecoveryRound struct {
 }
 
 type serviceRecoveryRounds struct {
-	inputs *serviceInputs
-	ids    []string
-	next   int
-	night  string
-	series map[string]serviceRecoveryRound
+	inputs    *serviceInputs
+	ids       []string
+	next      int
+	lastCheck time.Time
+	series    map[string]serviceRecoveryRound
+	retryAt   map[string]time.Time
 }
 
 func newServiceRecoveryRounds(inputs *serviceInputs) *serviceRecoveryRounds {
 	return &serviceRecoveryRounds{
-		inputs: inputs,
-		ids:    slices.Sorted(maps.Keys(inputs.byID)),
-		series: make(map[string]serviceRecoveryRound),
+		inputs:  inputs,
+		ids:     slices.Sorted(maps.Keys(inputs.byID)),
+		series:  make(map[string]serviceRecoveryRound),
+		retryAt: make(map[string]time.Time),
 	}
 }
 
-func serviceRecoveryTime(now time.Time) bool {
-	return now.Hour() < 6
-}
+// Pause invalidates the observations, not the routes or pending backoff.
+func (n *serviceRecoveryRounds) pause() { clear(n.series) }
 
 func (n *serviceRecoveryRounds) owned(j *journal.Journal, model *ndm.Model) map[string]adaptive.OwnedServiceRoute {
 	routes := make(map[string]adaptive.OwnedServiceRoute)
@@ -257,18 +329,19 @@ func (n *serviceRecoveryRounds) recoverable(j *journal.Journal, model *ndm.Model
 }
 
 func (n *serviceRecoveryRounds) recheck(ctx context.Context, now time.Time, active bool, routes map[string]adaptive.OwnedServiceRoute, selections map[string]serviceSelection, probe func(context.Context, string, string) adaptive.ProbeResult) (string, adaptive.ServicePolicyDecision, error) {
-	night := now.Format("2006-01-02")
-	if !active || !serviceRecoveryTime(now) || night != n.night {
-		clear(n.series)
-		n.night = night
-	}
-	if !active || !serviceRecoveryTime(now) {
+	if !active || now.IsZero() || !n.lastCheck.IsZero() && now.Before(n.lastCheck) {
+		n.pause()
 		return "", adaptive.ServicePolicyDecision{}, nil
 	}
+	n.lastCheck = now
+	// A series may cross midnight, but an old/changed route or admission
+	// cannot lend successful observations to the current whole-service scope.
 	for id, round := range n.series {
 		route, exists := routes[id]
 		_, selected := selections[id]
-		if !exists || route.Image != round.image || selected {
+		if !exists || route.Image != round.image || selected ||
+			now.Sub(round.decision.LastSuccess) > 30*time.Minute ||
+			round.decision.LastSuccess.After(now) {
 			delete(n.series, id)
 		}
 	}
@@ -278,23 +351,46 @@ func (n *serviceRecoveryRounds) recheck(ctx context.Context, now time.Time, acti
 		n.next = (current + 1) % len(n.ids)
 		route, found := routes[id]
 		_, selected := selections[id]
-		if !found || selected || route.Policy != adaptive.ServiceAutomaticVPN {
+		if !found || selected || route.Policy != adaptive.ServiceAutomaticVPN || now.Before(n.retryAt[id]) {
 			continue
 		}
 		previous := n.series[id].decision
 		input := n.inputs.byID[id]
+		// A complete whole-service round, never count a truncated set of
+		// endpoints as recovery. Cost is a conservative upper bound: even
+		// if the catalog later excludes an endpoint it cannot exceed this.
+		required := map[[2]string]bool{}
+		for _, d := range input.Dependencies {
+			if d.Required {
+				required[[2]string{d.Host, d.ProbePath}] = true
+			}
+		}
+		if len(required) > backgroundEndpointCap {
+			delete(n.series, id)
+			n.retryAt[id] = now.Add(time.Hour)
+			return "", adaptive.ServicePolicyDecision{}, fmt.Errorf("service %s exceeds bounded background round", id)
+		}
 		input.Policy, input.CheckedAt = route.Policy, now
 		input.DirectStreak, input.LastSuccess, input.RecoveryScope = previous.DirectStreak, previous.LastSuccess, previous.RecoveryScope
 		result, err := n.inputs.catalog.RecheckService(ctx, input, probe)
 		if err == nil && ctx.Err() == nil {
-			n.series[id] = serviceRecoveryRound{image: route.Image, decision: result}
-			// Finish a started series before moving on so a long service list
-			// cannot prevent every streak from completing within the window.
 			if result.DirectStreak > 0 {
+				n.series[id] = serviceRecoveryRound{image: route.Image, decision: result}
+				// Finish at most the three successful confirmations before
+				// rotating; a failed/unknown service cannot monopolize turns.
 				n.next = current
+			} else {
+				delete(n.series, id)
+				if result.Policy != adaptive.ServiceDirect {
+					n.retryAt[id] = now.Add(10 * time.Minute)
+				}
 			}
 		} else {
 			delete(n.series, id)
+			n.retryAt[id] = now.Add(10 * time.Minute)
+			if err == nil {
+				err = ctx.Err()
+			}
 			return "", adaptive.ServicePolicyDecision{}, err
 		}
 		return id, result, nil

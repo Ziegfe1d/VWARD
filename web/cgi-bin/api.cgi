@@ -39,16 +39,6 @@ routing_b_outcome_json() {
     ' 2>/dev/null || return 75
 }
 
-VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
-VWARD_RCI_BASE=http://127.0.0.1:79/rci
-PROFILE_READY=false
-if [ -r "$VWARD_PROFILE_LIB" ]; then
-    . "$VWARD_PROFILE_LIB"
-    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
-fi
-# No policy group is fine: only the domain operations need one, and
-# vward-console-config.sh refuses those itself.
-[ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
 
 header_json()
 {
@@ -348,8 +338,20 @@ secret_path()
 ACTION="$(qget action)"
 [ -n "$ACTION" ] || ACTION=status
 
+VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
+VWARD_RCI_BASE=http://127.0.0.1:79/rci
+PROFILE_READY=false
+if [ "$ACTION" != diagnostic-report ] &&
+   [ "$ACTION:${REQUEST_METHOD:-GET}" != smartdns-server:GET ] && [ -r "$VWARD_PROFILE_LIB" ]; then
+    . "$VWARD_PROFILE_LIB"
+    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
+fi
+# No policy group is fine: only the domain operations need one, and
+# vward-console-config.sh refuses those itself.
+[ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
+
 case "$ACTION" in
-    status|ping|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|smartdns-server) ;;
+    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-intent|doh-service|smartdns-server|portable-import|portable-list-plan|portable-settings) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -361,11 +363,63 @@ esac
 # every request.
 AUTH_CONF=${VWARD_CONSOLE_AUTH_CONF:-/opt/etc/vward/console/auth.conf}
 kv_file "$AUTH_CONF" AUTH_ENABLED=AUTH_ENABLED SESSION_HOURS=AUTH_HOURS DEVICES_ONLY=DEVICES_ONLY \
-    ALLOWED_HOSTS=ALLOWED_HOSTS HOST_CHECK=HOST_CHECK
+    ALLOWED_HOSTS=ALLOWED_HOSTS HOST_CHECK=HOST_CHECK KEENDNS_HOST=KEENDNS_HOST KEENDNS_PROXY=KEENDNS_PROXY KEENDNS_EPOCH=KEENDNS_EPOCH
 [ "$AUTH_ENABLED" = 1 ] || AUTH_ENABLED=0
 [ "$DEVICES_ONLY" = 1 ] || DEVICES_ONLY=0
 case "$AUTH_HOURS" in ''|*[!0-9]*) AUTH_HOURS=12 ;; esac
 [ "$AUTH_HOURS" -ge 1 ] && [ "$AUTH_HOURS" -le 168 ] || AUTH_HOURS=12
+
+# A KeenDNS name is an additional origin, not a rewrite of the LAN address.
+# Proxy trust is explicit and confined to a terminating proxy on this router.
+# No forwarded host, client address, or protocol from a network peer is trusted.
+PANEL_HTTPS=0
+PANEL_COOKIE=vward_session
+PANEL_COOKIE_ATTR=
+PANEL_NAME_ACTIVE=0
+case "$KEENDNS_HOST" in
+    *.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io)
+        PANEL_NAME_ACTIVE=1
+        # A proxy sending an unexpected Host must never expose an open local API.
+        AUTH_ENABLED=1
+        ;;
+esac
+panel_host=$(printf '%s' "${HTTP_HOST:-}" | tr '[:upper:]' '[:lower:]')
+panel_host_name=${panel_host%%:*}
+panel_host_name=${panel_host_name%.}
+case "$panel_host_name" in
+    *.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io)
+        if [ -z "$KEENDNS_HOST" ] || [ "$panel_host_name" != "$KEENDNS_HOST" ] ||
+           { [ "$panel_host" != "$KEENDNS_HOST" ] && [ "$panel_host" != "$KEENDNS_HOST:443" ]; }; then
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"host_not_allowed"}'
+            exit 0
+        fi
+        if [ "${HTTPS:-}" != on ]; then
+            case "${KEENDNS_PROXY}:${REMOTE_ADDR:-}:${HTTP_X_FORWARDED_PROTO:-}" in
+                loopback:127.0.0.1:https|loopback:::1:https) ;;
+                *)
+                    echo 'Status: 403 Forbidden'
+                    header_json
+                    echo '{"ok":false,"error":"https_required"}'
+                    exit 0
+                    ;;
+            esac
+        fi
+        if [ "${REQUEST_METHOD:-GET}" = POST ] && [ -n "${HTTP_ORIGIN:-}" ] &&
+           [ "$HTTP_ORIGIN" != "https://$KEENDNS_HOST" ]; then
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"request_guard_failed"}'
+            exit 0
+        fi
+        PANEL_HTTPS=1
+        AUTH_ENABLED=1
+        [ "$AUTH_HOURS" -le 12 ] || AUTH_HOURS=12
+        PANEL_COOKIE=__Host-vward_session
+        PANEL_COOKIE_ATTR='; Secure'
+        ;;
+esac
 
 # ---------- Only the names the router answers to ----------
 # DNS rebinding: a web page on a foreign name that the attacker points at the
@@ -385,7 +439,8 @@ host_allowed()
     case "$ha_host" in
         *[!a-z0-9.-]*) return 1 ;;
         localhost|*.localhost|*.local|*.lan|*.home|*.home.arpa|*.internal|*.localdomain) return 0 ;;
-        my.keenetic.net|*.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io) return 0 ;;
+        my.keenetic.net) return 0 ;;
+        *.keenetic.pro|*.keenetic.link|*.keenetic.name|*.keenetic.io|*.netcraze.pro|*.netcraze.link|*.netcraze.io) [ "$PANEL_HTTPS" = 1 ]; return ;;
         *.*) ;;
         *) return 0 ;;
     esac
@@ -411,8 +466,9 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
         echo '{"ok":false,"error":"request_guard_failed"}'
         exit 0
     }
-    case "${CONTENT_TYPE:-}" in
-        application/x-www-form-urlencoded|application/x-www-form-urlencoded\;*) ;;
+    case "$ACTION:${CONTENT_TYPE:-}" in
+        portable-import:application/json|portable-import:application/json\;*|portable-list-plan:application/json|portable-list-plan:application/json\;*) ;;
+        *:application/x-www-form-urlencoded|*:application/x-www-form-urlencoded\;*) ;;
         *)
             echo 'Status: 415 Unsupported Media Type'
             header_json
@@ -421,7 +477,7 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
             ;;
     esac
     case "$ACTION" in
-        settings|control|update-control|config|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|smartdns-server) ;;
+        settings|control|update-control|config|auth|wifi-control|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-control|wifi-host|ext-update-control|services|tunnel-quality|vward-off|notes|doh-intent|doh-service|smartdns-server|portable-import|portable-list-plan) ;;
         *)
             echo 'Status: 405 Method Not Allowed'
             header_json
@@ -443,6 +499,19 @@ console_mutation_enter(){
 }
 COMPONENT_STATE=${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}
 component_disabled(){ [ -e "$COMPONENT_STATE/$1.disabled" ]; }
+# Exact installer-owned legacy marker, not a generic owner disable flag.
+# Never delete or rewrite the marker: the old workers must stay disabled.
+ads_legacy_bootstrap_only() {
+  marker="$COMPONENT_STATE/ads-privacy-guard.disabled"
+  [ -f "$marker" ] && [ ! -L "$marker" ] && [ -O "$marker" ] &&
+    [ "$(wc -c <"$marker")" -le 128 ] && [ "$(wc -l <"$marker")" -eq 1 ] &&
+    LC_ALL=C awk 'NR==1 && /^disabled by install[.]sh [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][+-][0-9][0-9][0-9][0-9]: (legacy )?AdGuard Home not found$/ {ok=1} END{exit !(NR==1 && ok)}' "$marker"
+}
+ads_native_enabled() {
+  marker="$COMPONENT_STATE/ads-privacy-guard.disabled"
+  { [ ! -e "$marker" ] && [ ! -L "$marker" ]; } || ads_legacy_bootstrap_only
+}
+
 console_mutation_leave(){ command -v vward_admission_leave >/dev/null 2>&1 && vward_admission_leave 2>/dev/null || true; }
 UPDATE_RUN_DIR=${VWARD_CONSOLE_UPDATE_RUN:-/opt/var/run/vward/console-update}
 EXT_RUN_DIR=${VWARD_CONSOLE_EXT_RUN:-/opt/var/run/vward/console-ext-update}
@@ -450,40 +519,142 @@ CONTROL_RUN_DIR=${VWARD_CONSOLE_CONTROL_RUN:-/opt/var/run/vward/console-control}
 # Long operations outlast the browser's 10-second request, so they run
 # detached; update-data and control-data report the output and exit code.
 # detached_running DIR: a run started from DIR is still going.
+detached_pid_start(){
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  awk '{sub(/^.*\) /,""); if ($1 != "Z") print $20}' "/proc/$1/stat" 2>/dev/null
+}
+detached_identity_live(){
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  case "$2" in
+    '') kill -0 "$1" 2>/dev/null ;; # legacy receipt (already running before update)
+    *[!0-9]*) return 1 ;;
+    *) [ "$(detached_pid_start "$1")" = "$2" ] ;;
+  esac
+}
+detached_any_live(){
+  dal_file="$1/run.meta"
+  dal_boot="$(sed -n 's/^boot=//p' "$dal_file" 2>/dev/null)"
+  if [ -n "$dal_boot" ]; then
+    IFS= read -r dal_current_boot < /proc/sys/kernel/random/boot_id &&
+      [ "$dal_current_boot" = "$dal_boot" ] || return 1
+  fi
+  dal_pid="$(sed -n 's/^pid=//p' "$dal_file" 2>/dev/null)"
+  dal_start="$(sed -n 's/^pid_start=//p' "$dal_file" 2>/dev/null)"
+  detached_identity_live "$dal_pid" "$dal_start" && return 0
+  dal_pid="$(sed -n 's/^worker_pid=//p' "$dal_file" 2>/dev/null)"
+  dal_start="$(sed -n 's/^worker_start=//p' "$dal_file" 2>/dev/null)"
+  detached_identity_live "$dal_pid" "$dal_start"
+}
 detached_running(){
-  rd_pid="$(sed -n 's/^pid=//p' "$1/run.meta" 2>/dev/null)"
-  ! grep -q '^rc=' "$1/run.meta" 2>/dev/null && [ -n "$rd_pid" ] && kill -0 "$rd_pid" 2>/dev/null
+  ! grep -q '^rc=' "$1/run.meta" 2>/dev/null && detached_any_live "$1"
+}
+detached_receipt_label(){
+  case "$1" in service-ai-all|service-on|service-off|service-tunnel) return 0 ;; esac
+  return 1
 }
 # run_detached DIR BUSY_ERROR [FILE...]: start $CMD; the FILEs go when it cannot start.
 run_detached(){
   rd_dir=$1 rd_busy=$2; shift 2
-  mkdir -p "$rd_dir" || { rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+  (umask 077; mkdir -p "$rd_dir") || { rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+  [ -d "$rd_dir" ] && [ ! -L "$rd_dir" ] && [ -O "$rd_dir" ] || { rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+  if [ "$rd_dir" = "$CONTROL_RUN_DIR" ]; then
+    # All control launchers share the lease: old PID check and new PID
+    # publication is one election, even for simultaneous browser requests.
+    rd_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+    if [ ! -r "$rd_lib" ]; then rm -f "$@"; echo '{"ok":false,"error":"action_unavailable"}'; exit 0; fi
+    . "$rd_lib"
+    rd_lease="$rd_dir/start.lock"
+    if ! vward_lock_take "$rd_lease"; then rm -f "$@"; printf '{"ok":false,"error":"%s"}\n' "$rd_busy"; exit 0; fi
+    trap 'vward_lock_release "$rd_lease" >/dev/null 2>&1 || :' EXIT
+  fi
   if detached_running "$rd_dir"; then
     rm -f "$@"
     printf '{"ok":false,"error":"%s"}\n' "$rd_busy"; exit 0
   fi
-  printf 'label=%s\nstarted=%s\n' "$LABEL" "$START" > "$rd_dir/run.meta"
+  rd_meta="$rd_dir/run.meta" rd_log="$rd_dir/run.log" rd_receipt= rd_boot=
+  if [ "$rd_dir" = "$CONTROL_RUN_DIR" ] && detached_receipt_label "$LABEL"; then
+    if ! { IFS= read -r rd_boot < /proc/sys/kernel/random/boot_id && [ -n "$rd_boot" ]; }; then
+      rm -f "$@"
+      echo '{"ok":false,"error":"action_unavailable"}'
+      exit 0
+    fi
+    # Keep the existing private path for compatibility with prior receipts.
+    rd_history="$rd_dir/bulk"
+    (umask 077; mkdir -p "$rd_history") && [ -d "$rd_history" ] && [ ! -L "$rd_history" ] &&
+      [ -O "$rd_history" ] && [ "$(ls -ldn "$rd_history" | awk 'NR==1 {print $1}')" = drwx------ ] ||
+      { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    # Job directories are private, bounded by retention, and survive later jobs.
+    find "$rd_history" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf {} \; 2>/dev/null || :
+    rd_job="$(umask 077; mktemp -d "$rd_history/XXXXXXXXXXXX")" || { echo '{"ok":false,"error":"write_failed"}'; exit 0; }
+    rd_receipt=${rd_job##*/}
+    rd_meta="$rd_job/run.meta" rd_log="$rd_job/run.log"
+    # Preserve the shared control view without moving the receipt's own files.
+    (umask 077; : > "$rd_meta" && : > "$rd_log") &&
+      rm -f "$rd_dir/run.meta" "$rd_dir/run.log" &&
+      ln "$rd_meta" "$rd_dir/run.meta" && ln "$rd_log" "$rd_dir/run.log" ||
+      { echo '{"ok":false,"error":"write_failed"}'; exit 0; }
+  elif [ -n "${rd_lease:-}" ]; then
+    # A previous bulk receipt may be hard-linked as the current control view.
+    rm -f "$rd_meta" "$rd_log" || { rm -f "$@"; echo '{"ok":false,"error":"write_failed"}'; exit 0; }
+  fi
+  (umask 077; printf 'label=%s\nstarted=%s\nreceipt=%s\nboot=%s\n' "$LABEL" "$START" "$rd_receipt" "$rd_boot" > "$rd_meta") ||
+    { rm -f "$@"; echo '{"ok":false,"error":"write_failed"}'; exit 0; }
   (
-    if [ -n "$ARGS" ]; then set -f; "$CMD" $ARGS; elif [ -n "$ARG" ]; then "$CMD" "$ARG"; else "$CMD"; fi > "$rd_dir/run.log" 2>&1
+    umask 077
+    if [ -n "$rd_receipt" ]; then
+        set -f
+        "$CMD" $ARGS > "$rd_log" 2>&1 &
+        rd_worker=$!
+        rd_worker_start="$(detached_pid_start "$rd_worker")"
+        printf 'worker_pid=%s\nworker_start=%s\n' "$rd_worker" "$rd_worker_start" >> "$rd_meta"
+        wait "$rd_worker"
+    elif [ -n "$ARGS" ]; then
+        set -f; "$CMD" $ARGS > "$rd_log" 2>&1
+    elif [ -n "$ARG" ]; then
+        "$CMD" "$ARG" > "$rd_log" 2>&1
+    else
+        "$CMD" > "$rd_log" 2>&1
+    fi
     rd_rc=$?
-    printf 'rc=%s\n' "$rd_rc" >> "$rd_dir/run.meta"
+    printf 'rc=%s\n' "$rd_rc" >> "$rd_meta"
     printf '%s|CONSOLE_ACTION|action=%s rc=%s\n' "$START" "$LABEL" "$rd_rc" >> /opt/var/log/vward/console-audit.log
   ) </dev/null >/dev/null 2>&1 &
-  printf 'pid=%s\n' "$!" >> "$rd_dir/run.meta"
-  printf '{"ok":true,"action":"%s","started":true}\n' "$LABEL"
+  rd_pid=$!
+  rd_pid_start="$(detached_pid_start "$rd_pid")"
+  printf 'pid=%s\npid_start=%s\n' "$rd_pid" "$rd_pid_start" >> "$rd_meta"
+  if [ -z "$rd_receipt" ]; then
+    printf '{"ok":true,"action":"%s","started":true}\n' "$LABEL"
+  else
+    printf '{"ok":true,"action":"%s","receipt":"%s","started":true}\n' "$LABEL" "$rd_receipt"
+  fi
   exit 0
 }
 run_json(){
   rj_rc="$(sed -n 's/^rc=//p' "$1/run.meta" 2>/dev/null)"
   case "$rj_rc" in ''|*[!0-9]*) rj_rc=null ;; esac
   rj_pid="$(sed -n 's/^pid=//p' "$1/run.meta" 2>/dev/null)"
-  rj_active=false
-  [ "$rj_rc" = null ] && [ -n "$rj_pid" ] && kill -0 "$rj_pid" 2>/dev/null && rj_active=true
-  "$JQ" -nc --arg label "$(sed -n 's/^label=//p' "$1/run.meta" 2>/dev/null)" \
+  rj_label="$(sed -n 's/^label=//p' "$1/run.meta" 2>/dev/null)"
+  rj_receipt="$(sed -n 's/^receipt=//p' "$1/run.meta" 2>/dev/null)"
+  rj_active=false rj_interrupted=false rj_members='[]'
+  [ "$rj_rc" = null ] && detached_any_live "$1" && rj_active=true
+  if [ -n "$rj_receipt" ]; then
+    if [ "$rj_rc" = null ] && [ "$rj_active" = false ] && [ -n "$rj_pid" ]; then
+      # The worker may finish between reading rc and probing its PID.
+      rj_last_rc="$(sed -n 's/^rc=//p' "$1/run.meta" 2>/dev/null)"
+      case "$rj_last_rc" in ''|*[!0-9]*) rj_interrupted=true ;; *) rj_rc="$rj_last_rc" ;; esac
+    fi
+    if [ "$rj_label" = service-ai-all ]; then
+      rj_members="$(grep -E '^info\.ai-member=[a-z0-9][a-z0-9.@_-]{0,62}\|(verified|waiting)$' "$1/run.log" 2>/dev/null |
+        tail -n 300 | "$JQ" -Rn '[inputs | ltrimstr("info.ai-member=") | split("|") | {id:.[0],state:.[1]}] | unique_by(.id)')"
+    fi
+  fi
+  "$JQ" -nc --arg label "$rj_label" \
     --arg started "$(sed -n 's/^started=//p' "$1/run.meta" 2>/dev/null)" \
-    --argjson running "$rj_active" --argjson rc "$rj_rc" \
+    --argjson running "$rj_active" --argjson rc "$rj_rc" --arg receipt "$rj_receipt" \
+    --argjson interrupted "$rj_interrupted" --argjson members "${rj_members:-[]}" \
     --arg output "$(tail -n 40 "$1/run.log" 2>/dev/null | grep -v '^  \[')" \
-    '{label:$label,started:$started,running:$running,finished:($rc != null),rc:$rc,output:$output}'
+    '{label:$label,started:$started,running:$running,finished:($rc != null),rc:$rc,output:$output}
+      + (if $receipt == "" then {} else {receipt:$receipt,interrupted:$interrupted,members:$members} end)'
 }
 
 CONFIG_ETC=${VWARD_CONSOLE_ETC:-/opt/etc/vward}
@@ -494,10 +665,17 @@ CONFIG_HELPER=${VWARD_CONSOLE_CONFIG_BIN:-/opt/bin/vward-console-config.sh}
 # Off by default.  The router checks the password (challenge-response on its
 # own /auth); VWARD keeps only a hash of the session token with an expiry.
 AUTH_SESSIONS=${VWARD_CONSOLE_SESSIONS:-/tmp/vward-console-sessions}
+if [ "$PANEL_HTTPS" = 1 ]; then
+    AUTH_SESSIONS=${VWARD_CONSOLE_HTTPS_SESSIONS:-/opt/var/lib/vward/console-https-sessions}
+fi
+auth_https_store_safe(){
+    [ -d "$AUTH_SESSIONS" ] && [ ! -L "$AUTH_SESSIONS" ] && [ -O "$AUTH_SESSIONS" ] &&
+        [ "$(ls -ldn "$AUTH_SESSIONS" | awk 'NR==1 {print $1}')" = drwx------ ]
+}
 AUTH_URL=${VWARD_KEENETIC_AUTH_URL:-http://${VWARD_LAN_ADDRESS:-127.0.0.1}/auth}
 AUTH_LOGIN=""
 
-auth_cookie_token(){ printf '%s\n' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= '$1=="vward_session"{print $2; exit}'; }
+auth_cookie_token(){ printf '%s\n' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed 's/^ *//' | awk -F= -v key="$PANEL_COOKIE" '$1==key{print $2; exit}'; }
 auth_token_id(){ printf '%s' "$1" | sha256sum | cut -c1-64; }
 auth_session_valid(){
     at="$(auth_cookie_token)"
@@ -505,9 +683,20 @@ auth_session_valid(){
     [ "${#at}" -eq 64 ] || return 1
     af="$AUTH_SESSIONS/$(auth_token_id "$at")"
     [ -f "$af" ] && [ ! -L "$af" ] || return 1
+    anow="$(date +%s)"
     aexp="$(awk -F= '$1=="expires"{print $2; exit}' "$af")"
     case "$aexp" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$(date +%s)" -lt "$aexp" ] || { rm -f "$af"; return 1; }
+    if [ "$PANEL_HTTPS" = 1 ]; then
+        auth_https_store_safe && [ -O "$af" ] &&
+            [ "$(ls -ldn "$af" | awk 'NR==1 {print $1}')" = -rw------- ] || return 1
+        [ "$(awk -F= '$1=="host"{print $2; exit}' "$af")" = "$KEENDNS_HOST" ] &&
+            [ "$(awk -F= '$1=="epoch"{print $2; exit}' "$af")" = "${KEENDNS_EPOCH:-0}" ] || return 1
+        aissued="$(awk -F= '$1=="issued"{print $2; exit}' "$af")"
+        case "$aissued" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$anow" -ge "$aissued" ] && [ "$aexp" -gt "$aissued" ] &&
+            [ "$((aexp - aissued))" -le 43200 ] || return 1
+    fi
+    [ "$anow" -lt "$aexp" ] || { [ "$ACTION" = diagnostic-report ] || rm -f "$af"; return 1; }
     AUTH_LOGIN="$(awk -F= '$1=="login"{print $2; exit}' "$af")"
 }
 
@@ -541,6 +730,119 @@ device_state(){
     fi
     echo unregistered
 }
+# Local export: do not discover profile, refresh a device cache, or run probes.
+if [ "$ACTION" = diagnostic-report ]; then
+    [ "${REQUEST_METHOD:-GET}" = GET ] || {
+        echo 'Status: 405 Method Not Allowed'
+        echo 'Allow: GET'
+        header_json
+        echo '{"ok":false,"error":"method_not_allowed"}'
+        exit 0
+    }
+    if [ "$DEVICES_ONLY" = 1 ] && ! auth_session_valid; then
+        lr_registered=0
+        case "$CLIENT_IP" in
+            127.0.0.1|::1) lr_registered=1 ;;
+            '') ;;
+            *) if [ -f "$DEVICES_CACHE" ] && [ ! -L "$DEVICES_CACHE" ]; then
+                   read -r lr_seen < "$DEVICES_CACHE"
+                   case "$lr_seen" in
+                       ''|*[!0-9]*) ;;
+                       *) if [ "${#lr_seen}" -le 12 ]; then
+                              lr_age=$(( $(date +%s) - lr_seen ))
+                              if [ "$lr_age" -ge 0 ] && [ "$lr_age" -lt 30 ] &&
+                                 tail -n +2 "$DEVICES_CACHE" | grep -Fxq -- "$CLIENT_IP"; then
+                                  lr_registered=1
+                              fi
+                          fi ;;
+                   esac
+               fi ;;
+        esac
+        if [ "$lr_registered" != 1 ]; then
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"device_not_registered","login":true}'
+            exit 0
+        fi
+    fi
+    if [ "$AUTH_ENABLED" = 1 ] && ! auth_session_valid; then
+        echo 'Status: 401 Unauthorized'
+        header_json
+        echo '{"ok":false,"error":"auth_required"}'
+        exit 0
+    fi
+
+    # Bounded reads of local health markers; never read diaries/configurations.
+    report_read() {
+        [ -f "$1" ] && [ ! -L "$1" ] || return 1
+        head -c "$2" "$1"
+    }
+    lr_router=$(report_read "${VWARD_CONSOLE_VERSION_CACHE:-/tmp/vward-console-version.json}" 16384) || lr_router=
+    lr_version=$(report_read "${VWARD_LOCAL_REPORT_VERSION:-/opt/share/vward/VERSION}" 128 | head -n 1)
+    lr_up=$(head -c 128 "${VWARD_LOCAL_REPORT_UPTIME:-/proc/uptime}" 2>/dev/null | awk 'NR == 1 {print $1}')
+    lr_mem=$(head -c 4096 "${VWARD_LOCAL_REPORT_MEMINFO:-/proc/meminfo}" 2>/dev/null |
+        awk '/^MemTotal:[ \t]/ && $2 ~ /^[0-9]+$/ {t=$2} /^MemAvailable:[ \t]/ && $2 ~ /^[0-9]+$/ {a=$2}
+             END {printf "%s:%s",t,a}')
+    lr_state=${VWARD_LOCAL_REPORT_STATE:-/tmp}
+    lr_events=
+    for lr_job in 'vward-wan-guard:WAN_GUARD_FAILED' \
+                  'vward-tunnel-health-chain:TUNNEL_HEALTH_FAILED' \
+                  'vward-route-reconciler-maint:ROUTE_RECONCILER_FAILED'; do
+        lr_rc=$(report_read "$lr_state/${lr_job%%:*}.cron.rc" 16 | head -n 1)
+        case "$lr_rc" in
+            [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])
+                lr_events="$lr_events ${lr_job#*:}" ;;
+        esac
+    done
+    header_json
+    "$JQ" -cn --arg router "$lr_router" --arg version "$lr_version" \
+        --arg up "$lr_up" --arg mem "$lr_mem" --arg events "$lr_events" '
+        # Router jq has no regex support; validate the same narrow allowlists.
+        def chars($lo; $hi): all(explode[]; . >= $lo and . <= $hi);
+        def digits($max): type == "string" and length >= 1 and length <= $max and chars(48; 57);
+        def version_suffix:
+            split(".") as $s |
+            (["dev","beta","alpha","rp","rc","preview"] | index($s[0])) != null and
+            ($s[1:] | if length > 0 and (.[0] | digits(4)) then .[1:] else . end |
+             length == 0 or
+             ((length == 2 or length == 3) and .[0] == "fix" and all(.[1:][]; digits(4))));
+        def vward_version: if type=="string" and length<=48 and
+            (split("-") | (length == 1 or length == 2) and
+             (.[0] | split(".") | (length == 2 or length == 3) and all(.[]; digits(4))) and
+             (length == 1 or (.[1] | version_suffix)))
+            then . else null end;
+        def firmware: if type=="string" and length<=32 and
+            (split(".") as $p | ($p[0] | digits(3)) and ($p[1] | digits(3)) and
+             (($p | length) == 3 and ($p[2] | digits(4)) or
+              ($p | length) == 5 and ($p[2] | length == 1 and chars(65; 90)) and
+              ($p[3] | digits(4)) and
+              ($p[4] | split("-") | length == 2 and all(.[]; digits(4)))))
+            then . else null end;
+        def model_id: type == "string" and startswith("KN-") and length == 7 and (.[3:] | digits(4));
+        def model: if type=="string" then
+                if startswith("Keenetic ") then .[9:]
+                elif startswith("Netcraze ") then .[9:] else . end
+            else "" end
+            | . as $m | split(" (") as $p
+            | if (($p[0] | model_id) or
+                  (["Viva","Ultra","Giga","Hero","Speedster","Hopper","Extra","Start","Lite","Air","City","Runner","Sprinter","Peak","Titan","Giant","Voyager","Explorer","Skipper","Omni","Buddy"] | index($p[0])) != null) and
+                 (($p | length) == 1 or
+                  (($p | length) == 2 and ($p[1] | endswith(")") and (.[0:-1] | model_id))))
+              then $m else null end;
+        def metric($max): if (split(".") | (length == 1 or length == 2) and
+                                  (.[0] | digits(12)) and (length == 1 or (.[1] | digits(6))))
+            then tonumber | floor | if . <= $max then . else null end else null end;
+        ($router | fromjson? // {} | if type=="object" then . else {} end) as $r |
+        ($mem | split(":")) as $m |
+        {ok:true,report:{schema:1,router:{model:(($r.model | model) // ($r.device | model)),
+            firmware:(($r.title | firmware) // ($r.release | firmware))},vward_version:($version | vward_version),
+            metrics:{uptime_seconds:($up | metric(315360000)),
+                     memory_total_kb:(($m[0] // "") | metric(16777216)),
+                     memory_available_kb:(($m[1] // "") | metric(16777216))},
+            events:($events | split(" ") | map(select(length>0)))}}'
+    exit 0
+fi
+
 # A device Keenetic does not know by address (a phone on the router's own VPN gets an address from the
 # VPN pool, not its host entry) may sign in with the Keenetic account: only the login itself (and
 # the state, and the logout) is open to it, everything else needs the session the login gives.
@@ -566,7 +868,7 @@ fi
 # The config handler invalidates after validation and keeps the cache for journal
 # operations. Notes only update the bell's history.
 if [ "${REQUEST_METHOD:-GET}" = POST ]; then
-    case "$ACTION" in notes|config) ;; *) rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null ;; esac
+    case "$ACTION" in notes|config|doh-intent|doh-service|smartdns-server) ;; *) rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null ;; esac
 fi
 
 # vward-off: the emergency switch («Отключить VWARD», vward-off.sh). GET: its state. POST
@@ -665,19 +967,50 @@ if [ "$ACTION" = auth ]; then
     if [ "${REQUEST_METHOD:-GET}" = GET ]; then
         header_json
         LOGGED=false; auth_session_valid && LOGGED=true
+        # The login gate only needs the host list when it must enforce it.
+        auth_device=unknown
+        if [ "$DEVICES_ONLY" = 1 ] || [ "$(qget view)" != gate ]; then
+            auth_device=$(device_state)
+        fi
         "$JQ" -cn --argjson enabled "$([ "$AUTH_ENABLED" = 1 ] && echo true || echo false)" --argjson logged "$LOGGED" --arg login "$AUTH_LOGIN" --argjson hours "$AUTH_HOURS" \
-            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --arg ip "$CLIENT_IP" --arg state "$(device_state)" \
-            '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}}'
+            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --argjson https "$PANEL_HTTPS" --argjson named "$PANEL_NAME_ACTIVE" --arg ip "$CLIENT_IP" --arg state "$auth_device" \
+            '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}} + (if $https==1 then {https_required:true} else {} end) + (if $named==1 then {keendns_enabled:true} else {} end)'
         exit 0
     fi
     read_body 1024 header
     AOP="$(form_value op)"
+    if [ "$PANEL_HTTPS" = 1 ]; then
+        case "$AOP" in login|logout) ;; *)
+            echo 'Status: 403 Forbidden'
+            header_json
+            echo '{"ok":false,"error":"local_access_settings_only"}'
+            exit 0
+            ;;
+        esac
+    fi
     if [ "$UNREG_AUTH" = 1 ]; then
         case "$AOP" in login|logout) ;; *) echo 'Status: 403 Forbidden'; header_json; echo '{"ok":false,"error":"device_not_registered","login":true}'; exit 0 ;; esac
     fi
     umask 077
-    mkdir -p "$AUTH_SESSIONS" 2>/dev/null; chmod 0700 "$AUTH_SESSIONS" 2>/dev/null
-    FAILS="$AUTH_SESSIONS/.failures"
+    if [ "$PANEL_HTTPS" = 1 ]; then
+        if [ ! -e "$AUTH_SESSIONS" ] && [ ! -L "$AUTH_SESSIONS" ]; then
+            mkdir -p -m 0700 "$AUTH_SESSIONS" 2>/dev/null
+        fi
+        auth_https_store_safe || { header_json; echo '{"ok":false,"error":"session_failed"}'; exit 0; }
+        # Keep login attempts in a separate private, volatile directory.
+        AUTH_RATE_DIR=${VWARD_CONSOLE_HTTPS_RATE_DIR:-/tmp/vward-console-https-rate}
+        if [ ! -e "$AUTH_RATE_DIR" ] && [ ! -L "$AUTH_RATE_DIR" ]; then
+            mkdir -m 0700 "$AUTH_RATE_DIR" 2>/dev/null
+        fi
+        [ -d "$AUTH_RATE_DIR" ] && [ ! -L "$AUTH_RATE_DIR" ] && [ -O "$AUTH_RATE_DIR" ] &&
+            [ "$(ls -ldn "$AUTH_RATE_DIR" | awk 'NR==1 {print $1}')" = drwx------ ] || {
+                header_json; echo '{"ok":false,"error":"session_failed"}'; exit 0;
+            }
+        FAILS="$AUTH_RATE_DIR/.failures"
+    else
+        mkdir -p "$AUTH_SESSIONS" 2>/dev/null; chmod 0700 "$AUTH_SESSIONS" 2>/dev/null
+        FAILS="$AUTH_SESSIONS/.failures"
+    fi
 
 
     # Challenge-response against the router: never sends or stores the password.
@@ -702,8 +1035,17 @@ if [ "$ACTION" = auth ]; then
         find "$AUTH_SESSIONS" -type f ! -name '.*' -mmin +$((AUTH_HOURS * 60)) -exec rm -f {} + 2>/dev/null
         an_token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
         [ "${#an_token}" -eq 64 ] || return 1
-        printf 'login=%s\nexpires=%s\n' "$1" $(( $(date +%s) + AUTH_HOURS * 3600 )) > "$AUTH_SESSIONS/$(auth_token_id "$an_token")" || return 1
-        AUTH_COOKIE="vward_session=$an_token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$((AUTH_HOURS * 3600))"
+        an_issued=$(date +%s)
+        if [ "$PANEL_HTTPS" = 1 ]; then
+            # A router without a synchronized clock must not mint a durable session.
+            [ "$an_issued" -ge 1704067200 ] 2>/dev/null || return 1
+        fi
+        an_file=$(mktemp "$AUTH_SESSIONS/.new.XXXXXX") || return 1
+        { printf 'login=%s\nexpires=%s\n' "$1" $((an_issued + AUTH_HOURS * 3600))
+          if [ "$PANEL_HTTPS" = 1 ]; then printf 'issued=%s\nhost=%s\nepoch=%s\n' "$an_issued" "$KEENDNS_HOST" "${KEENDNS_EPOCH:-0}"; fi
+        } > "$an_file" && mv -f "$an_file" "$AUTH_SESSIONS/$(auth_token_id "$an_token")" ||
+            { rm -f "$an_file"; return 1; }
+        AUTH_COOKIE="$PANEL_COOKIE=$an_token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$((AUTH_HOURS * 3600))$PANEL_COOKIE_ATTR"
     }
 
     auth_login_checked(){
@@ -737,11 +1079,12 @@ if [ "$ACTION" = auth ]; then
             ;;
         logout)
             at="$(auth_cookie_token)"; case "$at" in ''|*[!0-9a-f]*) ;; *) rm -f "$AUTH_SESSIONS/$(auth_token_id "$at")" ;; esac
-            echo 'Set-Cookie: vward_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'; header_json; echo '{"ok":true}'
+            echo "Set-Cookie: $PANEL_COOKIE=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0$PANEL_COOKIE_ATTR"; header_json; echo '{"ok":true}'
             ;;
         disable)
             header_json
             [ "$AUTH_ENABLED" = 0 ] || auth_session_valid || { echo '{"ok":false,"error":"auth_required"}'; exit 0; }
+            [ "$PANEL_NAME_ACTIVE" = 0 ] || { echo '{"ok":false,"error":"disable_keendns_first"}'; exit 0; }
             [ "$(form_value confirm)" = CONSOLE_AUTH_DISABLE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
             [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
             AOUT="$("$CONFIG_HELPER" console-auth 0 2>/dev/null | tail -n 1)"
@@ -762,6 +1105,87 @@ if [ "$ACTION" = auth ]; then
             ;;
         *) header_json; echo '{"ok":false,"error":"invalid_operation"}' ;;
     esac
+    exit 0
+fi
+
+part_binary_version() (
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -O "$1" ] && [ -x "$1" ] || exit 1
+    # The bytes of an executable that another account can replace are not an
+    # installed-version authority. Report unknown without starting it.
+    LC_ALL=C ls -ld "$1" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' || exit 1
+    command -v timeout >/dev/null 2>&1 || exit 1
+    umask 077
+    pbv_tmp=$(mktemp "${TMPDIR:-/tmp}/vward-part-version.XXXXXX") || exit 1
+    trap 'rm -f "$pbv_tmp"' EXIT
+    # timeout supervises the invoked child rather than a delayed kill of a PID
+    # that could have already exited. No support on the device means unknown.
+    ( ulimit -f 1 && exec timeout -s KILL 1 "$1" version ) >"$pbv_tmp" 2>/dev/null || exit 1
+    LC_ALL=C awk -v component="$2" '
+        NR == 1 && $1 == component && length($2) <= 64 &&
+          ($2 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+[-+.A-Za-z0-9]*$/ ||
+            (component == "vward-core" && $2 == "proto-5")) { ver=$2 }
+        END {if ((NR == 1 || component == "Xray") && ver != "") print ver; else exit 1}
+    ' "$pbv_tmp"
+)
+part_dns_binary() {
+    if [ -n "${VWARD_DNS_BIN:-}" ]; then printf '%s\n' "$VWARD_DNS_BIN"; return; fi
+    case "$(uname -m)" in
+        aarch64|arm64) pda=arm64 ;;
+        x86_64|amd64) pda=amd64 ;;
+        mips*)
+            if [ "$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null)" = "$(printf '\002')" ]; then pda=mips
+            else pda=mipsle; fi ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "${VWARD_ROOT_PREFIX:-}/opt/share/vward/dns-media/vward-dns-linux-$pda"
+}
+# Independent versions are requested only when the Components page is open.
+# General status and routing do not execute either installed binary.
+PART_CORE_BINARY=${VWARD_CORE_BIN:-${VWARD_ROOT_PREFIX:-}/opt/share/vward/core/vward-core}
+if [ "$ACTION" = component-versions ] || [ "$ACTION" = status ]; then
+    PART_DNS_BINARY=$(part_dns_binary) || PART_DNS_BINARY=
+fi
+if [ "$ACTION" = component-versions ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    part_core_ver=$(part_binary_version "$PART_CORE_BINARY" vward-core) || part_core_ver=
+    part_dns_ver=$(part_binary_version "$PART_DNS_BINARY" vward-dns) || part_dns_ver=
+    part_xray_ver=$(part_binary_version "${VWARD_XRAY_BIN:-${VWARD_ROOT_PREFIX:-}/opt/share/vward/vless-engine/xray}" Xray) || part_xray_ver=
+    part_candidate=null
+    part_updater=${VWARD_UPDATER_BIN:-/opt/share/vward/updater/current/vward-update.sh}
+    if [ -x "$part_updater" ] && [ -n "$part_dns_ver" ]; then
+        part_candidate=$("$part_updater" --status-dns-candidate 2>/dev/null) || part_candidate=null
+    fi
+    part_xray_candidate=null
+    part_xray_engine=${VWARD_VLESS_ENGINE_BIN:-/opt/bin/vward-vless-engine.sh}
+    if [ -x "$part_xray_engine" ] && [ -n "$part_xray_ver" ]; then
+        part_xray_candidate=$("$part_xray_engine" pinned-update 2>/dev/null | "$JQ" -Rn '
+          reduce inputs as $l ({}; ($l | split("=")) as $p |
+            if ($p | length) == 2 and ($p[0] | IN("installed","candidate","arch","token")) then .[$p[0]] = $p[1] else . end) |
+          if keys == ["arch","candidate","installed","token"] then . else null end') || part_xray_candidate=null
+    fi
+    part_core_candidate=null
+    part_route_engine=${VWARD_ROUTE_ENGINE_INIT:-/opt/etc/init.d/S91vward-route-engine}
+    if [ -x "$part_route_engine" ] && [ -n "$part_core_ver" ]; then
+        part_core_candidate=$("$part_route_engine" core-pinned-update 2>/dev/null | "$JQ" -Rn '
+          reduce inputs as $l ({}; ($l | split("=")) as $p |
+            if ($p | length) == 2 and ($p[0] | IN("installed","candidate","arch","token")) then .[$p[0]] = $p[1] else . end) |
+          if keys == ["arch","candidate","installed","token"] then . else null end') || part_core_candidate=null
+    fi
+    part_awg_candidate=null
+    part_awg_engine=${VWARD_AWG_ENGINE_BIN:-/opt/bin/vward-awg-engine.sh}
+    if [ -x "$part_awg_engine" ]; then
+        part_awg_candidate=$("$part_awg_engine" pinned-update 2>/dev/null | "$JQ" -Rn '
+          reduce inputs as $l ({}; ($l | split("=")) as $p |
+            if ($p | length) == 2 and ($p[0] | IN("installed","candidate","os","arch","token")) then .[$p[0]] = $p[1] else . end) |
+          if keys == ["arch","candidate","installed","os","token"] then . else null end') || part_awg_candidate=null
+    fi
+    "$JQ" -n --argjson core_candidate "$part_core_candidate" --argjson awg_candidate "$part_awg_candidate" --arg core "$part_core_ver" --arg dns "$part_dns_ver" --arg xray "$part_xray_ver" --argjson candidate "$part_candidate" --argjson xray_candidate "$part_xray_candidate" '
+        {ok: true, installed_versions: {
+            "routing-core": ($core | if . == "" then null else . end),
+            "vward-dns": ($dns | if . == "" then null else . end),
+            vless: ($xray | if . == "" then null else . end)
+        }, dns_update_candidate: $candidate, xray_update_candidate: $xray_candidate, core_update_candidate: $core_candidate, awg_update_candidate: $awg_candidate}'
     exit 0
 fi
 
@@ -829,7 +1253,52 @@ if [ "$ACTION" = config-data ]; then
     header_json
     [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
     list_json(){ "$JQ" -Rn '[inputs|select(length>0)]'; }
-    ROUTER=false; ROUTE_DOMAINS='[]'; TGROUPS='[]'
+    ROUTER=false; ROUTE_DOMAINS='[]'; TGROUPS='[]'; LAST_VPN_TOKEN=''; NO_VPN=false; LAST_VPN_PENDING=''; LAST_VPN_RETRY=''; LAST_VPN_OPERATION=''; LAST_VPN_PAUSED=''; LAST_VPN_RESUME=''; LAST_VPN_KIND=''
+    LP="$CONFIG_ETC/first-tunnel.pending"
+    if [ -d "$LP" ] && [ ! -L "$LP" ] && [ -O "$LP" ] && [ -f "$LP/last-delete" ] && [ ! -L "$LP/last-delete" ] &&
+        [ -f "$LP/receipt" ] && [ ! -L "$LP/receipt" ]; then
+        LAST_VPN_PENDING=$(cat "$LP/last-delete"); case "$LAST_VPN_PENDING" in ''|*[!A-Za-z0-9_.-]*) LAST_VPN_PENDING='' ;; esac
+        if [ -n "$LAST_VPN_PENDING" ]; then
+            LAST_VPN_RETRY=$(sha256sum < "$LP/receipt"); LAST_VPN_RETRY=${LAST_VPN_RETRY%% *}
+            LAST_VPN_OPERATION=$(cat "$LP/operation" 2>/dev/null)
+            if [ "$(cat "$LP/kind" 2>/dev/null)" = vless ] && [ -f "$LP/token" ] && [ ! -L "$LP/token" ] && [ -O "$LP/token" ]; then
+                LAST_VPN_KIND=vless; LAST_VPN_RETRY=$(cat "$LP/token")
+                case "$LAST_VPN_OPERATION" in vless-delete|vless-pause|vless-resume) LAST_VPN_OPERATION=${LAST_VPN_OPERATION#vless-} ;; *) LAST_VPN_OPERATION='' ;; esac
+            else
+                case "$LAST_VPN_OPERATION" in delete|pause|resume) ;; *) LAST_VPN_OPERATION='' ;; esac
+            fi
+            case "$LAST_VPN_RETRY" in ''|*[!0-9a-f]*) LAST_VPN_RETRY='' ;; esac
+            [ "${#LAST_VPN_RETRY}" = 64 ] || LAST_VPN_RETRY=''
+        fi
+    fi
+    LPS="$CONFIG_ETC/first-tunnel.paused"
+    if [ -d "$LPS" ] && [ ! -L "$LPS" ] && [ -O "$LPS" ] && [ -f "$LPS/last-delete" ] && [ ! -L "$LPS/last-delete" ] &&
+       [ -f "$LPS/receipt" ] && [ ! -L "$LPS/receipt" ]; then
+        LAST_VPN_PAUSED=$(cat "$LPS/last-delete"); case "$LAST_VPN_PAUSED" in ''|*[!A-Za-z0-9_.-]*) LAST_VPN_PAUSED='' ;; esac
+        if [ -n "$LAST_VPN_PAUSED" ]; then
+            LAST_VPN_RESUME=$(sha256sum < "$LPS/receipt"); LAST_VPN_RESUME=${LAST_VPN_RESUME%% *}
+            if [ "$(cat "$LPS/kind" 2>/dev/null)" = vless ] && [ -f "$LPS/token" ] && [ ! -L "$LPS/token" ] && [ -O "$LPS/token" ]; then
+                LAST_VPN_KIND=vless; LAST_VPN_RESUME=$(cat "$LPS/token")
+            fi
+            case "$LAST_VPN_RESUME" in ''|*[!0-9a-f]*) LAST_VPN_RESUME='' ;; esac
+            [ "${#LAST_VPN_RESUME}" = 64 ] || LAST_VPN_RESUME=''
+        fi
+    fi
+    # Metadata alone is not admission. The mutator verifies a fresh complete
+    # native image under its lock; the opaque digest only binds confirmation.
+    if [ "$PROFILE_READY" = true ]; then
+        case "${VWARD_TUNNEL_INTERFACE:-}" in ''|*[!A-Za-z0-9_.-]*) ;; *)
+            LR="$CONFIG_ETC/tunnels/$VWARD_TUNNEL_INTERFACE/first-created"
+            if [ -f "$LR" ] && [ ! -L "$LR" ] && [ -O "$LR" ] && [ "$(wc -l < "$LR")" = 5 ] &&
+                grep -Eq '^lifetime=[0-9a-f]{64}$' "$LR"; then
+                LAST_VPN_TOKEN=$(sha256sum < "$LR"); LAST_VPN_TOKEN=${LAST_VPN_TOKEN%% *}
+            fi ;;
+        esac
+    else
+        # An empty/missing profile is not proof of no VPN. This observation
+        # is topology-only and separate from PROFILE_READY and route permissions.
+        if command -v vward_setup_values >/dev/null 2>&1 && vward_setup_values >/dev/null 2>&1; then NO_VPN=true; fi
+    fi
     if [ "$PROFILE_READY" = true ]; then
         RUNNING="$(ndm_cached running "$CONFIG_TTL" "show running-config")"
         if [ -n "$RUNNING" ]; then
@@ -916,8 +1385,8 @@ if [ "$ACTION" = config-data ]; then
       --arg w_weak "$(wnum "$W_WEAK" 5)" --arg w_rssi "$(wnum "$W_RSSI" -75)" \
       --arg u_start "$U_START" --arg u_end "$U_END" --arg u_interval "$U_INTERVAL" --arg u_window "$U_WINDOW" --arg u_method "$U_METHOD" \
       --arg u_feed "$(printf '%s\n' "$U_URL" | sed -n -E 's#^https://raw[.]githubusercontent[.]com/[^/]+/[^/]+/(main|beta|dev)/updates/[a-z0-9-]+/update-manifest[.]json$#\1#p')" \
-      --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" \
-      '{ok:true,writable:$writable,
+      --argjson writable "$([ -x "$CONFIG_HELPER" ] && echo true || echo false)" --arg last_vpn_token "$LAST_VPN_TOKEN" --argjson no_vpn "$NO_VPN" --arg last_vpn_pending "$LAST_VPN_PENDING" --arg last_vpn_retry "$LAST_VPN_RETRY" --arg last_vpn_operation "$LAST_VPN_OPERATION" --arg last_vpn_paused "$LAST_VPN_PAUSED" --arg last_vpn_resume "$LAST_VPN_RESUME" --arg last_vpn_kind "$LAST_VPN_KIND" \
+      '{ok:true,writable:$writable,last_vpn_token:$last_vpn_token,no_vpn_verified:$no_vpn,last_vpn_pending:$last_vpn_pending,last_vpn_retry:$last_vpn_retry,last_vpn_operation:$last_vpn_operation,last_vpn_paused:$last_vpn_paused,last_vpn_resume:$last_vpn_resume,last_vpn_kind:$last_vpn_kind,
         route:{group:$group,groups:$groups,router_available:$router,domains:$route_domains,force_vpn:$force,adaptive:$adaptive,categories:$categories,adaptive_enabled:$adaptive_on,adaptive_per_domain:$adaptive_per_domain,adaptive_ads:$adaptive_ads,adaptive_dnsblock:$adaptive_dnsblock,adaptive_dns_auto:$adaptive_dns_auto,classifier_enabled:$classifier_on,ip_excluded:$ip_excluded},
         agents:{mode:$agents_mode,proposed:$proposed},
         tunnel_guard:{enabled:$tunnel_guard},wan_guard:{enabled:$wan_guard,params:$wan_params},components:$components,
@@ -957,7 +1426,7 @@ if [ "$ACTION" = config ]; then
             [ "$OP:$TARGET" != journal:clear ] || REQUIRED=LOG_CLEAR ;;
         cleanup) set -- "$OP" "$TARGET"; [ "$TARGET" != sizes ] || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; } ;;
         reset) set -- "$OP" "$TARGET"; REQUIRED=RESET_SETTINGS ;;
-        list) set -- "$OP" "$ACT" "$TARGET"; case "$ACT" in clear) REQUIRED=LIST_CLEAR ;; merge) set -- "$OP" "$ACT" "$TARGET" "$VALUE"; REQUIRED=LIST_MERGE ;; *) REQUIRED=LIST_DELETE ;; esac ;;
+        list) set -- "$OP" "$ACT" "$TARGET"; case "$ACT" in create) [ -z "$VALUE" ] || set -- "$OP" "$ACT" "$TARGET" "$VALUE" ;; move) MOVE_SRC=${TARGET%%:*}; MOVE_DST=${TARGET#*:}; [ "$MOVE_SRC" != "$TARGET" ] && [ -n "$MOVE_SRC" ] && [ -n "$MOVE_DST" ] && [ -n "$VALUE" ] || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }; set -- "$OP" "$ACT" "$MOVE_SRC" "$MOVE_DST" "$VALUE"; REQUIRED=LIST_MOVE ;; clear) REQUIRED=LIST_CLEAR ;; merge) set -- "$OP" "$ACT" "$TARGET" "$VALUE"; REQUIRED=LIST_MERGE ;; *) REQUIRED=LIST_DELETE ;; esac ;;
         ip-category) set -- "$OP" "$TARGET" "$VALUE" ;;
         tunnel) set -- "$OP" "$TARGET"; REQUIRED=TUNNEL_SWITCH ;;
         policy-group) set -- "$OP" "$TARGET" ;;
@@ -1077,12 +1546,198 @@ if [ "$ACTION" = ads-view ]; then
   exit 0
 fi
 
+# No discovery, no network configuration, no fallback to another DNS process. Only
+# the explicitly registered local VWARD listener can answer its private challenge.
+ads_filter_metrics_one() (
+  fm_dir=$1
+  [ -f "$fm_dir/filter-receipt" ] && [ ! -L "$fm_dir/filter-receipt" ] || { echo null; return; }
+  fm_bin=$(part_dns_binary) || { echo null; return; }
+  [ -f "$fm_bin" ] && [ -x "$fm_bin" ] && [ -O "$fm_bin" ] && [ ! -L "$fm_bin" ] &&
+    LC_ALL=C ls -ld "$fm_bin" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' || { echo null; return; }
+  command -v timeout >/dev/null 2>&1 || { echo null; return; }
+  fm_tmp=$(mktemp "${TMPDIR:-/tmp}/vward-filter-report.XXXXXX") || { echo null; return; }
+  trap 'rm -f "$fm_tmp"' EXIT
+  (ulimit -f 16 && exec timeout -s KILL 2 "$fm_bin" filter-report -stats-dir "$fm_dir") > "$fm_tmp" 2>/dev/null || { echo null; return; }
+  [ "$(wc -c < "$fm_tmp")" -le 8192 ] || { echo null; return; }
+  value=$("$JQ" -sce '
+    def count: type=="number" and .>=0 and .<=9007199254740991 and floor==.;
+    select(length==1) | .[0] | select((.enabled|type)=="boolean" and (.total|count) and (.blocked|count) and .blocked<=.total
+      and (.unknown_total|count) and (.unknown_blocked|count) and .unknown_total<=.total and .unknown_blocked<=.unknown_total and .unknown_blocked<=.blocked)
+    | select(.scope!="global_listener" or ((.generation|type)=="string" and ((.enabled and (.generation|length==64 and (explode|all(.[]; (.>=48 and .<=57) or (.>=97 and .<=102))))) or ((.enabled|not) and (.generation=="off" or (.generation=="hold" and .identity=="unverified"))))))
+    | (if .scope=="global_listener" then {generation} else {} end) as $generation
+    | if (.scope=="scoped_listener" or .scope=="global_listener") and .identity=="unverified" and .total==.unknown_total and .blocked==.unknown_blocked then
+        {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked} + $generation + {coverage:"listener_only"}
+      elif (.scope=="direct_scoped_listener" or .scope=="global_listener") and .identity=="direct_binding_partial" then
+        (.devices // []) as $d | select(($d|type)=="array" and ($d|length)<=64 and all($d[]; (.id|count) and .id>0 and .id<=4294967295 and (.total|count) and .total>0 and (.blocked|count) and .blocked<=.total)
+         and ($d|map(.id)|unique|length)==($d|length) and (([$d[].total]|add)//0)==.total-.unknown_total and (([$d[].blocked]|add)//0)==.blocked-.unknown_blocked)
+        | {scope,enabled,identity,total,blocked,unknown_total,unknown_blocked,devices:[$d[]|{id,total,blocked}]} + $generation + {coverage:"listener_only"}
+      else error end' "$fm_tmp" 2>/dev/null) || { echo null; return; }
+  printf '%s\n' "$value"
+)
+
+# A scoped receipt is current only when it matches the controller's own
+# runtime PID/start record and exact role port. The report command separately
+# authenticates that process/executable and its private DNS challenge. Never
+# export the receipt identity or token in the panel.
+ads_filter_receipt_key() (
+  role=$1; dir=$2; r="$dir/filter-receipt"
+  [ -f "$r" ] && [ ! -L "$r" ] && [ -O "$r" ] &&
+      [ "$(wc -c < "$r" 2>/dev/null)" -le 512 ] || return 1
+  key=$("$JQ" -er 'select((.PID|type)=="number" and .PID>=2 and .PID<=2147483647 and (.PID|floor)==.PID
+      and (.Start|type=="string" and length>=1 and length<=20 and all(explode[];.>=48 and .<=57))
+      and (.Endpoint|type=="string" and (split(":")|length==2 and (.[0]|length>=7 and length<=15 and all(explode[];(.>=48 and .<=57) or .==46)) and (.[1]|length>=1 and length<=5 and all(explode[];.>=48 and .<=57)))))
+      | "\(.PID) \(.Start) \(.Endpoint)"' "$r" 2>/dev/null) || return 1
+  # The fields are bounded numeric values and an IPv4 address:port above.
+  set -- $key; [ "$#" -eq 3 ] || return 1
+  case "$role" in
+    media|auto)
+      case "$role:$3" in media:*:65153|auto:*:65154) ;; *) return 1 ;; esac
+      pidfile="${dir%/filter-metrics}/pid"
+      [ -f "$pidfile" ] && [ ! -L "$pidfile" ] && [ -O "$pidfile" ] &&
+          LC_ALL=C ls -ld "$pidfile" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' &&
+          [ "$(wc -c < "$pidfile" 2>/dev/null)" -le 64 ] &&
+          read -r pid start extra < "$pidfile" &&
+          [ -z "$extra" ] && [ "$pid $start" = "$1 $2" ] || return 1 ;;
+  esac
+  printf '%s\n' "$key"
+)
+
+ads_filter_metrics() (
+  # Explicit single receipt override is also used for isolated direct
+  # listener diagnostics. The normal panel knows exactly three runtime paths.
+  if [ -n "${VWARD_FILTER_STATS_DIR:-}" ]; then
+    ads_filter_metrics_one "$VWARD_FILTER_STATS_DIR"; return
+  fi
+  fm_root=${VWARD_ROOT_PREFIX:-}
+  umask 077
+  reports=$(mktemp -d "${TMPDIR:-/tmp}/vward-filter-reports.XXXXXX") || { echo null; return; }
+  trap 'rm -rf "${reports:?}"' EXIT
+  expected=0
+  for role in stock media auto; do
+    case "$role" in
+      stock) dir="$fm_root/tmp/vward-filter-metrics" ;;
+      *) dir="$fm_root/tmp/vward-dns-$role/filter-metrics" ;;
+    esac
+    [ -e "$dir/filter-receipt" ] || [ -L "$dir/filter-receipt" ] || continue
+    expected=$((expected + 1))
+    (
+      before=$(ads_filter_receipt_key "$role" "$dir") || exit 0
+      report=$(ads_filter_metrics_one "$dir")
+      after=$(ads_filter_receipt_key "$role" "$dir") || exit 0
+      [ "$before" = "$after" ] || exit 0
+      set -- $before
+      # PID+start identifies one process even if it has several sockets.
+      # Do not expose this key outside the private temporary aggregation.
+      "$JQ" -cn --arg role "$role" --arg process "$1 $2" --argjson report "$report" '
+        select($report!=null and (if $role=="stock" then $report.scope=="global_listener" else $report.scope=="scoped_listener" end))
+        | {role:$role,process:$process,report:$report}' 2>/dev/null
+    ) > "$reports/$role" &
+  done
+  [ "$expected" -gt 0 ] || { echo null; return; }
+  # At most three independent two-second local challenges, in parallel.
+  wait
+  "$JQ" -cs --argjson expected "$expected" '
+    def count: type=="number" and .>=0 and .<=9007199254740991 and floor==.;
+    # Scoped endpoints are leaf resolvers, never another scoped endpoint as upstream.
+    # Do NOT aggregate a potentially overlapping stock/general path with
+    # either scoped path. Prefer current verified scoped role reports, and
+    # show the reduced coverage explicitly rather than double count.
+    (map(select(.role!="stock"))) as $scoped
+    | (if ($scoped|length)>0 then $scoped else . end | unique_by(.process)) as $r
+    | if ($r|length)==0 then null
+      elif $expected==1 then $r[0].report
+      else
+        ($r|map(.report|select(.enabled==true))) as $a
+        | (($a|map(.total)|add)//0) as $total
+        | (($a|map(.blocked)|add)//0) as $blocked
+        | if ($total|count) and ($blocked|count) and $blocked<=$total then
+          {scope:"multiple_listeners",coverage:"listener_only",identity:"unverified",enabled:(($a|length)>0),
+           total:$total,blocked:$blocked,unknown_total:$total,unknown_blocked:$blocked,
+           sources_expected:$expected,sources_observed:($r|length),active_sources:($a|length),
+           held_sources:($r|map(.report|select(.generation=="hold"))|length)}
+          else null end
+      end' "$reports"/* 2>/dev/null || echo null
+)
+
+# On demand on the existing sources screen only. Bounded ephemeral input.
+ads_profile_bin() {
+  fp_bin=$(part_dns_binary) && [ -f "$fp_bin" ] && [ -x "$fp_bin" ] &&
+    [ -O "$fp_bin" ] && [ ! -L "$fp_bin" ] && command -v timeout >/dev/null 2>&1 &&
+    LC_ALL=C ls -ld "$fp_bin" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' || return 1
+  printf '%s\n' "$fp_bin"
+}
+ads_profile_dir() {
+  printf '%s\n' "${VWARD_FILTER_PROFILE_ETC:-/opt/etc/vward/ads-privacy-guard}"
+}
+ads_filter_intent_store() { printf '%s/filter-generations\n' "${VWARD_ADS_STATE:-/opt/var/lib/vward/ads-privacy-guard}"; }
+ads_filter_intent() (
+  bin="$(ads_profile_bin)" || { echo null; return; }
+  # Read-only: missing or damaged private storage never implies an enabled filter.
+  snapshot="$(timeout -s KILL 2 "$bin" filter-intent-show "$(ads_filter_intent_store)" </dev/null 2>/dev/null)" || { echo null; return; }
+  printf '%s\n' "$snapshot" | "$JQ" -ce 'select(.effective_state=="not_admitted" and .write_authorized==false and (.mode=="on" or .mode=="off")) | {revision,mode,prepared_generation,requested_generation,effective_state,write_authorized}' 2>/dev/null || echo null
+)
+ads_profile_offer() (
+  dir="$(ads_profile_dir)/filter-approvals"; [ -f "$dir/PENDING" ] && [ ! -L "$dir/PENDING" ] || { echo null; return; }
+  bin="$(ads_profile_bin)" || { echo null; return; }
+  p=$(mktemp "${TMPDIR:-/tmp}/vward-filter-offer.XXXXXX") || { echo null; return; }; trap 'rm -f "$p"' EXIT
+  if (ulimit -f 24 && exec timeout -s KILL 2 "$bin" filter-source-offer -dir "$dir") </dev/null >"$p" 2>/dev/null &&
+    [ "$(wc -c <"$p")" -le 16384 ]; then
+    "$JQ" -cse 'select(length==1) | .[0] | select((.approval|type=="string" and length==64 and all(explode[]; (.>=48 and .<=57) or (.>=97 and .<=102))) and (.sources|type=="array" and length>=1 and length<=16))
+      | {approval,sources:[.sources[] | {id,snapshot_date,bytes,url,license}]}' "$p" 2>/dev/null && exit 0
+  fi
+  echo null
+)
+ads_profile_plan() (
+  umask 077; bin="$(ads_profile_bin)" || { echo null; return; }
+  d=$(mktemp -d "${TMPDIR:-/tmp}/vward-filter-plan.XXXXXX") || { echo null; return; }
+  trap 'rm -rf "${d:?}"' EXIT
+  if ! (ulimit -f 512 && exec "$CURL" --fail --silent --connect-timeout 1 --max-time 2 --max-filesize 262144 "$VWARD_RCI_BASE/show/ip/hotspot") >"$d/in" 2>/dev/null ||
+      [ "$(wc -c <"$d/in")" -gt 262144 ]; then printf '{}\n' >"$d/in"; fi
+  set -- filter-inventory-plan
+  ann="$(ads_profile_dir)/filter-owners.json"; if [ -e "$ann" ] || [ -L "$ann" ]; then set -- "$@" -annotations "$ann"; fi
+  if (ulimit -f 32 && exec timeout -s KILL 2 "$bin" "$@") <"$d/in" >"$d/out" 2>/dev/null &&
+    [ "$(wc -c <"$d/out")" -le 16384 ]; then
+    "$JQ" -cse 'select(length==1) | .[0] | select(.identity=="unverified" and (.inventory_available|type=="boolean") and (.recommendations|type=="array" and length<=16))
+      | {identity,inventory_available,ram_mib,base,base_mode,online_devices,unknown_devices,recommendations:[.recommendations[]|{source,manufacturer,devices,coverage,evidence,activation}]}' "$d/out" 2>/dev/null && exit 0
+  fi
+  echo null
+)
 if [ "$ACTION" = ads-data ]; then
   header_json; [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+  if [ "$(qget view)" = filter-profiles ]; then
+    printf '{"ok":true,"native_filter_enabled":%s,"plan":%s,"offer":%s,"intent":%s}\n' "$(ads_native_enabled && echo true || echo false)" "$(ads_profile_plan)" "$(ads_profile_offer)" "$(ads_filter_intent)"; exit 0
+  fi
+  if [ "$(qget view)" = filter-metrics ]; then
+    printf '{"ok":true,"filter_metrics":%s}\n' "$(ads_filter_metrics)"; exit 0
+  fi
+  if [ "$(qget view)" = resolver ]; then
+    # Capability only, requested explicitly. No DNS probe, port, listener,
+    # legacy service, configuration update, or user-supplied executable.
+    AF_BIN=$(part_dns_binary) || AF_BIN=
+    AF_CAP=
+    if [ -f "$AF_BIN" ] && [ -x "$AF_BIN" ] && [ -O "$AF_BIN" ] && [ ! -L "$AF_BIN" ] &&
+      LC_ALL=C ls -ld "$AF_BIN" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' &&
+      command -v timeout >/dev/null 2>&1; then
+      AF_TMP=$(mktemp "${TMPDIR:-/tmp}/vward-filter-capability.XXXXXX") || AF_TMP=
+      if [ -n "$AF_TMP" ]; then
+        trap 'rm -f "$AF_TMP"' EXIT
+        if (ulimit -f 1 && exec timeout -s KILL 1 "$AF_BIN" filter-capability) > "$AF_TMP" 2>/dev/null; then
+          AF_CAP=$(awk 'NR==1 && $0=="domain_rules_v1" {cap=$0} END{if (NR==1 && cap!="") print cap}' "$AF_TMP")
+        fi
+      fi
+    fi
+    if [ "$AF_CAP" = domain_rules_v1 ]; then
+      echo '{"ok":true,"resolver":"vward-dns","rules_engine":"domain_rules_v1","available":true,"client_path_verified":false,"state":"not_admitted"}'
+    else
+      echo '{"ok":true,"resolver":"vward-dns","rules_engine":null,"available":false,"client_path_verified":false,"state":"unavailable"}'
+    fi
+    exit 0
+  fi
   AETC=/opt/etc/vward/ads-privacy-guard; AST=/opt/var/lib/vward/ads-privacy-guard
   kv_file "${VWARD_ADS_CONTROL_STATE:-$AST/control.state}" paused=PAUSED
   ADS_PAUSED=false; [ "$PAUSED" != 1 ] || ADS_PAUSED=true
   ADS_ENABLED=true; [ ! -e "$COMPONENT_STATE/ads-privacy-guard.disabled" ] || ADS_ENABLED=false
+  ADS_NATIVE_ENABLED=false; ads_native_enabled && ADS_NATIVE_ENABLED=true
   if [ "$(qget view)" = summary ]; then
     # The guard publishes this state. The Overview does not need its live probes.
     CH_DIR=${VWARD_DNS_CHAIN_STATE:-/tmp/vward-dns-chain}
@@ -1090,13 +1745,19 @@ if [ "$ACTION" = ads-data ]; then
     if [ "$CH_STATE" = out ]; then
       read_first "$CH_DIR/reason" CH_REASON
       read_first "$CH_DIR/since" CH_SINCE
+      # Published state contains only a public, fixed reason and epoch.
+      case "$CH_REASON" in update|loop|silent|fast|loop_upstream|silent_10min|absent|released|legacy_restore_unverified) ;; *) CH_REASON=unknown ;; esac
+      case "$CH_SINCE" in ''|*[!0-9]*) CH_SINCE= ;; esac
+      [ "${#CH_SINCE}" -le 12 ] || CH_SINCE=
     fi
-    "$JQ" -cn --argjson enabled "$ADS_ENABLED" --argjson paused "$ADS_PAUSED" \
+    "$JQ" -cn --argjson enabled "$ADS_ENABLED" --argjson native_enabled "$ADS_NATIVE_ENABLED" --argjson paused "$ADS_PAUSED" \
       --arg state "$CH_STATE" --arg reason "${CH_REASON:-}" --arg since "${CH_SINCE:-}" \
-      '{ok:true,component:"ads-privacy-guard",component_enabled:$enabled,paused:$paused,
+      '{ok:true,component:"ads-privacy-guard",component_enabled:$enabled,native_filter_enabled:$native_enabled,paused:$paused,
         dns_guard:(if $state == "out" then {chain_state:$state,chain_reason:$reason,chain_since:$since} else {} end)}'
     exit 0
   fi
+  ADS_LEGACY=true
+  [ "$(qget view)" != native ] || ADS_LEGACY=false
   SETTINGS=/opt/bin/vward-ads-privacy-settings.sh; SRCCTL=/opt/bin/vward-ads-privacy-source-control.sh; JOB=/opt/bin/vward-ads-privacy-job.sh
   CLIENTS_BIN=${VWARD_ADS_CLIENTS_BIN:-/opt/bin/vward-ads-privacy-clients.sh}
   GUARD_BIN=${VWARD_ADS_DNS_GUARD_BIN:-/opt/bin/vward-ads-privacy-dns-guard.sh}
@@ -1108,10 +1769,15 @@ if [ "$ACTION" = ads-data ]; then
   ( [ -x "$SETTINGS" ] && "$SETTINGS" show 2>/dev/null | awk -F= '$1!="PAUSED"&&$1!="ERROR"&&NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' || echo '{}' ) > "$PD/SETJSON" &
   ( [ -x "$SRCCTL" ] && "$SRCCTL" list 2>/dev/null | "$JQ" -Rn --arg state "$AST/sources" '[inputs|split("|")|{id:.[0],mode:.[1],name:.[2],cached:(.[3]=="1"),purpose:.[4],custom:(.[5]=="1")}]' || echo '[]' ) > "$PD/SOURCES" &
   ( [ -x "$JOB" ] && "$JOB" status 2>/dev/null | awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' || echo '{}' ) > "$PD/JOBS" &
+  if [ "$ADS_LEGACY" = true ]; then
   ( [ -x "$GUARD_BIN" ] && "$GUARD_BIN" status 2>/dev/null | awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null ) > "$PD/GUARD" &
   ( curl -fsS --connect-timeout 2 --max-time 5 "${VWARD_RCI_BASE:-http://127.0.0.1:79/rci}/show/ip/hotspot" 2>/dev/null | "$JQ" -c '[(.host // [])[] | select((.mac // "") != "") | {name: (.name // .hostname // ""), mac: (.mac | ascii_downcase), online: (.active == true)}] | sort_by(.name == "", .name)' 2>/dev/null ) > "$PD/GHOSTS" &
   ( [ -x "$CLIENTS_BIN" ] && "$CLIENTS_BIN" status 2>/dev/null | awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null ) > "$PD/CLIENTS" &
   ( [ -x "$ROUTE_DNS_BIN" ] && "$ROUTE_DNS_BIN" status 2>/dev/null | awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null ) > "$PD/ROUTEDNS" &
+  else
+    printf '{}\n' > "$PD/GUARD"; printf '[]\n' > "$PD/GHOSTS"
+    printf '{}\n' > "$PD/CLIENTS"; printf '{}\n' > "$PD/ROUTEDNS"
+  fi
   wait
   SETJSON="$(cat "$PD/SETJSON")"; [ -n "$SETJSON" ] || SETJSON='{}'
   SOURCES="$(cat "$PD/SOURCES")"; [ -n "$SOURCES" ] || SOURCES='[]'
@@ -1132,13 +1798,18 @@ ${VPASS##*
 EOF_COUNTS
   MANUAL="$({ awk -F'|' 'NF>=2&&$1!~/^[[:space:]]*#/{print "allow|"$1"|"$2"|"$3}' "$AETC/allowlist.tsv" 2>/dev/null; awk -F'|' 'NF>=2&&$1!~/^[[:space:]]*#/{print "block|"$1"|"$2"|"$3}' "$AETC/denylist.tsv" 2>/dev/null; } | head -n 300 | "$JQ" -Rn '[inputs|split("|")|{type:.[0],domain:.[1],scope:.[2],note:(.[3:]|join("|"))}]')"
   LAST_OUTPUT_PATH="$(printf '%s' "$JOBS" | "$JQ" -r '.LAST_output // ""' 2>/dev/null)"; LAST_OUTPUT=""
-  case "$LAST_OUTPUT_PATH" in "$AST/jobs/"*.out) [ -r "$LAST_OUTPUT_PATH" ] && LAST_OUTPUT="$(head -c 20000 "$LAST_OUTPUT_PATH" 2>/dev/null)" ;; esac
-  AGH_ON=false; [ -s "${VWARD_ADS_AGH_AUTH_FILE:-$AETC/agh-api.auth}" ] && AGH_ON=true
+  if [ "$ADS_LEGACY" = true ]; then
+    case "$LAST_OUTPUT_PATH" in "$AST/jobs/"*.out) [ -r "$LAST_OUTPUT_PATH" ] && LAST_OUTPUT="$(head -c 20000 "$LAST_OUTPUT_PATH" 2>/dev/null)" ;; esac
+  fi
+  AGH_ON=false; [ "$ADS_LEGACY" = true ] && [ -s "${VWARD_ADS_AGH_AUTH_FILE:-$AETC/agh-api.auth}" ] && AGH_ON=true
   # Devices Keenetic knows, for the exclusion list: name and MAC only.
   # The last scan and the newest domains it judged (the built-in trusted ones are left out).
   SCAN="$([ -r "$AST/last-run.status" ] && awk -F= 'NF>=2{k=$1;sub(/^[^=]*=/,"",$0);print k "\t" $0}' "$AST/last-run.status" | "$JQ" -Rn '[inputs|split("\t")|{(.[0]):.[1]}]|add//{}' 2>/dev/null)"; [ -n "$SCAN" ] || SCAN='{}'
   RECENT="$(printf '%s\n' "$VPASS" | sed '$d' | sort -r | "$JQ" -Rn '[inputs|split("\t")|{first_seen:.[0],domain:.[1],verdict:.[2],action:.[3],reason:.[4]}]' 2>/dev/null)"; [ -n "$RECENT" ] || RECENT='[]'
-  "$JQ" -n --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$ADS_PAUSED" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$ADS_ENABLED" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
+  if [ "$ADS_LEGACY" = false ]; then
+    SCAN='{}'; RECENT='[]'; BLOCKED=0; REVIEW=0; ALLOW=0; TRUST=0
+  fi
+  "$JQ" -n --argjson filter_metrics "$(ads_filter_metrics)" --argjson scan "$SCAN" --argjson recent "$RECENT" --argjson agh "$AGH_ON" --argjson paused "$ADS_PAUSED" --argjson settings "$SETJSON" --argjson sources "$SOURCES" --argjson manual "$MANUAL" --argjson jobsraw "$JOBS" --arg job_output "$LAST_OUTPUT" --argjson b "${BLOCKED:-0}" --argjson r "${REVIEW:-0}" --argjson a "${ALLOW:-0}" --argjson t "${TRUST:-0}" --argjson clients "$CLIENTS" --argjson routedns "$ROUTEDNS" --argjson guard "$GUARD" --argjson ghosts "$GHOSTS" --argjson compon "$ADS_ENABLED" --argjson native_enabled "$ADS_NATIVE_ENABLED" '{ok:true,component:"ads-privacy-guard",component_enabled:$compon,native_filter_enabled:$native_enabled,filter_metrics:$filter_metrics,agh_connected:$agh,clients:$clients,route_dns:$routedns,dns_guard:($guard + {hosts:$ghosts}),scan:$scan,recent:$recent,paused:$paused,settings:$settings,sources:$sources,manual_rules:$manual,counts:{blocked:$b,review:$r,allow:$a,trust:$t},categories:($sources | group_by(.purpose) | map({id:.[0].purpose, total:length, active:(map(select(.mode != "off")) | length)})),jobs:{queued:($jobsraw.JOB_QUEUE//"0"|(tonumber? // 0)),queue:[$jobsraw | to_entries[] | select(.key | startswith("QUEUED_")) | .value | split("|") | {id:.[0],type:.[1],arg:(.[2] // ""),created:(.[3] // "" | tonumber? // null)}],current:{state:($jobsraw.CURRENT_state//"IDLE"),type:($jobsraw.CURRENT_type//""),arg:($jobsraw.CURRENT_arg//""),since:($jobsraw.CURRENT_created_epoch//"" | tonumber? // null),ts:($jobsraw.CURRENT_ts//"")},last:{id:($jobsraw.LAST_id//""),state:($jobsraw.LAST_state//"NONE"),type:($jobsraw.LAST_type//""),arg:($jobsraw.LAST_arg//""),ts:($jobsraw.LAST_ts//""),output:$job_output}}}'
   exit 0
 fi
 
@@ -1216,18 +1887,38 @@ if [ "$ACTION" = tunnel-conf ]; then
       fi
       CMD="$CONFIG_HELPER" LABEL="tunnel-$TOP" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG=""
       run_detached "$CONTROL_RUN_DIR" control_busy "$TFILE" "$TFILE.desc" ;;
+    adoption-preview)
+      # Explicit one-shot historical VLESS ownership proof. No registration,
+      # mutation or periodic full running-config polling. Only nonsecret
+      # fields required for the owner's confirmation cross the CGI boundary.
+      case "$TNAME" in OpkgTun[0-9]) ;; *) echo '{"ok":false,"error":"invalid_tunnel"}'; exit 0 ;; esac
+      TOUT="$("$CONFIG_HELPER" vless-last-preview "$TNAME" 2>/dev/null)"
+      case "$(printf '%s\n' "$TOUT" | tail -n 1)" in
+        result=adoption_preview)
+          printf '%s\n' "$TOUT" | sed -n 's/^info\.//p' | "$JQ" -Rn '
+            [inputs|split("=")|{(.[0]):(.[1:]|join("="))}]|add as $a |
+            if ($a.revision|type=="string" and length==64 and all(explode[]; (.>=48 and .<=57) or (.>=97 and .<=102))) then
+            {ok:true,revision:$a.revision,groups:($a.groups|tonumber? // -1),exclusive:($a.exclusive|tonumber? // -1),nonexclusive:($a.nonexclusive|tonumber? // -1),other_dependencies:($a.other_dependencies|tonumber? // -1)}
+            else {ok:false,error:"adoption_unverified"} end' ;;
+        error=*) E="$(printf '%s\n' "$TOUT" | tail -n 1)"; E=${E#error=}; case "$E" in *[!a-z0-9_]*) E=helper_failed;; esac; printf '{"ok":false,"error":"%s"}\n' "$E" ;;
+        *) echo '{"ok":false,"error":"helper_failed"}' ;;
+      esac ;;
     servers)
       # The servers of a VLESS tunnel's subscription with the time each takes to answer.
       [ -n "$TNAME" ] || { echo '{"ok":false,"error":"invalid_tunnel"}'; exit 0; }
       # «Обновить» (fresh=1) fetches the subscription again; a look reads the copy of 6 hours.
-      TFRESH=; [ "$(form_value fresh)" != 1 ] || TFRESH=fresh
+      TFRESH=; [ "$(form_value probe)" != 1 ] || TFRESH=probe
+      [ "$(form_value fresh)" != 1 ] || TFRESH=fresh
       TOUT="$("$CONFIG_HELPER" vless-server servers "$TNAME" $TFRESH 2>/dev/null)"
       case "$(printf '%s\n' "$TOUT" | tail -n 1)" in
         result=checked)
           printf '%s\n' "$TOUT" | sed -n 's/^info\.server\.\([0-9]*\)=/\1|/p' | "$JQ" -Rn --argjson cur "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.current=\([0-9]*\)$/\1/p' | head -n 1 | grep . || echo 0)" \
+              --arg stale "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.subscription_stale=//p' | head -n 1)" \
+              --arg available "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.available=\([0-9][0-9]*\)$/\1/p' | head -n 1)" \
+              --arg sub "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.subscription=//p' | head -n 1)" \
               --arg revision "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.revision=\([0-9a-f]*\)$/\1/p' | head -n 1)" \
               --arg off "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.countries\.off=//p' | head -n 1)" --arg cross "$(printf '%s\n' "$TOUT" | sed -n 's/^info\.countries\.cross=//p' | head -n 1)" '
-            {ok: true, current: $cur, revision: $revision, countries: {off: ($off | split(" ") | map(select(length == 2))), cross: ($cross == "1")}, servers: [inputs | split("|") | {n: (.[0] | tonumber), name: .[1], host: .[2], port: (.[3] | tonumber? // null), ms: (.[4] | tonumber? // null), current: (.[5] == "1"), why: (.[6] // "")}]}' ;;
+            {ok: true, current: $cur, revision: $revision, subscription: (try ($sub|fromjson) catch null), subscription_stale: ($stale=="1"), available: (try ($available|tonumber) catch null), countries: {off: ($off | split(" ") | map(select(length == 2))), cross: ($cross == "1")}, servers: [inputs | split("|") | {n: (.[0] | tonumber), name: .[1], host: .[2], port: (.[3] | tonumber? // null), ms: (.[4] | tonumber? // null), current: (.[5] == "1"), why: (.[6] // "")}]}' ;;
         error=*) E="$(printf '%s\n' "$TOUT" | tail -n 1)"; E=${E#error=}; case "$E" in *[!a-z0-9_]*) E=helper_failed;; esac; printf '{"ok":false,"error":"%s"}\n' "$E" ;;
         *) echo '{"ok":false,"error":"helper_failed"}' ;;
       esac ;;
@@ -1264,7 +1955,11 @@ if [ "$ACTION" = tunnel-conf ]; then
       elif [ "$TOP" = delete ]; then
         [ "$TCONF" = TUNNEL_DELETE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
         TTO="$(form_value target)"; case "$TTO" in ''|*[!A-Za-z0-9_.-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
-        set -- tunnel-delete "$TNAME" "$TTO"
+        if [ "$TTO" = wait ] || [ "$TTO" = pause ] || [ "$TTO" = resume ]; then
+            TREV=$(form_value revision); case "$TREV" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"last_tunnel_stale"}'; exit 0 ;; esac
+            [ "${#TREV}" = 64 ] || { echo '{"ok":false,"error":"last_tunnel_stale"}'; exit 0; }
+            set -- tunnel-delete "$TNAME" "$TTO" "$TREV"
+        else set -- tunnel-delete "$TNAME" "$TTO"; fi
       elif [ "$TOP" = move ]; then
         # The lists and subnets of a tunnel without settings to the default tunnel; it stays.
         set -- tunnel-delete "$TNAME" vpn move
@@ -1567,10 +2262,30 @@ fi
 
 if [ "$ACTION" = ads-control ]; then
   header_json; [ "${REQUEST_METHOD:-GET}" = POST ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }; ! updater_mutation_busy || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }; console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }; trap console_mutation_leave EXIT
-  ! component_disabled ads-privacy-guard || { echo '{"ok":false,"error":"component_disabled"}'; exit 0; }
   read_body 1024
   val(){ form_value "$1"; }
   OP="$(val op)"; DOMAIN="$(val domain|tr '[:upper:]' '[:lower:]')"; SCOPE="$(val scope)"; [ -n "$SCOPE" ]||SCOPE=exact
+  NATIVE_OP=false
+  if [ "$OP" = filter-intent ] || { [ "$OP" = enqueue ] && [ "$(val job)" = filter-sources-update ]; }; then
+    NATIVE_OP=true
+    ads_native_enabled || { echo '{"ok":false,"error":"component_disabled"}'; exit 0; }
+  else
+    ! component_disabled ads-privacy-guard || { echo '{"ok":false,"error":"component_disabled"}'; exit 0; }
+  fi
+  if [ "$OP" = filter-intent ]; then
+    form_only op confirm mode generation revision && printf '%s\n' "$BODY" | LC_ALL=C awk -F'&' 'NR!=1 || NF!=5 {bad=1} {for(i=1;i<=NF;i++){k=$i;sub(/=.*/,"",k);if(k=="" || seen[k]++ || $i !~ /^[A-Za-z_]+=[A-Za-z_0-9-]+$/)bad=1}} END{exit bad?1:0}' || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+    MODE="$(val mode)"; REV="$(val revision)"; GEN="$(val generation)"
+    case "$MODE:$(val confirm)" in on:FILTER_INTENT_ON|off:FILTER_INTENT_OFF) ;; *) echo '{"ok":false,"error":"confirmation_required"}'; exit 0;; esac
+    intent_hash() { [ "${#1}" = 64 ] && case "$1" in *[!0-9a-f]*) false;; *) true;; esac; }
+    { [ "$REV" = none ] || intent_hash "$REV"; } && { { [ "$MODE" = off ] && [ "$GEN" = none ]; } || { [ "$MODE" = on ] && intent_hash "$GEN"; }; } || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+    BIN="$(ads_profile_bin)" || { echo '{"ok":false,"error":"component_unavailable"}'; exit 0; }
+    if timeout -s KILL 5 "$BIN" filter-intent-set "$(ads_filter_intent_store)" "$REV" "$MODE" "$GEN" </dev/null >/dev/null 2>&1; then
+      echo '{"ok":true,"effective_state":"not_admitted","write_authorized":false}'
+    else
+      echo '{"ok":false,"error":"intent_not_confirmed_refresh"}'
+    fi
+    exit 0
+  fi
   case "$OP" in pause|resume|allow|block|remove-override|source-mode|source-add|source-delete|source-category|enqueue|job-run|job-cancel|agh|clients|dns-guard|route-dns) ;; *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0;; esac
   case "$OP" in
     allow|block|remove-override) ads_valid_domain "$DOMAIN" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; }; case "$SCOPE" in exact|suffix) ;; *) echo '{"ok":false,"error":"invalid_scope"}'; exit 0 ;; esac ;;
@@ -1615,7 +2330,12 @@ if [ "$ACTION" = ads-control ]; then
           case "$DGV" in *[!0-9a-f:,-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac ;;
         *) echo '{"ok":false,"error":"invalid_setting"}'; exit 0 ;;
       esac ;;
-    enqueue) JOB="$(val job)"; case "$JOB" in scan|sources-update|rules-rebuild) ;; publish) [ "$(val confirm)" = ADS_PUBLISH ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;; probe) ads_valid_domain "$DOMAIN" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; } ;; *) echo '{"ok":false,"error":"invalid_job"}'; exit 0 ;; esac ;;
+    enqueue) JOB="$(val job)"; case "$JOB" in scan|sources-update|rules-rebuild) ;; filter-sources-update)
+      form_only op job approval confirm && printf '%s\n' "$BODY" | awk -F'&' '{if(NF!=4)exit 1;for(i=1;i<=NF;i++){split($i,k,"=");if(++seen[k[1]]!=1)exit 1}}' || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+      [ "$(val confirm)" = FILTER_SOURCES_PREPARE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+      APPROVAL="$(val approval)"; case "$APPROVAL" in *[!0-9a-f]*|'') echo '{"ok":false,"error":"invalid_approval"}'; exit 0;; esac
+      [ "${#APPROVAL}" -eq 64 ] && [ "$APPROVAL" = "$(ads_profile_offer | "$JQ" -r '.approval // empty')" ] || { echo '{"ok":false,"error":"offer_changed"}'; exit 0; } ;;
+      publish) [ "$(val confirm)" = ADS_PUBLISH ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;; probe) ads_valid_domain "$DOMAIN" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; } ;; *) echo '{"ok":false,"error":"invalid_job"}'; exit 0 ;; esac ;;
   esac
   RC=0; OUT="$(ads_console_tmp ads-control)" || { echo '{"ok":false,"error":"temporary_file_failed"}'; exit 0; }
   case "$OP" in
@@ -1627,8 +2347,14 @@ if [ "$ACTION" = ads-control ]; then
     source-category) /opt/bin/vward-ads-privacy-source-control.sh category "$SPUR" "$SST" >"$OUT" 2>&1||RC=$? ;;
     # The queue is worked at once, in the background (owner 08.11: by the event, not by the
     # scheduler's next round, which runs every 5 minutes now).
-    enqueue) [ "$JOB" = probe ] || DOMAIN=""; /opt/bin/vward-ads-privacy-job.sh enqueue "$JOB" "$DOMAIN" >"$OUT" 2>&1||RC=$?
-        [ "$RC" != 0 ] || ( "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" drain </dev/null >/dev/null 2>&1 & ) ;;
+    enqueue) case "$JOB" in filter-sources-update) DOMAIN=$APPROVAL;; probe) :;; *) DOMAIN="";; esac; "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" enqueue "$JOB" "$DOMAIN" >"$OUT" 2>&1||RC=$?
+        [ "$RC" != 0 ] || {
+          if [ "$NATIVE_OP" = true ]; then
+            ( "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" drain-native </dev/null >/dev/null 2>&1 & )
+          else
+            ( "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" drain </dev/null >/dev/null 2>&1 & )
+          fi
+        } ;;
     # «Выполнить очередь»: the queue now, detached (a scan takes minutes); the page follows it.
     job-run) ( "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" drain </dev/null >/dev/null 2>&1 & ) ; echo "JOB=DRAIN_STARTED" > "$OUT" ;;
     job-cancel) "${VWARD_ADS_JOB_BIN:-/opt/bin/vward-ads-privacy-job.sh}" cancel "$JID" >"$OUT" 2>&1||RC=$? ;;
@@ -1900,13 +2626,33 @@ EOF_ISTATS
     MEDIA_DNS_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
     MEDIA_DNS_HELPER=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
     MEDIA_DNS=off
-    if [ -e "$MEDIA_DNS_STATE/media-owned" ] || [ -e "$MEDIA_DNS_STATE/media-enabled" ]; then
+    if [ -e "$MEDIA_DNS_STATE/media-owned" ] || [ -L "$MEDIA_DNS_STATE/media-owned" ] ||
+       [ -e "$MEDIA_DNS_STATE/media-enabled" ] || [ -L "$MEDIA_DNS_STATE/media-enabled" ]; then
         MEDIA_DNS_RESULT="$("$MEDIA_DNS_HELPER" media-status 2>/dev/null)"
         case "$MEDIA_DNS_RESULT" in
-            state=ready|state=waiting_vpn|state=recovering|state=recovery_required)
+            state=ready|state=preserved|state=migration_required|state=waiting_vpn|state=waiting_doh|state=policy_blocked|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
                 MEDIA_DNS=${MEDIA_DNS_RESULT#state=} ;;
             *) MEDIA_DNS=unverified ;;
         esac
+    fi
+    AUTO_DNS=unverified
+    AUTO_DNS_RESULT="$("$MEDIA_DNS_HELPER" auto-status 2>/dev/null)"
+    case "$AUTO_DNS_RESULT" in
+        state=off|state=idle|state=ready|state=preserved|state=migration_required|state=waiting_vpn|state=waiting_doh|state=policy_blocked|state=recovering|state=recovery_required|state=route_unverified|state=snapshot_changed|state=resolver_unavailable)
+            AUTO_DNS=${AUTO_DNS_RESULT#state=} ;;
+    esac
+    ROUTE_CORE_INIT=${VWARD_ROUTE_INIT:-${VWARD_ROOT_PREFIX:-}/opt/etc/init.d/S91vward-route-engine}
+    ROUTE_CORE_INSTALLED=unknown ROUTE_CORE_RUNNING=unknown
+    if [ -x "$ROUTE_CORE_INIT" ]; then
+        CORE_RESULT="$("$ROUTE_CORE_INIT" core-status 2>/dev/null)"
+        while IFS='=' read -r CORE_KEY CORE_VALUE; do
+            case "$CORE_KEY=$CORE_VALUE" in
+                installed=current|installed=outdated|installed=missing) ROUTE_CORE_INSTALLED=$CORE_VALUE ;;
+                running=current|running=outdated|running=not_running) ROUTE_CORE_RUNNING=$CORE_VALUE ;;
+            esac
+        done <<EOF
+$CORE_RESULT
+EOF
     fi
 
     "$JQ" -n \
@@ -1914,6 +2660,9 @@ EOF_ISTATS
       --arg hint_last "$HINT_LAST" \
       --arg ip_last "$IP_LAST" \
       --arg media_dns "$MEDIA_DNS" \
+      --arg auto_dns "$AUTO_DNS" \
+      --arg core_installed "$ROUTE_CORE_INSTALLED" \
+      --arg core_running "$ROUTE_CORE_RUNNING" \
       --argjson domain_rows "$DOMAIN_ROWS" \
       --argjson domain_unique "$DOMAIN_UNIQUE" \
       --argjson domain_categories "$DOMAIN_CATEGORIES" \
@@ -1948,6 +2697,8 @@ EOF_ISTATS
         },
         adaptive:{count:$adaptive_count,recent:$adaptive_recent,names:$adaptive_names},
         media_dns:{state:$media_dns},
+        auto_dns:{state:$auto_dns},
+        core:{installed:$core_installed,running:$core_running},
         ip:{
             categories:$ip_categories,
             cidr_total:$ip_cidr_total,
@@ -2038,8 +2789,9 @@ if [ "$ACTION" = "diagnostics" ]; then
     diag_running '[A]dGuardHome' && ADGUARD_STATUS=PASS
     # AdGuard Home is optional (owner 12.11.2026): not installed is not a failure, the row is left out.
     ADGUARD_HAVE=0
-    for AGH_D in ${VWARD_AGH_BIN_DIRS:-/opt/sbin /opt/bin}; do [ ! -x "$AGH_D/AdGuardHome" ] || ADGUARD_HAVE=1; done
-    [ ! -x "${VWARD_AGH_INIT:-/opt/etc/init.d/S99adguardhome}" ] || ADGUARD_HAVE=1
+    for AGH_D in ${VWARD_AGH_BIN_DIRS:-/opt/sbin /opt/bin}; do
+        [ ! -f "$AGH_D/AdGuardHome" ] || [ ! -x "$AGH_D/AdGuardHome" ] || ADGUARD_HAVE=1
+    done
     # Autopodbor is the routing core («vward-core adaptive», owner 11.11.2026) or the shell engine.
     diag_running '[v]ward-route-engine[.]sh' && ADAPTIVE_STATUS=PASS
     diag_running '[v]ward-core.adaptive' && ADAPTIVE_STATUS=PASS
@@ -2054,7 +2806,10 @@ if [ "$ACTION" = "diagnostics" ]; then
     # (port 53, what the devices ask). Started now, read after the slow Keenetic requests below.
     DQ_DIR="$(umask 077; mktemp -d /tmp/vward-console-dnsq.XXXXXX 2>/dev/null)"
     DQ_HOST="${VWARD_DNS_PROBE_HOST:-example.com}" DQ_LAN="${VWARD_LAN_ADDRESS:-127.0.0.1}" DQ_PIDS=""
-    DQ_AGH_PORT="$(awk '/^[^ #]/ {d = ($1 == "dns:")} d && $1 == "port:" {print $2; exit}' "${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}" 2>/dev/null)"
+    DQ_AGH_PORT=""
+    if [ "$ADGUARD_HAVE" = 1 ]; then
+        DQ_AGH_PORT="$(awk '/^[^ #]/ {d = ($1 == "dns:")} d && $1 == "port:" {print $2; exit}' "${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}" 2>/dev/null)"
+    fi
     case "$DQ_AGH_PORT" in ''|*[!0-9]*|53) DQ_AGH_PORT="" ;; esac
     if [ -n "$DQ_DIR" ]; then
         "${VWARD_NSLOOKUP:-nslookup}" "$DQ_HOST" "$DQ_LAN" > "$DQ_DIR/router" 2>&1 </dev/null & DQ_PIDS="$!"
@@ -2101,7 +2856,7 @@ if [ "$ACTION" = "diagnostics" ]; then
     SD_DOMAINS="$({ printf '%s\n' "$DIAG_RC" | awk '
         /^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)}
         ctx && $1 == "https" && $2 == "upstream" && $(NF-1) == "domain" {print tolower($NF)}'
-        command -v vward_agh_smartdns_domains >/dev/null 2>&1 && vward_agh_smartdns_domains; } | sort -u | head -n 16)"
+        [ "$ADGUARD_HAVE" = 1 ] && command -v vward_agh_smartdns_domains >/dev/null 2>&1 && vward_agh_smartdns_domains; } | sort -u | head -n 16)"
     if [ -n "$SD_DOMAINS" ]; then
         SD_BAD=""; SD_PEND=""; SD_FOREIGN=""; SD_N=0
         for SD in $SD_DOMAINS; do
@@ -2193,7 +2948,7 @@ if [ "$ACTION" = "diagnostics" ]; then
     # hand them back to the router (a loop Keenetic answers by dropping requests).
     DNS_STATUS=PASS DNS_DETAIL=""
     AGH_Y="${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}"
-    if [ -r "$AGH_Y" ]; then
+    if [ "$ADGUARD_HAVE" = 1 ] && [ -r "$AGH_Y" ]; then
         AGH_DNS_PORT="$(awk '/^[^ #]/ {d = ($1 == "dns:")} d && $1 == "port:" {print $2; exit}' "$AGH_Y" 2>/dev/null)"
         AGH_MAIN_UP="$(awk '/^[^ #]/ {d = ($1 == "dns:"); u = 0; next} /^  [a-z_]+:/ {u = d && ($1 == "upstream_dns:"); next}
             u && $1 == "-" {sub(/^[ \t]*-[ \t]*/, ""); gsub(/["\047]/, ""); if ($0 !~ /^\[/) print}' "$AGH_Y" 2>/dev/null)"
@@ -2230,14 +2985,15 @@ if [ "$ACTION" = "diagnostics" ]; then
                 *:loop) DNS_DETAIL="AdGuard Home выведен из цепочки$CH_AT: перезапускался по кругу. Реклама и Smart DNS не работают; вернётся сам, когда заработает" ;;
                 *:silent|*:fast) DNS_DETAIL="AdGuard Home выведен из цепочки$CH_AT: не отвечал. Реклама и Smart DNS не работают; вернётся сам, когда заработает" ;;
                 *:loop_upstream) DNS_STATUS=FAIL DNS_DETAIL="AdGuard Home не возвращается в цепочку: он отправляет запросы обратно роутеру (петля). Укажите в AdGuard Home внешние серверы" ;;
+                *:legacy_restore_unverified) DNS_DETAIL="Не удалось подтвердить безопасный возврат старого DNS-компонента. Автоматический возврат приостановлен" ;;
                 *) DNS_DETAIL="AdGuard Home не в цепочке: VWARD вернёт его, когда он ответит 3 раза подряд (до 3 минут). Пока реклама и Smart DNS не работают" ;;
             esac
         fi
         # Conditional loops: a setting that sends some queries back, a loop only while Keenetic
         # forwards them to AdGuard Home (in its chain). Out of the chain they resolve on the
         # router and are not named. No warning only with proof that nothing comes back: bootstrap
-        # unused (every server an address), private resolvers off, or the router's own AdGuard Home
-        # client with its own servers (domain_client) - see vward_agh_dns_loops.
+        # unused (every server an address), private resolvers off. The dedicated client
+        # did not prevent the historic reverse relay failure; report domain_client as a risk.
         AGH_SHORT=""
         if [ -n "$KN_TO_AGH" ]; then
             AGH_SET="Это настройка, а не замеченный сбой"
@@ -2245,6 +3001,7 @@ if [ "$ACTION" = "diagnostics" ]; then
             case "$AGH_LOOPS" in *" bootstrap "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }bootstrap-серверы AdGuard Home ведут на роутер, а его серверы заданы именами: пока AdGuard Home узнаёт их адреса, возможна петля. $AGH_SET; укажите внешние bootstrap-серверы" ;; esac
             case "$AGH_LOOPS" in *" private "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }обратные (PTR) запросы домашней сети AdGuard Home задаёт роутеру: для адресов, которых Keenetic не знает, запрос может вернуться в AdGuard Home. $AGH_SET" ;; esac
             case "$AGH_LOOPS" in *" domain "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }строки для отдельных доменов в AdGuard Home ведут на роутер, а запросы самого роутера не выделены в AdGuard Home отдельным клиентом: запросы этих доменов пойдут по кругу" ;; esac
+            case "$AGH_LOOPS" in *" domain_client "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }обратная DNS-связь сохраняется даже при настройке отдельного клиента; отдельный клиент не гарантирует защиту от петли. $AGH_SET" ;; esac
             case "$AGH_LOOPS" in *" domain_local "*) AGH_SHORT="$AGH_SHORT${AGH_SHORT:+; }локальные зоны (lan, local, обратные зоны) AdGuard Home отправляет роутеру: имена, которых Keenetic не знает, могут вернуться в AdGuard Home. $AGH_SET" ;; esac
         fi
         if [ -n "$AGH_SHORT" ] && [ "$DNS_STATUS" != FAIL ]; then
@@ -2271,8 +3028,10 @@ if [ "$ACTION" = "diagnostics" ]; then
                 break
             done
         fi
+    elif [ -r "$AGH_Y" ]; then
+        DNS_STATUS=WARN DNS_DETAIL="Остались старые настройки DNS; действующий обработчик по ним не подтверждён"
     else
-        DNS_DETAIL="AdGuard Home не найден: DNS обслуживает Keenetic"
+        DNS_DETAIL="DNS обслуживает Keenetic"
     fi
     # The queries: at most 3 s more (most of the time they finished during the Keenetic requests).
     DQ_I=0
@@ -2379,6 +3138,15 @@ fi
 if [ "$ACTION" = tunnel-probe ]; then
     header_json
     [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    PROBE_REQUEST="$(qget method)"
+    PROBE_TIMEOUT="$(qget timeout)"
+    PROBE_OPTIONS=false
+    [ -z "$PROBE_REQUEST$PROBE_TIMEOUT" ] || PROBE_OPTIONS=true
+    PROBE_REQUEST="${PROBE_REQUEST:-auto}"
+    PROBE_TIMEOUT="${PROBE_TIMEOUT:-8}"
+    case "$PROBE_REQUEST" in auto|get|icmp) ;; *) echo '{"ok":false,"error":"invalid_probe_method"}'; exit 0 ;; esac
+    case "$PROBE_TIMEOUT" in [5-9]|1[0-5]) ;; *) echo '{"ok":false,"error":"invalid_probe_timeout"}'; exit 0 ;; esac
+    PROBE_METHOD="$PROBE_REQUEST"
     NAME="$(qget name)"
     case "$NAME" in ''|*[!A-Za-z0-9]*) echo '{"ok":false,"error":"invalid_tunnel"}'; exit 0 ;; esac
     # Only a VPN interface the device map knows; its kernel device comes from the map too.
@@ -2388,23 +3156,41 @@ if [ "$ACTION" = tunnel-probe ]; then
     PROBE_DIR="$(mktemp -d /tmp/vward-console-tunnel.XXXXXX 2>/dev/null)" || { echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -rf "${PROBE_DIR:?}"' EXIT
     PING_TARGET=1.1.1.1
-    # An Xray tunnel (VLESS) answers ping inside its own adapter (2 ms «through Germany»): four page
-    # requests through it instead, the time to the first byte, written the way ping writes it.
-    if awk -F '\t' -v n="$NAME" '$2 == n {f = 1} END {exit !f}' "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}/tunnels.tsv" 2>/dev/null; then
+    # Auto uses HTTP on userspace adapters, which may answer ICMP locally.
+    if [ "$PROBE_METHOD" = auto ]; then
+        PROBE_METHOD=icmp
+        if awk -F '\t' -v n="$NAME" '$2 == n {f = 1} END {exit !f}' "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}/tunnels.tsv" 2>/dev/null; then
+            PROBE_METHOD=get
+        fi
+    fi
+    if [ "$PROBE_METHOD" = get ]; then
         PING_TARGET="http://1.1.1.1/cdn-cgi/trace"
-        ( PT=; for PI in 1 2 3 4; do PT="$PT $("$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$DEV" --connect-timeout 2 --max-time 4 \
-              -w '%{http_code}:%{time_starttransfer}' "$PING_TARGET" 2>/dev/null)"; done
-          printf '%s\n' "$PT" | awk '{for (i = 1; i <= NF; i++) {split($i, a, ":"); if (a[1] + 0 > 0) {n++; s += a[2] * 1000}}
-              printf "4 packets transmitted, %d received, %d%% packet loss\n", n, (4 - n) * 25
-              if (n) printf "rtt min/avg/max/mdev = 0/%.1f/0/0 ms\n", s / n}' ) > "$PROBE_DIR/ping" 2>&1 &
+        # Independent samples share the chosen deadline instead of adding it three times.
+        (
+            for PI in 1 2 3; do
+                (
+                    "$CURL" -q --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "if!$DEV" \
+                        --max-time "$PROBE_TIMEOUT" -w '%{http_code}:%{time_starttransfer}' "$PING_TARGET" \
+                        > "$PROBE_DIR/http.$PI" 2>/dev/null || : > "$PROBE_DIR/http.$PI"
+                ) &
+            done
+            wait
+            awk -F: '$1 ~ /^2[0-9][0-9]$/ && $2 ~ /^[0-9]+([.][0-9]+)?$/ {n++; s += $2 * 1000}
+                END {
+                    printf "3 checks, %d received, %d%% packet loss\n", n, int((3 - n) * 100 / 3 + 0.5)
+                    if (n) printf "rtt min/avg/max/mdev = 0/%.1f/0/0 ms\n", s / n
+                }' "$PROBE_DIR/http.1" "$PROBE_DIR/http.2" "$PROBE_DIR/http.3"
+        ) > "$PROBE_DIR/ping" 2>&1 &
     else
-        "${VWARD_PING:-ping}" -I "$DEV" -c 4 -W 2 "$PING_TARGET" > "$PROBE_DIR/ping" 2>&1 &
+        "${VWARD_PING:-ping}" -I "$DEV" -c 4 -W 2 -w "$PROBE_TIMEOUT" "$PING_TARGET" > "$PROBE_DIR/ping" 2>&1 &
     fi
     PING_PID=$!
-    "$CURL" --http1.1 --interface "$DEV" --silent --max-time 5 https://ipinfo.io/json > "$PROBE_DIR/exit" 2>/dev/null || :
+    "$CURL" -q --http1.1 --noproxy '*' --interface "if!$DEV" --silent --max-time 5 https://ipinfo.io/json > "$PROBE_DIR/exit" 2>/dev/null &
+    EXIT_PID=$!
     PEER="$(ndm_cached running "$CONFIG_TTL" "show running-config" |
         awk -v n="interface $NAME" '$0 == n {on = 1; next} on && /^!/ {exit} on {sub(/^ +/, ""); print}')"
-    wait "$PING_PID" 2>/dev/null
+    wait "$PING_PID" 2>/dev/null || :
+    wait "$EXIT_PID" 2>/dev/null || :
     ENDPOINT="$(printf '%s\n' "$PEER" | awk '$1 == "endpoint" {print $2; exit}')"
     KEEPALIVE="$(printf '%s\n' "$PEER" | awk '$1 == "keepalive-interval" {print $2; exit}')"
     AWG=false; printf '%s\n' "$PEER" | grep -q '^wireguard asc ' && AWG=true
@@ -2416,12 +3202,14 @@ if [ "$ACTION" = tunnel-probe ]; then
     "$JQ" -cn --arg name "$NAME" --arg dev "$DEV" --arg endpoint "$ENDPOINT" --arg keepalive "$KEEPALIVE" \
         --argjson awg "$AWG" --argjson exit "$EXIT_JSON" --arg target "$PING_TARGET" \
         --arg loss "${PING_STATS% *}" --arg avg "${PING_STATS#* }" \
+        --arg method "$PROBE_METHOD" --arg request "$PROBE_REQUEST" --argjson timeout "$PROBE_TIMEOUT" --argjson options "$PROBE_OPTIONS" \
         '{ok: true, name: $name, device: $dev,
           server: {host: ($endpoint | if . == "" then null else (split(":") | .[0:-1] | join(":")) end),
                    port: ($endpoint | if . == "" then null else (split(":") | last | tonumber? // null) end),
                    keepalive: ($keepalive | tonumber? // null), awg: $awg},
           exit: $exit,
-          ping: {target: $target, loss: ($loss | tonumber? // null), avg_ms: ($avg | tonumber? // null)}}'
+          ping: ({target: $target, loss: ($loss | tonumber? // null), avg_ms: ($avg | tonumber? // null)}
+                 + if $options then {method: $method, requested_method: $request, timeout_s: $timeout} else {} end)}'
     exit 0
 fi
 
@@ -2484,9 +3272,17 @@ if [ "$ACTION" = site-test ]; then
     case "$SD" in ''|*[!a-z0-9.-]*|.*|*.|*..*|-*) echo '{"ok":false,"error":"invalid_domain"}'; exit 0 ;; esac
     [ "${#SD}" -le 253 ] || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; }
     command -v vward_map_vpns >/dev/null 2>&1 || { echo '{"ok":false,"error":"profile_unavailable"}'; exit 0; }
-    SRES="$("${VWARD_RESOLVE4_BIN:-/opt/bin/vward-route-resolve4.sh}" "$SD" 2>/dev/null)"
+    SITE_PROVIDER=0
+    if [ "$PROFILE_READY" != true ] && { [ "${VWARD_SETUP_WAITING_VPN:-0}" = 1 ] || [ -d "$CONFIG_ETC/first-tunnel.paused" ]; }; then
+        command -v vward_provider_profile_load >/dev/null 2>&1 && vward_provider_profile_load || { echo '{"ok":false,"error":"vpn_waiting"}'; exit 0; }
+        SITE_PROVIDER=1
+    fi
+    SRES="$(VWARD_EXPLICIT_PROVIDER_TEST=$SITE_PROVIDER "${VWARD_RESOLVE4_BIN:-/opt/bin/vward-route-resolve4.sh}" "$SD" 2>/dev/null)"
     SIP="$(printf '%s\n' "$SRES" | awk '/^Address [0-9]+:/ && $3 ~ /^[0-9]+\./ {ip = $3} END {print ip}')"
     vward_valid_ipv4 "$SIP" 2>/dev/null || { printf '{"ok":false,"error":"domain_not_resolved","domain":"%s"}\n' "$SD"; exit 0; }
+    if [ "$SITE_PROVIDER" = 1 ]; then
+        vward_provider_route_get "$SIP" >/dev/null || { echo '{"ok":false,"error":"provider_path_unverified"}'; exit 0; }
+    fi
     # Where the address came from (fix.35.3, 02.11: «Провайдер · открывается» for a service the owner
     # cannot open directly). The DNS server that answered, and whether the name is a Smart DNS domain
     # (Keenetic's lines, AdGuard Home's rows): then the address may be the Smart DNS proxy's, and a
@@ -2500,7 +3296,7 @@ if [ "$ACTION" = site-test ]; then
     ST_DIR="$(mktemp -d /tmp/vward-console-site.XXXXXX 2>/dev/null)" || { echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
     trap 'rm -rf "${ST_DIR:?}"' EXIT
     { printf 'direct %s\n' "${VWARD_WAN_DEVICE:-}"
-      vward_map_vpns "$(vward_device_map 2>/dev/null)" "${VWARD_WAN_DEVICE:-}"; } > "$ST_DIR/targets"
+      [ "$SITE_PROVIDER" = 1 ] || vward_map_vpns "$(vward_device_map 2>/dev/null)" "${VWARD_WAN_DEVICE:-}"; } > "$ST_DIR/targets"
     sn=0
     while read -r sname sdev; do
         vward_valid_ifname "$sdev" 2>/dev/null && [ -e "${VWARD_SYSFS_NET:-/sys/class/net}/$sdev" ] || continue
@@ -2568,7 +3364,8 @@ if [ "$ACTION" = "route-probe" ]; then
     trap 'exit 1' HUP INT TERM
 
     # A look that changes nothing: the shared copy too.
-    ndm_cached running "$CONFIG_TTL" "show running-config" > "$RUNCFG" 2>/dev/null
+    RP_CONFIG_READ=false
+    ndm_cached running "$CONFIG_TTL" "show running-config" > "$RUNCFG" 2>/dev/null && RP_CONFIG_READ=true
 
     valid_ipv4()
     {
@@ -2634,14 +3431,24 @@ if [ "$ACTION" = "route-probe" ]; then
             [ -r "$ADAPTIVE_PERSIST" ] && grep -Fxiq "$VALUE" "$ADAPTIVE_PERSIST" && ADAPTIVE=true
 
             # A list takes a domain with its subdomains, unless an exclude takes it out.
-            GROUPS="$(awk -v h="$VALUE" '
+            if [ "$RP_CONFIG_READ" = true ] && GROUPS="$(awk -v h="$VALUE" '
                 function under(d) {d = tolower(d); return h == d || (length(h) > length(d) && substr(h, length(h) - length(d)) == "." d)}
-                /^object-group fqdn /{g=$3;next}
-                /^!/{g="";next}
+                /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {failed=1;next}
+                /^(interface[[:space:]]|dns-proxy[[:space:]]*$)/ {section=1}
+                /^object-group fqdn /{g=$3;section=1;next}
+                /^![[:space:]]*$/{g="";separator=1;next}
                 g!="" && $1=="include" && under($2) {inc[g]=1}
                 g!="" && $1=="exclude" && under($2) {exc[g]=1}
-                END {for (g in inc) if (!(g in exc)) print g}
-            ' "$RUNCFG" | sort -u)"
+                END {
+                    if (!section || !separator || failed) exit 1
+                    for (g in inc) if (!(g in exc)) print g
+                }
+            ' "$RUNCFG")"; then
+                GROUPS="$(printf '%s\n' "$GROUPS" | sort -u)"
+            else
+                RP_CONFIG_READ=false
+                GROUPS=""
+            fi
             GROUPS_JSON="$(printf '%s\n' "$GROUPS" | "$JQ" -Rsc 'split("\n")|map(select(length>0))')"
             ROUTES_JSON="$(
                 printf '%s\n' "$GROUPS" | while IFS= read -r G; do
@@ -2655,10 +3462,10 @@ if [ "$ACTION" = "route-probe" ]; then
             rm -f "$RUNCFG.routes"
             [ -n "$NAMES_JSON" ] || NAMES_JSON='{}'
 
-            "$JQ" -n --arg type domain --arg value "$VALUE" \
+            "$JQ" -n --arg type domain --arg value "$VALUE" --argjson config_read "$RP_CONFIG_READ" \
               --argjson ips "$IPS_JSON" --argjson hints "$HINTS_JSON" \
               --argjson adaptive "$ADAPTIVE" --argjson groups "$GROUPS_JSON" --argjson routes "$ROUTES_JSON" --argjson names "$NAMES_JSON" --argjson router_routes "$ROUTER_ROUTES_JSON" \
-              '{ok:true,type:$type,value:$value,dns:{ipv4:$ips,source:"probe_dns"},hints:$hints,adaptive_auto:$adaptive,groups:$groups,routes:$routes,names:$names,router_routes:$router_routes,client_path_verified:false}'
+              '{ok:true,type:$type,value:$value,config_read:$config_read,dns:{ipv4:$ips,source:"probe_dns"},hints:$hints,adaptive_auto:$adaptive,groups:$groups,routes:$routes,names:$names,router_routes:$router_routes,client_path_verified:false}'
             ;;
         ip)
             valid_ipv4 "$VALUE" || {
@@ -2938,16 +3745,17 @@ if [ "$ACTION" = ai-data ]; then
         ctx && $1 == "https" && $2 == "upstream" && $(NF-1) == "domain" {h = $3; sub(/^https:\/\//, "", h); sub(/[\/:].*$/, "", h); print tolower($NF) "\t" h}')"
     AI_AGH="$(command -v vward_agh_smartdns_domains >/dev/null 2>&1 && vward_agh_smartdns_domains | head -n 400)"
     # Where Smart DNS domains go (fix.32): auto (AdGuard Home when it works), keenetic, agh.
-    AI_STORE="$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$CONFIG_ETC/smartdns.conf" 2>/dev/null)"
+    AI_CONF=${VWARD_SMARTDNS_CONF:-$CONFIG_ETC/smartdns.conf}
+    AI_STORE="$(awk -F= '$1 == "SMARTDNS_STORE" {print $2; exit}' "$AI_CONF" 2>/dev/null)"
     case "$AI_STORE" in keenetic|agh) ;; *) AI_STORE=auto ;; esac
-    AI_OWN="$(awk -F= '$1 == "SMARTDNS_URL" {u = substr($0, index($0, "=") + 1); sub(/^https:\/\//, "", u); sub(/[\/:].*$/, "", u); print u; exit}' "$CONFIG_ETC/smartdns.conf" 2>/dev/null)"
+    AI_OWN="$(awk -F= '$1 == "SMARTDNS_URL" {u = substr($0, index($0, "=") + 1); sub(/^https:\/\//, "", u); sub(/[\/:].*$/, "", u); print u; exit}' "$AI_CONF" 2>/dev/null)"
     # Does the server answer (01.11.2026: the subscription ended, the domains stopped resolving): the
     # owner's own server, else the one Keenetic's lines and AdGuard Home's rows use most. 5 min cache.
     AI_ALIVE=""
     AI_SD_ON=false
     AI_SW=; read -r AI_SW 2>/dev/null < "${VWARD_SMARTDNS_SWITCH:-$CONFIG_ETC/smartdns.switch}" || :
     [ "$AI_SW" != 1 ] || AI_SD_ON=true
-    AI_URL="$(awk -F= '$1 == "SMARTDNS_URL" {print substr($0, index($0, "=") + 1); exit}' "$CONFIG_ETC/smartdns.conf" 2>/dev/null)"
+    AI_URL="$(awk -F= '$1 == "SMARTDNS_URL" {print substr($0, index($0, "=") + 1); exit}' "$AI_CONF" 2>/dev/null)"
     [ -n "$AI_URL" ] || AI_URL="$({ printf '%s\n' "$AI_RUN" | awk '/^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)} /^!/ {ctx = 0}
         ctx && $1 == "https" && $2 == "upstream" && $(NF-1) == "domain" {print $3}'
         command -v vward_agh_smartdns_urls >/dev/null 2>&1 && vward_agh_smartdns_urls; } | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')"
@@ -2980,6 +3788,9 @@ if [ "$ACTION" = ai-data ]; then
         AI_STORE_TARGET=keenetic; [ "$AI_CAP_AVAILABLE" != 1 ] || AI_STORE_TARGET=agh
     elif [ "$AI_STORE" = agh ] && [ "$AI_CAP_AVAILABLE" != 1 ]; then AI_STORE_TARGET=unavailable; fi
     AI_SNAPSHOT_OK=false; printf '%s\n' "$AI_RUN" | grep -qx 'dns-proxy' && AI_SNAPSHOT_OK=true
+    AI_DOH_CATALOG=$({ [ ! -x "$CONFIG_HELPER" ] || "$CONFIG_HELPER" doh-catalog show 2>/dev/null; } |
+        "$JQ" -cs 'if length == 1 and (.[0].ok == true) and (.[0].servers | type) == "array" then .[0] else null end' 2>/dev/null)
+    [ -n "$AI_DOH_CATALOG" ] || AI_DOH_CATALOG=null
     AI_ROUTES="$(printf '%s\n' "$AI_RUN" | awk '/^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)} /^!/ {ctx = 0}
         ctx && $1 == "route" && $2 == "object-group" {print $3 "\t" $4}')"
     # Every domain list with its includes and title (fix.35.3): a service's domains may be sent by
@@ -2994,7 +3805,8 @@ if [ "$ACTION" = ai-data ]; then
         --arg alive_host "$AI_ALIVE_HOST" --arg agh_hosts "$AI_AGH_HOSTS" --arg alive_why "$AI_ALIVE_WHY" \
         --arg cap_supported "$AI_CAP_SUPPORTED" --arg cap_available "$AI_CAP_AVAILABLE" --arg cap_why "$AI_CAP_WHY" --arg handler "$AI_HANDLER" --arg store_target "$AI_STORE_TARGET" --argjson snapshot_ok "$AI_SNAPSHOT_OK" \
         --arg reference_token "$AI_REFERENCE_TOKEN" --arg claims "$AI_CLAIMS" --arg default_tunnel "${VWARD_TUNNEL_INTERFACE:-}" \
-        --argjson smartdns_on "$AI_SD_ON" \
+        --argjson smartdns_on "$AI_SD_ON" --argjson doh_catalog "$AI_DOH_CATALOG" \
+        --argjson domain_guard "$([ "$(awk -F= '$1 == "smartdns_guard" {print $2; exit}' "${VWARD_DOMAIN_LISTS_CONF:-$CONFIG_ETC/route-engine/domain-lists.conf}" 2>/dev/null)" = 0 ] && echo false || echo true)" \
         --argjson agh_on "$([ -r "${VWARD_ADGUARD_CONFIG:-/opt/etc/AdGuardHome/AdGuardHome.yaml}" ] && echo true || echo false)" '
         ($doh | split("\n") | map(select(length > 0) | split("\t"))) as $k
         | ($agh | split("\n") | map(select(length > 0))) as $a
@@ -3019,7 +3831,8 @@ if [ "$ACTION" = ai-data ]; then
             | sort_by(.k, .n, .d) | map(.d)
             | reduce .[] as $d ([]; if any(.[]; . as $k | $d | endswith("." + $k)) then . else . + [$d] end) | .[:4];
         {ok: true, smartdns_enabled: $smartdns_on, evidence: "configuration", client_path_verified: false, recovery: $recovery, reference_token: $reference_token,
-         smartdns: {store: $store, keenetic: ($k | length), keenetic_max: 8, agh: $agh_on, agh_running: $agh_run, agh_domains: ($a | length),
+         smartdns: {store: $store, catalog: $doh_catalog, keenetic: ($k | length), keenetic_max: 8, agh: $agh_on, agh_running: $agh_run, agh_domains: ($a | length),
+                    domain_inventory: {observed: $snapshot_ok, guard: $domain_guard, domains: ($sd | unique), sources: {keenetic: ([$k[] | .[0]] | unique), adguard: ($a | unique)}, legacy_limit_possible: (($a | length) >= 400)},
                     storage: {component: "AdGuard Home", supported: ($cap_supported == "1"), available: ($cap_available == "1"), reason: $cap_why, handler: $handler, target: $store_target},
                     waiting: ($wait | split("\n") | map(select(length > 0))),
                     servers: ([$k[] | .[1]] + $ah + (if $own == "" then [] else [$own] end) | unique), own: $own, alive: $alive,
@@ -3054,20 +3867,195 @@ if [ "$ACTION" = ai-data ]; then
               lists: [$paths[] | select(.group != $g)]}]}' "$SV_CAT"
     exit 0
 fi
+# Redacted additional endpoints. The legacy one-server path remains compatible.
+if [ "$ACTION" = doh-catalog ]; then
+    header_json
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    "$CONFIG_HELPER" doh-catalog show 2>/dev/null || echo '{"ok":false,"error":"helper_failed"}'
+    exit 0
+fi
+
+# Product intent is independent of the tagged Linux lab or native client admission.
+if [ "$ACTION" = doh-intent ]; then
+    header_json
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    case "${REQUEST_METHOD:-GET}" in
+      GET)
+        di_reply=$("$CONFIG_HELPER" doh-intent show 2>/dev/null)
+        # Read only the existing stock auto-scoped DNS receipt. No ndmc, TLS,
+        # DNS probes, profile writes or device routing changes from the panel.
+        di_root=${VWARD_ROOT_PREFIX:-}; di_dir=$di_root/tmp/vward-dns-auto
+        di_front=$di_root/tmp/vward-dns-front/doh-observation
+        if { [ -f "$di_dir/doh-dns-fallback" ] || [ -f "$di_front" ]; } && di_bin=$(part_dns_binary) && [ -x "$di_bin" ]; then
+            di_obs=; di_count=0
+            # Atomic producer renames must not slip through between the two
+            # independent reads. Compare inode and bounded content without
+            # parsing or exposing receipt fields. Firmware BusyBox supports
+            # ls/wc/sha256sum; do not assume GNU stat formatting.
+            di_stamp() {
+                for f in "$di_dir/doh-dns-fallback" "$di_front"; do
+                    if [ -e "$f" ] || [ -L "$f" ]; then
+                        [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || return 1
+                        dparent=${f%/*}
+                        [ -d "$dparent" ] && [ ! -L "$dparent" ] && [ -O "$dparent" ] || return 1
+                        dmeta=$(LC_ALL=C ls -dln "$dparent" 2>/dev/null) || return 1
+                        case "${dmeta%% *}" in d????w????|d???????w?) return 1;; esac
+                        fmeta=$(LC_ALL=C ls -dln "$f" 2>/dev/null) || return 1
+                        case "${fmeta%% *}" in -????w????|-???????w?) return 1;; esac
+                        dsize=$(wc -c < "$f") || return 1
+                        [ "$dsize" -le 16384 ] || return 1
+                        dinode=$(LC_ALL=C ls -id "$f" 2>/dev/null | awk '{print $1}') || return 1
+                        case "$dinode" in ''|*[!0-9]*) return 1;; esac
+                        dhash=$(sha256sum < "$f") || return 1
+                        printf '%s:%s:%s\n' "$dinode" "$dsize" "${dhash%% *}"
+                    else printf 'missing\n'; fi
+                done
+            }
+            di_before=$(di_stamp) || di_before=
+            di_inv=$di_root/opt/share/vward/console/services-catalog.json
+            di_fetch=$di_root/opt/var/lib/vward/services/catalog.json
+            if [ -e "$di_fetch" ] || [ -L "$di_fetch" ]; then di_inv=$di_fetch; fi
+            if [ -f "$di_dir/doh-dns-fallback" ]; then
+                di_pilot=$(timeout -s KILL 2 "$di_bin" doh-fallback-status -approval-dir "$di_dir" \
+                    -service-intents "$di_root/opt/etc/vward/doh-service-intents.private" \
+                    -service-catalog "$di_root/opt/etc/vward/doh-catalog.private" -service-inventory "$di_inv" 2>/dev/null) || di_pilot=
+                if [ -n "$di_pilot" ] && [ "${#di_pilot}" -le 8192 ] && \
+                   printf '%s' "$di_pilot" | "$JQ" -e '.observed==true and .scope=="existing_bound_vpn_dns_only" and .native_route_changed==false and (.ttl_seconds|type=="number") and (.states|type=="object")' >/dev/null 2>&1; then
+                    di_obs=$di_pilot; di_count=1
+                elif ! printf '%s' "$di_pilot" | "$JQ" -e '.observed==false and .scope=="existing_bound_vpn_dns_only"' >/dev/null 2>&1; then
+                    di_count=2
+                fi
+            fi
+            if [ -f "$di_front" ]; then
+                di_local=$(timeout -s KILL 2 "$di_bin" front-doh-status 2>/dev/null) || di_local=
+                if [ -n "$di_local" ] && [ "${#di_local}" -le 8192 ] && \
+                   printf '%s' "$di_local" | "$JQ" -e '.observed==true and .scope=="existing_bound_front_dns_only" and (.scope_exit=="vpn" or .scope_exit=="isp" or (.scope_exit=="mixed" and (.scope_exits|type=="object") and (.states|type=="object") and ((.scope_exits|keys)==(.states|keys)) and all(.scope_exits[]; .=="vpn" or .=="isp"))) and .native_route_changed==false and (.ttl_seconds|type=="number") and (.states|type=="object")' >/dev/null 2>&1; then
+                    di_obs=$di_local; di_count=$((di_count+1))
+                elif ! printf '%s' "$di_local" | "$JQ" -e '.observed==false and .scope=="existing_bound_front_dns_only"' >/dev/null 2>&1; then
+                    di_count=2
+                fi
+            fi
+            # Two fresh producers cannot be combined, even when their reported
+            # names match. A fresh exact source is required, not a saved intent.
+            if [ "$di_count" = 1 ] && [ -n "$di_before" ] && [ "$di_reply" = "$("$CONFIG_HELPER" doh-intent show 2>/dev/null)" ] && [ "$di_before" = "$(di_stamp)" ]; then
+                di_enriched=$(printf '%s' "$di_reply" | "$JQ" -c --argjson obs "$di_obs" 'if .ok and $obs.ttl_seconds > 3 then . + {dns_observation:($obs | .ttl_seconds -= 3)} else . end') && di_reply=$di_enriched
+            fi
+        fi
+        ;;
+      POST)
+        ! updater_mutation_busy && console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+        trap console_mutation_leave EXIT
+        read_body 768
+        form_only op service server mode revision token &&
+            printf '%s' "$BODY" | awk -F '&' '{for (i=1;i<=NF;i++){k=$i;sub(/=.*/,"",k);if(!k||seen[k]++)exit 1}}' ||
+            { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        di_op=$(form_value op); di_s=$(form_value service); di_up=$(form_value server); di_m=$(form_value mode)
+        di_r=$(form_value revision); di_t=$(form_value token)
+        case "$di_op" in bind|clear) ;; *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0;; esac
+        case "$di_r" in ''|*[!0-9]*) echo '{"ok":false,"error":"invalid_request"}'; exit 0;; esac
+        case "$di_t" in *[!0-9a-f]*) echo '{"ok":false,"error":"invalid_request"}'; exit 0;; esac
+        [ "${#di_t}" = 64 ] && [ "${#di_r}" -le 8 ] || { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        case "$di_up:$di_m" in *[!a-z0-9:]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0;; esac
+        di_reply=$(printf '%s:%s\n' "$di_r" "$di_t" | "$CONFIG_HELPER" doh-intent "$di_op" "$di_s" "$di_up" "$di_m" 2>/dev/null)
+        ;;
+      *) echo '{"ok":false,"error":"method_not_allowed"}'; exit 0;;
+    esac
+    case "$di_reply" in
+       '{'*) printf '%s\n' "$di_reply" ;;
+       *) di_e=$(printf '%s\n' "$di_reply" | tail -n 1)
+          case "$di_e" in error=* ) di_e=${di_e#error=} ;; *) di_e=helper_failed;; esac
+          case "$di_e" in ''|*[!a-z0-9_]*) di_e=helper_failed;; esac
+          "$JQ" -cn --arg e "$di_e" '{ok:false,error:$e}' ;;
+    esac
+    exit 0
+fi
+
+# Only the separately built Linux lab binary can serve this API. A stock
+# package always refuses activation; it never falls back to native/legacy DNS.
+if [ "$ACTION" = doh-service ]; then
+    header_json
+    case "${REQUEST_METHOD:-GET}" in GET|POST) ;; *) echo '{"ok":false,"error":"method_not_allowed"}'; exit 0 ;; esac
+    dsl_bin=${VWARD_DOH_LAB_BIN:-}; dsl_dir=${VWARD_DOH_LAB_DIR:-}
+    case "$dsl_bin:$dsl_dir" in /*:/*) ;; *) echo '{"ok":false,"error":"native_admission_required"}'; exit 0 ;; esac
+    [ -x "$dsl_bin" ] || { echo '{"ok":false,"error":"controller_unavailable"}'; exit 0; }
+    dsl_cmd='{"op":"status"}'
+    if [ "${REQUEST_METHOD:-GET}" = POST ]; then
+        ! updater_mutation_busy && console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+        trap console_mutation_leave EXIT
+        read_body 1024
+        form_only op service server mode token revision confirm &&
+            printf '%s' "$BODY" | awk -F '&' '{for (i=1;i<=NF;i++) {k=$i; sub(/=.*/,"",k); if (!k || seen[k]++) exit 1}}' ||
+            { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        dsl_op=$(form_value op); dsl_svc=$(form_value service); dsl_server=$(form_value server)
+        dsl_mode=$(form_value mode); dsl_token=$(form_value token); dsl_rev=$(form_value revision)
+        dsl_confirm=$(form_value confirm); dsl_ok=false
+        case "$dsl_token:$dsl_rev" in *[!0-9a-f:]*) echo '{"ok":false,"error":"invalid_request"}'; exit 0 ;; esac
+        case "$dsl_rev" in 0|[1-9]*) ;; *) echo '{"ok":false,"error":"invalid_request"}'; exit 0 ;; esac
+        case "$dsl_rev" in *[!0-9]*) echo '{"ok":false,"error":"invalid_request"}'; exit 0 ;; esac
+        [ "${#dsl_token}" -eq 64 ] && [ "${#dsl_rev}" -le 8 ] || { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        case "$dsl_op:$dsl_confirm" in
+            bind:|clear:) ;;
+            bind-all:DOH_BIND_ALL) dsl_ok=true ;;
+            bind-all:) echo '{"ok":false,"error":"confirmation_required"}'; exit 0 ;;
+            *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0 ;;
+        esac
+        dsl_cmd=$("$JQ" -cn --arg op "$dsl_op" --arg s "$dsl_svc" --arg upstream "$dsl_server" --arg mode "$dsl_mode" \
+            --arg token "$dsl_token" --argjson rev "$dsl_rev" --argjson confirm "$dsl_ok" \
+            '{op:$op,service:$s,server:$upstream,mode:$mode,token:$token,catalog_revision:$rev,confirm:$confirm}') ||
+            { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+    fi
+    printf '%s\n' "$dsl_cmd" | "$dsl_bin" lab-service -dir "$dsl_dir" 2>/dev/null ||
+        echo '{"ok":false,"error":"controller_unavailable"}'
+    exit 0
+fi
+
 # smartdns-server: the owner's own DoH server for Smart DNS without AdGuard Home. The address
 # goes to the helper on stdin, never in a command line or a journal.
 if [ "$ACTION" = smartdns-server ]; then
-    header_json; [ "${REQUEST_METHOD:-GET}" = POST ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    header_json
+    if [ "${REQUEST_METHOD:-GET}" = GET ]; then
+        [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+        SSREAD=$("$CONFIG_HELPER" smartdns-store show 2>/dev/null) ||
+            { echo '{"ok":false,"error":"verification_failed"}'; exit 0; }
+        case "$SSREAD" in store=auto|store=keenetic|store=agh) ;;
+            *) echo '{"ok":false,"error":"verification_failed"}'; exit 0 ;;
+        esac
+        "$JQ" -cn --arg store "${SSREAD#store=}" '{ok:true,store:$store}'
+        exit 0
+    fi
     ! updater_mutation_busy || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
     [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
-    read_body 512
-    form_only op url store host || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+    read_body 1450
     SSOP="$(form_value op)"
+    case "$SSOP" in
+        catalog-add|catalog-edit|catalog-remove)
+            form_only op url id revision || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+            SSCID=$(form_value id); SSCREV=$(form_value revision)
+            SSURL=$(form_decode url url) || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+            if [ "$SSOP" = catalog-remove ] && [ -n "$SSURL" ]; then echo '{"ok":false,"error":"invalid_value"}'; exit 0; fi
+            rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null
+            SSOUT="$(printf '%s\n' "$SSURL" | "$CONFIG_HELPER" doh-catalog "${SSOP#catalog-}" "$SSCREV" "$SSCID" 2>/dev/null | tail -n 1)"
+            unset SSURL BODY
+            case "$SSOUT" in
+                result=*) "$JQ" -cn --arg r "${SSOUT#result=}" '{ok:true,result:$r}' ;;
+                error=*) SSE="${SSOUT#error=}"; case "$SSE" in *[!a-z0-9_]*) SSE=helper_failed ;; esac
+                         "$JQ" -cn --arg e "$SSE" '{ok:false,error:$e}' ;;
+                *) echo '{"ok":false,"error":"helper_failed"}' ;;
+            esac
+            exit 0 ;;
+    esac
+    [ "${CONTENT_LENGTH:-0}" -le 512 ] || { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    form_only op url store host || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
     if [ "$SSOP" = store ]; then
         SST="$(form_value store)"; case "$SST" in auto|keenetic|agh) ;; *) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
-        SSOUT="$("$CONFIG_HELPER" smartdns-store "$SST" 2>/dev/null | tail -n 1)"
+        form_only op store || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+        SSALL="$("$CONFIG_HELPER" smartdns-store "$SST" 2>/dev/null)"; SSRC=$?
+        SSOUT="$(printf '%s\n' "$SSALL" | tail -n 1)"
         case "$SSOUT" in
-            result=*) "$JQ" -cn --arg r "${SSOUT#result=}" '{ok: true, result: $r}' ;;
+            result=changed|result=unchanged)
+                if [ "$SSRC" -eq 0 ] && [ "$(printf '%s\n' "$SSALL" | grep '^store=')" = "store=$SST" ]; then
+                    "$JQ" -cn --arg r "${SSOUT#result=}" --arg store "$SST" '{ok:true,result:$r,store:$store}'
+                else echo '{"ok":false,"error":"verification_failed"}'; fi ;;
             error=*) E="${SSOUT#error=}"; case "$E" in *[!a-z0-9_]*) E=helper_failed ;; esac; "$JQ" -cn --arg e "$E" '{ok: false, error: $e}' ;;
             *) echo '{"ok":false,"error":"helper_failed"}' ;;
         esac
@@ -3083,6 +4071,7 @@ if [ "$ACTION" = smartdns-server ]; then
         printf '%s\n' "$SSHOST" | grep -Eq '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$' || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
         SSURL="host:$SSHOST"
     fi
+    rm -rf "${NDM_CACHE_DIR:?}" 2>/dev/null
     SSALL="$(printf '%s\n' "$SSURL" | VWARD_SMARTDNS_SELECTOR=1 "$CONFIG_HELPER" smartdns-server "$SSOP" 2>/dev/null)"
     unset SSURL BODY
     SSOUT="$(printf '%s\n' "$SSALL" | tail -n 1)"
@@ -3120,6 +4109,16 @@ if [ "$ACTION" = services ]; then
         CMD="$CONFIG_HELPER" LABEL="service-recover" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG="" ARGS="service-recover $SID $SRM"
         run_detached "$CONTROL_RUN_DIR" control_busy
     fi
+    if [ "$SOP" = on ] && { [ -n "$(form_value token)" ] || [ -n "$(form_value confirm)" ]; }; then
+        SRT="$(form_value token)"
+        case "$SID" in ''|*[!a-z0-9.@_-]*) echo '{"ok":false,"error":"invalid_service"}'; exit 0 ;; esac
+        case "$SRT" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"confirmation_required"}'; exit 0 ;; esac
+        [ "$STO" = auto ] && [ "$(form_value confirm)" = SERVICE_COMPLETE ] &&
+        printf '%s\n' "$SID" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' &&
+        [ "${#SRT}" -eq 64 ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+        CMD="$CONFIG_HELPER" LABEL="service-on" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG="" ARGS="service on $SID auto $SRT"
+        run_detached "$CONTROL_RUN_DIR" control_busy
+    fi
     if [ "$SOP" = reference ]; then
         [ "$(form_value confirm)" = SERVICE_REFERENCE_ONLY ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
         printf '%s\n' "$SID" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' &&
@@ -3143,7 +4142,10 @@ if [ "$ACTION" = services ]; then
         off) ARGS="service off $SID" ;;
         # An AI service's way (or «all» of them): auto|TUNNEL = VPN, dns = Smart DNS, isp = provider.
         # keep=1: the answer to «no room in Smart DNS» - the service still waits for Smart DNS.
-        ai) case "$STO" in dns|isp) ARGS="ai $SID $STO" ;; auto) ARGS="ai $SID vpn" ;; ?*) ARGS="ai $SID vpn:$STO" ;; *) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
+        ai) if [ "$SID" = all ] && [ "$(form_value confirm)" != AI_BULK_CHANGE ]; then
+                echo '{"ok":false,"error":"confirmation_required"}'; exit 0
+            fi
+            case "$STO" in dns|isp) ARGS="ai $SID $STO" ;; auto) ARGS="ai $SID vpn" ;; ?*) ARGS="ai $SID vpn:$STO" ;; *) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
             [ "$(form_value keep)" != 1 ] || ARGS="$ARGS keep" ;;
         # The default tunnel in the background (it moves every list and can take a minute):
         # id = all|own (own: only VWARD's groups), tunnel = the new one.
@@ -3156,9 +4158,25 @@ if [ "$ACTION" = services ]; then
         # file for the helper, never argv; the helper removes it.
         comp) CACT="$(form_value action)"
             case "$SID:$CACT" in
+                routing-core:update-pinned)
+                    form_only op id action confirm candidate || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+                    [ "$(form_value confirm)" = UPDATE_PINNED_CORE ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                    STO="$(form_value candidate)"
+                    case "$STO" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"invalid_candidate"}'; exit 0 ;; esac
+                    [ "${#STO}" -eq 64 ] || { echo '{"ok":false,"error":"invalid_candidate"}'; exit 0; }
+                    ;;
+                awg:update-pinned|vless:update-pinned)
+                    form_only op id action confirm candidate || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+                    c_required=UPDATE_PINNED_XRAY; [ "$SID" != awg ] || c_required=UPDATE_PINNED_AWG
+                    [ "$(form_value confirm)" = "$c_required" ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                    STO="$(form_value candidate)"
+                    case "$STO" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"invalid_candidate"}'; exit 0 ;; esac
+                    [ "${#STO}" -eq 64 ] || { echo '{"ok":false,"error":"invalid_candidate"}'; exit 0; }
+                    ;;
                 agh:install|agh:enable) ;;
                 agh:disable|agh:remove|agh:reset|agh:reinstall|awg:disable|vless:disable)
-                    [ "$(form_value confirm)" = COMPONENT_OP ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; } ;;
+                    [ "$(form_value confirm)" = COMPONENT_OP ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                    case "$SID:$STO" in awg:direct|vless:direct) echo '{"ok":false,"error":"default_tunnel_in_module"}'; exit 0 ;; esac ;;
                 awg:enable|vless:enable|awg:install|vless:install|dnsmasq:install|singbox:install) ;;
                 *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0 ;;
             esac
@@ -3184,6 +4202,11 @@ if [ "$ACTION" = services ]; then
     esac
     CMD="$CONFIG_HELPER" LABEL="service-$SOP" START="$(date '+%Y-%m-%dT%H:%M:%S%z')" ARG=""
     [ "$SOP" != comp ] || LABEL="component-$SID-$CACT"
+    [ "$SOP:$SID" != ai:all ] || LABEL=service-ai-all
+    if [ "$SOP" = comp ] && [ "$SID:$CACT" = routing-core:update-pinned ]; then
+        CMD=${VWARD_ROUTE_ENGINE_INIT:-/opt/etc/init.d/S91vward-route-engine}
+        ARGS="core-update-pinned $STO"
+    fi
     run_detached "$CONTROL_RUN_DIR" control_busy ${VWARD_AGH_CRED_FILE:-}
 fi
 
@@ -3238,7 +4261,16 @@ fi
 if [ "$ACTION" = "control-data" ]; then
     header_json
     [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
-    printf '{"ok":true,"run":%s}\n' "$(run_json "$CONTROL_RUN_DIR")"
+    CRUN="$CONTROL_RUN_DIR"
+    CRECEIPT="$(qget receipt)"
+    if [ -n "$CRECEIPT" ]; then
+        case "$CRECEIPT" in *[!A-Za-z0-9]*) echo '{"ok":false,"error":"receipt_not_found"}'; exit 0 ;; esac
+        CRUN="$CONTROL_RUN_DIR/bulk/$CRECEIPT"
+        [ "${#CRECEIPT}" = 12 ] && [ -d "$CRUN" ] && [ ! -L "$CRUN" ] && [ -O "$CRUN" ] &&
+          [ "$(sed -n 's/^receipt=//p' "$CRUN/run.meta" 2>/dev/null)" = "$CRECEIPT" ] ||
+          { echo '{"ok":false,"error":"receipt_not_found"}'; exit 0; }
+    fi
+    printf '{"ok":true,"run":%s}\n' "$(run_json "$CRUN")"
     exit 0
 fi
 
@@ -3274,12 +4306,13 @@ if [ "$ACTION" = "update-data" ]; then
     PENDING_PRIORITY=""
     PENDING_SEQUENCE=""
     if [ -r "$PENDING_DIR/manifest.json" ] && [ -r "$PENDING_DIR/pending.state" ]; then
-        if "$JQ" -e '.signed.version and .signed.priority and .signed.sequence' "$PENDING_DIR/manifest.json" >/dev/null 2>&1; then
-            PENDING=true
-            PENDING_VERSION="$($JQ -r '.signed.version' "$PENDING_DIR/manifest.json" 2>/dev/null)"
-            PENDING_PRIORITY="$($JQ -r '.signed.priority' "$PENDING_DIR/manifest.json" 2>/dev/null)"
-            PENDING_SEQUENCE="$($JQ -r '.signed.sequence' "$PENDING_DIR/manifest.json" 2>/dev/null)"
-        fi
+        # Read the three small identity fields in one jq invocation, not four
+        # separate parses of a potentially large v2 manifest.
+        PENDING_META="$("$JQ" -er 'select(.signed.version and .signed.priority and .signed.sequence) | [.signed.version,.signed.priority,.signed.sequence] | @tsv' "$PENDING_DIR/manifest.json" 2>/dev/null)" &&
+        IFS="$(printf '\t')" read -r PENDING_VERSION PENDING_PRIORITY PENDING_SEQUENCE <<EOF
+$PENDING_META
+EOF
+        [ -n "$PENDING_VERSION" ] && [ -n "$PENDING_PRIORITY" ] && [ -n "$PENDING_SEQUENCE" ] && PENDING=true
     fi
     # The channel the pending update was found on against the one update.conf names now
     # (owner 2026-11-01): another one - the updater will not install it; neither does «Установить».
@@ -3329,6 +4362,60 @@ if [ "$ACTION" = "update-data" ]; then
         esac
     fi
 
+    # Only the updater's local, previously admitted pending snapshot may open
+    # a notice. Bind the exact signed payload to its recorded hash/identity;
+    # never fetch a feed or run NDM from this display projection. Installation
+    # still performs the normal full signature and policy checks in the updater.
+    PENDING_PREVIEW=null
+    if [ "$APPLY_ALLOWED" = true ] && [ "$PENDING_FEED" = '"current"' ] &&
+       [ -f "$PENDING_DIR/manifest.json" ] && [ ! -L "$PENDING_DIR/manifest.json" ] &&
+       [ -f "$PENDING_DIR/pending.state" ] && [ ! -L "$PENDING_DIR/pending.state" ] &&
+       [ "$(wc -c < "$PENDING_DIR/manifest.json")" -le 262144 ] &&
+       [ "$(wc -c < "$PENDING_DIR/pending.state")" -le 8192 ]; then
+        PENDING_CANON="$("$JQ" -sceS '
+            def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+            select(length == 1) | .[0] | select(.signature | type == "string" and length==88 and .[86:]=="==" and
+                all(.[0:86]|explode[]; ascii_alnum or .==43 or .==47)) | .signed' "$PENDING_DIR/manifest.json" 2>/dev/null)"
+        PENDING_HASH="$(printf '%s\n' "$PENDING_CANON" | sha256sum)"
+        PENDING_HASH="${PENDING_HASH%% *}"
+        # Match each identity field and the currently selected feed, including
+        # the two manifest URLs, in one bounded state-file read. Duplicate or
+        # mismatched values suppress the notice.
+        PENDING_ID="$(PP_HASH="$PENDING_HASH" PP_FEED="$PN" PP_VERSION="$PENDING_VERSION" \
+          PP_SEQUENCE="$PENDING_SEQUENCE" PP_PRIORITY="$PENDING_PRIORITY" awk '
+          BEGIN {want["manifest_hash"]=ENVIRON["PP_HASH"]; want["feed"]=ENVIRON["PP_FEED"];
+                 want["version"]=ENVIRON["PP_VERSION"]; want["sequence"]=ENVIRON["PP_SEQUENCE"];
+                 want["priority"]=ENVIRON["PP_PRIORITY"]}
+          {k=$0; sub(/=.*/,"",k); v=substr($0,index($0,"=")+1);
+           if (k in want) {if (++seen[k] != 1) bad=1; if (k=="feed") gsub(sprintf("%c",1),"\t",v);
+                           if(v!=want[k]) bad=1}
+           if(k=="update_id"){if(++id_count!=1) bad=1; id=v}}
+          END {for(k in want) if(seen[k]!=1) bad=1;
+               if(!bad && id_count==1 && length(id)>0) print id}
+          ' "$PENDING_DIR/pending.state" 2>/dev/null)"
+        if [ -n "$PENDING_CANON" ] && [ -n "$PENDING_ID" ]; then
+            PENDING_PREVIEW="$(printf '%s\n' "$PENDING_CANON" | "$JQ" -ce \
+              --arg hash "$PENDING_HASH" --arg id "$PENDING_ID" --arg v "$PENDING_VERSION" \
+              --arg seq "$PENDING_SEQUENCE" --arg priority "$PENDING_PRIORITY" '
+              def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+              def ascii_id($limit): type=="string" and length>0 and length<=$limit and
+                all(explode[]; ascii_alnum or .==46 or .==95 or .==45);
+              def ascii_version: type=="string" and length>0 and length<=40 and
+                all(explode[]; ascii_alnum or .==46 or .==43 or .==45);
+              select(.update_id == $id and ($id | ascii_id(128)) and
+                .version == $v and ($v | ascii_version) and
+                (.sequence | type == "number" and . > 0 and . == floor and . <= 9007199254740991) and
+                (.sequence | tostring) == $seq and .priority == $priority and
+                (.priority | IN("ROUTINE","IMPORTANT","CRITICAL")) and
+                .requires_reboot == false and .signature.algorithm == "Ed25519" and
+                (.schema | IN(1,2)) and
+                (if .schema == 1 then (.package.size | type == "number" and . > 0 and . == floor and . <= 9007199254740991) else true end))
+              | {manifest_hash:$hash, schema, package_bytes:(if .schema == 1 then .package.size else null end),
+                 components:([.affected_components[]? | select(ascii_id(64))][:12]),
+                 release_notes:([.release_notes[]? | select(type == "string" and length > 0 and length <= 320)][:3])}' 2>/dev/null)" || PENDING_PREVIEW=null
+        fi
+    fi
+
     # Engine 1.x has no version line; the last apply is written by engine 2.
     ENGINE_VERSION="$(sed -n 's/^VU_ENGINE_VERSION=//p' /opt/share/vward/updater/current/vward-update-common-base.sh 2>/dev/null | head -n 1)"
     case "$ENGINE_VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) ENGINE_VERSION=1 ;; esac
@@ -3356,6 +4443,7 @@ if [ "$ACTION" = "update-data" ]; then
       --argjson busy "$BUSY" \
       --argjson pending "$PENDING" \
       --argjson pending_feed "$PENDING_FEED" \
+      --argjson pending_preview "$PENDING_PREVIEW" \
       --argjson rollback "$ROLLBACK" \
       --argjson check_allowed "$CHECK_ALLOWED" \
       --argjson apply_allowed "$APPLY_ALLOWED" \
@@ -3363,7 +4451,7 @@ if [ "$ACTION" = "update-data" ]; then
       --argjson rollback_allowed "$ROLLBACK_ALLOWED" \
       --argjson recover_allowed "$RECOVER_ALLOWED" \
       --argjson run "$RUN_JSON" \
-      '{ok:true,phase:$phase,busy:$busy,pending:{present:$pending,version:$version,priority:$priority,sequence:$sequence,feed:$pending_feed},rollback_available:$rollback,allowed:{check:$check_allowed,apply:$apply_allowed,retry:$retry_allowed,rollback:$rollback_allowed,recover:$recover_allowed},
+      '{ok:true,phase:$phase,busy:$busy,pending:{present:$pending,version:$version,priority:$priority,sequence:$sequence,feed:$pending_feed,preview:$pending_preview},rollback_available:$rollback,allowed:{check:$check_allowed,apply:$apply_allowed,retry:$retry_allowed,rollback:$rollback_allowed,recover:$recover_allowed},
         run:$run,engine:{version:$engine},
         last_apply:(if $la_changed < 0 then null else {version:$la_version,changed_files:$la_changed,fetched_bytes:$la_bytes,applied_at:$la_at} end),
         last_method:(if $lm_method == "" then null else {method:$lm_method,at:$lm_at} end)}'
@@ -3396,6 +4484,194 @@ if [ "$ACTION" = list-data ]; then
     exit 0
 fi
 
+# Portable sections are read from the same locked writer, never raw config.
+if [ "$ACTION" = portable-settings ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    PS_SECTION=$(qget section)
+    case "$PS_SECTION" in force-vpn|categories|ip-exclusions|auto-mode) ;; *) echo '{"ok":false,"error":"invalid_operation"}'; exit 0;; esac
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    "$CONFIG_HELPER" portable-settings "$PS_SECTION" export 2>/dev/null | tail -n 1 | "$JQ" -ce 'select(.ok == true and (.document|type)=="object")' || echo '{"ok":false,"error":"portable_provenance_unavailable"}'
+    exit 0
+fi
+
+# Explicit adoption is required; names, route/watch state, and unknown groups are not proof.
+if [ "$ACTION" = portable-import ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = POST ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    case "${CONTENT_TYPE:-}" in application/json|application/json\;*) ;; *) echo '{"ok":false,"error":"unsupported_media_type"}'; exit 0 ;; esac
+            PL_SCHEME=http
+            if [ "${HTTPS:-}" = on ] || [ "$PANEL_HTTPS" = 1 ]; then PL_SCHEME=https; fi
+            PL_HOST=$panel_host
+            case "$PL_SCHEME:$PL_HOST" in
+                http:*:80) PL_HOST=${PL_HOST%:80} ;;
+                https:*:443) PL_HOST=${PL_HOST%:443} ;;
+            esac
+            if [ -n "${HTTP_ORIGIN:-}" ] &&
+               { [ -z "$PL_HOST" ] || [ "$HTTP_ORIGIN" != "$PL_SCHEME://$PL_HOST" ]; }; then
+                echo '{"ok":false,"error":"request_guard_failed"}'; exit 0
+            fi
+    ! updater_mutation_busy && console_mutation_enter || { echo '{"ok":false,"error":"updater_busy"}'; exit 0; }
+    trap console_mutation_leave EXIT
+    read_body 132096
+    [ "${#BODY}" -eq "$CONTENT_LENGTH" ] || { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    # The browser posts compact, bounded ASCII JSON. Canonical roundtrip
+    # excludes repeated fields and ambiguous encodings at this boundary.
+    PI_REQ=$(printf '%s' "$BODY" | "$JQ" -ces '
+        if length == 1 then first else error("invalid request") end |
+        if (keys == ["confirm","source","target"]) and
+           all(.[];type=="string") then . else error("invalid request") end') ||
+        { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    [ "$BODY" = "$PI_REQ" ] || { echo '{"ok":false,"error":"invalid_body"}'; exit 0; }
+    PI_TARGET=$(printf '%s' "$PI_REQ" | "$JQ" -r .target)
+    PI_CONFIRM=$(printf '%s' "$PI_REQ" | "$JQ" -r .confirm)
+    [ -z "$PI_CONFIRM" ] || printf '%s\n' "$PI_CONFIRM" | grep -Eq '^[a-f0-9]{64}$' ||
+        { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+    [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+    case "$PI_TARGET" in settings:force-vpn|settings:categories|settings:ip-exclusions|settings:auto-mode) PI_OPERATION=portable-settings; PI_TARGET=${PI_TARGET#settings:};; *) PI_OPERATION=portable-import;; esac
+    PI_OUT=$(printf '%s' "$PI_REQ" | "$JQ" -rj .source | "$CONFIG_HELPER" "$PI_OPERATION" "$PI_TARGET" "$PI_CONFIRM" 2>/dev/null)
+    PI_LAST=$(printf '%s\n' "$PI_OUT" | tail -n 1)
+    case "$PI_LAST" in
+      error=*) PI_ERR=${PI_LAST#error=}; case "$PI_ERR" in ''|*[!a-z0-9_]*) PI_ERR=helper_failed ;; esac
+               "$JQ" -cn --arg e "$PI_ERR" '{ok:false,error:$e}' ;;
+      *) printf '%s\n' "$PI_LAST" | "$JQ" -ce 'select(type=="object" and (.ok|type)=="boolean")' ||
+             echo '{"ok":false,"error":"helper_failed"}' ;;
+    esac
+    exit 0
+fi
+
+if [ "$ACTION" = portable-list ] || [ "$ACTION" = portable-list-plan ]; then
+    header_json
+    PL_PLANNING=0
+    case "$ACTION:${REQUEST_METHOD:-GET}" in
+        portable-list:GET) NAME="$(qget name)" ;;
+        portable-list-plan:POST)
+            PL_SCHEME=http
+            if [ "${HTTPS:-}" = on ] || [ "$PANEL_HTTPS" = 1 ]; then PL_SCHEME=https; fi
+            PL_HOST=$panel_host
+            case "$PL_SCHEME:$PL_HOST" in
+                http:*:80) PL_HOST=${PL_HOST%:80} ;;
+                https:*:443) PL_HOST=${PL_HOST%:443} ;;
+            esac
+            if [ -n "${HTTP_ORIGIN:-}" ] &&
+               { [ -z "$PL_HOST" ] || [ "$HTTP_ORIGIN" != "$PL_SCHEME://$PL_HOST" ]; }; then
+                echo '{"ok":false,"error":"request_guard_failed"}'; exit 0
+            fi
+            case "${CONTENT_TYPE:-}" in
+                application/json|application/json\;*) ;;
+                *) echo '{"ok":false,"error":"unsupported_media_type"}'; exit 0 ;;
+            esac
+            read_body 138240
+            # Compact JSON from the panel is canonical. Reject duplicate keys,
+            # trailing values and any client-supplied eligibility/confirmation.
+            PL_REQUEST=$(printf '%s' "$BODY" | "$JQ" -ces '
+                if length == 1 and (.[0] | type=="object" and keys==["source","target"]
+                    and (.source | type=="string" and utf8bytelength<=131072)
+                    and (.target | type=="string" and length>0 and length<=64))
+                then first else error("invalid preview request") end' 2>/dev/null) &&
+                [ "$PL_REQUEST" = "$BODY" ] ||
+                { echo '{"ok":false,"error":"portable_plan_invalid"}'; exit 0; }
+            NAME=$(printf '%s' "$PL_REQUEST" | "$JQ" -r '.target')
+            PL_SOURCE=$(printf '%s' "$PL_REQUEST" | "$JQ" -c '.source')
+            PL_PLANNING=1 ;;
+        *) echo '{"ok":false,"error":"method_not_allowed"}'; exit 0 ;;
+    esac
+    portable_inventory() {
+        p_conf=${VWARD_DOMAIN_LISTS_CONF:-$CONFIG_ETC/route-engine/domain-lists.conf}
+        p_links="$CONFIG_ETC/services/enabled.tsv"
+        p_txn=${VWARD_CONSOLE_BACKUP_DIR:-/opt/var/backups/vward/console-config}/service-transactions
+        for p_pending in "$p_txn"/txn.*/pending; do
+            [ ! -e "$p_pending" ] && [ ! -L "$p_pending" ] || return 1
+        done
+        [ -f "$p_conf" ] && [ ! -L "$p_conf" ] || return 1
+        p_m=$(awk -F= '$1 ~ /^managed\./ {print "M\t" substr($1,9) "\t" (NF==2 ? $2 : "?")}' "$p_conf") || return 1
+        p_s=
+        if [ -e "$p_links" ] || [ -L "$p_links" ]; then
+            [ -f "$p_links" ] && [ ! -L "$p_links" ] || return 1
+            p_s=$(awk -F '\t' 'NF>=3 && $2!="" {print "S\t" $2; next} NF {bad=1} END {exit bad}' "$p_links") || return 1
+        fi
+        printf '%s\n%s\n' "$p_m" "$p_s" | LC_ALL=C awk -F '\t' -v own="$VWARD_POLICY_GROUP" '
+            $1=="M" { m[$2]=$3; claims[$2]++ } $1=="S" { s[$2]=1 }
+            END {for (g in m) if (claims[g]==1 && m[g]=="1" && !(g in s) && g!=own && tolower(g)!="adaptiveauto" &&
+                length(g)<=64 && g ~ /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/) print g}' | LC_ALL=C sort
+    }
+    [ "$PROFILE_READY" = true ] && [ -n "${VWARD_POLICY_GROUP:-}" ] && PL_OWN="$(portable_inventory)" ||
+        { echo '{"ok":false,"error":"portable_provenance_unavailable"}'; exit 0; }
+    if [ -n "$NAME" ]; then
+        printf '%s\n' "$NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' &&
+        printf '%s\n' "$PL_OWN" | grep -Fqx -- "$NAME" ||
+            { echo '{"ok":false,"error":"portable_list_not_manual"}'; exit 0; }
+    fi
+    if [ "$PL_PLANNING" = 1 ]; then
+        for PL_BOUND in "$CONFIG_ETC/services/owned/$NAME" "$CONFIG_ETC/route-engine/domain-lists/$NAME"; do
+            [ ! -e "$PL_BOUND" ] && [ ! -L "$PL_BOUND" ] ||
+                { echo '{"ok":false,"error":"portable_list_bound"}'; exit 0; }
+        done
+    fi
+    # Fresh and uncached, only in response to a picker/export action.
+    if [ -z "${VWARD_NDMC:-}" ] && command -v vward_rci_get >/dev/null 2>&1; then
+        PL_RCI="$(vward_rci_get show/running-config 12)" &&
+            PL_RAW="$(printf '%s\n' "$PL_RCI" | "$JQ" -er '.message |
+               if type=="array" and length>0 and all(.[];type=="string") then .[] else error("invalid configuration") end' 2>/dev/null)" ||
+            PL_RAW=
+    elif command -v timeout >/dev/null 2>&1; then
+        PL_RAW="$(timeout -k 2 12 "${VWARD_NDMC:-ndmc}" -c 'show running-config' 2>/dev/null)" || PL_RAW=
+    else
+        PL_RAW=
+    fi
+    [ -n "$PL_RAW" ] || { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
+    [ "$PL_PLANNING" = 0 ] || [ "${#PL_RAW}" -le 524288 ] ||
+        { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
+    PL_AFTER="$(portable_inventory)" && [ "$PL_AFTER" = "$PL_OWN" ] ||
+        { echo '{"ok":false,"error":"portable_provenance_changed"}'; exit 0; }
+    PL_ROWS=$(printf '%s\n' "$PL_RAW" | tr -d '\r' | LC_ALL=C awk -v names="$PL_OWN" -v wanted="$NAME" -v planning="$PL_PLANNING" '
+        BEGIN {n=split(names,a,"\n"); for(i=1;i<=n;i++) manual[a[i]]=1; target=tolower(wanted)}
+        /^[[:space:]]*(Command::|[Ee][Rr][Rr][Oo][Rr][: ]|[Ff]ailed[: ])/ {bad=1}
+        /^object-group fqdn / {
+            if (g!="" || (planning && tolower($3)==target && (NF!=3 || $3!=wanted))) bad=1
+            g=$3; seen=1; next
+        }
+        /^(dns-proxy$|interface |ip |system$)/ {seen=1}
+        /^!/ {if (g!="" && (g in manual) && (g==wanted || (wanted=="" && ++listed<=129))) print "G\t" g; g=""; next}
+        g!="" && g==wanted && ($1=="include" || $1=="exclude") {
+            if (NF!=2) {if (!unsupported++) print "U\t" g; next}
+            if (++rules<=1001) print ($1=="include"?"I":"E") "\t" tolower($2)
+            next
+        }
+        planning && g==wanted && NF && $1!="description" {if (!unsupported++) print "U\t" g; next}
+        planning && g!=wanted {
+            for (i=1;i<=NF;i++) {
+                token=tolower($i); gsub(/^"|"$/, "", token)
+                if (token==target) bound=1
+            }
+        }
+        END {if (bound) print "R\t" wanted; exit bad || !seen || g!=""}') ||
+        { echo '{"ok":false,"error":"router_config_unavailable"}'; exit 0; }
+    PL_JSON=$(printf '%s\n' "$PL_ROWS" | "$JQ" -Rnc --arg name "$NAME" '
+      [inputs | split("\t") | select(length==2)] as $r |
+      if $name=="" then {ok:true,names:[$r[] | select(.[0]=="G") | .[1]]}
+      elif ($r | map(select(.[0]=="G")) | length)!=1 then {ok:false,error:"list_not_found"}
+      elif any($r[]; .[0]=="U") then {ok:false,error:"portable_rule_unsupported"}
+      elif any($r[]; .[0]=="R") then {ok:false,error:"portable_list_bound"}
+      elif ($r | length)>1001 then {ok:false,error:"portable_list_too_large"}
+      else {ok:true,name:$name,include:[$r[] | select(.[0]=="I") | .[1]],exclude:[$r[] | select(.[0]=="E") | .[1]]}
+      end') && [ -n "$PL_JSON" ] || PL_JSON='{"ok":false,"error":"router_config_unavailable"}'
+    if [ "$PL_PLANNING" = 1 ] && printf '%s' "$PL_JSON" | "$JQ" -e '.ok==true' >/dev/null; then
+        # This calculation is advice from the observed running snapshot. It
+        # cannot assert no external references or grant native write authority.
+        PL_ENVELOPE=$(printf '%s' "$PL_JSON" | "$JQ" -c --argjson source "$PL_SOURCE" '
+            {source:$source,target:{name,include,exclude,eligible:true,route:""}}') &&
+            PL_OUT=$(printf '%s\n' "$PL_ENVELOPE" | "$CONFIG_HELPER" portable-list-plan preview 2>/dev/null) &&
+            PL_JSON=$(printf '%s' "$PL_OUT" | "$JQ" -ces --arg wanted "$NAME" '
+                if length==1 then first else error("invalid preview result") end |
+                select(.version==1 and .target==$wanted and (.add.include|type=="array") and (.add.exclude|type=="array")) |
+                {ok:true,target,add:{include:.add.include,exclude:.add.exclude},write_authorized:false}') ||
+            PL_JSON='{"ok":false,"error":"portable_plan_invalid"}'
+    fi
+    printf '%s\n' "$PL_JSON"
+    exit 0
+fi
+
 # list-addrs NAME: the addresses Keenetic learned for one domain list, by domain.
 # Only on demand (the page «IP-адреса»): the router's answer covers every list.
 if [ "$ACTION" = list-addrs ]; then
@@ -3420,6 +4696,54 @@ fi
 
 # ---------- Updates of other software: Entware packages, Keenetic firmware ----------
 EXT_STATE=${VWARD_EXT_UPDATE_STATE:-/opt/var/lib/vward/ext-update}
+
+# #179: read the actual Entware BusyBox separately from its package record.
+# Never infer the installed revision from the login banner; never repair or upgrade here.
+ext_busybox_readback() (
+    bb_root=${VWARD_ROOT_PREFIX:-}
+    bb_bin="$bb_root/opt/bin/busybox"
+    bb_db=${VWARD_OPKG_STATUS:-/opt/lib/opkg/status}
+    bb_pkg= bb_held=null bb_ver= bb_hash= bb_shell=null bb_state=unverified
+    if [ -f "$bb_db" ] && [ ! -L "$bb_db" ]; then
+        bb_row=$(LC_ALL=C awk '
+            /^Package: / {cur=($2=="busybox"); if(cur)n++}
+            cur && /^Version: / {v=$2; nv++}
+            cur && /^Status: / {if(NF==4 && $2=="install" && ($3=="hold" || $3=="ok") && $4=="installed") {h=($3=="hold"?"true":"false"); ns++}}
+            /^$/ {cur=0}
+            END {if(n==1 && nv==1 && ns==1 && v ~ /^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$/ && length(v)<=32) print v, h}
+        ' "$bb_db" 2>/dev/null)
+        if [ -n "$bb_row" ]; then bb_pkg=${bb_row% *}; bb_held=${bb_row##* }; fi
+    fi
+    if [ ! -L "$bb_bin" ] && [ -f "$bb_bin" ] && [ -O "$bb_bin" ] && [ -x "$bb_bin" ] &&
+        LC_ALL=C ls -ld "$bb_bin" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' &&
+        command -v timeout >/dev/null 2>&1; then
+        umask 077
+        bb_tmp=$(mktemp "${TMPDIR:-/tmp}/vward-busybox-version.XXXXXX") || exit 1
+        trap 'rm -f "$bb_tmp"' EXIT
+        bb_before=$(sha256sum "$bb_bin" 2>/dev/null | cut -d' ' -f1)
+        if (ulimit -c 0; ulimit -f 64; exec timeout -s KILL 2 "$bb_bin" --help) >"$bb_tmp" 2>/dev/null; then
+            bb_ver=$(LC_ALL=C awk 'NR==1 && $1=="BusyBox" && $2 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && length($2)<=24 {print substr($2,2)}' "$bb_tmp")
+        fi
+        if [ -n "$bb_ver" ] && [ "$(readlink -f "$bb_root/opt/bin/sh" 2>/dev/null)" = "$bb_bin" ]; then
+            (ulimit -c 0; ulimit -f 1; exec timeout -s KILL 2 "$bb_root/opt/bin/sh" -c 'printf "%s\n" SHELL_OK') >"$bb_tmp" 2>/dev/null &&
+                [ "$(cat "$bb_tmp")" = SHELL_OK ] && bb_shell=true || bb_shell=false
+        fi
+        bb_after=$(sha256sum "$bb_bin" 2>/dev/null | cut -d' ' -f1)
+        case "$bb_before" in ''|*[!0-9a-f]*) bb_before= ;; esac
+        if [ "${#bb_before}" = 64 ] && [ "$bb_before" = "$bb_after" ] && [ ! -L "$bb_bin" ]; then
+            bb_hash=$bb_before
+            if [ -n "$bb_ver" ] && [ -n "$bb_pkg" ]; then
+                if [ "$bb_ver" != "${bb_pkg%-*}" ]; then bb_state=mismatch
+                elif [ "$bb_shell" = true ]; then bb_state=version_match; fi
+            fi
+        else
+            bb_ver= bb_hash= bb_shell=null
+        fi
+    fi
+    "$JQ" -cn --arg actual "$bb_ver" --arg package "$bb_pkg" --arg sha "$bb_hash" --arg state "$bb_state" --argjson held "$bb_held" --argjson shell "$bb_shell" '
+      {actual:(if $actual=="" then null else $actual end),package:(if $package=="" then null else $package end),
+       sha256:(if $sha=="" then null else $sha end),held:$held,shell_ok:$shell,state:$state,upgrade_guard:"recovery_required"}'
+)
 
 if [ "$ACTION" = ext-update-data ]; then
     header_json
@@ -3446,6 +4770,7 @@ if [ "$ACTION" = ext-update-data ]; then
     [ -n "$X_HIST" ] || X_HIST='[]'
     "$JQ" -n --argjson at "$X_AT" --argjson orc "$X_ORC" --argjson inst "$X_INST" --argjson up "$X_UP" \
         --argjson fw "$X_FW" --argjson hist "$X_HIST" --argjson run "$(run_json "$EXT_RUN_DIR")" \
+        --argjson busybox "$(ext_busybox_readback || echo null)" \
         --argjson agh_auto "$X_AGH" --argjson ent_auto "$X_ENT" --arg aov "$X_AOV" --arg aop "$X_AOP" \
         --arg critical " libc libgcc libpthread librt libssp libstdcpp busybox opkg entware-opt entware-release entware-upgrade dropbear " \
         --arg vward_pkgs "curl jq tcpdump openssl-util ca-bundle lighttpd lighttpd-mod-cgi lighttpd-mod-setenv cron" \
@@ -3456,7 +4781,7 @@ if [ "$ACTION" = ext-update-data ]; then
           packages: [$up[] | select(.name != "adguardhome-go") | . + {critical: ($critical | contains(" " + .name + " "))}],
           # The packages VWARD itself needs (install.sh PACKAGES), with what is installed (owner 13.11.2026).
           vward: [$vward_pkgs | split(" ")[] | {name: ., installed: ($inst[.] // null)}],
-          firmware: $fw, history: $hist, run: $run}'
+          firmware: $fw, history: $hist, run: $run, busybox:$busybox}'
     exit 0
 fi
 
@@ -3474,6 +4799,7 @@ if [ "$ACTION" = ext-update-control ]; then
         upgrade)
             case "$PKG" in ''|*[!a-z0-9+._-]*) echo '{"ok":false,"error":"invalid_value"}'; exit 0 ;; esac
             [ "${#PKG}" -le 64 ] || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+            [ "$PKG" != busybox ] || { echo '{"ok":false,"error":"busybox_recovery_required"}'; exit 0; }
             awk -F'\t' -v p="$PKG" '$1 == p {f = 1} END {exit !f}' "$EXT_STATE/upgradable.tsv" 2>/dev/null ||
                 { echo '{"ok":false,"error":"not_upgradable"}'; exit 0; }
             [ "$CONFIRM" = EXT_UPGRADE ] || [ "$CONFIRM" = EXT_UPGRADE_CRITICAL ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
@@ -3496,11 +4822,15 @@ if [ "$ACTION" = "control" ] || [ "$ACTION" = "update-control" ]; then
     }
 
     read_body 256
-    form_only op confirm || {
-        echo '{"ok":false,"error":"unknown_parameter"}'
-        exit 0
-    }
     OP="$(form_value op)"
+    if [ "$ACTION" = update-control ] && [ "$OP" = apply-dns-candidate ]; then
+        form_only op confirm candidate || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+        CANDIDATE="$(form_value candidate)"
+        case "$CANDIDATE" in ''|*[!0-9a-f]*) echo '{"ok":false,"error":"invalid_candidate"}'; exit 0 ;; esac
+        [ "${#CANDIDATE}" -eq 64 ] || { echo '{"ok":false,"error":"invalid_candidate"}'; exit 0; }
+    else
+        form_only op confirm || { echo '{"ok":false,"error":"unknown_parameter"}'; exit 0; }
+    fi
     CONFIRM="$(form_value confirm)"
 
     # One control action at a time; a lock whose owner is gone (killed with the
@@ -3559,6 +4889,11 @@ if [ "$ACTION" = "control" ] || [ "$ACTION" = "update-control" ]; then
                 [ "$UPENDING" -eq 1 ] || { echo '{"ok":false,"error":"no_pending_update"}'; exit 0; }
                 case "$UPHASE" in AVAILABLE|VERIFIED|IDLE|COMMITTED) ;; *) echo '{"ok":false,"error":"state_action_not_allowed"}'; exit 0 ;; esac
                 ARG=--apply-pending; REQUIRED=APPLY_UPDATE; LABEL=update-apply
+                ;;
+            apply-dns-candidate)
+                [ "$UPENDING" -eq 1 ] || { echo '{"ok":false,"error":"no_pending_update"}'; exit 0; }
+                case "$UPHASE" in AVAILABLE|VERIFIED|IDLE|COMMITTED) ;; *) echo '{"ok":false,"error":"state_action_not_allowed"}'; exit 0 ;; esac
+                ARGS="--apply-pending-dns $CANDIDATE"; REQUIRED=APPLY_DNS_VWARD_UPDATE; LABEL=update-apply
                 ;;
             retry)
                 [ "$UPENDING" -eq 1 ] && [ "$UPHASE" = FAILED ] || { echo '{"ok":false,"error":"state_action_not_allowed"}'; exit 0; }
@@ -3822,6 +5157,9 @@ if [ "$ACTION" = "log" ]; then
     # full=1: the whole live journal, for «Скачать» (owner 13.11.2026: it saved only the entries shown).
     # The archives of earlier days come with «Архивировать».
     FULL="$(qget full)"; [ "$FULL" = 1 ] || FULL=
+    TIMELINE="$(qget timeline)"
+    HISTORY="$(qget history)"
+    [ "$NAME" != keenetic ] || TIMELINE=1
 
     # The two technical files also contain unrelated state and command output.
     # Only these timestamped diagnostics and their known fields reach the Panel.
@@ -3860,14 +5198,15 @@ if [ "$ACTION" = "log" ]; then
         esac
     }
 
-    # Pull the bounded history in the DNS journal and in complete exports. The
-    # resolver accepts these diagnostic queries from the router itself.
+    # Read bounded diagnostic history only, at export time. Success here does
+    # not attest ordinary DNS queries, and failure does not prove DNS is down.
     log_dns_listener_history() {
         DNS_PILOT="${VWARD_ROOT_PREFIX:-}/opt/bin/vward-dns-media.sh"
         [ -x "$DNS_PILOT" ] || return 0
         for DNS_ROLE in 0 1; do
+            DNS_REASON=
             if [ "$DNS_ROLE" = 0 ]; then DNS_NAME=media; else DNS_NAME=auto; fi
-            if DNS_RECORDS="$(VWARD_DNS_AUTO_ROLE="$DNS_ROLE" "$DNS_PILOT" faults 2>/dev/null)"; then
+            if DNS_RECORDS="$(VWARD_DNS_AUTO_ROLE="$DNS_ROLE" "$DNS_PILOT" faults 2>&1)"; then
                 printf '%s\n' "$DNS_RECORDS" | LC_ALL=C awk -v role="$DNS_NAME" '
                     $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ &&
                     $2 ~ /^reason=[a-z_]+$/ && NF<=12 && length($0)<=255 && $0 !~ /[^a-zA-Z0-9: .,_=-]/ {
@@ -3876,8 +5215,14 @@ if [ "$ACTION" = "log" ]; then
                 DNS_STATE=read_ok
             else
                 DNS_STATE=unavailable
+                # Classify only an exact, known helper error; never export its raw stderr.
+                case "$DNS_RECORDS" in
+                    error=binary_missing|error=profile_missing|error=profile_unavailable|error=invalid_pilot_address)
+                        DNS_REASON=" reason=${DNS_RECORDS#error=}" ;;
+                    *) DNS_REASON=' reason=unclassified' ;;
+                esac
             fi
-            printf '%s|DNS_LISTENER_STATUS|role=%s result=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DNS_NAME" "$DNS_STATE"
+            printf '%s|DNS_LISTENER_HISTORY|role=%s result=%s%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DNS_NAME" "$DNS_STATE" "$DNS_REASON"
         done
     }
 
@@ -3942,6 +5287,230 @@ if [ "$ACTION" = "log" ]; then
         fi
         if [ "$2" = dnsrules ] && { [ "$NAME" = dnsrules ] || [ -n "$FULL" ]; }; then log_dns_listener_history; fi
     }
+
+    # The unified journal uses bounded snapshots. Legacy callers keep their original response.
+    if [ "$TIMELINE" = 1 ]; then
+        [ "${REQUEST_METHOD:-GET}" = GET ] || { header_json; echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+        HOURS=${HOURS:-24}
+        LOG_NOW=$(date +%s)
+        LOG_TZ=$(date +%z)
+        LOG_CUTOFF=$((LOG_NOW - HOURS * 3600))
+        LOG_ARCHIVE_FROM=$(date -d "@$LOG_CUTOFF" '+%Y%m%d-%H%M%S' 2>/dev/null) || LOG_ARCHIVE_FROM=
+        LOG_WORK="$(umask 077; mktemp -d /tmp/vward-console-timeline.XXXXXX)" || { header_json; echo '{"ok":false,"error":"temporary_file_unavailable"}'; exit 0; }
+        trap 'rm -rf "$LOG_WORK"' EXIT
+
+        log_filter_entries() {
+            awk -v cutoff="$LOG_CUTOFF" -v now="$LOG_NOW" -v tz="$LOG_TZ" -v cap="$1" -v native="$2" -v h="$HOURS" '
+                function epoch(t, z,    y,m,d,o) {
+                    y=substr(t,1,4)+0; m=substr(t,6,2)+0; d=substr(t,9,2)+0
+                    if (m<=2) {y--; m+=9} else m-=3
+                    d=365*y+int(y/4)-int(y/100)+int(y/400)+int((153*m+2)/5)+d-719469
+                    if (z=="") z=tz
+                    gsub(/:/,"",z); o=(z=="Z" ? 0 : (substr(z,1,1)=="-" ? -1 : 1)*(substr(z,2,2)*3600+substr(z,4,2)*60))
+                    return d*86400+substr(t,12,2)*3600+substr(t,15,2)*60+substr(t,18,2)-o
+                }
+                function safe(s, prefix,    low) {
+                    low=tolower(s)
+                    if (low ~ /begin [a-z ]*private key/) pem=1
+                    if (pem || low ~ /(^|[^a-z])(authorization|cookie|set-cookie|password|passwd|passphrase|[a-z_-]*token|[a-z_-]*secret|[a-z_-]*api[-_ ]?key|private[-_ ]?key|preshared[-_ ]?key|psk|client[-_ ]?id)"?[[:space:]]*[:=]/ ||
+                        low ~ /(bearer[[:space:]]|basic[[:space:]][a-z0-9+\/=]{8}|(vless|vmess|trojan|ss|hysteria2|tuic|https?):\/\/)/) {
+                        if (low ~ /end [a-z ]*private key/) pem=0
+                        return prefix " [скрыто]"
+                    }
+                    return s
+                }
+                function save() {
+                    if (entry=="") return
+                    if (cap) rows[n++ % cap]=entry
+                    else print entry
+                    entry=""
+                }
+                {
+                    sub(/\r$/, "")
+                    if ($0 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) {
+                        save(); dated++
+                        z=substr($0,20); sub(/^\.[0-9]+/,"",z); sub(/^ +/,"",z)
+                        if (match(z,/^([+-][0-9][0-9]:?[0-9][0-9]|Z)/)) z=substr(z,1,RLENGTH)
+                        else z=""
+                        at=epoch($0,z); if (!oldest || at<oldest) oldest=at
+                        keep=(at>=cutoff && at<=now)
+                        stamp=substr($0,1,19); if (z!="") stamp=stamp z
+                        prefix=stamp
+                        if (native && match($0,/\|KEENETIC\|[a-z]+\|[^|]*\|/)) prefix=substr($0,1,RSTART+RLENGTH-1)
+                        redacted=safe($0,prefix)
+                        if (keep) entry=redacted
+                    } else {
+                        line=safe($0,"")
+                        if (entry!="") entry=entry "\n    " line
+                        else if (!dated && line!="") print "@@VWARD-UNTIMED " line
+                    }
+                }
+                END {
+                    save()
+                    for (i=(n>cap ? n-cap : 0); i<n; i++) print rows[i % cap]
+                    if (cap && n>cap) print "@@VWARD-NOTE Показаны последние записи. Остальные доступны в выгрузке с учётом срока хранения."
+                    if (native && (!oldest || oldest>cutoff)) print "@@VWARD-NOTE Начало интервала не покрыто буфером Keenetic. Более ранние записи могли быть вытеснены."
+                    if (!native && !cap && oldest>cutoff) print "@@VWARD-NOTE Доступные файлы начинаются позже выбранного интервала. Более ранние записи могли быть удалены при ротации."
+                    if (!native && !n && cap && dated && !keep) print "За последние " h " ч записей нет."
+                }'
+        }
+
+        keenetic_snapshot() (
+            umask 077
+            dir="$NDM_CACHE_DIR/keenetic-log"; cache="$dir/current"
+            mkdir -p "$dir" || exit 1
+            if [ -f "$cache" ]; then
+                at=$(date -r "$cache" +%s 2>/dev/null) || at=0
+                [ "$LOG_NOW" -lt "$at" ] || [ "$((LOG_NOW-at))" -ge 30 ] || { cat "$cache"; exit; }
+            fi
+            [ -z "$(find "$dir/lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] || rmdir "$dir/lock" 2>/dev/null
+            mkdir "$dir/lock" 2>/dev/null || exit 1
+            trap 'rm -f "$dir/lock/raw" "$dir/lock/next"; rmdir "$dir/lock"' EXIT
+            if (ulimit -f 1024 && "$CURL" --disable --noproxy '*' --fail --silent --connect-timeout 1 --max-time 2 \
+                --max-filesize 524288 --header 'Content-Type: application/json' --data '{"once":true,"max-lines":500}' \
+                "$VWARD_RCI_BASE/show/log") > "$dir/lock/raw" 2>/dev/null &&
+                "$JQ" -er --arg today "$(date '+%Y-%m-%d %H:%M:%S')" --arg zone "$LOG_TZ" '
+                    def digits($len):
+                        length == $len and all(explode[]; . >= 48 and . <= 57);
+                    def clock:
+                        length == 8 and .[2:3] == ":" and .[5:6] == ":" and
+                        (.[0:2] | digits(2)) and (.[3:5] | digits(2)) and (.[6:8] | digits(2));
+                    def timezone:
+                        . == "Z" or (
+                            (.[0:1] == "+" or .[0:1] == "-") and
+                            ((length == 5 and (.[1:] | digits(4))) or
+                             (length == 6 and .[3:4] == ":" and
+                              (.[1:3] | digits(2)) and (.[4:] | digits(2)))));
+                    def stamp_zone:
+                        (if startswith(".") then
+                            .[1:] | . as $rest |
+                            ((explode | map(. < 48 or . > 57) | index(true)) // length) as $first |
+                            select($first > 0) | $rest[$first:]
+                         else . end) | select(. == "" or timezone);
+                    def native_stamp:
+                        if length >= 19 and .[4:5] == "-" and .[7:8] == "-" and
+                            (.[10:11] == " " or .[10:11] == "T") and
+                            (.[0:4] | digits(4)) and (.[5:7] | digits(2)) and
+                            (.[8:10] | digits(2)) and (.[11:19] | clock) then
+                            . as $stamp | (.[19:] | stamp_zone) as $suffix |
+                            if $suffix == "" then $stamp + $zone else $stamp end
+                        else
+                            split(" ") | map(select(length > 0)) |
+                            select(length == 3 and ((.[1] | digits(1)) or (.[1] | digits(2))) and (.[2] | clock)) |
+                            . as $m | (["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"] | index($m[0])) as $i |
+                            select($i != null) |
+                            (("0"+(($i+1)|tostring))[-2:] + "-" + ("0"+$m[1])[-2:] + " " + $m[2]) as $tail |
+                            (($today[0:4]|tonumber) - (if $tail > $today[5:] then 1 else 0 end) | tostring) + "-" + $tail + $zone
+                        end;
+                    def component_name:
+                        tostring | .[:80] | explode |
+                        map(if (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or
+                            (. >= 97 and . <= 122) or . == 45 or . == 46 or . == 58 or . == 95
+                            then . else 95 end) | implode;
+                    def level_name:
+                        . as $level |
+                        if ["e","err","error","crit","critical","alert","emerg","emergency"] | index($level) then "error"
+                        elif ["w","warn","warning"] | index($level) then "warn"
+                        elif ["i","info","information","notice","debug","d"] | index($level) then "info"
+                        else "unknown" end;
+                    select((.log | type) == "object" or (.log | type) == "array") |
+                    .continued as $continued |
+                    (.log | to_entries | sort_by((.value.id // .key | tonumber?) // 0)) as $rows |
+                    [$rows[:500][] | .value | select(type=="object") |
+                        (.timestamp // .time // "" | strings | native_stamp) as $time |
+                        (.message | if type=="object" then .message else . end | strings) as $msg |
+                        ((.message | if type=="object" then .level else null end) // .level // ((.topics // "") | tostring | split(",") | last) // "" |
+                            tostring | ascii_downcase |
+                            level_name) as $level |
+                        (.ident // .component // ((.topics // "") | tostring | split(",") | first) // "" | component_name) as $component |
+                        $time + "|KEENETIC|" + $level + "|" + $component + "|" +
+                          ($msg | split("\r") | join("") | split("\n") | join("\n    "))] as $events |
+                    if ($rows|length)>0 and ($events|length)==0 then error("invalid log rows") else
+                        (if $continued==true or ($rows|length)>=500 then "@@VWARD-NOTE Буфер Keenetic ограничен 500 записями за запрос." else empty end),
+                        (if ($events|length)<([$rows|length,500]|min) then "@@VWARD-NOTE Часть записей Keenetic имеет неподдерживаемый формат." else empty end),
+                        (if ($events|length)==0 then "Журнал пуст: записей пока нет." else $events[] end)
+                    end
+                ' "$dir/lock/raw" > "$dir/lock/next" 2>/dev/null; then :
+            else
+                echo 'Журнал недоступен: нет полного ответа системного журнала Keenetic.' > "$dir/lock/next"
+            fi
+            mv -f "$dir/lock/next" "$cache" && cat "$cache"
+        )
+
+        log_timeline_source() {
+            local source="$1" file size archive name n cap
+            if [ "$source" = keenetic ]; then
+                keenetic_snapshot > "$LOG_WORK/native" || echo 'Журнал недоступен: снимок Keenetic ещё не получен.' > "$LOG_WORK/native"
+                sed -n '/^@@VWARD-NOTE /p; /^Журнал /p' "$LOG_WORK/native"
+                if grep -q '^Журнал недоступен' "$LOG_WORK/native"; then return; fi
+                sed '/^@@VWARD-NOTE /d; /^Журнал /d' "$LOG_WORK/native" | log_filter_entries "$([ "$HISTORY" = 1 ] && echo 0 || echo "$COUNT")" 1
+                return
+            fi
+            file="${VWARD_ROOT_PREFIX:-}$(log_file "$source")"
+            n=0; cap="$COUNT"
+            if [ "$HISTORY" = 1 ]; then
+                cap=0
+                for archive in "$LOG_ROOT/vward/archive/${file##*/}".*.gz; do
+                    [ -f "$archive" ] && [ ! -L "$archive" ] || continue
+                    name=${archive##*/}; name=${name#"${file##*/}".}
+                    [ -z "$LOG_ARCHIVE_FROM" ] || ! expr "${name%.gz}" '<' "$LOG_ARCHIVE_FROM" >/dev/null || continue
+                    printf '%s\n' "$archive"
+                done | LC_ALL=C sort -r | head -n 5 > "$LOG_WORK/archives"
+                while IFS= read -r archive; do
+                    n=$((n+1))
+                    if [ "$n" -gt 4 ]; then echo '@@VWARD-NOTE Часть архивов VWARD не прочитана из-за лимита.'; n=4; break; fi
+                    (gzip -dc "$archive" 2>/dev/null; echo $? > "$LOG_WORK/gzip-status") | head -c 131073 > "$LOG_WORK/raw"
+                    size=$(wc -c < "$LOG_WORK/raw")
+                    if [ "$size" -gt 131072 ]; then echo '@@VWARD-NOTE Архив VWARD усечён по объёму.'; fi
+                    if [ "$size" -le 131072 ] && [ "$(cat "$LOG_WORK/gzip-status")" != 0 ]; then
+                        echo '@@VWARD-NOTE Архив VWARD прочитан не полностью.'
+                    fi
+                    log_rows "$LOG_WORK/raw" "$source" 0 > "$LOG_WORK/archive.$n"
+                done < "$LOG_WORK/archives"
+            fi
+            if [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ]; then
+                size=$(wc -c < "$file")
+                if [ "$size" -gt 131072 ]; then echo '@@VWARD-NOTE Начало файла VWARD пропущено из-за лимита объёма.'; fi
+                tail -c 131072 "$file" > "$LOG_WORK/live"
+            else
+                : > "$LOG_WORK/live"
+                if [ "$n" -eq 0 ]; then echo 'Журнал недоступен: файл VWARD не читается или ещё не создан.'
+                else echo '@@VWARD-NOTE Текущий файл VWARD недоступен. Показаны доступные архивы.'; fi
+            fi
+            if [ "$n" -gt 0 ] || [ -s "$LOG_WORK/live" ]; then
+                {
+                    while [ "$n" -gt 0 ]; do cat "$LOG_WORK/archive.$n"; n=$((n-1)); done
+                    log_rows "$LOG_WORK/live" "$source" 0
+                } | log_filter_entries "$cap" 0
+            fi
+        }
+
+        header_text
+        [ "$HISTORY" != 1 ] || renice -n 19 -p $$ >/dev/null 2>&1 || :
+        printf '@@VWARD-TZ %s\n' "$LOG_TZ"
+        case "$NAME" in
+            all|vward)
+                LNAMES="$LOG_ALL_NAMES"
+                if [ "$HISTORY" = 1 ]; then LNAMES="$LNAMES cron wifi policysync"; fi
+                if [ "$NAME" = all ]; then LNAMES="$LNAMES keenetic"; fi
+                for LN in $LNAMES; do
+                    echo "@@VWARD-LOG $LN"
+                    log_timeline_source "$LN"
+                done
+                ;;
+            keenetic)
+                echo '@@VWARD-LOG keenetic'
+                log_timeline_source keenetic
+                ;;
+            *)
+                if log_file "$NAME" >/dev/null; then
+                    echo "@@VWARD-LOG $NAME"
+                    log_timeline_source "$NAME"
+                else echo 'Журнал недоступен: неизвестный журнал.'; fi
+                ;;
+        esac
+        exit 0
+    fi
 
     header_text
     if [ "$NAME" = all ]; then
@@ -4118,8 +5687,9 @@ COMP_OP="$(sed -n 's/^op=//p' "${VWARD_COMPONENT_PENDING:-/opt/etc/vward/compone
 # The program is on the router at all (its file or its start script): a profile that still names
 # AdGuard Home after the USB stick was formatted is not an installation (Viva 2026-10-19).
 AGH_INSTALLED=0
-for AGH_F in ${VWARD_AGH_BIN_DIRS:-/opt/sbin /opt/bin} ; do [ -x "$AGH_F/AdGuardHome" ] && AGH_INSTALLED=1; done
-[ ! -x "${VWARD_AGH_INIT:-/opt/etc/init.d/S99adguardhome}" ] || AGH_INSTALLED=1
+for AGH_F in ${VWARD_AGH_BIN_DIRS:-/opt/sbin /opt/bin}; do
+    [ ! -f "$AGH_F/AdGuardHome" ] || [ ! -x "$AGH_F/AdGuardHome" ] || AGH_INSTALLED=1
+done
 # The start gate found the program itself broken (it dies on --version): see vward_agh_ensure.
 AGH_BROKEN=""
 [ ! -r "${VWARD_AGH_STATE:-/tmp/vward-agh-start}/broken" ] || read -r AGH_BROKEN 2>/dev/null < "${VWARD_AGH_STATE:-/tmp/vward-agh-start}/broken"
@@ -4228,7 +5798,8 @@ rc_ok() { case "$1" in '') echo "" ;; 0) echo 1 ;; *) echo 0 ;; esac; }
 pkg_of() { printf '%s\n' "$COMPONENTS_TSV" | awk -F '\t' -v p="$1" '$1 == p {print $3; exit}'; }
 PARTS_FACTS=$(
     PF_RE=0; { [ "$CORE_RUN" = 1 ] || [ "${LIVE_COUNT:-0}" -gt 0 ] 2>/dev/null; } && PF_RE=1
-    PF_CORE_INST=0; [ ! -x "${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}" ] || PF_CORE_INST=1
+    PF_CORE_INST=0; [ ! -x "$PART_CORE_BINARY" ] || PF_CORE_INST=1
+    PF_DNS_INST=0; [ -z "$PART_DNS_BINARY" ] || [ ! -x "$PART_DNS_BINARY" ] || PF_DNS_INST=1
     PF_CORE_ON=1; [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}/engine.shell" ] || PF_CORE_ON=0
     PF_XRAY=0; [ ! -x "${VWARD_XRAY_BIN:-/opt/share/vward/vless-engine/xray}" ] || PF_XRAY=1
     PF_AWG=0; [ ! -x "${VWARD_AWG_BIN:-/opt/share/vward/awg-engine/vward-awg}" ] || PF_AWG=1
@@ -4244,6 +5815,7 @@ PARTS_FACTS=$(
     printf 'update-engine\t1\t1\t%s\t\n' "$CROND"
     printf 'platform-core\t1\t1\t\t\n'
     printf 'routing-core\t%s\t%s\t%s\t%s\n' "$PF_CORE_INST" "$PF_CORE_ON" "$CORE_RUN" "$([ "$PF_CORE_INST" = 1 ] || echo 'скачивается само; пока работает прежний автоподбор')"
+    printf 'vward-dns\t%s\t\t\t\n' "$PF_DNS_INST"
     printf 'vless\t%s\t%s\t%s\t\n' "$PF_XRAY" "$(part_on module-vless.disabled)" "$XRAY_RUN"
     printf 'awg\t%s\t%s\t%s\t\n' "$PF_AWG" "$(part_on module-awg.disabled)" "$AWG_RUN"
     s=$(pkg_of sing-box-go); printf 'singbox\t%s\t1\t%s\t\n' "$(case $s in not-installed|'') echo 0 ;; *) echo 1 ;; esac)" "$(case $s in running*) echo 1 ;; installed-off) echo 0 ;; esac)"
@@ -4257,7 +5829,7 @@ PARTS_FACTS=$(
         printf '%s\t1\t%s\t\t\n' "$x" "$(extra_on "$x")"
     done)
 PARTS_JSON=$(printf '%s\n' "$PARTS_FACTS" | "$JQ" -Rn --slurpfile reg "$PARTS_REG" '
-    [inputs | split("\t") | select(length >= 4) | {(.[0]): {installed: (.[1] == "1"), enabled: (.[2] == "1"),
+    [inputs | split("\t") | select(length >= 4) | {(.[0]): {installed: (.[1] == "1"), enabled: (if .[0] == "vward-dns" then null else (.[2] == "1") end),
       running: (if .[3] == "1" then true elif .[3] == "0" then false else null end), why: (.[4] // "")}}] | add as $f |
     $reg[0] | if (.parts | type) == "array" then
       {groups: .parts_groups, agents: .parts_agents, hidden: (.parts_hidden // []), all_extras: '"$([ "$EXTRAS_ALL" = 1 ] && echo true || echo false)"',

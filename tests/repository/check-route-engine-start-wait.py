@@ -29,7 +29,7 @@ m = re.search(r"^start_service\(\)\n\{\n.*?^\}\n", S91, re.S | re.M)
 if not m:
     fail("missing start_service")
 start = m.group(0)
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:

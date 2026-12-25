@@ -1,0 +1,9 @@
+name: Prepare pinned host gzip
+description: Provision the optional v1 archive encoder on the CI runner only
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        so=$(bash "$GITHUB_ACTION_PATH/../../../scripts/prepare-host-v1-gzip.sh" "$RUNNER_TEMP/vward-v1-gzip")
+        printf 'VWARD_V1_LIBDEFLATE=%s\n' "$so" >> "$GITHUB_ENV"

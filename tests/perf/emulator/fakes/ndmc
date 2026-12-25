@@ -6,15 +6,35 @@ while [ $# -gt 0 ]; do case "$1" in -c) cmd=$2; shift 2 ;; *) shift ;; esac; don
 printf '%s\n' "$cmd" >> /emu/ndmc-all.log 2>/dev/null || :
 # Faults of the chaos run: a slow router, a router that refuses changes.
 [ ! -e /emu/fault-ndmc-slow ] || sleep "$(cat /emu/fault-ndmc-slow)"
-case "$cmd" in show*) ;; *) [ ! -e /emu/fault-ndmc-refuse ] || { printf '%s\n' "$cmd" >> /emu/ndmc-refused.log; echo "Command::Base error[7405600]: refused"; exit 1; } ;; esac
+case "$cmd" in show*|'more flash:startup-config') ;; *) [ ! -e /emu/fault-ndmc-refuse ] || { printf '%s\n' "$cmd" >> /emu/ndmc-refused.log; echo "Command::Base error[7405600]: refused"; exit 1; } ;; esac
 case "$cmd" in
     # Every read of the whole configuration noted (fix.33.2: one look a run, shared by the agents).
     'show running-config') echo "ndmc $(tr '\000' ' ' < /proc/$PPID/cmdline 2>/dev/null | cut -c1-80)" >> /emu/config-reads.log; cat /emu/running-config ;;
+    'more flash:startup-config') [ -e /emu/install-native-model ] && cat /emu/startup-config || exit 1 ;;
     'show version') printf 'release: %s\nmodel: Emulated\n' "$(cat /emu/version 2>/dev/null || echo 5.1.6)" ;;
     'show associations'|'show associations failed') cat /emu/associations ;;
     'show interface '*) printf 'id: %s\nstate: up\nlink: up\nconnected: yes\n' "${cmd#show interface }" ;;
     'show object-group fqdn '*) awk -v g="${cmd##* }" '$1=="object-group"&&$3==g{f=1;next} /^!/{f=0} f&&$1=="include"{print "  fqdn: " $2}' /emu/running-config ;;
     show*) : ;;
-    *) printf '%s\n' "$cmd" >> /emu/ndmc-changes.log ;;
+    *) printf '%s\n' "$cmd" >> /emu/ndmc-changes.log
+       # Opt-in only for the clean installer emulator: persist exact changes.
+       # Other perf fixtures historically use this fake as a read/log device.
+       if [ -e /emu/install-native-model ]; then
+           case "$cmd" in
+               'system configuration save') cp /emu/running-config /emu/startup-config || exit 1 ;;
+               'object-group fqdn AdaptiveAuto')
+                   awk '
+                       $0=="dns-proxy" {print "object-group fqdn AdaptiveAuto"; print "!"}
+                       {print}
+                   ' /emu/running-config > /emu/running-config.new && mv /emu/running-config.new /emu/running-config || exit 1 ;;
+               'dns-proxy route object-group AdaptiveAuto '*)
+                   awk -v cmd="${cmd#dns-proxy }" '{print; if ($0=="dns-proxy")print "    " cmd}' /emu/running-config > /emu/running-config.new && mv /emu/running-config.new /emu/running-config || exit 1 ;;
+               'dns-proxy no route object-group AdaptiveAuto '*)
+                   awk -v t="${cmd##* }" '!($1=="route" && $2=="object-group" && $3=="AdaptiveAuto" && $4==t)' /emu/running-config > /emu/running-config.new && mv /emu/running-config.new /emu/running-config || exit 1 ;;
+               'no object-group fqdn AdaptiveAuto')
+                   awk '$0=="object-group fqdn AdaptiveAuto"{skip=1; next} skip && $0=="!" {skip=0; next} !skip {print}' /emu/running-config > /emu/running-config.new && mv /emu/running-config.new /emu/running-config || exit 1 ;;
+           esac
+       fi
+       ;;
 esac
 exit 0

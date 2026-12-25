@@ -98,6 +98,25 @@ def run(tmp: Path, busybox: bool) -> None:
         "VWARD_CONSOLE_BACKUP_DIR": str(tmp / "backup"), "VWARD_CONSOLE_AUDIT_LOG": str(tmp / "audit.log"),
         "VWARD_SNAPSHOT_DIR": str(tmp / "snaps"), "VWARD_POLICY_SYNC_BIN": str(tmp / "no-sync"),
     }
+    # The migration can read a missing source, never assume its destination
+    # survived merely because device.conf still names it.
+    curl=tmp/"curl"
+    curl.write_text(f"""#!/bin/sh
+for URL do :; done
+case "$URL" in
+  */show/interface) cat "{tmp}/live.json" ;;
+  */show/interface/system-name?name=Wireguard0) echo '"nwg0"' ;;
+  *) exit 22 ;;
+esac
+""")
+    curl.chmod(0o755)
+    env["VWARD_CURL_BIN"]=str(curl)
+    (tmp/"live.json").write_text("{}")
+    args=["sh",str(HELPER),"tunnel-delete","OpkgTun2","vpn","move"]
+    held=subprocess.run(args,env=env,text=True,capture_output=True,timeout=60)
+    if held.returncode!=75 or "error=tunnel_survivor_unverified" not in held.stdout or cfg.read_text()!=RUNNING:
+        fail("lost default must HOLD before migration: "+held.stdout)
+    (tmp/"live.json").write_text('{"Wireguard0":{"id":"Wireguard0","type":"Wireguard","state":"up","link":"up","summary":{"layer":{"conf":"running"}}}}')
     if busybox:
         # Keenetic's own userland: BusyBox tr, sed, awk, cut (its tr has no [:print:]).
         bb = tmp / "bb"; bb.mkdir()

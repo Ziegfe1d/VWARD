@@ -2,53 +2,64 @@ package adaptive
 
 import (
 	"encoding/binary"
+	"net/netip"
 	"strings"
 )
 
 // queryName returns the asked name of a DNS query (A, AAAA or HTTPS) carried in an
 // Ethernet frame to UDP port 53, or "". Answers, other types and malformed packets give "".
 func queryName(frame []byte) string {
+	name, _ := queryNameSource(frame)
+	return name
+}
+
+// Keep the source IP from the same validated frame; the capture admission
+// layer needs it before a query can become automatic routing evidence.
+func queryNameSource(frame []byte) (string, netip.Addr) {
 	if len(frame) < 14 {
-		return ""
+		return "", netip.Addr{}
 	}
 	off := 12
 	etype := binary.BigEndian.Uint16(frame[off:])
 	off += 2
 	for etype == 0x8100 || etype == 0x88a8 { // VLAN tags
 		if len(frame) < off+4 {
-			return ""
+			return "", netip.Addr{}
 		}
 		etype = binary.BigEndian.Uint16(frame[off+2:])
 		off += 4
 	}
 	var udp []byte
+	var source netip.Addr
 	switch etype {
 	case 0x0800:
 		ip := frame[off:]
 		if len(ip) < 20 || ip[0]>>4 != 4 || ip[9] != 17 {
-			return ""
+			return "", netip.Addr{}
 		}
 		if binary.BigEndian.Uint16(ip[6:])&0x1fff != 0 || ip[6]&0x20 != 0 { // fragments
-			return ""
+			return "", netip.Addr{}
 		}
 		ihl := int(ip[0]&0x0f) * 4
 		if ihl < 20 || len(ip) < ihl+8 {
-			return ""
+			return "", netip.Addr{}
 		}
+		source = netip.AddrFrom4([4]byte(ip[12:16]))
 		udp = ip[ihl:]
 	case 0x86dd:
 		ip := frame[off:]
 		if len(ip) < 48 || ip[0]>>4 != 6 || ip[6] != 17 {
-			return ""
+			return "", netip.Addr{}
 		}
+		source = netip.AddrFrom16([16]byte(ip[8:24]))
 		udp = ip[40:]
 	default:
-		return ""
+		return "", netip.Addr{}
 	}
 	if binary.BigEndian.Uint16(udp[2:]) != 53 {
-		return ""
+		return "", netip.Addr{}
 	}
-	return dnsQuestion(udp[8:])
+	return dnsQuestion(udp[8:]), source.Unmap()
 }
 
 func dnsQuestion(m []byte) string {

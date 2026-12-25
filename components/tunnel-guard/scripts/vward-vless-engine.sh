@@ -44,8 +44,15 @@ OPKGTUN_MAX=9
 # Through HTTP: whether pages pass needs no TLS, and Entware's OpenSSL 3.5.5 crashes on some
 # routers («Illegal instruction», a Viva, 2026-10-11): every check through it said «dead».
 CHECK_URL=${VWARD_VLESS_CHECK_URL:-http://1.1.1.1/cdn-cgi/trace}
-SECONDARY_CHECK_URL=http://1.0.0.1/cdn-cgi/trace
-[ "$CHECK_URL" != "$SECONDARY_CHECK_URL" ] || SECONDARY_CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+primary_check_path=${CHECK_URL#*://}
+PRIMARY_CHECK_HOST=${primary_check_path%%[/:?#]*}
+SECONDARY_CHECK_URL=http://connectivitycheck.gstatic.com/generate_204
+SECONDARY_CHECK_HTTP=204
+case "$PRIMARY_CHECK_HOST" in
+    8.8.8.8|8.8.4.4|dns.google|google.com|*.google.com|gstatic.com|*.gstatic.com)
+        SECONDARY_CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+        SECONDARY_CHECK_HTTP=200 ;;
+esac
 
 XRAY_VERSION=26.9.9
 XRAY_URL=${VWARD_XRAY_URL:-https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION}
@@ -75,7 +82,13 @@ log() { mkdir -p "${ENGINE_LOG%/*}" 2>/dev/null; printf '%s|VLESS_ENGINE|%s|by=%
 
 TMPD=
 XI_LOCKED=0
+XL_LOCKED=0
 cleanup() {
+    if [ "$XL_LOCKED" = 1 ]; then
+        rm -f "$ENGINE_RUN/.xray-lifecycle.lock/pid"
+        rmdir "$ENGINE_RUN/.xray-lifecycle.lock" 2>/dev/null || :
+        XL_LOCKED=0
+    fi
     if [ "$XI_LOCKED" = 1 ]; then
         xi_owner=
         read -r xi_owner < "$ENGINE_SHARE/.install.lock/pid" 2>/dev/null || :
@@ -117,10 +130,94 @@ sha256_of() {
 unzip_one() {
     if command -v unzip >/dev/null 2>&1; then unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ] && return 0; fi
     if command -v busybox >/dev/null 2>&1; then busybox unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ] && return 0; fi
+    # An explicit pinned component update does not install other software.
+    [ "${4:-}" != pinned ] || return 1
     command -v opkg >/dev/null 2>&1 && opkg install unzip >/dev/null 2>&1 && unzip -p "$1" "$2" > "$3" 2>/dev/null && [ -s "$3" ]
 }
 
+# Serializes tunnel creation with explicitly updating the dormant binary.
+xray_lifecycle_lock() {
+    mkdir -p "$ENGINE_RUN" || die write_failed
+    xl_dir="$ENGINE_RUN/.xray-lifecycle.lock"
+    if ! mkdir "$xl_dir" 2>/dev/null; then
+        xl_owner=
+        read -r xl_owner < "$xl_dir/pid" 2>/dev/null || :
+        case "$xl_owner" in ''|*[!0-9]*) die engine_in_use 75 ;; esac
+        if kill -0 "$xl_owner" 2>/dev/null || [ -d "/proc/$xl_owner" ]; then die engine_in_use 75; fi
+        # A dead owner cannot advance the operation. Serialize reap and re-read
+        # the same PID before touching its lock; never recurse into unfamiliar files.
+        mkdir "$xl_dir/reap" 2>/dev/null || die engine_in_use 75
+        if [ "$(cat "$xl_dir/pid" 2>/dev/null)" != "$xl_owner" ] ||
+           kill -0 "$xl_owner" 2>/dev/null || [ -d "/proc/$xl_owner" ]; then
+            rmdir "$xl_dir/reap" 2>/dev/null || :
+            die engine_in_use 75
+        fi
+        rm -f "$xl_dir/pid"
+        rmdir "$xl_dir/reap" && rmdir "$xl_dir" && mkdir "$xl_dir" 2>/dev/null || die engine_in_use 75
+    fi
+    XL_LOCKED=1
+    printf '%s\n' "$$" > "$ENGINE_RUN/.xray-lifecycle.lock/pid" || die write_failed
+}
+
+xray_dormant() {
+    [ ! -s "$TUNNELS" ] && [ ! -L "$TUNNELS" ] || return 1
+    for xd_path in "$ENGINE_ETC"/v[0-9].json "$ENGINE_RUN"/v[0-9].pid; do
+        [ ! -e "$xd_path" ] && [ ! -L "$xd_path" ] || return 1
+    done
+    # Also refuse an orphan process of this installed inode.
+    for xd_exe in "${VWARD_PROC:-/proc}"/[0-9]*/exe; do
+        [ ! "$BIN" -ef "$xd_exe" ] || return 1
+    done
+}
+
+xray_version_authority() {
+    [ ! -L "$1" ] && [ -O "$1" ] || return 1
+    LC_ALL=C ls -ld "$1" 2>/dev/null | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}'
+}
+
+xray_exact_version() (
+    [ -f "$1" ] && [ -x "$1" ] && xray_version_authority "$1" && xray_version_authority "${1%/*}" || exit 1
+    command -v timeout >/dev/null 2>&1 || exit 1
+    umask 077
+    xv_file=$(mktemp "${TMPDIR:-/tmp}/vward-xray-version.XXXXXX") || exit 1
+    trap 'rm -f "$xv_file"' EXIT
+    ( ulimit -f 1 && exec timeout -s KILL 2 "$1" version ) >"$xv_file" 2>/dev/null || exit 1
+    LC_ALL=C awk 'NR == 1 && $1 == "Xray" && length($2) <= 23 &&
+      $2 ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {print $2; found=1}
+      END {if (!found) exit 1}' "$xv_file"
+)
+
+xray_pinned_candidate() (
+    xray_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || exit 1
+    [ -f "$ENGINE_SHARE/version" ] && xray_version_authority "$ENGINE_SHARE/version" || exit 1
+    [ -f "$BIN" ] && xray_version_authority "$BIN" && xray_version_authority "$ENGINE_SHARE" || exit 1
+    xp_old_sha=$(sha256_of "$BIN") || exit 1
+    case "$xp_old_sha" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#xp_old_sha}" -eq 64 ] || exit 1
+    xp_old=$(xray_exact_version "$BIN") || exit 1
+    [ "$(head -c 64 "$ENGINE_SHARE/version")" = "$xp_old" ] || exit 1
+    awk -v old="$xp_old" -v new="$XRAY_VERSION" 'BEGIN {
+        split(old,o,"."); split(new,n,".");
+        for (i=1;i<=3;i++) {
+            if (o[i]+0 < n[i]+0) exit 0;
+            if (o[i]+0 > n[i]+0) exit 1;
+        }
+        exit 1;
+    }' || exit 1
+    xp_arch=$(engine_arch) || exit 1
+    xp_zip=$(xray_zip "$xp_arch") || exit 1
+    xp_token=$(printf '%s\n' xray-dormant-candidate-v2 "$xp_old" "$xp_old_sha" "$XRAY_VERSION" "$xp_arch" "$xp_zip" | sha256sum | cut -d' ' -f1) || exit 1
+    [ "${#xp_token}" -eq 64 ] || exit 1
+    printf 'installed=%s\ncandidate=%s\narch=%s\ntoken=%s\n' "$xp_old" "$XRAY_VERSION" "$xp_arch" "$xp_token"
+)
+
 op_install() {
+    xi_pin=${1:-}
+    if [ -n "$xi_pin" ]; then
+        case "$xi_pin" in *[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#xi_pin}" -eq 64 ] || die invalid_candidate 64
+        [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
+    fi
     mkdir -p "$ENGINE_SHARE" || die write_failed
     read -r XI_PID _ < /proc/self/stat 2>/dev/null || XI_PID=$$
     if ! mkdir "$ENGINE_SHARE/.install.lock" 2>/dev/null; then
@@ -138,6 +235,7 @@ op_install() {
     [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required
     [ ! -L "$BIN" ] && [ ! -L "$ENGINE_SHARE/version" ] || die unsafe_install_target
     [ ! -e "$ENGINE_SHARE/version" ] || [ -f "$ENGINE_SHARE/version" ] || die unsafe_install_target
+    [ -z "$xi_pin" ] || [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
     xi_version_before=-
     [ ! -f "$ENGINE_SHARE/version" ] || xi_version_before=$(sha256_of "$ENGINE_SHARE/version")
     [ ! -x "$BIN" ] || [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" != "$XRAY_VERSION" ] || { echo "result=unchanged"; return 0; }
@@ -146,13 +244,22 @@ op_install() {
     [ "$#" -eq 3 ] || die arch_unsupported
     mkdir -p "$ENGINE_SHARE" || die write_failed
     TMPD=$(mktemp -d "$ENGINE_SHARE/.install.XXXXXX" 2>/dev/null) || die write_failed
+    xi_url=$XRAY_URL
+    [ -z "$xi_pin" ] || xi_url=https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION
     get -fsSL --connect-timeout 15 --max-time 600 --max-filesize 67108864 \
-        -o "$TMPD/x.zip" "$XRAY_URL/$1" 2>/dev/null || die download_failed
+        -o "$TMPD/x.zip" "$xi_url/$1" 2>/dev/null || die download_failed
     [ "$(sha256_of "$TMPD/x.zip")" = "$2" ] || die checksum_mismatch
-    unzip_one "$TMPD/x.zip" "$3" "$TMPD/xray" || die package_damaged
+    xi_unpack=legacy
+    [ -z "$xi_pin" ] || xi_unpack=pinned
+    unzip_one "$TMPD/x.zip" "$3" "$TMPD/xray" "$xi_unpack" || die package_damaged
     rm -f "$TMPD/x.zip"
     chmod 0755 "$TMPD/xray" || die write_failed
-    "$TMPD/xray" version >/dev/null 2>&1 || die binary_not_runnable
+    if [ -n "$xi_pin" ]; then
+        [ "$(xray_exact_version "$TMPD/xray")" = "$XRAY_VERSION" ] || die binary_version_mismatch
+        [ "$(xray_pinned_candidate | sed -n 's/^token=//p')" = "$xi_pin" ] || die candidate_changed 75
+    else
+        "$TMPD/xray" version >/dev/null 2>&1 || die binary_not_runnable
+    fi
     [ ! -L "$BIN" ] && [ ! -L "$ENGINE_SHARE/version" ] || die unsafe_install_target
     [ ! -e "$ENGINE_SHARE/version" ] || [ -f "$ENGINE_SHARE/version" ] || die unsafe_install_target
     xi_version_now=-
@@ -193,27 +300,140 @@ stubs_drop() {
            print }' "$1" > "$1.real" && mv -f "$1.real" "$1"
 }
 
+# The fetcher may return no headers (Entware fallback). Parse only the final,
+# completely framed 2xx block, never an intermediate redirect or HTTP trailer.
+# No raw header, source address, credentials or profile links enter the API.
+subscription_source() { tr -d '\r' < "$1" | awk '!/^#/ && NF {sub(/^[ \t]+/,""); sub(/[ \t]+$/,""); print; exit}'; }
+subscription_metadata() (
+    umask 077
+    sm_hdr=$1 sm_out=$2 sm_src=$3
+    : > "$sm_out.fields"
+    if [ -s "$sm_hdr" ] && [ "$(wc -c < "$sm_hdr")" -le 65536 ]; then
+        LC_ALL=C awk '
+            {sub(/\r$/,"")}
+            /^HTTP\/[0-9.]+ [1-5][0-9][0-9]([ \t]|$)/ {
+                for (k in val) delete val[k]; for (k in seen) delete seen[k]
+                active=($2~/^2/); open=1; ended=0; lastkey=""; next }
+            !open {next}
+            /^$/ {open=0; ended=1; next}
+            !active {next}
+            /^[ \t]/ {if (lastkey!="") delete val[lastkey]; next}
+            {lastkey=""; p=index($0,":"); if(p<2) next; k=tolower(substr($0,1,p-1))
+             if(k!~/^(profile-title|profile-update-interval|support-url|announce|profile-web-page-url|subscription-userinfo)$/) next
+             lastkey=k
+             if(seen[k]++) {delete val[k]; next}
+             v=substr($0,p+1); sub(/^[ \t]+/,"",v); sub(/[ \t]+$/,"",v)
+             if(length(v)>0 && length(v)<=1024 && v!~/[[:cntrl:]]/) val[k]=v }
+            END {if(active && ended) for(k in val) print k "\t" val[k]}' "$sm_hdr" > "$sm_out.fields"
+    fi
+    # Compare display text with all substantial URL path/query/credential tokens.
+    # Do not place the source URL in jq argv, the sidecar or the CGI output.
+    printf '%s' "$sm_src" > "$sm_out.source"
+    "$JQ" -Rnc --rawfile source "$sm_out.source" --argjson updated "$(date +%s)" '
+      def digits: length>0 and all(explode[]; .>=48 and .<=57);
+      def decimal($max): select(digits and length<=16) | tonumber | select(.<=$max);
+      def decoded: if startswith("base64:") then .[7:] as $in | (try ($in|@base64d) catch null)
+        | select(type=="string" and (@base64)==$in) else . end;
+      def safechars: all(explode[]; .>=32 and (. < 127 or . > 159) and (. < 8203 or . > 8207)
+        and (. < 8232 or . > 8238) and (. < 8294 or . > 8297) and .!=65279 and .!=65533);
+      def sourceparts:
+        ($source|split("//")[1:]|join("//")|split("?")) as $u |
+        ($u[0]|split("/")) as $path |
+        [$u[1:][], $path[1:][], ($path[0]|split("@")|.[:-1][])] | [.[] | split("&")[] | split("=")[] | split(":")[] | select(length>=6)];
+      def nonsecret: . as $v | select(($v|contains($source)|not) and (sourceparts | all(.[]; . as $token | $v | contains($token) | not)));
+      def textfield($max): decoded | select(length>0 and length<=$max and safechars)
+        | nonsecret | select((ascii_downcase | contains("://") or contains("www.") or contains("token=") or contains("password="))|not);
+      def link: select(length<=256 and startswith("https://") and safechars) | nonsecret
+        | . as $v | .[8:] | split("/") as $parts | $parts[0] as $host |
+        select(($host|split(".")|length)>=2 and ($host|split(".")|all(.[]; length>0 and length<=63 and (startswith("-")|not) and (endswith("-")|not)
+           and all(explode[]; (.>=65 and .<=90) or (.>=97 and .<=122) or (.>=48 and .<=57) or .==45)))
+           and ($host|split(".")|last|ascii_downcase | length>=2 and all(explode[]; .>=97 and .<=122)))
+        | select(all($parts[1:][]; length<=48 and .!="." and .!=".." and
+             all(explode[]; (.>=65 and .<=90) or (.>=97 and .<=122) or (.>=48 and .<=57) or .==45 or .==95 or .==46)))
+        | select(if ($host|ascii_downcase)=="t.me" then (($parts|length)==2 and ($parts[1]|length)>=4 and
+               ($parts[1]|length)<=32 and ($parts[1]|ascii_downcase|startswith("joinchat")|not) and
+               ($parts[1]|explode|all(.[]; (.>=65 and .<=90) or (.>=97 and .<=122) or (.>=48 and .<=57) or .==95)))
+             else all($parts[1:][]; (ascii_downcase|IN("","support","help","contact","contacts","status","news","faq","account","profile","en","ru")))
+             end)
+        | $v;
+      def message: decoded | select(length>0 and length<=384 and safechars) | nonsecret
+        | select((ascii_downcase | contains("token=") or contains("password="))|not)
+        | select(split(" ")| all(.[]; if contains("://") then ([link]|length)==1 else true end));
+      def amount($key;$max): (.userinfo // "" |split(";")|map(split("=") | select(length==2) |
+           map(split(" ")|map(select(length>0))|join(" ")) )|map(select(.[0]==$key))) as $a |
+           select(($a|length)==1) | $a[0][1] | decimal($max);
+      reduce inputs as $line ({}; ($line | split("\t")) as $p | .[$p[0]]=$p[1]) |
+      .userinfo=.["subscription-userinfo"] |
+      {updated:$updated,title:([.["profile-title"] // ""|textfield(64)][0]),
+       announce:([.announce // ""|message][0]),support:([.["support-url"] // ""|link][0]),
+       web:([.["profile-web-page-url"] // ""|link][0]),
+       hours:([.["profile-update-interval"] // ""|decimal(720)|select(.>0)][0]),
+       upload:([amount("upload";4503599627370495)][0]),download:([amount("download";4503599627370495)][0]),
+       total:([amount("total";9007199254740991)][0]),expire:([amount("expire";253402300799)|select(.>0)][0])}
+       | with_entries(select(.value!=null))' < "$sm_out.fields" > "$sm_out"
+    sm_rc=$?
+    rm -f "$sm_out.fields" "$sm_out.source"
+    return "$sm_rc"
+)
+# Key includes the private source, never sent to the panel. A recycled slot or
+# changed subscription cannot accidentally display the previous owner's data.
+remember_subscription() (
+    [ -s "$3.meta" ] || return 0
+    umask 077
+    ss=$(subscription_source "$2"); [ -n "$ss" ] || return 0
+    [ "$(printf '%s' "$ss" | sha256sum | cut -d' ' -f1)" = "$(cat "$3.origin" 2>/dev/null)" ] || return 0
+    { cat "$3.origin"; cat "$3.meta"; } > "$3.record" && replace_private "$3.record" "$ENGINE_ETC/v$1.subscription" || return 1
+    # Notify once for this expiry, not for each poll. Keep a single small receipt
+    # per slot in runtime storage (never one filename per provider timestamp).
+    exp=$("$JQ" -r '.expire // empty' "$3.meta")
+    [ -n "$exp" ] && awk -v e="$exp" -v now="$(date +%s)" 'BEGIN{exit !(e>now && e-now<=259200)}' || return 0
+    mkdir -p "$ENGINE_RUN" || return 0
+    gate="$ENGINE_RUN/v$1.warn.lock"; sent="$ENGINE_RUN/v$1.warned"
+    if ! mkdir "$gate" 2>/dev/null; then
+        [ -z "$(find "$gate" -mmin +5 2>/dev/null)" ] || rmdir "$gate" 2>/dev/null
+        return 0
+    fi
+    trap 'rmdir "$gate" 2>/dev/null || :' EXIT
+    receipt="$(cat "$3.origin") $exp"
+    [ "$(cat "$sent" 2>/dev/null)" != "$receipt" ] || return 0
+    [ -n "${4:-}" ] && printf '%s\n' "$receipt" > "$3.receipt" && replace_private "$3.receipt" "$sent" || return 0
+    bell warn "Скоро истекает подписка VLESS" "До окончания подписки туннеля «{t}» осталось не более трёх суток." "$4" || :
+)
+public_subscription() (
+    file="$ENGINE_ETC/v$1.subscription"
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$ENGINE_ETC/v$1.src" ] && [ "$(wc -c < "$file")" -le 4096 ] || exit 0
+    ss=$(subscription_source "$ENGINE_ETC/v$1.src"); case "$ss" in https://*|http://*) ;; *) exit 0;; esac
+    { read -r hash && IFS= read -r record; } < "$file" || exit 0
+    [ "$hash" = "$(printf '%s' "$ss" | sha256sum | cut -d' ' -f1)" ] || exit 0
+    printf 'info.subscription=%s\n' "$record"
+)
+
 # links FILE OUT: the vless:// and trojan:// links of FILE, or of the subscription it names
 # (base64 or plain), the provider's notes left out (stubs_drop). 4: the subscription ran out -
 # only notes came, or its own «subscription-userinfo» says the date is past.
 links() {
     lk_exp= lk_title=
-    src=$(tr -d '\r' < "$1" | grep -v '^#' | awk 'NF {sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); print; exit}')
+    src=$(subscription_source "$1")
+    rm -f "$2.meta" "$2.origin"
     case "$src" in
         vless://*|trojan://*) tr -d '\r' < "$1" | awk '/^(vless|trojan):\/\// {print $1}' > "$2" ;;
         https://*|http://*)
+            [ "${#src}" -le 4096 ] || return 2
             printf '%s\n' "$src" | grep -Eq '^https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$' || return 2
             rm -f "$2.hdr"
-            get -fsSL --connect-timeout 10 --max-time 30 --max-filesize 1048576 -A "VWARD" \
-                -D "$2.hdr" -o "$2.raw" "$src" 2>/dev/null || { rm -f "$2.hdr"; return 3; }
-            lk_exp=$(tr -d '\r' < "$2.hdr" 2>/dev/null | awk 'tolower($1) == "subscription-userinfo:" {
-                n = split($0, a, ";"); for (i = 1; i <= n; i++) if (a[i] ~ /expire=[0-9]+/) { sub(/.*expire=/, "", a[i]); e = a[i] + 0 } }
-                END { if (e) print e }')
-            # The subscription's own name («profile-title», plain or «base64:…»): the tunnel's
-            # name in Keenetic, not the first server's (owner 2026-10-18).
-            lk_title=$(tr -d '\r' < "$2.hdr" 2>/dev/null | awk 'tolower($1) == "profile-title:" {sub(/^[^:]*:[ \t]*/, ""); print; exit}')
-            case "$lk_title" in base64:*) lk_title=$(printf '%s' "${lk_title#base64:}" | { base64 -d 2>/dev/null || openssl base64 -d -A 2>/dev/null; }) ;; esac
-            lk_title=$(printf '%s' "$lk_title" | tr -d '|"\\\000-\037' | cut -c1-48)
+            # Keep the subscription address out of native curl argv; its config and
+            # any redirect headers are inside the private scratch directory.
+            (umask 077; printf 'url = "%s"\n' "$src" > "$2.fetch") || return 3
+            case "$src" in https:*) lk_proto='=https' ;; *) lk_proto='=http,https' ;; esac
+            (ulimit -f 2048 || exit 1
+             get -fsSL --proto "$lk_proto" --max-redirs 5 --connect-timeout 10 --max-time 30 --max-filesize 1048576 -A "VWARD" \
+                -D "$2.hdr" -o "$2.raw" --config "$2.fetch") 2>/dev/null || { rm -f "$2.hdr" "$2.fetch"; return 3; }
+            rm -f "$2.fetch"
+            if subscription_metadata "$2.hdr" "$2.meta" "$src"; then
+                printf '%s' "$src" | sha256sum | cut -d' ' -f1 > "$2.origin"
+                lk_exp=$("$JQ" -r '.expire // empty' "$2.meta")
+                lk_title=$("$JQ" -r '.title // empty' "$2.meta" | tr -d '|"\\')
+            else rm -f "$2.meta" "$2.hdr"; return 3; fi
             rm -f "$2.hdr"
             if grep -Eq '(vless|trojan)://' "$2.raw"; then tr -d '\r' < "$2.raw"
             else tr -d '\r\n ' < "$2.raw" | { base64 -d 2>/dev/null || openssl base64 -d -A 2>/dev/null; } | tr -d '\r'; fi |
@@ -226,7 +446,7 @@ links() {
     stubs_drop "$2"
     # Only notes, or the date past: the subscription ran out (a date of 0 is «no end»).
     [ -s "$2" ] || return 4
-    case "${lk_exp:-}" in ''|0|*[!0-9]*) ;; *) [ "$lk_exp" -gt "$(date +%s)" ] || return 4 ;; esac
+    case "${lk_exp:-}" in ''|0|*[!0-9]*) ;; *) awk -v e="$lk_exp" -v now="$(date +%s)" 'BEGIN {exit !(e>now)}' || return 4 ;; esac
     lk_exp=
     [ "$lk_n" -gt 0 ]
 }
@@ -312,7 +532,9 @@ profile_name() {
 replace_private() (
     umask 077
     rp_tmp=$(mktemp "$2.XXXXXX") || return 1
-    if [ ! -d "$2" ] && cat "$1" > "$rp_tmp" && mv -f "$rp_tmp" "$2"; then return 0; fi
+    if [ ! -d "$2" ] && cat "$1" > "$rp_tmp" &&
+       { [ -z "${3:-}" ] || switch_matches "$2" "$3"; } &&
+       mv -f "$rp_tmp" "$2"; then return 0; fi
     rm -f "$rp_tmp"
     return 1
 )
@@ -571,7 +793,7 @@ pid_of() {
 start_one() {
     mkdir -p "$ENGINE_RUN" || return 1
     [ -z "$(pid_of "$1")" ] || return 0
-    rm -f "$ENGINE_RUN/v$1.down"
+    rm -f "$ENGINE_RUN/v$1.down" "$ENGINE_RUN/v$1.restart-probe" "$ENGINE_RUN/v$1.fallback-ok"
     (
         # Two threads, as the tunnel engine: the router keeps the rest.
         GOMAXPROCS=${VWARD_VLESS_THREADS:-2} GOGC=50 GODEBUG=madvdontneed=1
@@ -643,12 +865,87 @@ stop_one() {
     [ -z "$pf" ] || [ "$(cat "${VWARD_PROC:-/proc}/$pf/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-xray}" ] || pf=
     ps_=$( { [ -z "$pf" ] || echo "$pf"; procs_of "$1"; } | sort -u | tr '\n' ' ')
     [ -z "$ps_" ] || { kill $ps_ 2>/dev/null; sleep 1; kill -9 $ps_ 2>/dev/null; }
-    rm -f "$ENGINE_RUN/v$1.pid"
+    rm -f "$ENGINE_RUN/v$1.pid" "$ENGINE_RUN/v$1.restart-probe" "$ENGINE_RUN/v$1.fallback-ok"
 }
 
-# connected NAME [URL]: a page opened through the tunnel's adapter (no VLESS handshake to read).
+# connected NAME: a page opened through the tunnel's adapter (no VLESS handshake to read).
 connected() {
-    "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$(adapter_of "$1")" --connect-timeout 5 --max-time 8 "${2:-$CHECK_URL}" </dev/null 2>/dev/null
+    http_probe "$(adapter_of "$1")" "$CHECK_URL"
+}
+
+http_probe() {
+    probe_device=$1
+    shift
+    "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$probe_device" --connect-timeout 5 --max-time 8 "$@" </dev/null 2>/dev/null
+}
+
+lookup_completed() {
+    probe_lookup=${1#* }
+    case "$probe_lookup" in ''|*[!0-9.]*) return 1 ;; *[1-9]*) return 0 ;; esac
+    return 1
+}
+
+primary_probe() {
+    primary_rc=0
+    primary_reply=$(http_probe "$1" -w '%{http_code} %{time_namelookup}' "$CHECK_URL") || primary_rc=$?
+    primary_http=${primary_reply%% *}
+    case "$primary_http" in [0-9][0-9][0-9]) ;; *) primary_http=unknown; return 2 ;; esac
+    case "$primary_rc:$primary_http" in
+        0:200) return 0 ;;
+        0:2??) [ "$CHECK_URL" = http://1.1.1.1/cdn-cgi/trace ] || return 0 ;;
+        7:000|52:000|55:000|56:000) return 1 ;;
+        28:000)
+            case "$PRIMARY_CHECK_HOST" in
+                ''|*[!0-9.]*) lookup_completed "$primary_reply" && return 1 ;;
+                *) return 1 ;;
+            esac ;;
+    esac
+    return 2
+}
+
+secondary_dns_probe() {
+    dns_probe_bin=${VWARD_VLESS_DNS_PROBE_BIN:-}
+    if [ -z "$dns_probe_bin" ]; then
+        dns_probe_arch=$(engine_arch) || return 2
+        dns_probe_bin=${VWARD_ROOT_PREFIX:-}/opt/share/vward/dns-media/vward-dns-linux-$dns_probe_arch
+    fi
+    [ -x "$dns_probe_bin" ] && [ -f "$dns_probe_bin" ] && [ ! -L "$dns_probe_bin" ] && [ -O "$dns_probe_bin" ] || return 2
+    LC_ALL=C ls -ld "$dns_probe_bin" 2>/dev/null |
+        awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}' || return 2
+    "$dns_probe_bin" check-path "$1" </dev/null >/dev/null 2>&1
+    case $? in 0) secondary_dns=0; return 0 ;; 1) secondary_dns=1; return 1 ;; esac
+    return 2
+}
+
+# Xray's TUN can complete TCP locally before contacting the VLESS server.
+# Require a real HTTP reply. If system DNS is unavailable, query the backup
+# provider by IP through the same device. A captive-portal redirect is unknown.
+secondary_probe() {
+    secondary_rc=0
+    secondary_dns=
+    probe_reply=$(http_probe "$1" -w '%{http_code} %{time_namelookup}' "$SECONDARY_CHECK_URL") || secondary_rc=$?
+    secondary_http=${probe_reply%% *}
+    case "$secondary_http" in [0-9][0-9][0-9]) ;; *) secondary_http=unknown; return 2 ;; esac
+    [ "$secondary_rc" != 0 ] || { [ "$secondary_http" = "$SECONDARY_CHECK_HTTP" ] && return 0; return 2; }
+    [ "$secondary_http" = 000 ] || return 2
+    case "$secondary_rc" in
+        7|52|55|56) return 1 ;;
+        28) if [ "$SECONDARY_CHECK_HTTP" = 200 ] || lookup_completed "$probe_reply"; then return 1; fi ;;
+        6) [ "$SECONDARY_CHECK_HTTP" = 204 ] || return 2 ;;
+        *) return 2 ;;
+    esac
+    secondary_dns=unknown
+    secondary_dns_probe "$1"
+}
+
+supervise_start() {
+    start_one "$1" || return 1
+    : > "$ENGINE_RUN/v$1.restart-probe" || :
+}
+
+supervise_recovered() {
+    if [ -e "$ENGINE_RUN/v$1.restart-probe" ]; then log "restart_recovered $2|probe=$3"; fi
+    rm -f "$ENGINE_RUN/v$1.miss" "$ENGINE_RUN/v$1.fails" "$ENGINE_RUN/v$1.restart-probe"
 }
 
 step() { { printf 'step=%s\n' "$1" >&3; } 2>/dev/null || :; }
@@ -666,11 +963,12 @@ op_add() {
     [ -n "$desc" ] || desc=VLESS
     case "$desc" in *'"'*|*"$(printf '\134')"*) die invalid_description 64 ;; esac
     [ -x "$BIN" ] && [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" = "$XRAY_VERSION" ] ||
-        { step download; ( TMPD=; trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
+        { step download; ( TMPD=; XL_LOCKED=0; trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
     mkdir -p "$ENGINE_ETC" && chmod 0700 "$ENGINE_ETC" || die write_failed
     n=$(free_slot) || die engine_full
     k=$(free_opkgtun) || die no_free_tunnel
     name="OpkgTun$k"
+    slot_operation_lock "$n" "$name" || die engine_busy 75
     (umask 077; config "$link" "$(adapter_of "$name")" "$ENGINE_ETC/v$n.json") || { rm -f "$ENGINE_ETC/v$n.json"; die vless_unsupported 64; }
     "$BIN" run -test -c "$ENGINE_ETC/v$n.json" >/dev/null 2>&1 || { rm -f "$ENGINE_ETC/v$n.json"; die conf_rejected; }
     host=$(parse "$link" | awk -F '\t' '$1 == "host" {print $2; exit}')
@@ -705,6 +1003,7 @@ op_add() {
 # is: when it stops answering, failover moves the tunnel to another server of it.
     (umask 077; grep -v '^#server=' "$file" > "$ENGINE_ETC/v$n.src" && cp "$TMPD/links" "$ENGINE_ETC/v$n.links" &&
         echo "${idx:-1}" > "$ENGINE_ETC/v$n.idx") 2>/dev/null || rm -f "$ENGINE_ETC/v$n.src"
+    remember_subscription "$n" "$ENGINE_ETC/v$n.src" "$TMPD/links" "$name" || :
     log "added $name slot=$n server=$host:$port"
     printf 'info.name=%s\n' "$name"
     [ "$nohs" = 0 ] || printf 'info.handshake=none\n'
@@ -715,10 +1014,11 @@ op_remove() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     ndm "no interface $1" && ndm "system configuration save" || die router_rejected
     rm -f "$ENGINE_ETC/v$n.json" "$ENGINE_ETC/v$n.off" "$ENGINE_RUN/v$n.err" "$ENGINE_ETC/v$n.src" "$ENGINE_ETC/v$n.links" \
-        "$ENGINE_ETC/v$n.idx" "$ENGINE_ETC/v$n.applied" "$ENGINE_ETC/v$n.countries" "$ENGINE_RUN/v$n.fails" "$ENGINE_RUN/v$n.failover.at"
+        "$ENGINE_ETC/v$n.idx" "$ENGINE_ETC/v$n.applied" "$ENGINE_ETC/v$n.subscription" "$ENGINE_RUN/v$n.warned" "$ENGINE_ETC/v$n.countries" "$ENGINE_RUN/v$n.fails" "$ENGINE_RUN/v$n.failover.at"
     awk -F'\t' -v p="$1" '$2 != p' "$TUNNELS" > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
     log "removed $1"
     echo "result=changed"
@@ -758,12 +1058,16 @@ op_supervise() {
         [ ! -e "$ENGINE_ETC/v$n.off" ] || continue
         # A failover at work starts and stops the program itself.
         ! failover_busy "$n" || continue
-        if [ -z "$(pid_of "$n")" ]; then
+        sup_pid=$(pid_of "$n")
+        if [ -z "$sup_pid" ]; then
             restart_due "$n" "$name" || continue
-            start_one "$n" && started=$((started + 1)) && log "restart_attempted $name"
+            ( slot_operation_lock "$n" "$name" && [ ! -e "$ENGINE_ETC/v$n.off" ] && [ -z "$(pid_of "$n")" ] && supervise_start "$n" ) && started=$((started + 1)) && log "restart_attempted $name"
             continue
         fi
-        link_up "$(adapter_of "$name")"
+        sup_sha=$(sha256_of "$ENGINE_ETC/v$n.json" 2>/dev/null) || continue
+        [ -n "$sup_sha" ] || continue
+        adapter=$(adapter_of "$name")
+        link_up "$adapter"
         case $? in
             1) : > "$ENGINE_RUN/v$n.down"; continue ;;
             2) continue ;;
@@ -771,16 +1075,51 @@ op_supervise() {
         if recent "$n"; then rm -f "$ENGINE_RUN/v$n.down" "$ENGINE_RUN/v$n.miss"; continue; fi
         restart_reason=adapter_cycle
         if [ ! -e "$ENGINE_RUN/v$n.down" ]; then
-            connected "$name" </dev/null && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            primary_result=0
+            primary_probe "$adapter" || primary_result=$?
+            if [ "$primary_result" = 0 ]; then
+                supervise_recovered "$n" "$name" primary
+                [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ] || rm -f "$ENGINE_RUN/v$n.fallback-ok"
+                continue
+            fi
             # Not this module's decision (one decision, one agent): VWARD's tunnel for routes
-            # under the tunnel guard (it restarts, changes the server, takes the reserve
-            # channel), or no internet at the provider (a restart or another server would not
-            # help and could leave a working server).
-            if guard_owns "$name" || ! wan_alive; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
+            # under the tunnel guard (it restarts, changes the server, takes the reserve channel).
+            if guard_owns "$name"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
+            if [ "$primary_result" = 2 ]; then
+                rm -f "$ENGINE_RUN/v$n.miss"
+                log "probe_primary_unverified $name|primary_rc=$primary_rc|primary_http=$primary_http"
+                continue
+            fi
+            # No internet at the provider: restarting would not help.
+            if ! wan_alive "$adapter"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
             # Confirm a repeated primary failure against the other health-check address
             # on the same adapter before a restart or automatic server switch.
-            [ -e "$ENGINE_RUN/v$n.miss" ] || { : > "$ENGINE_RUN/v$n.miss"; continue; }
-            connected "$name" "$SECONDARY_CHECK_URL" && { rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; }
+            if [ ! -e "$ENGINE_RUN/v$n.miss" ]; then
+                : > "$ENGINE_RUN/v$n.miss"
+                if [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ]; then log "probe_primary_failed $name|primary_rc=$primary_rc"; fi
+                continue
+            fi
+            secondary_result=0
+            secondary_probe "$adapter" || secondary_result=$?
+            secondary_details="primary_rc=$primary_rc|secondary_rc=$secondary_rc|secondary_http=$secondary_http"
+            [ -z "$secondary_dns" ] || secondary_details="$secondary_details|secondary_dns=$secondary_dns"
+            case "$secondary_result" in
+                0)  fallback_event=probe_fallback_ok
+                    [ -z "$secondary_dns" ] || fallback_event=probe_fallback_dns_ok
+                    previous_fallback=
+                    [ ! -r "$ENGINE_RUN/v$n.fallback-ok" ] || read -r previous_fallback < "$ENGINE_RUN/v$n.fallback-ok"
+                    if [ "$previous_fallback" != "$fallback_event" ]; then
+                        printf '%s\n' "$fallback_event" > "$ENGINE_RUN/v$n.fallback-ok"
+                        log "$fallback_event $name|$secondary_details"
+                    fi
+                    if [ -z "$secondary_dns" ]; then supervise_recovered "$n" "$name" secondary
+                    else rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; fi
+                    continue ;;
+                2)  log "probe_unverified $name|$secondary_details"
+                    continue ;;
+            esac
+            rm -f "$ENGINE_RUN/v$n.fallback-ok"
+            log "probe_failed $name|$secondary_details"
             # Tests of an already running tunnel are part of VPN recovery,
             # even when the components agent executes the restart itself.
             recovery_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
@@ -804,20 +1143,22 @@ op_supervise() {
             continue
         fi
         restart_due "$n" "$name" || continue
-        echo $((fails + 1)) > "$ENGINE_RUN/v$n.fails"
-        stop_one "$n"
-        start_one "$n" && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
+        ( slot_operation_lock "$n" "$name" && [ ! -e "$ENGINE_ETC/v$n.off" ] &&
+          [ "$(pid_of "$n")" = "$sup_pid" ] && [ "$(sha256_of "$ENGINE_ETC/v$n.json" 2>/dev/null)" = "$sup_sha" ] || exit 1
+          echo $((fails + 1)) > "$ENGINE_RUN/v$n.fails"
+          stop_one "$n"
+          supervise_start "$n" ) && started=$((started + 1)) && log "restart_attempted $name on its adapter|reason=$restart_reason"
     done < "$TUNNELS"
     [ "$started" = 0 ] && echo "result=unchanged" || echo "result=changed"
 }
 
-# profile: the device profile, once a run and only when a tunnel is silent (VWARD's tunnel for
-# routes, the provider's device). Without it the module decides as before.
+# An incomplete profile does not authorize an automatic restart, even
+# if it happened to fill in a WAN variable before reporting failure.
 profile() {
     [ -z "${PROFILED:-}" ] || return 0
-    PROFILED=1
+    PROFILED=1 PROFILE_VERIFIED=0
     pl=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
-    { [ -r "$pl" ] && . "$pl" && vward_profile_load; } >/dev/null 2>&1 || :
+    if { [ -r "$pl" ] && . "$pl" && vward_profile_load; } >/dev/null 2>&1; then PROFILE_VERIFIED=1; fi
 }
 
 # guard_owns NAME: NAME is VWARD's tunnel for routes and the tunnel guard (network agent) is on.
@@ -829,15 +1170,15 @@ guard_owns() {
         [ ! -e "${VWARD_ETC:-/opt/etc/vward}/tunnel-guard.disabled" ]
 }
 
-# wan_alive: a page opens through the provider's device (unknown device: yes, as before).
-wan_alive() {
+# A known independent WAN is a prerequisite, never a fallback for
+# the protected tunnel's own probe.
+wan_alive() (
     profile
-    vward_valid_ifname "${VWARD_WAN_DEVICE:-}" 2>/dev/null || return 0
-    for wu in "$CHECK_URL" http://1.0.0.1/cdn-cgi/trace; do
-        "$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$VWARD_WAN_DEVICE" --connect-timeout 5 --max-time 8 "$wu" </dev/null 2>/dev/null && return 0
-    done
-    return 1
-}
+    [ "${PROFILE_VERIFIED:-0}" = 1 ] || return 2
+    vward_valid_ifname "${VWARD_WAN_DEVICE:-}" 2>/dev/null &&
+        [ "$VWARD_WAN_DEVICE" != "${1:-}" ] || return 2
+    primary_probe "$VWARD_WAN_DEVICE" || secondary_probe "$VWARD_WAN_DEVICE"
+)
 
 # kick NAME: a restart unless the program has just been (re)started (the guard's own
 # attempt when the server stops answering).
@@ -857,22 +1198,80 @@ op_kick() {
 failover_busy() {
     fp_dir="$ENGINE_RUN/v$1.failover"
     [ -d "$fp_dir" ] || return 1
+    # An unacknowledged rollback is not an abandoned ordinary lock. Its
+    # before image remains private until an explicit recovery resolves it.
+    [ ! -e "$fp_dir/rollback.pending" ] || return 0
     fp=$(cat "$fp_dir/pid" 2>/dev/null)
-    # mkdir precedes writing the pid. A competing process must not reap a new lock.
-    case "$fp" in
-        ''|*[!0-9]*) [ -n "$(find "$fp_dir" -mmin +1 2>/dev/null)" ] || return 0; fp= ;;
-    esac
-    [ -z "$fp" ] || ! kill -0 "$fp" 2>/dev/null || return 0
-    rm -rf "$fp_dir"
+    # mkdir precedes writing the pid. An incomplete lock is not authority
+    # to delete another creator's directory. Serialize reaping a dead owner.
+    case "$fp" in ''|*[!0-9]*) return 0 ;; esac
+    ! kill -0 "$fp" 2>/dev/null && [ ! -d "/proc/$fp" ] || return 0
+    mkdir "$fp_dir/reap" 2>/dev/null || return 0
+    if [ -e "$fp_dir/rollback.pending" ] || [ "$(cat "$fp_dir/pid" 2>/dev/null)" != "$fp" ] ||
+       kill -0 "$fp" 2>/dev/null || [ -d "/proc/$fp" ]; then
+        rmdir "$fp_dir/reap" 2>/dev/null || :; return 0
+    fi
+    rm -f "$fp_dir/pid"
+    rmdir "$fp_dir/reap" && rmdir "$fp_dir" 2>/dev/null || return 0
     return 1
+}
+
+# Last-tunnel lifecycle is a global admission gate, including Xray slot
+# acquisition. Do not start/switch/stop another program over a durable intent.
+vless_last_gate() {
+    vl_profile=${VWARD_DEVICE_CONFIG:-/opt/etc/vward/device.conf}
+    for vl_mark in first-tunnel.pending first-tunnel.paused; do
+        [ ! -e "${vl_profile%/*}/$vl_mark" ] && [ ! -L "${vl_profile%/*}/$vl_mark" ] || return 1
+    done
+}
+# Exact byte images, never a foreign or symlinked destination. All engine
+# mutators of the slot use the same lock; the conditional comparison in
+# replace_private is immediately before rename, not merely at plan time.
+switch_matches() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] && cmp -s "$1" "$2"
+}
+
+slot_operation_lock() {
+    [ "${3:-}" = last-vpn ] || vless_last_gate || return 1
+    failover_busy "$1" && return 1
+    mkdir -p "$ENGINE_RUN" && (umask 077; mkdir "$ENGINE_RUN/v$1.failover") 2>/dev/null || return 1
+    switch_slot=$1 switch_name=$2
+    trap switch_cleanup EXIT
+    trap 'exit 130' HUP INT TERM
+    printf '%s\n' "$$" > "$ENGINE_RUN/v$1.failover/pid" || die write_failed
+    [ "${3:-}" = last-vpn ] || vless_last_gate || { switch_cleanup; return 1; }
+}
+
+switch_owns() {
+    so_lock="$ENGINE_RUN/v$1.failover"
+    [ -d "$so_lock" ] && [ ! -L "$so_lock" ] && [ -f "$so_lock/pid" ] && [ ! -L "$so_lock/pid" ] &&
+        [ "$(cat "$so_lock/pid" 2>/dev/null)" = "$$" ]
+}
+
+switch_committed() {
+    [ "${TS_COMMIT_READY:-0}" = 1 ] &&
+        switch_matches "$ENGINE_ETC/v$1.json" "$TMPD/c.json" &&
+        switch_matches "$ENGINE_ETC/v$1.applied" "$TMPD/commit.applied"
 }
 
 switch_cleanup() {
     trap '' HUP INT TERM
-    if [ "${TS_TRIAL:-0}" = 1 ] && ! restore_server "$n"; then
-        log "server $switch_name: interrupted switch could not restore the previous server"
+    sw_slot=${switch_slot:-$n}
+    if ! switch_owns "$sw_slot"; then
+        # No proven ownership, no writes or recursive deletion of a lock.
+        TMPD=; cleanup; return
     fi
-    rm -rf "${ENGINE_RUN:?}/v$n.failover"
+    if [ "${TS_TRIAL:-0}" = 1 ] && ! switch_committed "$sw_slot" && ! restore_server "$sw_slot"; then
+        log "server $switch_name: interrupted switch could not restore the previous server; rollback held"
+        # Do not let cleanup delete the original image, or allow the next
+        # supervisor/selection to treat the unresolved operation as unlocked.
+        TMPD=
+        cleanup
+        echo "error=rollback_failed"
+        exit 1
+    fi
+    rm -f "${ENGINE_RUN:?}/v$sw_slot.failover/pid" "$ENGINE_RUN/v$sw_slot.failover/rollback.pending"
+    rmdir "$ENGINE_RUN/v$sw_slot.failover" 2>/dev/null || :
     cleanup
 }
 
@@ -896,8 +1295,18 @@ try_server() {
     config "$ts_l" "$(adapter_of "$2")" "$TMPD/c.json" 2>/dev/null || return 1
     [ "${4:-}" != auto ] || ! cmp -s "$TMPD/c.json" "$TMPD/old.json" || return 1
     "$BIN" run -test -c "$TMPD/c.json" >/dev/null 2>&1 || return 1
-    replace_private "$TMPD/c.json" "$ENGINE_ETC/v$1.json" || return 2
-    TS_TRIAL=1
+    ts_live="$ENGINE_ETC/v$1.json"
+    ts_before="$TMPD/old.json"
+    [ ! -f "$TMPD/last.json" ] || ts_before="$TMPD/last.json"
+    switch_owns "$1" && switch_matches "$ts_live" "$ts_before" || return 2
+    # Record the private rollback location before any staged rename. A
+    # TERM after rename, but before the next shell statement, is recoverable.
+    printf '%s\n' "$TMPD" > "$ENGINE_RUN/v$1.failover/rollback.pending" || return 2
+    TS_TRIAL=1 TS_STAGE=1 TS_COMMIT_READY=0
+    replace_private "$TMPD/c.json" "$ts_live" "$ts_before" || return 2
+    switch_matches "$ts_live" "$TMPD/c.json" || return 2
+    cp "$TMPD/c.json" "$TMPD/last.json" || return 2
+    TS_STAGE=0 TS_RESTARTED=1
     stop_one "$1"
     start_one "$1" || return 1
     ts_w=0 ts_ok=0
@@ -909,8 +1318,16 @@ try_server() {
     [ "$ts_ok" = 1 ] || return 1
     TS_HOST=$(parse "$ts_l" | awk -F '\t' '$1 == "host" {print $2; exit}')
     TS_PORT=$(parse "$ts_l" | awk -F '\t' '$1 == "port" {print $2; exit}')
-    save_applied "$1" "$(sha256_of "$TMPD/c.json")" "$TS_HOST:$TS_PORT" "$(profile_name "$ts_l")" || return 2
-    TS_TRIAL=0
+    ts_digest=$(sha256_of "$TMPD/c.json") || return 2
+    ts_profile=$(profile_name "$ts_l") || return 2
+    [ -n "$ts_digest" ] && [ -n "$TS_HOST:$TS_PORT" ] || return 2
+    printf '%s\n' "$ts_digest" "$TS_HOST:$TS_PORT" "$ts_profile" > "$TMPD/commit.applied" || return 2
+    TS_COMMIT_READY=1
+    # The applied metadata is the commit marker. If TERM arrives after its
+    # atomic rename, it must not roll the already committed config backward.
+    save_applied "$1" "$ts_digest" "$TS_HOST:$TS_PORT" "$ts_profile" || switch_committed "$1" || return 2
+    switch_committed "$1" || return 2
+    TS_TRIAL=0 TS_STAGE=0 TS_COMMIT_READY=0
     # Keep the legacy fields for downgrade. New readers use the config and applied metadata.
     if ! { printf '%s\n' "$3" > "$TMPD/index" && replace_private "$TMPD/index" "$ENGINE_ETC/v$1.idx" &&
         awk -F '\t' -v OFS='\t' -v p="$2" -v s="$TS_HOST:$TS_PORT" '$2 == p {$3 = s} {print}' "$TUNNELS" > "$TUNNELS.new" &&
@@ -922,11 +1339,34 @@ try_server() {
 }
 
 restore_server() {
-    [ "$TS_TRIAL" = 1 ] || return 0
-    TS_TRIAL=0
-    replace_private "$TMPD/old.json" "$ENGINE_ETC/v$1.json" || return 1
-    stop_one "$1"
-    start_one "$1"
+    [ "${TS_TRIAL:-0}" = 1 ] || return 0
+    switch_owns "$1" || return 1
+    switch_committed "$1" && { TS_TRIAL=0; return 0; }
+    rs_live="$ENGINE_ETC/v$1.json"
+    if ! switch_matches "$rs_live" "$TMPD/old.json"; then
+        rs_expected=
+        if [ "${TS_STAGE:-0}" = 1 ] && switch_matches "$rs_live" "$TMPD/c.json"; then rs_expected="$TMPD/c.json"
+        elif switch_matches "$rs_live" "$TMPD/last.json"; then rs_expected="$TMPD/last.json"; fi
+        [ -n "$rs_expected" ] || return 1
+        replace_private "$TMPD/old.json" "$rs_live" "$rs_expected" || return 1
+        switch_matches "$rs_live" "$TMPD/old.json" || return 1
+    fi
+    # A failed/early stage which never touched the process must not restart
+    # the working tunnel. A restarted slot requires a live identity ACK.
+    if [ "${TS_RESTARTED:-0}" = 1 ]; then
+        rs_prev=$(pid_of "$1")
+        stop_one "$1"
+        [ -z "$(pid_of "$1")" ] || return 1
+        start_one "$1" || return 1
+        rs_i=0
+        while :; do
+            rs_pid=$(pid_of "$1")
+            [ -z "$rs_pid" ] || [ "$rs_pid" = "$rs_prev" ] || break
+            rs_i=$((rs_i + 1)); [ "$rs_i" -lt 5 ] || return 1; sleep 1
+        done
+        switch_matches "$rs_live" "$TMPD/old.json" || return 1
+    fi
+    TS_TRIAL=0 TS_STAGE=0 TS_COMMIT_READY=0 TS_RESTARTED=0
 }
 
 # bell SEV TITLE TEXT NAME: a notification in the Panel's bell (the device profile's vward_note).
@@ -960,6 +1400,7 @@ expired_wait() {
     [ -n "$(find "$ENGINE_RUN/v$1.expired" -mmin +"${VWARD_VLESS_EXPIRED_EVERY:-30}" 2>/dev/null)" ] || return 0
     ew_t=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || return 0
     links "$ENGINE_ETC/v$1.src" "$ew_t/links"; ew_rc=$?
+    case "$ew_rc" in 0|4) remember_subscription "$1" "$ENGINE_ETC/v$1.src" "$ew_t/links" "$2" || :;; esac
     case "$ew_rc" in
         0) cache_links "$1" "$ew_t/links" "$2" || { rm -rf "${ew_t:?}"; return 0; }
            rm -rf "${ew_t:?}"; sub_state "$1" "$2" 0; return 1 ;;
@@ -975,14 +1416,20 @@ tunnel_links() {
     n=$(printf '%s' "$row" | cut -f1)
     [ -s "$ENGINE_ETC/v$n.src" ] || [ -s "$ENGINE_ETC/v$n.links" ] || die no_source 64
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
-    tl_rc=1
+    tl_rc=1 tl_refresh_failed=0
     # The Panel's server list reads the copy made within 6 hours (TL_CACHED=1): the subscription is
     # fetched again only when older or asked for («Обновить»), not on every look - up to 30 s and a
     # write to the USB drive each time (owner 12.11.2026, the servers did not load in 20 s).
+    if [ "${TL_PROBE:-0}" = 1 ]; then
+        tl_rev=$(snapshot_links "$n" "$TMPD/links" 2>/dev/null) || die subscription_unavailable
+        return 0
+    fi
     if [ "${TL_CACHED:-0}" = 1 ] && [ -s "$ENGINE_ETC/v$n.links" ] && [ -n "$(find "$ENGINE_ETC/v$n.links" -mmin -360 2>/dev/null)" ]; then
         tl_rev=$(snapshot_links "$n" "$TMPD/links") && return 0
     fi
     [ ! -s "$ENGINE_ETC/v$n.src" ] || { links "$ENGINE_ETC/v$n.src" "$TMPD/links"; tl_rc=$?; }
+    case "$tl_rc" in 0|4) remember_subscription "$n" "$ENGINE_ETC/v$n.src" "$TMPD/links" "$1" || die write_failed;; esac
+    case "$tl_rc" in 0|4) : ;; *) tl_refresh_failed=1 ;; esac
     sub_state "$n" "$1" "$tl_rc"
     [ "$tl_rc" != 0 ] || cache_links "$n" "$TMPD/links" "$1" || die write_failed
     tl_rev=$(snapshot_links "$n" "$TMPD/links" 2>/dev/null) || die subscription_unavailable
@@ -992,14 +1439,14 @@ tunnel_links() {
 # country flag), address, the time a TCP connection to it takes from the router (empty: it does
 # not answer), and which one the tunnel uses now. Never the ids or the subscription's address.
 op_list() {
-    TL_CACHED=1; [ "${2:-}" != fresh ] || TL_CACHED=0
+    TL_PROBE=0; TL_CACHED=1; case "${2:-}" in fresh) TL_CACHED=0 ;; probe) TL_PROBE=1 ;; esac
     tunnel_links "$1"
     cur=0
     if [ ! -d "$ENGINE_RUN/v$n.failover" ]; then
         applied_facts "$n"
         cur=$(find_applied "$1" "$TMPD/links" "$TMPD/match") || cur=0
     fi
-    brief "$TMPD/links" 0 | awk -F '\t' -v cur="$cur" '$1 <= 50 || $1 == cur' > "$TMPD/brief"
+    brief "$TMPD/links" 0 | awk -F '\t' -v cur="$cur" -v count="$TMPD/available" '{n++} $1 <= 50 || $1 == cur {print} END {print n+0 > count}' > "$TMPD/brief"
     tab=$(printf '\t') last=0 k=0
     while IFS= read -r srv; do
         j=${srv%%"$tab"*} srv=${srv#*"$tab"}
@@ -1027,6 +1474,9 @@ op_list() {
         printf 'info.server.%s=%s|%s|%s|%s|%s|%s\n' "$j" "$nm" "$h" "$pt" "$ms" "$([ "$j" = "$cur" ] && echo 1 || echo 0)" "$why"
     done < "$TMPD/brief"
     i=$last
+    printf 'info.available=%s\n' "$(cat "$TMPD/available")"
+    [ "$tl_refresh_failed" = 0 ] || echo info.subscription_stale=1
+    public_subscription "$n"
     co_cross=$(countries_get "$n" cross)
     printf 'info.current=%s\ninfo.revision=%s\ninfo.servers=%s\ninfo.countries.off=%s\ninfo.countries.cross=%s\n' "$cur" "$tl_rev" "$i" "$(countries_get "$n" off)" "${co_cross:-0}"
     echo "result=checked"
@@ -1039,12 +1489,7 @@ op_select() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    failover_busy "$n" && die engine_busy 75
-    mkdir -p "$ENGINE_RUN" && mkdir "$ENGINE_RUN/v$n.failover" 2>/dev/null || die engine_busy 75
-    switch_name=$1
-    trap switch_cleanup EXIT
-    trap 'exit 130' HUP INT TERM
-    printf '%s\n' "$$" > "$ENGINE_RUN/v$n.failover/pid" || die write_failed
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     sel_rev=$(snapshot_links "$n" "$TMPD/links" 2>/dev/null) || die subscription_unavailable
     [ -z "${3:-}" ] || [ "$3" = "$sel_rev" ] || die server_list_changed
@@ -1108,15 +1553,11 @@ op_failover() {
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
     [ -s "$ENGINE_ETC/v$n.src" ] || { echo "info.failover=no_source"; echo "result=unchanged"; return 0; }
-    mkdir -p "$ENGINE_RUN" || die write_failed
-    failover_busy "$n" && { echo "result=unchanged"; return 0; }
-    mkdir "$ENGINE_RUN/v$n.failover" 2>/dev/null || { echo "result=unchanged"; return 0; }
-    switch_name=$1
-    trap switch_cleanup EXIT
-    trap 'exit 130' HUP INT TERM
-    printf '%s\n' "$$" > "$ENGINE_RUN/v$n.failover/pid" || die write_failed
+    slot_operation_lock "$n" "$1" || { echo "result=unchanged"; return 0; }
     TMPD=$(mktemp -d /tmp/vward-vless.XXXXXX 2>/dev/null) || die temporary_file_unavailable
     links "$ENGINE_ETC/v$n.src" "$TMPD/links"; fo_rc=$?
+    # The optional display metadata must never stop recovery of a working VPN.
+    case "$fo_rc" in 0|4) remember_subscription "$n" "$ENGINE_ETC/v$n.src" "$TMPD/links" "$1" || log "subscription metadata unavailable during failover";; esac
     sub_state "$n" "$1" "$fo_rc"
     if [ "$fo_rc" = 4 ]; then
         # Every server refuses an expired subscription: none is tried, the tunnel stays as it is.
@@ -1178,6 +1619,7 @@ op_restart() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     step program
     start_one "$n" || die engine_start_failed
@@ -1198,6 +1640,7 @@ op_start() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     start_one "$n" || die engine_start_failed
     # A successful fork only means an attempt. Do not tell the Panel that the
@@ -1210,7 +1653,9 @@ op_start() {
 
 op_stop() {
     [ -f "$TUNNELS" ] || { echo "result=unchanged"; return 0; }
-    while IFS="$(printf '\t')" read -r n name server desc; do stop_one "$n"; done < "$TUNNELS"
+    while IFS="$(printf '\t')" read -r n name server desc; do
+        ( slot_operation_lock "$n" "$name" || die engine_busy 75; stop_one "$n" ) || return $?
+    done < "$TUNNELS"
     echo "result=changed"
 }
 
@@ -1243,6 +1688,285 @@ op_status() {
     echo "result=status"
 }
 
+# An earlier VWARD-created OpkgTun is not foreign merely because it lacks the
+# native-first-WireGuard receipt. Explicit one-shot adoption preview checks the
+# old registry, native running/saved identity and exact live Xray owner.
+# This is intentionally not a pause/delete authority. A matching auto reject
+# line documents desired policy; it cannot establish terminal packet coverage
+# for cached IPs, alternate policy tables, shared IPs or foreign client DNS.
+op_adoption_preview() (
+    ap_name=$1
+    case "$ap_name" in OpkgTun[0-9]) ;; *) die adoption_unverified 75 ;; esac
+    [ -d "$ENGINE_ETC" ] && [ ! -L "$ENGINE_ETC" ] && [ -O "$ENGINE_ETC" ] || die adoption_unverified 75
+    case "$(LC_ALL=C ls -ld "$ENGINE_ETC" | cut -c1-10)" in drwx------) ;; *) die adoption_unverified 75 ;; esac
+    [ -f "$TUNNELS" ] && [ ! -L "$TUNNELS" ] && [ -O "$TUNNELS" ] || die adoption_unverified 75
+    ap_slot=$(awk -F '\t' -v n="$ap_name" '
+        NF<4 || $1!~/^[0-4]$/ || $2!~/^OpkgTun[0-9]$/ || seen[$1]++ || name[$2]++ {bad=1}
+        $2==n {m++; slot=$1} END{if(!bad&&m==1&&NR==1)print slot;else exit 1}' "$TUNNELS") || die adoption_unverified 75
+    ap_cfg=$ENGINE_ETC/v$ap_slot.json
+    ap_applied=$ENGINE_ETC/v$ap_slot.applied
+    ap_pidfile=$ENGINE_RUN/v$ap_slot.pid
+    for ap_file in "$ap_cfg" "$ap_applied" "$ap_pidfile" "$BIN"; do
+        [ -f "$ap_file" ] && [ ! -L "$ap_file" ] && [ -O "$ap_file" ] || die adoption_unverified 75
+    done
+    [ -x "$BIN" ] && [ ! -e "$ENGINE_ETC/v$ap_slot.off" ] && [ ! -L "$ENGINE_ETC/v$ap_slot.off" ] &&
+      [ ! -e "$ENGINE_RUN/v$ap_slot.failover" ] && [ ! -L "$ENGINE_RUN/v$ap_slot.failover" ] || die adoption_unverified 75
+    [ "$(wc -c < "$TUNNELS")" -lt 4096 ] && [ "$(wc -c < "$ap_cfg")" -lt 65536 ] &&
+      [ "$(wc -c < "$ap_applied")" -lt 4096 ] && [ "$(wc -c < "$ap_pidfile")" -lt 32 ] || die adoption_unverified 75
+    ap_registry_sha=$(sha256_of "$TUNNELS") && ap_applied_sha=$(sha256_of "$ap_applied") &&
+      ap_sha=$(sha256_of "$ap_cfg") || die adoption_unverified 75
+    [ "$(sed -n '1p' "$ap_applied")" = "$ap_sha" ] &&
+      [ "$(wc -l < "$ap_applied")" = 3 ] || die adoption_unverified 75
+    ap_dev=$(adapter_of "$ap_name")
+    "$JQ" -e --arg d "$ap_dev" '
+       (.inbounds|type=="array" and length==1 and (.[0]|.tag=="tun" and .protocol=="tun" and .settings.name==$d)) and
+       (.outbounds|type=="array" and ([.[]|select(.tag=="vless" and (.protocol=="vless" or .protocol=="trojan"))]|length)==1)' "$ap_cfg" >/dev/null 2>&1 || die adoption_unverified 75
+    ap_pid=$(cat "$ap_pidfile")
+    case "$ap_pid" in ''|*[!0-9]*) die adoption_unverified 75 ;; esac
+    ap_proc=${VWARD_PROC:-/proc}
+    ap_live() {
+        [ "$(readlink "$ap_proc/$ap_pid/exe" 2>/dev/null)" = "$BIN" ] &&
+          [ "$(cat "$ap_proc/$ap_pid/comm" 2>/dev/null)" = xray ] &&
+          tr '\000' '\n' < "$ap_proc/$ap_pid/cmdline" 2>/dev/null | awk -v b="$BIN" -v c="$ap_cfg" '
+            NR==1&&$0==b{a=1} NR==2&&$0=="run"{b1=1} NR==3&&$0=="-c"{c1=1} NR==4&&$0==c{d=1}
+            END{exit !(NR==4&&a&&b1&&c1&&d)}' || return 1
+        # Exact slot cannot have a second Xray owner.
+        for ap_other in "$ap_proc"/[0-9]*; do
+            [ "${ap_other##*/}" != "$ap_pid" ] || continue
+            [ "$(cat "$ap_other/comm" 2>/dev/null)" = xray ] || continue
+            # A second Xray could own another queue of this adapter or
+            # change scope; without its identity this is not a sole owner.
+            ap_other_stat=$(cat "$ap_other/stat" 2>/dev/null) || return 1
+            ap_other_stat=${ap_other_stat##*) }; case "$ap_other_stat" in Z*|X*) continue ;; esac
+            return 1
+        done
+        ap_stat=$(cat "$ap_proc/$ap_pid/stat") || return 1
+        ap_stat=${ap_stat##*) }; set -- $ap_stat
+        case "$1" in Z|X|'') return 1 ;; esac
+        [ "$#" -ge 20 ] || return 1
+        eval 'ap_start=${20}'
+        case "$ap_start" in ''|*[!0-9]*) return 1 ;; esac
+        printf '%s\n' "$ap_start"
+    }
+    ap_start=$(ap_live) || die adoption_unverified 75
+    [ -r "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}" ] || die adoption_unverified 75
+    . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"
+    umask 077
+    ap_tmp=$(mktemp -d "${TMPDIR:-/tmp}/vward-adoption.XXXXXX") || die adoption_unverified 75
+    trap 'rm -rf "$ap_tmp"' EXIT
+    vward_setup_native_read 'show running-config' "$ap_tmp/r" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$ap_tmp/s" frame &&
+      vward_setup_native_read 'show running-config' "$ap_tmp/r2" frame &&
+      cmp -s "$ap_tmp/r" "$ap_tmp/s" && cmp -s "$ap_tmp/r" "$ap_tmp/r2" || die adoption_native_unverified 75
+    ap_k=${ap_name#OpkgTun}
+    ap_route=$(awk -v n="$ap_name" -v a="198.18.$ap_k.1" '
+        /^interface /{ctx=0; if($2==n&&NF==2){ctx=1; found++} next}
+        /^dns-proxy$/{ctx=2;next} /^!$/{ctx=0;next} /^[^ \t]/{ctx=0}
+        ctx==1 && $1=="ip" && $2=="address" && $3==a && $4=="255.255.255.252" && NF==4{addr++}
+        ctx==1 && $1=="security-level" && $2=="public" && NF==2{public++}
+        ctx==1 && $1=="shutdown"{down++}
+        ctx==2 && $1=="route" && $2=="object-group" && $4==n {
+            routes++; if(NF==6&&$5=="auto"&&$6=="reject") exclusive++; else ordinary++; next}
+        ctx!=1 && NF{for(i=1;i<=NF;i++)if($i==n)unknown++}
+        END{if(found!=1||addr!=1||public!=1||down)exit 1;
+             printf "%d %d %d %d\n",routes,exclusive,ordinary,unknown}' "$ap_tmp/r") || die adoption_native_unverified 75
+    ap_rc=$(vward_rci_get "show/interface?name=$ap_name" 4) || die adoption_native_unverified 75
+    printf '%s' "$ap_rc" | "$JQ" -es --arg n "$ap_name" '
+       length==1 and (.[0]|.id==$n and (.type|ascii_downcase)=="opkgtun" and .state=="up" and .["security-level"]=="public")' >/dev/null 2>&1 || die adoption_native_unverified 75
+    ap_map=$(vward_rci_get "show/interface/system-name?name=$ap_name" 3) || die adoption_native_unverified 75
+    printf '%s' "$ap_map" | "$JQ" -es --arg d "$ap_dev" 'length==1 and (.[0]|(if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || die adoption_native_unverified 75
+    [ -r "${VWARD_SYSFS_NET:-/sys/class/net}/$ap_dev/uevent" ] &&
+      [ "$(ap_live)" = "$ap_start" ] && [ "$(sha256_of "$ap_cfg")" = "$ap_sha" ] &&
+      [ "$(sha256_of "$TUNNELS")" = "$ap_registry_sha" ] && [ "$(sha256_of "$ap_applied")" = "$ap_applied_sha" ] &&
+      [ "$(cat "$ap_pidfile")" = "$ap_pid" ] &&
+      [ ! -e "$ENGINE_RUN/v$ap_slot.failover" ] && [ ! -L "$ENGINE_RUN/v$ap_slot.failover" ] || die adoption_unverified 75
+    # Revision is bound to the exact active process lifetime, native saved
+    # bytes and private ownership records; the raw data is never emitted.
+    ap_native_sha=$(sha256_of "$ap_tmp/r") || die adoption_unverified 75
+    ap_revision=$(printf '%s\n' "$ap_name" "$ap_slot" "$ap_pid:$ap_start" "$ap_registry_sha" "$ap_applied_sha" "$ap_sha" "$ap_native_sha" | sha256sum | cut -d' ' -f1)
+    [ "${#ap_revision}" = 64 ] || die adoption_unverified 75
+    set -- $ap_route
+    # Deliberately never emit the current config, endpoint, key or process argv.
+    printf 'info.ownership=registry-native-process-matched\ninfo.revision=%s\ninfo.slot=%s\ninfo.owner=%s\ninfo.registry_sha=%s\ninfo.config_sha=%s\ninfo.applied_sha=%s\ninfo.native_sha=%s\ninfo.groups=%s\ninfo.exclusive=%s\ninfo.nonexclusive=%s\ninfo.other_dependencies=%s\ninfo.terminal_packet_coverage=unverified\ninfo.pause_or_delete=hold\nresult=adoption_preview\n' \
+      "$ap_revision" "$ap_slot" "$ap_pid:$ap_start" "$ap_registry_sha" "$ap_sha" "$ap_applied_sha" "$ap_native_sha" "$1" "$2" "$3" "$4"
+)
+
+# Private transaction primitives called only with the console's durable global
+# gate. No caller-supplied path, no broad stop_one (which could kill a stale PID).
+adoption_private_dirs() {
+    for av_parent in "$ENGINE_ETC" "$ENGINE_RUN" "$ENGINE_SHARE"; do
+        [ -d "$av_parent" ] && [ ! -L "$av_parent" ] && [ -O "$av_parent" ] || return 1
+    done
+    [ "$(LC_ALL=C ls -ld "$ENGINE_ETC" | cut -c1-10)" = drwx------ ]
+}
+adoption_journal() {
+    adoption_private_dirs || return 1
+    av_dir=${VWARD_DEVICE_CONFIG:-/opt/etc/vward/device.conf}
+    case "${3:-pending}" in pending|paused) av_dir=${av_dir%/*}/first-tunnel.${3:-pending} ;; *) return 1 ;; esac
+    [ -d "$av_dir" ] && [ ! -L "$av_dir" ] && [ -O "$av_dir" ] || return 1
+    for av_f in kind operation last-delete token vless-owner vless-slot vless-registry.sha vless-config.sha vless-applied.sha; do
+        [ -f "$av_dir/$av_f" ] && [ ! -L "$av_dir/$av_f" ] && [ -O "$av_dir/$av_f" ] || return 1
+    done
+    [ "$(cat "$av_dir/kind")" = vless ] && [ "$(cat "$av_dir/last-delete")" = "$1" ] &&
+      [ "$(cat "$av_dir/token")" = "$2" ] && [ "${#2}" = 64 ] || return 1
+    case "$2" in *[!0-9a-f]*) return 1 ;; esac
+    av_slot=$(cat "$av_dir/vless-slot")
+    case "$av_slot" in [0-4]) ;; *) return 1 ;; esac
+    av_cfg=$ENGINE_ETC/v$av_slot.json; av_applied=$ENGINE_ETC/v$av_slot.applied
+    av_off=$ENGINE_ETC/v$av_slot.off; av_token=$2
+    for av_f in "$TUNNELS" "$av_cfg" "$av_applied" "$BIN"; do
+        [ -f "$av_f" ] && [ ! -L "$av_f" ] && [ -O "$av_f" ] || return 1
+    done
+    [ "$(sha256_of "$TUNNELS")" = "$(cat "$av_dir/vless-registry.sha")" ] &&
+      [ "$(sha256_of "$av_cfg")" = "$(cat "$av_dir/vless-config.sha")" ] &&
+      [ "$(sha256_of "$av_applied")" = "$(cat "$av_dir/vless-applied.sha")" ] &&
+      [ "$(awk -F '\t' -v n="$1" 'NR==1&&$2==n{print $1} END{if(NR!=1)exit 1}' "$TUNNELS")" = "$av_slot" ] || return 1
+}
+adoption_slot_owner() (
+    av_found=0
+    for av_proc in "${VWARD_PROC:-/proc}"/[0-9]*; do
+        [ "$(cat "$av_proc/comm" 2>/dev/null)" = xray ] || continue
+        av_stat=$(cat "$av_proc/stat") || return 1
+        av_stat=${av_stat##*) }; case "$av_stat" in Z*|X*) continue ;; esac
+        tr '\000' '\n' < "$av_proc/cmdline" 2>/dev/null | awk -v c="$av_cfg" '$0==c{yes=1} END{exit !yes}' || return 1
+        [ "$(readlink "$av_proc/exe" 2>/dev/null)" = "$BIN" ] &&
+           tr '\000' '\n' < "$av_proc/cmdline" 2>/dev/null | awk -v b="$BIN" -v c="$av_cfg" '
+            NR==1&&$0==b{a=1} NR==2&&$0=="run"{b1=1} NR==3&&$0=="-c"{c1=1} NR==4&&$0==c{d=1}
+            END{exit !(NR==4&&a&&b1&&c1&&d)}' || return 1
+        av_stat=$(cat "$av_proc/stat") || return 1
+        av_stat=${av_stat##*) }; set -- $av_stat
+        [ "$#" -ge 20 ] || return 1
+        case "$1" in Z|X|'') continue ;; esac
+        eval 'av_start=${20}'; case "$av_start" in ''|*[!0-9]*) return 1 ;; esac
+        av_found=$((av_found+1)); [ "$av_found" = 1 ] || return 1
+        av_seen=${av_proc##*/}:$av_start
+    done
+    printf '%s\n' "${av_seen:-absent}"
+)
+op_adoption_hold() {
+    adoption_journal "$1" "$2" && [ "$(cat "$av_dir/operation")" = vless-pause ] || die adoption_unverified 75
+    slot_operation_lock "$av_slot" "$1" last-vpn || die engine_busy 75
+    adoption_journal "$1" "$2" || die adoption_unverified 75
+    av_owner=$(adoption_slot_owner) || die adoption_unverified 75
+    if [ -e "$av_off" ] || [ -L "$av_off" ]; then
+        [ -f "$av_off" ] && [ ! -L "$av_off" ] && [ -O "$av_off" ] &&
+          [ "$(cat "$av_off")" = "$av_token" ] || die adoption_unverified 75
+    else
+        [ "$av_owner" = "$(cat "$av_dir/vless-owner")" ] || die adoption_unverified 75
+        # Persist intent before TERM. Supervisors and future old processes may
+        # never restart this slot behind the explicit owner's pause.
+        (umask 077; set -C; printf '%s\n' "$av_token" > "$av_off") && sync || die write_failed
+    fi
+    if [ "$av_owner" != absent ]; then
+        [ "$av_owner" = "$(cat "$av_dir/vless-owner")" ] && [ "$(adoption_slot_owner)" = "$av_owner" ] || die adoption_unverified 75
+        kill -TERM "${av_owner%%:*}" 2>/dev/null || die adoption_unverified 75
+        av_tries=0
+        while [ "$av_tries" -lt 6 ]; do
+            [ "$(adoption_slot_owner)" != absent ] || break
+            sleep 1; av_tries=$((av_tries+1))
+        done
+    fi
+    [ "$(adoption_slot_owner)" = absent ] && sync || die adoption_unverified 75
+    echo result=changed
+}
+op_adoption_resume() {
+    adoption_journal "$1" "$2" && [ "$(cat "$av_dir/operation")" = vless-resume ] || die adoption_unverified 75
+    slot_operation_lock "$av_slot" "$1" last-vpn || die engine_busy 75
+    adoption_journal "$1" "$2" || die adoption_unverified 75
+    av_owner=$(adoption_slot_owner) || die adoption_unverified 75
+    if [ -e "$av_off" ] || [ -L "$av_off" ]; then
+        [ -f "$av_off" ] && [ ! -L "$av_off" ] && [ -O "$av_off" ] &&
+          [ "$(cat "$av_off")" = "$av_token" ] && [ "$av_owner" = absent ] || die adoption_unverified 75
+        rm -f "$av_off" && sync || die write_failed
+    fi
+    # Gate + slot lock remain held. If reboot interrupted after removing off,
+    # retry can start the one exact slot, never switch to a different profile.
+    if [ "$av_owner" = absent ]; then start_one "$av_slot" || die engine_start_failed; fi
+    av_tries=0
+    until primary_probe "$(adapter_of "$1")"; do
+        av_seen=$(adoption_slot_owner) && [ "$av_seen" != absent ] || die engine_start_failed
+        [ "$av_tries" -lt 5 ] || die tunnel_no_handshake
+        sleep 2; av_tries=$((av_tries+1))
+    done
+    av_seen=$(adoption_slot_owner) && [ "$av_seen" != absent ] || die engine_start_failed
+    echo result=changed
+}
+op_adoption_observed() {
+    adoption_journal "$1" "$2" paused && [ "$(cat "$av_dir/operation")" = vless-pause ] &&
+      [ -f "$av_off" ] && [ ! -L "$av_off" ] && [ -O "$av_off" ] && [ "$(cat "$av_off")" = "$av_token" ] &&
+      [ "$(adoption_slot_owner)" = absent ] || die adoption_unverified 75
+    echo result=verified
+}
+
+# Delete only after the console has independently committed the exact native
+# no-tunnel frame. Record every owned private file's exact digest before the
+# first unlink; a power-loss retry can remove only the unchanged remainder.
+op_adoption_retire() {
+    adoption_private_dirs || die adoption_unverified 75
+    av_p=${VWARD_DEVICE_CONFIG:-/opt/etc/vward/device.conf}
+    av_dir=${av_p%/*}/first-tunnel.pending
+    [ -d "$av_dir" ] && [ ! -L "$av_dir" ] && [ -O "$av_dir" ] || die adoption_unverified 75
+    for av_f in kind operation last-delete token vless-slot vless-registry.sha native-committed deleted; do
+        [ -f "$av_dir/$av_f" ] && [ ! -L "$av_dir/$av_f" ] && [ -O "$av_dir/$av_f" ] || die adoption_unverified 75
+    done
+    [ "$(cat "$av_dir/kind")" = vless ] && [ "$(cat "$av_dir/operation")" = vless-delete ] &&
+      [ "$(cat "$av_dir/last-delete")" = "$1" ] && [ "$(cat "$av_dir/token")" = "$2" ] &&
+      [ "${#2}" = 64 ] || die adoption_unverified 75
+    case "$2" in *[!0-9a-f]*) die adoption_unverified 75 ;; esac
+    av_slot=$(cat "$av_dir/vless-slot"); case "$av_slot" in [0-4]) ;; *) die adoption_unverified 75 ;; esac
+    av_cfg=$ENGINE_ETC/v$av_slot.json
+    . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}" || die adoption_unverified 75
+    vward_setup_native_read 'show running-config' "$av_dir/retire.r" zero &&
+      vward_setup_native_read 'more flash:startup-config' "$av_dir/retire.s" zero &&
+      cmp -s "$av_dir/retire.r" "$av_dir/deleted" && cmp -s "$av_dir/retire.s" "$av_dir/deleted" || die adoption_native_unverified 75
+    slot_operation_lock "$av_slot" "$1" last-vpn || die engine_busy 75
+    [ "$(adoption_slot_owner)" = absent ] || die adoption_unverified 75
+    av_inventory=$av_dir/retire.inventory
+    if [ ! -e "$av_inventory" ] && [ ! -L "$av_inventory" ]; then
+        adoption_journal "$1" "$2" && [ -f "$av_off" ] && [ ! -L "$av_off" ] && [ -O "$av_off" ] &&
+          [ "$(cat "$av_off")" = "$av_token" ] || die adoption_unverified 75
+        (umask 077; : > "$av_inventory.new") || die write_failed
+        for av_suffix in json applied off src links idx countries subscription; do
+            av_leaf=v$av_slot.$av_suffix; av_path=$ENGINE_ETC/$av_leaf
+            [ -e "$av_path" ] || [ -L "$av_path" ] || continue
+            [ -f "$av_path" ] && [ ! -L "$av_path" ] && [ -O "$av_path" ] || die adoption_unverified 75
+            av_hash=$(sha256_of "$av_path") || die adoption_unverified 75
+            printf '%s %s\n' "$av_hash" "$av_leaf" >> "$av_inventory.new" || die write_failed
+        done
+        mv "$av_inventory.new" "$av_inventory" && sync || die write_failed
+    fi
+    [ -f "$av_inventory" ] && [ ! -L "$av_inventory" ] && [ -O "$av_inventory" ] &&
+      [ -f "$TUNNELS" ] && [ ! -L "$TUNNELS" ] && [ -O "$TUNNELS" ] || die adoption_unverified 75
+    [ "$(sha256_of "$TUNNELS")" = "$(cat "$av_dir/vless-registry.sha")" ] || [ ! -s "$TUNNELS" ] || die adoption_unverified 75
+    # Validate the entire inventory before any unlink in this invocation.
+    awk -v slot="v$av_slot." '
+        NF!=2||length($1)!=64||$1~/[^0-9a-f]/||seen[$2]++ {bad=1}
+        index($2,slot)!=1 {bad=1}
+        {k=substr($2,length(slot)+1); if(k!~/^(json|applied|off|src|links|idx|countries|subscription)$/)bad=1; req[k]=1}
+        END{exit !(NR>=3&&NR<=8&&!bad&&req["json"]&&req["applied"]&&req["off"])}' "$av_inventory" || die adoption_unverified 75
+    while read -r av_hash av_leaf; do
+        av_path=$ENGINE_ETC/$av_leaf
+        [ -e "$av_path" ] || [ -L "$av_path" ] || continue
+        [ -f "$av_path" ] && [ ! -L "$av_path" ] && [ -O "$av_path" ] &&
+          [ "$(sha256_of "$av_path")" = "$av_hash" ] || die adoption_unverified 75
+    done < "$av_inventory"
+    for av_suffix in json applied off src links idx countries subscription; do
+        av_leaf=v$av_slot.$av_suffix; av_path=$ENGINE_ETC/$av_leaf
+        [ -e "$av_path" ] || [ -L "$av_path" ] || continue
+        av_hash=$(awk -v n="$av_leaf" '$2==n{print $1}' "$av_inventory")
+        [ -n "$av_hash" ] && [ -f "$av_path" ] && [ ! -L "$av_path" ] &&
+          [ "$(sha256_of "$av_path")" = "$av_hash" ] || die adoption_unverified 75
+        rm -f "$av_path" && sync || die write_failed
+    done
+    if [ -s "$TUNNELS" ]; then
+        [ "$(sha256_of "$TUNNELS")" = "$(cat "$av_dir/vless-registry.sha")" ] || die adoption_unverified 75
+        av_empty=$(mktemp "$TUNNELS.empty.XXXXXX") || die write_failed
+        chmod 0600 "$av_empty" && mv -f "$av_empty" "$TUNNELS" && sync || die write_failed
+    fi
+    [ ! -s "$TUNNELS" ] && [ "$(adoption_slot_owner)" = absent ] || die adoption_unverified 75
+    echo result=changed
+}
+
 # disable NAME / enable NAME: the owner switched the tunnel off in the Panel. Its program
 # stops and supervise leaves it alone until it is switched on again (a flag file, so the
 # choice outlives a reboot).
@@ -1250,6 +1974,7 @@ op_disable() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     stop_one "$n"
     : > "$ENGINE_ETC/v$n.off" || die write_failed
     log "disabled $1"
@@ -1260,6 +1985,7 @@ op_enable() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
+    slot_operation_lock "$n" "$1" || die engine_busy 75
     [ -e "$ENGINE_ETC/v$n.off" ] || { echo "result=unchanged"; return 0; }
     rm -f "$ENGINE_ETC/v$n.off" || die write_failed
     log "enabled $1"
@@ -1270,9 +1996,20 @@ op_enable() {
 sentinel_reload() { [ ! -x /opt/bin/vward-sentinel.sh ] || /opt/bin/vward-sentinel.sh reload </dev/null >/dev/null 2>&1 || :; }
 
 case "${1:-}" in
+    adoption-preview|adoption-hold|adoption-resume|adoption-observed|adoption-retire|servers|list|countries|status|pinned-update) ;;
+    *) vless_last_gate || die vpn_waiting 75 ;;
+esac
+case "${1:-}" in
     install) op_install ;;
+    pinned-update) [ "$#" -eq 1 ] || die usage 64; xray_pinned_candidate || die candidate_unavailable 75 ;;
+    install-pinned)
+        [ "$#" -eq 2 ] || die usage 64
+        case "$2" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#2}" -eq 64 ] || die invalid_candidate 64
+        xray_lifecycle_lock
+        op_install "$2" ;;
     servers) [ "$#" -eq 2 ] || die usage 64; op_servers "$2" ;;
-    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
+    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; xray_lifecycle_lock; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
     remove) [ "$#" -eq 2 ] || die usage 64; op_remove "$2"; sentinel_reload ;;
     restart) [ "$#" -eq 2 ] || die usage 64; op_restart "$2" ;;
     kick) [ "$#" -eq 2 ] || die usage 64; op_kick "$2" ;;
@@ -1281,6 +2018,11 @@ case "${1:-}" in
     list) [ "$#" -ge 2 ] && [ "$#" -le 3 ] || die usage 64; op_list "$2" "${3:-}" ;;
     select) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; op_select "$2" "$3" "${4:-}" ;;
     countries) [ "$#" -eq 2 ] || [ "$#" -eq 4 ] || die usage 64; op_countries "$2" "${3:-}" "${4:-}" ;;
+    adoption-preview) [ "$#" -eq 2 ] || die usage 64; op_adoption_preview "$2" ;;
+    adoption-hold) [ "$#" -eq 3 ] || die usage 64; op_adoption_hold "$2" "$3" ;;
+    adoption-resume) [ "$#" -eq 3 ] || die usage 64; op_adoption_resume "$2" "$3" ;;
+    adoption-observed) [ "$#" -eq 3 ] || die usage 64; op_adoption_observed "$2" "$3" ;;
+    adoption-retire) [ "$#" -eq 3 ] || die usage 64; op_adoption_retire "$2" "$3" ;;
     disable) [ "$#" -eq 2 ] || die usage 64; op_disable "$2"; sentinel_reload ;;
     enable) [ "$#" -eq 2 ] || die usage 64; op_enable "$2"; sentinel_reload ;;
     supervise) op_supervise ;;

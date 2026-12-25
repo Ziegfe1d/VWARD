@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/adaptive"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domaininventory"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/journal"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/ndm"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
@@ -38,7 +40,7 @@ const logBatch = 64
 
 // urgentEvent: written at once (the process may end right after, the owner wants to see it now).
 func urgentEvent(event string) bool {
-	return event == "START" || event == "STOP" || event == "SERVICE_LIST_VERIFIED" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
+	return event == "START" || event == "STOP" || event == "SERVICE_LIST_VERIFIED" || event == "SERVICE_LIST_DEFERRED" || event == "JOURNAL_BLOCKED" || strings.HasSuffix(event, "_FAILED")
 }
 
 func (l *eventLog) flush() {
@@ -185,6 +187,19 @@ func runAdaptive(args []string) {
 		fmt.Fprintln(os.Stderr, "adaptive: already running")
 		os.Exit(1)
 	}
+	defer lock.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := runAdaptiveWorker(ctx, f, nil, nil); err != nil {
+		os.Exit(1)
+	}
+}
+
+// runAdaptiveWorker is the installed adaptive worker; the two dependencies
+// are process-local seams for isolated tests. Normal CLI supplies neither.
+func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture func() (dnsCapture, error), source lifecycleSource) error {
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
 	log := &eventLog{path: f.logPath}
 	r := router.New(rci.New(f.rciAddr, !f.apply), true)
 	j := &journal.Journal{Dir: f.jdir}
@@ -294,7 +309,15 @@ func runAdaptive(args []string) {
 	reloadHints()
 	var checkEmptyMemberGroup func(*ndm.Model)
 	var refreshMu sync.Mutex
-	refresh := func() bool {
+	var lastNativeRouteSummary string
+	observeNativeRoutes := func(m *ndm.Model) {
+		summary := adaptive.NativeRouteSummary(m)
+		if summary != lastNativeRouteSummary {
+			log.put("NATIVE_ROUTE_OBSERVATION", "-", summary)
+			lastNativeRouteSummary = summary
+		}
+	}
+	refresh := func() *ndm.Model {
 		refreshMu.Lock()
 		defer refreshMu.Unlock()
 		m, err := r.Read([]string{"groups", "routes", "doh"})
@@ -303,9 +326,11 @@ func runAdaptive(args []string) {
 				_ = os.Remove(f.dnsAutoPath)
 			}
 			log.put("ROUTER_UNREAD", "-", err.Error())
-			return false
+			observeNativeRoutes(nil)
+			return nil
 		}
 		e.SetConfig(m)
+		observeNativeRoutes(m)
 		omu.Lock()
 		if gone := owned.Forget(inGroup(m), time.Now()); len(gone) > 0 {
 			for _, h := range gone {
@@ -329,10 +354,16 @@ func runAdaptive(args []string) {
 		if checkEmptyMemberGroup != nil {
 			checkEmptyMemberGroup(m)
 		}
-		return true
+		return m
 	}
-	for !refresh() {
-		time.Sleep(30 * time.Second)
+	initial := refresh()
+	for initial == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(30 * time.Second):
+			initial = refresh()
+		}
 	}
 	for h, left := range owned.StillRefused(time.Now()) {
 		e.Refuse(h, left)
@@ -402,6 +433,11 @@ func runAdaptive(args []string) {
 		})
 		omu.Unlock()
 		if err != nil {
+			var deferred *serviceOperationDeferred
+			if errors.As(err, &deferred) {
+				log.put("SERVICE_LIST_DEFERRED", id, "host="+observed.Host+" reason="+deferred.reason)
+				return
+			}
 			log.put("SERVICE_LIST_FAILED", id, observed.Host+" "+err.Error())
 			return
 		}
@@ -434,19 +470,32 @@ func runAdaptive(args []string) {
 			return
 		}
 	}
-	applyService := func(request serviceOperation) bool {
+	applyService := func(request serviceOperation, admission ...func() bool) bool {
 		if !applyOn.Load() || f.serviceEntry == "" {
 			log.put("WOULD_ROUTE_SERVICE", request.Service, request.Kind)
 			return false
 		}
 		omu.Lock()
+		// The background decision may have waited behind a native writer.
+		// Re-evaluate the exact same admission while owning the old lock.
+		for _, check := range admission {
+			if !check() {
+				omu.Unlock()
+				log.put("SERVICE_ROUTE_HELD", request.Service, "background admission changed")
+				return false
+			}
+		}
 		err := dispatchServiceOperation(f.serviceEntry, request)
 		omu.Unlock()
 		if err != nil {
 			log.put("SERVICE_ROUTE_FAILED", request.Service, err.Error())
 			return false
 		}
-		log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		if request.Kind == "complete" {
+			log.put("SERVICE_LIST_VERIFIED", request.Service, "group="+request.Group+" route=auto")
+		} else {
+			log.put("SERVICE_ROUTE_VERIFIED", request.Service, request.Kind)
+		}
 		return true
 	}
 	serviceSnapshot := router.New(rci.New(f.rciAddr, true), true)
@@ -464,32 +513,121 @@ func runAdaptive(args []string) {
 			for id, record := range newServiceRecoveryRounds(serviceInputs).owned(j, model) {
 				changed = applyService(serviceOperation{Kind: "withdraw", Service: id, Tunnel: f.tunDev, Image: &record.Image}) || changed
 			}
-		} else if decisions, err := serviceInputs.trusted(own.Default(), model, f.tunDev); err != nil {
+		} else if plan, err := serviceInputs.selectionPlan(own.Default(), model, f.tunDev); err != nil {
 			log.put("SERVICE_SELECTIONS_UNREAD", "-", err.Error())
 		} else {
-			for id := range decisions {
-				changed = applyService(serviceOperation{Kind: "selected", Service: id, Tunnel: f.tunDev}) || changed
+			for id, reason := range plan.refused {
+				log.put("SERVICE_ROUTE_FAILED", id, reason.Error())
+			}
+			for _, request := range plan.operations {
+				changed = applyService(request) || changed
 			}
 		}
 		if changed {
 			refresh()
 		}
 	}
-	syncServices()
-	openCapture := func() (dnsCapture, error) {
-		capture, err := adaptive.OpenCapture(f.lan)
-		if err != nil {
-			return nil, err
+	var lastLifecycle string
+	var lifecycleHeldKey string
+	var lifecycleHeldAt time.Time
+	runLifecycle := func(model *ndm.Model) {
+		// A live narrow read exists even without the independent inventory needed
+		// for mutations. Reuse it for an origin-neutral observation, with no network
+		// work under the writer lock and no way to promote the result to Apply.
+		if source == nil {
+			if f.apply && !perDomain() && serviceInputs != nil {
+				// A failed runtime proof must not repeatedly fetch the full
+				// configuration every refresh. Existing cadence only; changed
+				// native membership bypasses this in-memory 15-minute backoff.
+				if lifecycleHeldKey != "" && time.Since(lifecycleHeldAt) < 15*time.Minute {
+					selections, e := readServiceSelections(own.Default())
+					if e == nil && nativeLifecycleCandidateKey(model, serviceInputs, selections, f.tunDev) == lifecycleHeldKey {
+						return
+					}
+				}
+				omu.Lock()
+				syncMode()
+				result := nativeLifecycleMove(ctx, r, j, f, serviceInputs, model, func() bool { syncMode(); return applyOn.Load() && !perDomain() })
+				if j.Gate() != nil {
+					blocked = true
+					syncMode()
+				}
+				omu.Unlock()
+				if result.State == "hold" && nativeLifecycleHoldBackoff(result.Reason) && model != nil {
+					selections, e := readServiceSelections(own.Default())
+					lifecycleHeldKey = ""
+					if e == nil {
+						lifecycleHeldKey = nativeLifecycleCandidateKey(model, serviceInputs, selections, f.tunDev)
+					}
+					lifecycleHeldAt = time.Now()
+				} else {
+					lifecycleHeldKey = ""
+				}
+				if result.State == "hold" && (nativeLifecycleHoldBackoff(result.Reason) || result.Reason == "native_write_unconfirmed") {
+					if lastLifecycle != result.Reason {
+						log.put("DOMAIN_LIST_LIFECYCLE_HELD", "-", "reason="+result.Reason)
+						lastLifecycle = result.Reason
+					}
+					return
+				}
+				if result.State == "destination_saved" || result.State == "moved" {
+					event := "DOMAIN_LIST_DESTINATION_SAVED"
+					if result.State == "moved" {
+						event = "DOMAIN_LIST_SAME_PATH_MOVED"
+					}
+					log.put(event, "-", result.Reason)
+					refresh() // invalidate the worker model after the native write
+					return
+				}
+			}
+			reason := "running_inventory_unverified"
+			var classify func(string) (string, string)
+			if memberCatalog != nil {
+				classify = memberCatalog.MemberService
+			}
+			if obs, ok := domaininventory.CurrentSummary(model, classify); ok {
+				reason = "saved_and_reference_inventory_unverified " + obs
+			}
+			if legacy := perDomain(); legacy {
+				reason += " mode=per_domain"
+			}
+			if reason != lastLifecycle {
+				log.put("DOMAIN_LIST_LIFECYCLE_HELD", "-", "reason="+reason)
+				lastLifecycle = reason
+			}
+			return
 		}
-		return capture, nil
+		omu.Lock()
+		syncMode()
+		result := lifecycleCycle(ctx, source, model, applyOn.Load(), perDomain(), time.Now())
+		omu.Unlock()
+		state := strings.ToUpper(result.State)
+		if result.State == "hold" {
+			state = "HELD"
+		}
+		key := state + ":" + result.Reason
+		if key != lastLifecycle || result.State == "committed" {
+			log.put("DOMAIN_LIST_LIFECYCLE_"+state, "-", "reason="+result.Reason)
+			lastLifecycle = key
+		}
+	}
+	syncServices()
+	runLifecycle(initial)
+	if openCapture == nil {
+		openCapture = func() (dnsCapture, error) {
+			capture, err := adaptive.OpenCapture(f.lan)
+			if err != nil {
+				return nil, err
+			}
+			return capture, nil
+		}
 	}
 	capt, err := openCapture()
 	if err != nil {
 		log.put("CAPTURE_FAILED", f.lan, err.Error())
-		os.Exit(1)
+		log.flush()
+		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
 
 	names := make(chan string, 512)
 	captureDone := make(chan struct{})
@@ -540,6 +678,7 @@ func runAdaptive(args []string) {
 			refresh()
 		}
 	}
+	var foregroundChecks atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < f.workers; i++ {
 		wg.Add(1)
@@ -550,7 +689,9 @@ func runAdaptive(args []string) {
 				case <-ctx.Done():
 					return
 				case n := <-names:
+					foregroundChecks.Add(1)
 					res := e.Check(ctx, n)
+					foregroundChecks.Add(-1)
 					count("seen", 1)
 					byDomain := perDomain()
 					id, reason, handled := routeCapturedEvidence(res, byDomain, memberCatalog, checkConfiguredDNS)
@@ -622,6 +763,7 @@ func runAdaptive(args []string) {
 		rc.TunnelDev = f.tunDev
 		rc.DNSBlock = cfg.DNSBlock
 		prober := adaptive.NewProber(f.timeout, f.dns)
+		prober.ReceiveLimit = 96 << 10
 		var serviceRounds *serviceRecoveryRounds
 		var serviceRouter *router.RCI
 		if serviceInputs != nil {
@@ -631,6 +773,34 @@ func runAdaptive(args []string) {
 		memberRouter := router.New(rci.New(f.rciAddr, true), false)
 		var memberChecks adaptive.MemberChecks
 		var vpnDownSaid time.Time
+		var loadPrevious backgroundSample
+		serviceBudget := backgroundBudget{tick: f.reconcileTick, refillAt: time.Now()}
+		var nextEmptyServiceRead time.Time
+		var lastBackgroundReason string
+		backgroundForegroundQuiet := func() bool { return foregroundChecks.Load() == 0 && len(names) == 0 }
+		backgroundPermit := func() bool { return backgroundForegroundQuiet() && backgroundHealth(f.wan) }
+		invalidateBackground := func() {
+			if serviceRounds != nil {
+				serviceRounds.pause()
+			}
+			memberChecks = adaptive.MemberChecks{}
+			omu.Lock()
+			for _, n := range owned.Names {
+				n.Streak, n.LastOK, n.VPNFail, n.LastVPNFail = 0, time.Time{}, 0, time.Time{}
+			}
+			omu.Unlock()
+		}
+		backgroundNotice := func(reason string) {
+			if reason == lastBackgroundReason {
+				return
+			}
+			lastBackgroundReason = reason
+			if reason == "" {
+				log.put("BACKGROUND_RECHECK_READY", "-", "fresh low-load WAN/DNS observation")
+			} else {
+				log.put("BACKGROUND_RECHECK_HOLD", "-", reason)
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -642,11 +812,109 @@ func runAdaptive(args []string) {
 					return
 				case <-tick.C:
 				}
+				// Read only kernel counters and the existing WAN guard's
+				// completed receipt. First/stale/overloaded sample is HOLD.
+				sample, sampleErr := backgroundReadSample(f.wan, f.lan)
+				reason := "load_sample_unknown"
+				if sampleErr == nil {
+					reason = backgroundLoadReason(loadPrevious, sample, 2*f.reconcileTick)
+					loadPrevious = sample
+				} else {
+					loadPrevious = backgroundSample{}
+				}
+				health := backgroundHealth(f.wan)
+				invalid := !health || reason == "load_sample_unknown" || reason == "load_sample_stale" || reason == "cpu_sample_unknown" || reason == "interface_sample_unknown"
+				if !health {
+					reason = "wan_dns_unverified"
+					// Avoid permanent phase-lock with the once-a-minute WAN
+					// guard. Delay this same ticker, never create another
+					// wake or poll. Ordinary sampling resumes next tick.
+					if !backgroundMarkerAbsent("/tmp/vward-wan-guard.lock.d") {
+						tick.Reset(f.reconcileTick + 17*time.Second)
+					}
+				} else if reason == "" && !backgroundForegroundQuiet() {
+					reason = "foreground_busy"
+				}
+				backgroundNotice(reason)
+				if reason != "" {
+					// A temporary resource pause costs no confirmations; an
+					// invalid health/counter frame invalidates all evidence.
+					// Expiry is also checked before the next permitted round.
+					if invalid {
+						invalidateBackground()
+					}
+					continue
+				}
+				tick.Reset(f.reconcileTick)
+				// The new whole-day work consumes a pre-existing batch's
+				// turn instead of adding probes to it. Reserve before RCI,
+				// including a failed/unavailable read; empty queue backs off.
+				now := time.Now()
+				serviceActive := serviceRounds != nil && !perDomain() && !anyExists(observeIf)
+				if serviceRounds != nil && !serviceActive {
+					serviceRounds.pause()
+				}
+				serviceTurn := serviceActive && !now.Before(nextEmptyServiceRead) && serviceBudget.reserve(now)
+				if serviceTurn {
+					var routes map[string]adaptive.OwnedServiceRoute
+					var selections map[string]serviceSelection
+					model, readErr := serviceRouter.Read([]string{"groups", "routes"})
+					if readErr == nil {
+						selections, readErr = readServiceSelections(own.Default())
+					}
+					if readErr != nil || !backgroundPermit() || perDomain() || anyExists(observeIf) {
+						serviceRounds.pause()
+						nextEmptyServiceRead = now.Add(10 * time.Minute)
+						continue
+					}
+					routes = serviceRounds.recoverable(j, model)
+					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					id, decision, err := serviceRounds.recheck(roundCtx, now, true, routes, selections,
+						func(ctx context.Context, host, path string) adaptive.ProbeResult {
+							if !backgroundPermit() || perDomain() || anyExists(observeIf) {
+								return adaptive.ProbeResult{Verdict: adaptive.Unknown, Why: "background admission changed"}
+							}
+							return prober.ProbeWANFunction(ctx, host, f.wan, path)
+						})
+					cancel()
+					if err != nil {
+						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
+					} else if id == "" {
+						delay := 30 * time.Minute
+						if len(routes) > 0 {
+							delay = 10 * time.Minute
+						}
+						nextEmptyServiceRead = now.Add(delay)
+					} else if decision.Policy == adaptive.ServiceDirect {
+						// This remains only a proposal to the established,
+						// independently verified native writer. No new writer.
+						if !backgroundPermit() || perDomain() || anyExists(observeIf) {
+							serviceRounds.pause()
+							continue
+						}
+						record := routes[id]
+						if applyService(serviceOperation{Kind: "return", Service: id, Tunnel: f.tunDev, Image: &record.Image}, func() bool {
+							syncMode()
+							return applyOn.Load() && backgroundPermit() && !perDomain() && !anyExists(observeIf)
+						}) {
+							refresh()
+						}
+					}
+					continue
+				}
+
 				omu.Lock()
 				// The checks themselves run without the lock held for long: a copy of what is due.
 				snap := &adaptive.Owned{Names: map[string]*adaptive.Name{}}
 				for h, n := range owned.Names {
 					c := *n
+					// Do not combine old confirmations across a long pause.
+					if c.LastOK.After(now) || now.Sub(c.LastOK) > 2*rc.Every {
+						c.Streak, c.LastOK = 0, time.Time{}
+					}
+					if c.LastVPNFail.After(now) || now.Sub(c.LastVPNFail) > 2*rc.Every {
+						c.VPNFail, c.LastVPNFail = 0, time.Time{}
+					}
 					snap.Names[h] = &c
 				}
 				omu.Unlock()
@@ -656,7 +924,18 @@ func runAdaptive(args []string) {
 					prev[h] = n.Streak
 				}
 				remove, ev := adaptive.Reconcile(ctx, snap, prober, f.wan, rc, time.Now())
+				if ctx.Err() != nil || !backgroundPermit() {
+					// A failed/time-limited round does not lend a successful
+					// prefix to a writer after telemetry became invalid.
+					invalidateBackground()
+					continue
+				}
 				omu.Lock()
+				if !backgroundPermit() {
+					omu.Unlock()
+					invalidateBackground()
+					continue
+				}
 				for h, n := range snap.Names {
 					if cur, ok := owned.Names[h]; ok {
 						cur.Streak, cur.LastOK, cur.Checked = n.Streak, n.LastOK, n.Checked
@@ -718,7 +997,7 @@ func runAdaptive(args []string) {
 					refresh()
 				}
 				var operations []string
-				if memberCatalog != nil && !perDomain() && applyOn.Load() && f.serviceEntry != "" && f.wan != "" {
+				if memberCatalog != nil && backgroundPermit() && !perDomain() && applyOn.Load() && f.serviceEntry != "" && f.wan != "" {
 					operations = j.SavedMembershipOperations()
 				}
 				if len(operations) != 0 {
@@ -732,12 +1011,29 @@ func runAdaptive(args []string) {
 						if entry.Host == "" || checkMemberRetirement(own.Default(), etc, entry.Group) != nil {
 							memberChecks = adaptive.MemberChecks{}
 						} else {
-							result := prober.ProbeWANFunction(ctx, entry.Host, f.wan, "/")
+							if !backgroundPermit() {
+								memberChecks = adaptive.MemberChecks{}
+								continue
+							}
+							memberCtx, memberCancel := context.WithTimeout(ctx, 10*time.Second)
+							result := prober.ProbeWANFunction(memberCtx, entry.Host, f.wan, "/")
+							finished := memberCtx.Err() == nil
+							memberCancel()
+							if !finished || !backgroundPermit() {
+								memberChecks = adaptive.MemberChecks{}
+								continue
+							}
 							ready := memberChecks.Observe(entry, time.Now(), result)
 							log.put("SERVICE_LIST_RECHECK", entry.Host,
 								fmt.Sprintf("group=%s direct=%s checks=%d", entry.Group, result.Verdict, memberChecks.Count))
-							if ready {
+							if ready && backgroundPermit() {
 								omu.Lock()
+								syncMode()
+								if !applyOn.Load() || perDomain() || !backgroundPermit() {
+									omu.Unlock()
+									memberChecks = adaptive.MemberChecks{}
+									continue
+								}
 								err := dispatchServiceOperation(f.serviceEntry, serviceOperation{Kind: "member-retire", Checks: &memberChecks})
 								omu.Unlock()
 								memberChecks = adaptive.MemberChecks{}
@@ -754,37 +1050,6 @@ func runAdaptive(args []string) {
 					memberChecks = adaptive.MemberChecks{}
 				}
 
-				if serviceRounds != nil {
-					now := time.Now()
-					active := serviceRecoveryTime(now) && !anyExists(observeIf) &&
-						(f.perDomainIf == "" || !anyExists([]string{f.perDomainIf}))
-					var routes map[string]adaptive.OwnedServiceRoute
-					var selections map[string]serviceSelection
-					if active {
-						model, readErr := serviceRouter.Read([]string{"groups", "routes"})
-						if readErr == nil {
-							selections, readErr = readServiceSelections(own.Default())
-						}
-						active = readErr == nil
-						if active {
-							routes = serviceRounds.recoverable(j, model)
-						}
-					}
-					roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-					id, decision, err := serviceRounds.recheck(roundCtx, now, active, routes, selections,
-						func(ctx context.Context, host, path string) adaptive.ProbeResult {
-							return prober.ProbeWANFunction(ctx, host, f.wan, path)
-						})
-					cancel()
-					if err != nil {
-						log.put("SERVICE_RECHECK_FAILED", id, err.Error())
-					} else if decision.Policy == adaptive.ServiceDirect {
-						record := routes[id]
-						if applyService(serviceOperation{Kind: "return", Service: id, Tunnel: f.tunDev, Image: &record.Image}) {
-							refresh()
-						}
-					}
-				}
 			}
 		}()
 	}
@@ -911,10 +1176,10 @@ func runAdaptive(args []string) {
 			}
 			log.put("STOP", "-", "")
 			log.flush()
-			return
+			return nil
 		case <-reread.C:
 			syncServices()
-			refresh()
+			runLifecycle(refresh())
 			reloadHints()
 			e.Prune()
 			log.flush()

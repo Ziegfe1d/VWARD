@@ -826,6 +826,46 @@ _vward_kpart_lines()
          else if (p == "iproutes" && l ~ /^ip route /) print l}' | LC_ALL=C sort -u
 }
 
+# For writes, a boot parity marker alone is insufficient if today's RCI
+# reply silently drops malformed rows in the presentation converter. Admit
+# only known, unambiguous row shapes; anything else falls back to fresh NDMC.
+# Entware jq may have no Oniguruma: use code-point checks, not regex builtins.
+_vward_kpart_strict_jq()
+{
+    case "$1" in
+        groups) printf '%s' '
+            def alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+            def basechar: alnum or .==46 or .==95 or .==45;
+            def token: type=="string" and length>0 and length<=64 and all(explode[];basechar);
+            def name: type=="string" and length>0 and length<=253 and all(explode[];basechar or .==42);
+            def member: if type=="string" then name else
+                type=="object" and (keys|length)==1 and (keys[0]|IN("address","fqdn","name","domain")) and (.[]|name) end;
+            def members: if type=="array" then all(.[];member) else member end;
+            (if type=="object" and (keys|length)==1 and has("fqdn") then .fqdn else . end) as $g
+            | (if ($g|type)=="object" then [$g|to_entries[]|{n:.key,b:.value}]
+               elif ($g|type)=="array" then [$g[]|{n:.name,b:.}] else error("shape") end) as $r
+            | ($r|length)<=256 and ($r|map(.n|ascii_downcase)|unique|length)==($r|length)
+              and all($r[]; (.n|token) and (.b|type)=="object" and
+                (.b|keys|all(.[];IN("name","description","include","exclude"))) and
+                ((.b|has("name")|not) or .b.name==.n) and
+                ((.b|has("description")|not) or (.b.description|type)=="string" and (.b.description|all(explode[]; .!=13 and .!=10))) and
+                ((.b|has("include")|not) or (.b.include|members)) and
+                ((.b|has("exclude")|not) or (.b.exclude|members)))' ;;
+        dnsproxy) printf '%s' '
+            def alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+            def token: type=="string" and length>0 and length<=64 and all(explode[];alnum or .==46 or .==95 or .==58 or .==45);
+            type=="object" and has("route") and (has("error")|not) and (has("message")|not) and (has("status")|not) and
+            (.["route"] | (if type=="array" then . elif type=="object" then [.] else error("shape") end)
+              | length<=256 and all(.[]; type=="object" and
+                (keys|all(.[];IN("object-group","group","name","interface","target","gateway","auto","reject"))) and
+                ([. as $x | ["object-group","group","name"][] | select(. as $key | $x|has($key))]|length)==1 and
+                ([. as $x | ["interface","target","gateway"][] | select(. as $key | $x|has($key))]|length)==1 and
+                (.["object-group"] // .group // .name | token) and (.interface // .target // .gateway | token) and
+                ((has("auto")|not) or (.auto|type)=="boolean") and ((has("reject")|not) or (.reject|type)=="boolean")))' ;;
+        *) return 1 ;;
+    esac
+}
+
 # _vward_kpart_narrow PART: the part through its RCI subtree (lines as running-config), or 1.
 _vward_kpart_narrow()
 {
@@ -834,7 +874,14 @@ _vward_kpart_narrow()
     case "$1" in groups) _vkn_p=object-group/fqdn ;; dnsproxy) _vkn_p=dns-proxy ;; nameservers) _vkn_p=ip/name-server ;; iproutes) _vkn_p=ip/route ;; *) return 1 ;; esac
     # The answer first: a failed or empty read is no part (never an empty part with success).
     _vkn_raw=$(vward_rci_get "$_vkn_p" 15) && [ -n "$_vkn_raw" ] || { _vkn_raw=; return 1; }
-    _vkn_out=$(printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -r "$(_vward_kpart_jq "$1")" 2>/dev/null) || { _vkn_raw=; return 1; }
+    if [ "${2:-}" = strict ]; then
+        printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -e "$(_vward_kpart_strict_jq "$1")" >/dev/null 2>&1 || { _vkn_raw=; return 1; }
+    fi
+    _vkn_filter=$(_vward_kpart_jq "$1") || return 1
+    # The strict route proof contains routes only. Unrelated HTTPS/DoH fields
+    # must not inject text into the route parser or influence its verdict.
+    if [ "${2:-}" = strict ] && [ "$1" = dnsproxy ]; then _vkn_filter="del(.https) | $_vkn_filter"; fi
+    _vkn_out=$(printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -r "$_vkn_filter" 2>/dev/null) || { _vkn_raw=; return 1; }
     _vkn_raw=
     printf '%s\n' "$_vkn_out"
     _vkn_out=
@@ -847,10 +894,11 @@ vward_keenetic_part()
     case "$1" in groups|dnsproxy|nameservers|iproutes) ;; *) return 2 ;; esac
     [ "${VWARD_KEENETIC_NARROW:-1}" = 1 ] && [ ! -e "$VWARD_KPART/$1.bad" ] || return 3
     if [ -e "$VWARD_KPART/$1.ok" ]; then
-        _vward_kpart_narrow "$1" && return 0
+        if [ "${2:-}" = verified-strict ]; then _vward_kpart_narrow "$1" strict && return 0
+        else _vward_kpart_narrow "$1" && return 0; fi
         return 3
     fi
-    [ "${2:-}" != verified ] || return 3
+    case ${2:-} in verified|verified-strict) return 3 ;; esac
     # First use this boot: proven against the whole configuration (the shared copy).
     mkdir -p "$VWARD_KPART" 2>/dev/null
     _vkp_n=$(_vward_kpart_narrow "$1") || return 3
@@ -1075,26 +1123,106 @@ vward_map_filter()
     '
 }
 
-vward_device_map()
+_vward_device_map_target()
 {
-    # Owned by us (a shell test: this runs every minute).
-    if [ -f "$VWARD_DEVICE_MAP_CACHE" ] && [ ! -L "$VWARD_DEVICE_MAP_CACHE" ] && [ -O "$VWARD_DEVICE_MAP_CACHE" ]; then
-        _vp_now=${VWARD_NOW:-}
-        case "$_vp_now" in ''|*[!0-9]*) _vp_now=$(date +%s) ;; esac
-        _vp_age=$(( _vp_now - $(date -r "$VWARD_DEVICE_MAP_CACHE" +%s 2>/dev/null || echo 0) ))
-        if [ "$_vp_age" -ge 0 ] && [ "$_vp_age" -lt "$VWARD_DEVICE_MAP_TTL" ]; then
-            vward_map_filter < "$VWARD_DEVICE_MAP_CACHE"
-            return 0
-        fi
+    [ ! -L "$VWARD_DEVICE_MAP_CACHE" ] || return 1
+    [ -e "$VWARD_DEVICE_MAP_CACHE" ] || return 0
+    [ -f "$VWARD_DEVICE_MAP_CACHE" ] && [ -O "$VWARD_DEVICE_MAP_CACHE" ] || return 1
+    LC_ALL=C ls -ld "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null |
+        awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}'
+}
+
+_vward_device_map_cached()
+{
+    [ -f "$VWARD_DEVICE_MAP_CACHE" ] && [ -s "$VWARD_DEVICE_MAP_CACHE" ] &&
+        _vward_device_map_target || return 1
+    _vdm_now=${1:-}
+    case "$_vdm_now" in ''|*[!0-9]*) _vdm_now=$(date +%s) || return 1 ;; esac
+    _vdm_at=$(date -r "$VWARD_DEVICE_MAP_CACHE" +%s 2>/dev/null) || return 1
+    _vdm_age=$((_vdm_now - _vdm_at))
+    [ "$_vdm_age" -ge 0 ] && [ "$_vdm_age" -lt "$VWARD_DEVICE_MAP_TTL" ] || return 1
+    _vdm_rows=$(vward_map_filter < "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null) || return 1
+    printf '%s\n' "$_vdm_rows" | grep -q '^I[[:space:]]' || return 1
+    printf '%s\n' "$_vdm_rows"
+}
+
+# Cancel publication before dropping the shared answer. The builder opens
+# its file before reading Keenetic and cannot recreate it after this unlink.
+vward_device_map_invalidate()
+{
+    _vward_device_map_target || return 1
+    _vdm_dir=$VWARD_DEVICE_MAP_CACHE.refresh
+    if [ -d "$_vdm_dir" ] && [ ! -L "$_vdm_dir" ] && [ -O "$_vdm_dir" ]; then
+        rm -f "$_vdm_dir/map.new" "$VWARD_DEVICE_MAP_CACHE"
+    else
+        rm -f "$VWARD_DEVICE_MAP_CACHE"
+    fi
+}
+
+_vward_device_map_build()
+{
+    {
+        _vdm_map=$(vward_build_device_map | vward_map_filter)
+        printf '%s\n' "$_vdm_map" | grep -q '^I' || return 1
+        printf '%s\n' "$_vdm_map"
+    } > "$1" || return 1
+    _vward_device_map_target || return 1
+    mv -fT "$1" "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null || return 1
+    printf '%s\n' "$_vdm_map"
+}
+
+# The live routing coordinator has a unique, owner-only observation
+# directory. Do not spend a shared admission election on that private map.
+vward_device_map_private()
+(
+    _vdm_parent=${VWARD_DEVICE_MAP_CACHE%/*}
+    [ -n "$_vdm_parent" ] && [ -d "$_vdm_parent" ] && [ ! -L "$_vdm_parent" ] && [ -O "$_vdm_parent" ] || return 1
+    LC_ALL=C ls -ld "$_vdm_parent" 2>/dev/null |
+        awk 'NR==1 && substr($1,1,10)=="drwx------" {ok=1} END{exit !ok}' || return 1
+    _vward_device_map_target || return 1
+    umask 077
+    _vdm_tmp=$(mktemp "$VWARD_DEVICE_MAP_CACHE.XXXXXX") || return 1
+    trap 'rm -f "$_vdm_tmp"' EXIT
+    _vward_device_map_build "$_vdm_tmp"
+)
+
+_vward_device_map_refresh()
+(
+    _vward_device_map_target || return 1
+    umask 077
+    _vdm_lib=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+    if ! command -v vward_lock_take >/dev/null 2>&1 && [ -r "$_vdm_lib" ]; then
+        . "$_vdm_lib"
+    fi
+    if ! command -v vward_lock_take >/dev/null 2>&1; then
+        # install.sh downloads just this library and uses a private cache.
+        _vdm_tmp=$(mktemp "$VWARD_DEVICE_MAP_CACHE.XXXXXX") || return 1
+        trap 'rm -f "$_vdm_tmp"' EXIT
+        _vward_device_map_build "$_vdm_tmp"
+        return
     fi
 
-    _vp_map=$(vward_build_device_map | vward_map_filter)
-    printf '%s\n' "$_vp_map" | grep -q '^I' || return 1
-    _vp_tmp="$VWARD_DEVICE_MAP_CACHE.$$"
-    if (umask 077; printf '%s\n' "$_vp_map" > "$_vp_tmp") 2>/dev/null; then
-        mv -f "$_vp_tmp" "$VWARD_DEVICE_MAP_CACHE" 2>/dev/null || rm -f "$_vp_tmp"
-    fi
-    printf '%s\n' "$_vp_map"
+    _vdm_lock=$VWARD_DEVICE_MAP_CACHE.refresh
+    case "$_vdm_lock" in /*) ;; *) _vdm_lock=$PWD/$_vdm_lock ;; esac
+    _vdm_wait=0
+    while :; do
+        # A caller's VWARD_NOW can predate the other reader's completed map.
+        _vward_device_map_cached && return 0
+        if { [ ! -d "$_vdm_lock" ] || vward_lock_stale "$_vdm_lock"; } && vward_lock_take "$_vdm_lock"; then
+            trap 'vward_lock_release "$_vdm_lock" >/dev/null 2>&1' EXIT
+            trap 'exit 130' HUP INT TERM
+            _vward_device_map_cached || _vward_device_map_build "$_vdm_lock/map.new"
+            return
+        fi
+        [ "$_vdm_wait" -lt 12 ] || return 1
+        sleep 1
+        _vdm_wait=$((_vdm_wait + 1))
+    done
+)
+
+vward_device_map()
+{
+    _vward_device_map_cached "${VWARD_NOW:-}" || _vward_device_map_refresh
 }
 
 vward_map_ndm_for_kernel()
@@ -1274,7 +1402,7 @@ vward_agh_dns_loops()
 {
     _vp_y=${1:-$VWARD_ADGUARD_CONFIG}
     [ -n "$_vp_y" ] && [ -r "$_vp_y" ] || return 0
-    awk -v addrs="${2:-${VWARD_LAN_ADDRESS:-}}" '
+    awk -v addrs="${2:-${VWARD_LAN_ADDRESS:-}}" -v restore="${3:-}" '
         function unq(a) { gsub(/["\047]/, "", a); gsub(/^[ \t]+|[ \t]+$/, "", a); return a }
         function hostport(a,    i, n) {
             H = a; P = ""
@@ -1338,18 +1466,18 @@ vward_agh_dns_loops()
             if (substr(v, 1, 1) == "[" && substr(v, 1, 2) != "[/") { sub(/^\[/, "", v); sub(/\][ \t]*$/, "", v); n = split(v, w, /,/)
                 for (t = 1; t <= n; t++) client_val(k, w[t]); return }
             if (k == "ids") { if (v == lan) cid = 1; if (index(v, "/")) cidr = 1 }
-            if (k == "upstreams") { if (entry("client", v)) cbad = 1; else if (v != "#") cup = 1 }
+            if (k == "upstreams") { if (entry("client", v)) { cbad = 1; crev = 1 } else if (v != "#") cup = 1 }
         }
         BEGIN { n = split(addrs, A, /[ \t\n]+/); lan = ""
             for (i = 1; i <= n; i++) if (A[i] != "") { if (lan == "") lan = A[i]; RA[A[i]] = 1 }
             ptr = 1 }
         /^[^ #]/ { if (cl) client_end(); d = ($1 == "dns:"); c = ($1 == "clients:"); cl = 0; k = ""; next }
-        c && /^  [a-z_]+:/ { if (cl) client_end(); cl = ($1 == "persistent:"); next }
+        c && /^  [a-z_][a-z0-9_]*:/ { if (cl) client_end(); cl = ($1 == "persistent:"); next }
         cl && /^    - / { client_end(); sub(/^    - /, "      ") }
-        cl && /^      [a-z_]+:/ { ck = $1; sub(/:$/, "", ck); v = $0; sub(/^ *[a-z_]+:[ \t]*/, "", v); client_val(ck, v); next }
+        cl && /^      [a-z_][a-z0-9_]*:/ { ck = $1; sub(/:$/, "", ck); v = $0; sub(/^ *[a-z_][a-z0-9_]*:[ \t]*/, "", v); client_val(ck, v); next }
         cl && ck != "" && $1 == "-" { v = $0; sub(/^[ \t]*-[ \t]*/, "", v); client_val(ck, v); next }
-        d && /^  [a-z_]+:/ {
-            k = ""; v = $0; sub(/^  [a-z_]+:[ \t]*/, "", v)
+        d && /^  [a-z_][a-z0-9_]*:/ {
+            k = ""; v = $0; sub(/^  [a-z_][a-z0-9_]*:[ \t]*/, "", v)
             if ($1 == "upstream_dns:") k = "main"; else if ($1 == "fallback_dns:") k = "fallback"
             else if ($1 == "bootstrap_dns:") k = "bootstrap"; else if ($1 == "local_ptr_upstreams:") k = "private"
             else if ($1 == "use_private_ptr_resolvers:" && unq(v) == "false") ptr = 0
@@ -1367,10 +1495,103 @@ vward_agh_dns_loops()
             bypass = (lan != "" && nlan == 1 && good == 1 && !cidr)
             if ((dpub || dloc) && bypass) print "domain_client"
             else { if (dpub) print "domain"; if (dloc) print "domain_local" }
+            if (restore == "restore" && crev) print "client_reverse"
         }
     ' "$_vp_y" 2>/dev/null
+    _vp_status=$?
+    [ "${3:-}" != restore ] || return "$_vp_status"
     return 0
 }
+
+# A bounded, stable AGH-generated YAML snapshot for mutation admission only.
+# The historical informational classifier is deliberately permissive; never
+# interpret its empty output on unreadable or unsupported input as a proof.
+# For restoration admit only the known generated block-list representation of
+# DNS/client upstreams (empty [] and quoted empty file setting supported).
+# Nonempty file-backed upstreams or unsupported relevant YAML are HOLD.
+# rc 0: no represented active reverse path; 1: known reverse path; 2: unknown.
+vward_agh_dns_restore_check() (
+    y=$1; addresses=$2
+    [ -f "$y" ] && [ ! -L "$y" ] && [ -r "$y" ] && [ -n "$addresses" ] || exit 2
+    size=$(wc -c < "$y") || exit 2
+    [ "$size" -gt 0 ] && [ "$size" -le 262144 ] || exit 2
+    snap=$(umask 077; mktemp "${TMPDIR:-/tmp}/vward-agh-restore.XXXXXX") || exit 2
+    trap 'rm -f "$snap"' EXIT
+    trap 'exit 2' HUP INT TERM
+    head -c 262145 "$y" > "$snap" && [ "$(wc -c < "$snap")" = "$size" ] &&
+        [ "$(tail -c 1 "$snap" | wc -l)" = 1 ] && cmp -s "$y" "$snap" || exit 2
+    LC_ALL=C awk '
+        function trim(s) { sub(/^[ ]+/,"",s); sub(/[ ]+$/,"",s); return s }
+        function scalar(s,    q) {
+            s=trim(s); if(s=="")return 0
+            q=substr(s,1,1)
+            if(q=="\047" || q=="\042") {if(length(s)<2 || substr(s,length(s),1)!=q)return 0; s=substr(s,2,length(s)-2)}
+            else if(s~/[ ]/)return 0
+            if(s=="" || s~/[\047\042\\\t\r]/ || s~/^[&*!>{|]/ || (substr(s,1,1)=="[" && substr(s,1,2)!="[/" && s!~ /^\[[0-9A-Fa-f:]+\](:[0-9]+)?$/))return 0
+            if(substr(s,1,2)=="[/" && index(s,"/]")<4)return 0
+            return 1
+        }
+        function listval(line,    v) { v=line; sub(/^[ ]*-[ ]+/,"",v); return scalar(v) }
+        /^[ ]*(#|$)/ {next}
+        length($0)>8192 || NR>16384 || /\r/ {bad=1; next}
+        /^[^ ]/ {
+            # AGH emits canonical plain root keys. Refuse alternate key
+            # spellings, document/merge/anchor syntax, or a root sequence
+            # pretending to be the DNS/client mapping. Unrelated root lists
+            # may use indentationless sequence entries.
+            if($0~/^- /){if(d||c)bad=1; next}
+            if($0!~/^[a-z_][a-z0-9_]*:/)bad=1
+            d=($0=="dns:"); c=($0=="clients:"); p=0; dk=ck=""
+            if($0~/^dns:/){dn++;if(!d)bad=1}
+            if($0~/^clients:/){cn++;if(!c && $0!="clients: {}")bad=1}
+            next
+        }
+        d && /^  [a-z_][a-z0-9_]*:/ {
+            dk=""; key=$1; sub(/:$/,"",key); val=$0; sub(/^  [a-z_][a-z0-9_]*:[ ]*/,"",val); val=trim(val)
+            if(key=="upstream_dns" || key=="fallback_dns" || key=="bootstrap_dns" || key=="local_ptr_upstreams") {
+                if(ds[key]++ || (val!="" && val!="[]"))bad=1
+                if(val=="")dk=key
+            } else if(key=="upstream_dns_file") {if(ds[key]++ || (val!="" && val!="\042\042" && val!="\047\047"))bad=1}
+            else if(key=="use_private_ptr_resolvers") {if(ds[key]++ || val!~/^(true|false)$/)bad=1}
+            next
+        }
+        d && /^  [^ -]/ {bad=1;next}
+        d && dk!="" {
+            if($0!~/^[ ]+-[ ]+/ || !listval($0))bad=1
+            else if(dk=="upstream_dns")up++
+            next
+        }
+        d && /(^|[ ])(upstream_dns|fallback_dns|bootstrap_dns|local_ptr_upstreams|upstream_dns_file|use_private_ptr_resolvers):/ {bad=1;next}
+        c && /^  persistent:/ {pn++;val=$0;sub(/^  persistent:[ ]*/,"",val);p=(val=="");if(val!="" && val!="[]")bad=1;next}
+        c && /^  [a-z_][a-z0-9_]*:/ {p=0;ck="";next}
+        c && /^  [^ -]/ {bad=1;next}
+        p && /^    - / {delete cs; clients++; ck=""; sub(/^    - /,"      ")}
+        p && /^      [a-z_][a-z0-9_]*:/ {
+            ck="";key=$1;sub(/:$/,"",key);val=$0;sub(/^      [a-z_][a-z0-9_]*:[ ]*/,"",val);val=trim(val)
+            if(key=="ids" || key=="upstreams") {
+                if(!clients || cs[key]++ || (val!="" && val!="[]"))bad=1
+                if(val=="")ck=key
+            }
+            if(key=="upstream_dns_file")bad=1
+            next
+        }
+        p && /^      [^ -]/ {bad=1;next}
+        p && ck!="" {if($0!~/^[ ]+-[ ]+/ || !listval($0))bad=1;next}
+        c && /(^|[ ])(persistent|upstreams|upstream_dns_file):/ {bad=1;next}
+        END {exit !(dn==1 && cn<=1 && pn<=1 && ds["upstream_dns"]==1 && up>0 && !bad)}
+    ' "$snap" || exit 2
+    kinds=$(vward_agh_dns_loops "$snap" "$addresses" restore) || exit 2
+    cmp -s "$y" "$snap" || exit 2
+    reverse=0
+    for k in $kinds; do
+        case "$k" in
+            main|fallback|bootstrap|private|domain|domain_local|domain_client|client_reverse) reverse=1 ;;
+            bootstrap_idle|private_off) ;;
+            *) exit 2 ;;
+        esac
+    done
+    exit "$reverse"
+)
 
 # Smart DNS domains kept in AdGuard Home: per-domain upstreams of the form
 # [/a.com/b.com/]https://... (or tls://, quic://, sdns://), from upstream_dns
@@ -1500,8 +1721,34 @@ vward_doh_alive()
     return "$_vda_r"
 }
 
+# Durable first-tunnel transaction is a routing admission interlock. It
+# outlives killed helpers/reboots; only the panel bind may read topology without
+# yielding route permissions. Do not treat a partially created link as ready.
+vward_first_tunnel_pending()
+{
+    [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending" ] ||
+        [ -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.pending" ]
+}
+
 vward_profile_load()
 {
+    _vp_unresolved_tunnel=0
+    vward_first_tunnel_pending && { vward_profile_error "first tunnel recovery pending"; return 1; }
+    if [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] || [ -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ]; then
+        vward_profile_error "last owned tunnel paused"; return 1
+    fi
+    _vward_profile_load_topology || return $?
+    # The pause journal is atomically renamed to/from the pending journal.
+    # Check both again after topology, so a concurrent transition cannot
+    # return a previously computed full-VPN profile as ready.
+    vward_first_tunnel_pending && return 1
+    [ ! -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] && [ ! -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] || return 1
+    return 0
+}
+
+_vward_profile_load_topology()
+{
+    _vp_unresolved_tunnel=0
     VWARD_RCI_BASE=${VWARD_RCI_BASE:-http://127.0.0.1:79/rci}
     VWARD_CONSOLE_PORT=${VWARD_CONSOLE_PORT:-8088}
 
@@ -1586,6 +1833,7 @@ vward_profile_load()
     [ "$VWARD_ADGUARD_PORT" -ge 1 ] && [ "$VWARD_ADGUARD_PORT" -le 65535 ] ||
         { vward_profile_error "AdGuard Home port must be 1..65535"; return 1; }
 
+    _vp_unresolved_tunnel=1
     if [ -z "${VWARD_TUNNEL_DEVICE:-}" ] || [ -z "${VWARD_TUNNEL_INTERFACE:-}" ]; then
         _vp_tunnel=
         [ -z "$_vp_devmap" ] || _vp_tunnel=$(vward_select_tunnel "$_vp_devmap")
@@ -1612,6 +1860,7 @@ vward_profile_load()
         { vward_profile_error "tunnel device is missing or ambiguous"; return 1; }
     vward_valid_ndm_name "$VWARD_TUNNEL_INTERFACE" || { vward_profile_error "invalid tunnel interface"; return 1; }
 
+    _vp_unresolved_tunnel=0
     if [ -n "$_vp_devmap" ]; then
         [ -n "${VWARD_WAN_INTERFACE:-}" ] ||
             VWARD_WAN_INTERFACE=$(vward_map_ndm_for_kernel "$_vp_devmap" "$VWARD_WAN_DEVICE")
@@ -1640,3 +1889,246 @@ vward_profile_load()
     export VWARD_TUNNEL_INTERFACE VWARD_POLICY_GROUP
     export VWARD_WAN_INTERFACE VWARD_LAN_DEVICE VWARD_LAN_INTERFACE
 }
+
+# Only the two values used by the local web listener; do not export a
+# "ready" routing profile. A failed discovery is not permission to bind to
+# WAN or to make a previously VPN-only request go direct.
+vward_console_bind_values()
+(
+    if ! _vward_profile_load_topology >/dev/null 2>&1; then
+        [ "${_vp_unresolved_tunnel:-0}" = 1 ] || return 1
+        vward_valid_ifname "${VWARD_LAN_DEVICE:-}" && vward_valid_ifname "${VWARD_WAN_DEVICE:-}" &&
+            [ "$VWARD_WAN_DEVICE" != "$VWARD_LAN_DEVICE" ] || return 1
+        _cb_name=${VWARD_LAN_INTERFACE:-}
+        [ -n "$_cb_name" ] || _cb_name=$(vward_map_ndm_for_kernel "${_vp_devmap:-}" "$VWARD_LAN_DEVICE")
+        vward_valid_ndm_name "$_cb_name" || return 1
+        _cb_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+        _cb_links=$(vward_rci_get show/interface 4) || return 1
+        printf '%s' "$_cb_links" | "$_cb_jq" -es --arg n "$_cb_name" '
+            length==1 and (.[0][$n] | .["security-level"]=="private" and (.type|ascii_downcase)=="bridge")' >/dev/null 2>&1 || return 1
+        _cb_sys=$(vward_rci_get "show/interface/system-name?name=$_cb_name" 3) || return 1
+        printf '%s' "$_cb_sys" | "$_cb_jq" -es --arg d "$VWARD_LAN_DEVICE" '
+            length==1 and (.[0] | (if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || return 1
+        _cb_addrs=$(ip -o -4 addr show scope global 2>/dev/null) || return 1
+        printf '%s\n' "$_cb_addrs" | awk -v d="$VWARD_LAN_DEVICE" -v ip="$VWARD_LAN_ADDRESS" '
+            $3=="inet" {split($4,a,"/"); if (a[1]==ip) {n++; if ($2==d) on=1}} END{exit !(on && n==1)}' || return 1
+    fi
+    vward_valid_ipv4 "${VWARD_LAN_ADDRESS:-}" || return 1
+    case "$VWARD_LAN_ADDRESS" in 0.*|255.255.255.255) return 1 ;; esac
+    case "${VWARD_CONSOLE_PORT:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$VWARD_CONSOLE_PORT" -ge 1024 ] && [ "$VWARD_CONSOLE_PORT" -le 65535 ] || return 1
+    printf '%s %s\n' "$VWARD_LAN_ADDRESS" "$VWARD_CONSOLE_PORT"
+)
+
+# Narrow onboarding capability, consumed only by installation/control-plane
+# checks. Never called by the normal routing, VPN or DNS writer loaders.
+# A missing mapping is not proof of no configured tunnel: require a fresh,
+# bounded RCI inventory and the local sysfs observation as well.
+vward_setup_values()
+(
+    if vward_profile_load >/dev/null 2>&1; then return 1; fi
+    [ "${_vp_unresolved_tunnel:-0}" = 1 ] && [ "${VWARD_SETUP_WAITING_VPN:-0}" = 1 ] || return 1
+    [ -f "$VWARD_DEVICE_CONFIG" ] && [ ! -L "$VWARD_DEVICE_CONFIG" ] &&
+        [ "$(grep -c '^VWARD_SETUP_WAITING_VPN=' "$VWARD_DEVICE_CONFIG")" = 1 ] &&
+        grep -qx 'VWARD_SETUP_WAITING_VPN=1' "$VWARD_DEVICE_CONFIG" || return 1
+    [ -z "${VWARD_TUNNEL_INTERFACE:-}" ] && [ -z "${VWARD_TUNNEL_DEVICE:-}" ] &&
+        [ -z "${VWARD_POLICY_GROUP:-}" ] || return 1
+    _sv_bind=$(vward_console_bind_values) || return 1
+    _sv_wan=${VWARD_WAN_INTERFACE:-}
+    [ -n "$_sv_wan" ] || _sv_wan=$(vward_map_ndm_for_kernel "${_vp_devmap:-}" "$VWARD_WAN_DEVICE")
+    vward_valid_ndm_name "$_sv_wan" || return 1
+    _sv_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    _sv_inv=$(vward_rci_get show/interface 4) || return 1
+    # Positive proof limited to recognized ordinary interface types. Unknown
+    # types, any hidden/unmapped VPN, or an incomplete inventory remain HOLD.
+    printf '%s' "$_sv_inv" | "$_sv_jq" -es --arg w "$_sv_wan" '
+        def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+        length==1 and (.[0] | type=="object" and length>1 and length<=128 and
+        (has($w) and .[$w]["security-level"]=="public") and
+        all(to_entries[]; (.key|length>0 and
+            all(explode[]; ascii_alnum or .==95 or .==46 or .==47 or .==58 or .==45)) and
+            (.value|type=="object") and ((.value.id // .key)==.key) and
+            ((.value.type|ascii_downcase) as $t |
+            ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    _sv_wn=$(vward_rci_get "show/interface/system-name?name=$_sv_wan" 3) || return 1
+    printf '%s' "$_sv_wn" | "$_sv_jq" -es --arg d "$VWARD_WAN_DEVICE" '
+        length==1 and (.[0] | (if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || return 1
+    [ "$(vward_discover_wan_device)" = "$VWARD_WAN_DEVICE" ] || return 1
+    [ -d "$VWARD_SYSFS_NET" ] || return 1
+    for _sv_if in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$_sv_if" ] && [ -r "$_sv_if/uevent" ] || return 1
+        [ "${_sv_if##*/}" = "$VWARD_WAN_DEVICE" ] && continue
+        vward_is_tunnel_sysfs "${_sv_if##*/}" && return 1
+    done
+    printf '%s %s %s\n' "$_sv_bind" "$_sv_wan" "$VWARD_WAN_DEVICE"
+)
+
+# Only a genuinely new setup is eligible: a complete native image that
+# independently agrees with startup and has no routed/protected dependencies.
+# Nothing is migrated, removed, saved or written to Keenetic. On uncertain
+# framing (including known older firmware reads), HOLD rather than claim safe.
+vward_setup_native_read()
+(
+    command -v timeout >/dev/null 2>&1 || return 1
+    case "$1" in 'show running-config'|'more flash:startup-config') ;; *) return 1 ;; esac
+    case "$3" in zero|frame) ;; *) return 1 ;; esac
+    umask 077
+    (ulimit -f 1024 || exit 1; timeout 4 "${VWARD_NDMC:-ndmc}" -c "$1") > "$2.raw" 2>"$2.err" || return 1
+    [ ! -s "$2.err" ] && [ "$(wc -c < "$2.raw")" -lt 524288 ] || return 1
+    sed 's/\r$//' "$2.raw" > "$2" || return 1
+    LC_ALL=C awk -v empty="$3" '
+        length($0)>8192 || NR>16384 {bad=1}
+        /^! [$][$][$] Model: / {model++}
+        /^system([[:space:]]|$)/ {sys++}
+        /^interface[[:space:]]/ {iface++}
+        NF {last=$0; low=tolower($0)}
+        low ~ /^[[:space:]]*(error:|unknown command|access denied|--more--|[.][.][.]|([a-z0-9_]+::)+[a-z0-9_]+[[:space:]]+(error|warning|failed))/ {bad=1}
+        empty=="zero" {
+            if ($1=="route" && $2=="object-group") bad=1
+            if (($1=="ip" || $1=="ipv6") && $2=="route") bad=1
+            if ($1=="object-group" && $2=="fqdn") bad=1
+            if ($1=="no" && (($2=="ip" || $2=="ipv6") && $3=="route")) bad=1
+            if ($1=="interface" && tolower($2)~/(wireguard|opkgtun|openvpn|sstp|pptp|l2tp|ipsec|ike|proxy)/) bad=1
+            if (tolower($0)~/adaptiveauto|force-vpn|auto reject/) bad=1
+        }
+        END {exit !(model==1 && sys==1 && iface>0 && last=="!" && !bad)}
+    ' "$2" || return 1
+    rm -f "$2.raw" "$2.err"
+)
+
+vward_setup_native_clear()
+(
+    umask 077
+    _sc=$(mktemp -d "${TMPDIR:-/tmp}/vward-setup-proof.XXXXXX") || return 1
+    trap 'rm -rf "$_sc"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    vward_setup_native_read 'show running-config' "$_sc/a" zero &&
+        vward_setup_native_read 'more flash:startup-config' "$_sc/b" zero &&
+        vward_setup_native_read 'show running-config' "$_sc/c" zero &&
+        cmp -s "$_sc/a" "$_sc/b" && cmp -s "$_sc/a" "$_sc/c" || return 1
+    # A configured interface absent from current RCI may be a lost/custom-named
+    # tunnel. Do not equate omission with no dependencies.
+    _sc_inv=$(vward_rci_get show/interface 4) || return 1
+    _sc_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    printf '%s' "$_sc_inv" | "$_sc_jq" -ers 'select(length==1 and (.[0]|type=="object" and length>1 and length<=128))|.[0]|keys[]' > "$_sc/interfaces" || return 1
+    LC_ALL=C awk 'NR==FNR {known[$0]=1; next}
+        /^interface / {if (NF!=2 || !($2 in known) || seen[$2]++) bad=1}
+        END {exit bad?1:0}' "$_sc/interfaces" "$_sc/a"
+)
+
+# A distinct read-only provider topology capability. Consumers must opt into
+# this API explicitly; never promote the existing full routing profile or
+# supply a WAN device in place of a VPN. Zero VPN and no native protected
+# dependencies are independently verified; provider traffic is not a proof
+# that VPN-protected flows can be sent there.
+# A paused configured tunnel is not zero inventory. Verify its saved state,
+# independent live identity and lack of forwarding rows before considering
+# any ordinary-provider operation. The full profile remains gated.
+vward_paused_values()
+(
+    vward_first_tunnel_pending && return 1
+    _pv_dir=${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused
+    [ -d "$_pv_dir" ] && [ ! -L "$_pv_dir" ] && [ -O "$_pv_dir" ] || return 1
+    for _pv_file in before after receipt last-delete operation profile.before; do
+        [ -f "$_pv_dir/$_pv_file" ] && [ ! -L "$_pv_dir/$_pv_file" ] && [ -O "$_pv_dir/$_pv_file" ] || return 1
+    done
+    _pv_kind=wireguard
+    case "$(cat "$_pv_dir/operation")" in pause) ;; vless-pause) _pv_kind=opkgtun ;; *) return 1 ;; esac
+    cmp -s "$VWARD_DEVICE_CONFIG" "$_pv_dir/profile.before" || return 1
+    _pv_name=$(cat "$_pv_dir/last-delete"); _pv_dev=$(sed -n 's/^device=//p' "$_pv_dir/receipt")
+    vward_valid_ndm_name "$_pv_name" && vward_valid_ifname "$_pv_dev" || return 1
+    if [ "$_pv_kind" = opkgtun ]; then
+        [ -f "$_pv_dir/token" ] && [ ! -L "$_pv_dir/token" ] && [ -O "$_pv_dir/token" ] || return 1
+        "${VWARD_VLESS_ENGINE_BIN:-/opt/bin/vward-vless-engine.sh}" adoption-observed "$_pv_name" "$(cat "$_pv_dir/token")" >/dev/null 2>&1 || return 1
+    fi
+    _pv_tmp=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vward-paused-proof.XXXXXX") || return 1
+    trap 'rm -rf "$_pv_tmp"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    vward_setup_native_read 'show running-config' "$_pv_tmp/r" frame &&
+      vward_setup_native_read 'more flash:startup-config' "$_pv_tmp/s" frame &&
+      vward_setup_native_read 'show running-config' "$_pv_tmp/r2" frame &&
+      cmp -s "$_pv_dir/after" "$_pv_tmp/r" && cmp -s "$_pv_dir/after" "$_pv_tmp/s" && cmp -s "$_pv_dir/after" "$_pv_tmp/r2" || return 1
+    # Obtain ordinary WAN/LAN identity independently of the full profile gate.
+    _vward_profile_load_topology >/dev/null 2>&1 || :
+    vward_valid_ifname "${VWARD_WAN_DEVICE:-}" && vward_valid_ipv4 "${VWARD_LAN_ADDRESS:-}" &&
+      [ "$VWARD_WAN_DEVICE" != "$_pv_dev" ] && [ "$(vward_discover_wan_device)" = "$VWARD_WAN_DEVICE" ] || return 1
+    _pv_wan=${VWARD_WAN_INTERFACE:-}; [ -n "$_pv_wan" ] || _pv_wan=$(vward_map_ndm_for_kernel "${_vp_devmap:-}" "$VWARD_WAN_DEVICE")
+    vward_valid_ndm_name "$_pv_wan" || return 1
+    _pv_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    _pv_inv=$(vward_rci_get show/interface 4) || return 1
+    printf '%s' "$_pv_inv" | "$_pv_jq" -es --arg n "$_pv_name" --arg w "$_pv_wan" --arg type "$_pv_kind" '
+      length==1 and (.[0]|type=="object" and length>1 and length<=128 and
+      has($n) and .[$n].id==$n and .[$n].state=="down" and (.[$n].type|ascii_downcase)==$type and
+      has($w) and .[$w]["security-level"]=="public" and all(to_entries[]; .key==$n or ((.value.type|ascii_downcase) as $t |
+      ["ethernet","gigabitethernet","fastethernet","vlan","bridge","port","wifimaster","accesspoint","pppoe","ppp","usbmodem","modem"]|index($t)!=null)))' >/dev/null 2>&1 || return 1
+    _pv_wn=$(vward_rci_get "show/interface/system-name?name=$_pv_wan" 3) || return 1
+    printf '%s' "$_pv_wn" | "$_pv_jq" -es --arg d "$VWARD_WAN_DEVICE" 'length==1 and (.[0] | (if type=="object" then .["system-name"] else . end)==$d)' >/dev/null 2>&1 || return 1
+    for _pv_if in "$VWARD_SYSFS_NET"/*; do
+        [ -e "$_pv_if" ] && [ -r "$_pv_if/uevent" ] || return 1
+        case "${_pv_if##*/}" in "$_pv_dev"|"$VWARD_WAN_DEVICE") continue ;; esac
+        vward_is_tunnel_sysfs "${_pv_if##*/}" && return 1
+    done
+    for _pv_f in inet inet6; do
+        (ulimit -f 2048; timeout 5 ip -f "$_pv_f" -o route list table all) > "$_pv_tmp/route" 2> "$_pv_tmp/err" || return 1
+        [ ! -s "$_pv_tmp/err" ] && [ "$(wc -c < "$_pv_tmp/route")" -lt 1048576 ] || return 1
+        awk -v d="$_pv_dev" '{for(i=1;i<NF;i++)if($i=="dev" && $(i+1)==d)bad=1} END{exit bad?1:0}' "$_pv_tmp/route" || return 1
+        (ulimit -f 32; timeout 4 ip -f "$_pv_f" -o rule list) > "$_pv_tmp/rule" 2> "$_pv_tmp/err" || return 1
+        [ ! -s "$_pv_tmp/err" ] && [ "$(wc -c < "$_pv_tmp/rule")" -lt 16384 ] || return 1
+        awk -v d="$_pv_dev" '{for(i=1;i<=NF;i++)if($i==d)bad=1} END{exit bad?1:0}' "$_pv_tmp/rule" || return 1
+    done
+    _pv_bind=$(vward_console_bind_values) || return 1
+    printf '%s %s %s\n' "$_pv_bind" "$_pv_wan" "$VWARD_WAN_DEVICE"
+)
+
+vward_no_vpn_values()
+(
+    if [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ] || [ -L "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ]; then
+        vward_paused_values; return $?
+    fi
+    _nv=$(vward_setup_values) && vward_setup_native_clear || return 1
+    printf '%s\n' "$_nv"
+)
+
+# Provider-only callers explicitly choose this capability. Route mutation and
+# VPN-dependent workers retain vward_profile_load, so a failed tunnel can
+# never be treated as WAN. Do not call this from the generic routing loader.
+vward_provider_profile_load()
+{
+    VWARD_PROFILE_MODE=unknown
+    _np=$(vward_no_vpn_values) || return 1
+    _vp_unresolved_tunnel=0
+    vward_first_tunnel_pending && return 1
+    if [ -e "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused" ]; then
+        _vward_profile_load_topology >/dev/null 2>&1 || :
+        [ -z "${VWARD_TUNNEL_INTERFACE:-}" ] || [ "$VWARD_TUNNEL_INTERFACE" = "$(cat "${VWARD_DEVICE_CONFIG%/*}/first-tunnel.paused/last-delete")" ] || return 1
+        unset VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE VWARD_POLICY_GROUP
+    else
+        if _vward_profile_load_topology >/dev/null 2>&1; then return 1; fi
+        [ "${_vp_unresolved_tunnel:-0}" = 1 ] && [ -z "${VWARD_TUNNEL_INTERFACE:-}" ] &&
+            [ -z "${VWARD_TUNNEL_DEVICE:-}" ] && [ -z "${VWARD_POLICY_GROUP:-}" ] || return 1
+    fi
+    set -- $_np
+    [ "$#" = 4 ] && [ "$1" = "$VWARD_LAN_ADDRESS" ] && [ "$2" = "$VWARD_CONSOLE_PORT" ] &&
+        [ "$4" = "$VWARD_WAN_DEVICE" ] || return 1
+    VWARD_WAN_INTERFACE=$3
+    VWARD_PROFILE_MODE=provider-only
+    export VWARD_PROFILE_MODE VWARD_RCI_BASE VWARD_CONSOLE_PORT VWARD_WAN_DEVICE VWARD_WAN_INTERFACE
+    export VWARD_LAN_DEVICE VWARD_LAN_ADDRESS VWARD_LAN_SUBNET VWARD_DNS_SERVER VWARD_PROBE_DNS
+    return 0
+}
+
+# Read-only numeric lookup proves the router's provider path, not client
+# delivery. Refuse an unavailable, ambiguous or different device. Callers
+# must request an ordinary/direct probe; no protected DNS domain uses this
+# function as a fallback. BusyBox does not implement JSON or ip route test.
+vward_provider_route_get()
+(
+    [ "$#" = 1 ] && vward_valid_ipv4 "$1" || return 1
+    vward_provider_profile_load || return 1
+    _pr=$(timeout 3 ip -f inet route get "$1") || return 1
+    printf '%s\n' "$_pr" | awk -v t="$1" -v d="$VWARD_WAN_DEVICE" '
+        NF {if(++n!=1 || $1!=t)bad=1; for(i=1;i<NF;i++)if($i=="dev"){dev++;if($(i+1)!=d)bad=1}}
+        END {if(!bad&&n==1&&dev==1)print "provider "d; else exit 1}'
+)

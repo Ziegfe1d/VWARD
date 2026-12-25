@@ -54,18 +54,38 @@ with tempfile.TemporaryDirectory() as tmp:
     # curl: the subscription (served), the connection check through an adapter, the archive.
     (bin_ / "curl").write_text(f"""#!/bin/sh
 echo "$*" >> "{tmp}/curl.log"
-out=; dev=; url=
+out=; dev=; url=; format=
 hdr=
-while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -D) hdr=$2; shift ;; --interface) dev=$2; shift ;; http*|telnet://*) url=$1 ;; esac; shift; done
-[ "$url" != http://1.0.0.1/cdn-cgi/trace ] || [ ! -e "{tmp}/secondary.$dev" ] || exit 0
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -D) hdr=$2; shift ;; --config) url=$(sed -n 's/^url = "\\(.*\\)"$/\\1/p' "$2"); shift ;; -w) format=$2; shift ;; --interface) dev=$2; shift ;; http*|telnet://*) url=$1 ;; esac; shift; done
+[ "$url" != http://1.1.1.1/cdn-cgi/trace ] || [ ! -e "{tmp}/primary-unverified.$dev" ] || exit 132
 case "$url" in
     telnet://*) exit 1 ;;
+    http://connectivitycheck.gstatic.com/generate_204)
+       [ ! -e "{tmp}/secondary-unverified.$dev" ] || exit 132
+       if [ -e "{tmp}/secondary-redirect.$dev" ]; then printf '302 0.001'; exit 0; fi
+       if [ -e "{tmp}/secondary-dns-timeout.$dev" ]; then printf '000 0.000000'; exit 28; fi
+       if [ -e "{tmp}/secondary.$dev" ]; then printf '204 0.001'; exit 0; fi
+       if [ -e "{tmp}/secondary-tcp-only.$dev" ]; then printf '000 0.001'; exit 52; fi
+       printf '000 0.001'; exit 28 ;;
     http://*:[0-9]*/) h=${{url#http://}}; h=${{h%:*}}; if [ -e "{tmp}/reach.$h" ]; then printf 0.042; exit 52; fi; printf 0.000000; exit 28 ;;
     https://sub.example/*) [ -f "{tmp}/sub" ] || exit 22; cp "{tmp}/sub" "$out"; [ -z "$hdr" ] || cat "{tmp}/sub.hdr" > "$hdr" 2>/dev/null; exit 0 ;;
     https://xray.example/*) cp "{tmp}/x.zip" "$out" ;;
-    *) [ -n "$dev" ] && [ -e "{tmp}/up.$dev" ] && exit 0
-       [ -n "$dev" ] && [ -e "{tmp}/ok.$(cat "{tmp}/xray.addr" 2>/dev/null)" ] && exit 0; exit 7 ;;
+    *) if [ -n "$dev" ] && {{ [ -e "{tmp}/up.$dev" ] || [ -e "{tmp}/ok.$(cat "{tmp}/xray.addr" 2>/dev/null)" ]; }}; then
+           status=200
+           [ ! -e "{tmp}/primary-redirect.$dev" ] || status=302
+           [ "$format" != '%{{http_code}} %{{time_namelookup}}' ] || printf '%s 0.001' "$status"
+           exit 0
+       fi
+       [ "$format" != '%{{http_code}} %{{time_namelookup}}' ] || printf '000 0.001'
+       exit 7 ;;
 esac
+""")
+    (bin_ / "dns-path").write_text(f"""#!/bin/sh
+[ "$1" = check-path ] || exit 2
+printf '%s\n' "$2" >> "{tmp}/dns-path.log"
+[ ! -e "{tmp}/dns-path-up.$2" ] || exit 0
+[ ! -e "{tmp}/dns-path-down.$2" ] || exit 1
+exit 2
 """)
     for f in bin_.iterdir():
         f.chmod(0o755)
@@ -78,6 +98,13 @@ esac
                         "VWARD_XRAY_URL": "https://xray.example/d", "VWARD_VLESS_ARCH": "mipsle",
                         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
                         "VWARD_AGENTS_CONF": str(agents), "VWARD_PROPOSED": str(tmp / "proposed.tsv")}
+    env["VWARD_VLESS_DNS_PROBE_BIN"] = str(bin_ / "dns-path")
+    # Up-front ownership and WAN evidence for the positive auto-restart scenarios.
+    initial_profile = tmp / "initial-profile"
+    initial_profile.write_text("vward_profile_load() { VWARD_TUNNEL_INTERFACE=OpkgTun9; VWARD_WAN_DEVICE=eth3; }\n"
+                               "vward_valid_ifname() { [ -n \"$1\" ]; }\n")
+    env["VWARD_PROFILE_LIB"] = str(initial_profile)
+    (tmp / "up.eth3").touch()
 
     def engine(*args):
         r = subprocess.run(["sh", str(ENGINE), *args], env=env, text=True, capture_output=True, timeout=120)
@@ -219,20 +246,63 @@ esac
     if engine("supervise") != ["result=changed"] or (run_ / "v0.down").exists() or (run_ / "v0.pid").read_text() == pid0:
         fail("the adapter on again: Xray must start afresh")
     pid1 = (run_ / "v0.pid").read_text()
+    (tmp / "primary-redirect.opkgtun1").touch()
+    if engine("supervise") != ["result=unchanged"] or "restart_recovered OpkgTun1" in (tmp / "engine.log").read_text():
+        fail("an HTTP redirect cannot confirm that the tunnel recovered")
+    (tmp / "primary-redirect.opkgtun1").unlink()
+    probe_count = len((tmp / "curl.log").read_text().splitlines())
     if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pid1:
         fail("a working tunnel must be left alone")
+    probes = (tmp / "curl.log").read_text().splitlines()[probe_count:]
+    if len(probes) != 1 or "http://1.1.1.1/cdn-cgi/trace" not in probes[0]:
+        fail(f"a healthy tunnel should need only the primary probe: {probes}")
+    if (tmp / "engine.log").read_text().count("restart_recovered OpkgTun1|probe=primary") != 1:
+        fail("the first successful HTTP check after restarting the adapter must be logged once")
     (tmp / "up.opkgtun1").unlink()
     # The primary check can time out while the other check still answers on the tunnel.
     (tmp / "secondary.opkgtun1").touch()
     for _ in range(4):
         if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pid1:
-            fail("a reachable secondary check on the adapter must prevent a restart")
+            fail("a verified response from another network on the adapter must prevent a restart")
+    if (tmp / "engine.log").read_text().count("probe_fallback_ok OpkgTun1|primary_rc=7|secondary_rc=0|secondary_http=204") != 1:
+        fail("a verified HTTP response must be logged once per incident")
+    if not any("--interface opkgtun1" in call and "http://connectivitycheck.gstatic.com/generate_204" in call
+               for call in (tmp / "curl.log").read_text().splitlines()):
+        fail("the independent probe must go through the tunnel's adapter")
     (tmp / "secondary.opkgtun1").unlink()
     # One silent minute is only marked; the second in a row restarts Xray.
     if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pid1 or not (run_ / "v0.miss").exists():
         fail("one silent minute must not restart Xray")
+    for kind in ("unverified", "dns-timeout", "redirect"):
+        marker = tmp / f"secondary-{kind}.opkgtun1"
+        marker.touch()
+        for _ in range(2):
+            if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pid1:
+                fail(f"an unverified secondary probe must not count as a network failure: {kind}")
+        marker.unlink()
+    (tmp / "secondary-dns-timeout.opkgtun1").touch()
+    (tmp / "dns-path-up.opkgtun1").touch()
+    if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pid1:
+        fail("a bound DNS response must protect a reachable tunnel when system DNS is unavailable")
+    if "probe_fallback_dns_ok OpkgTun1|primary_rc=7|secondary_rc=28|secondary_http=000|secondary_dns=0" not in (tmp / "engine.log").read_text():
+        fail("a DNS response is logged separately from HTTP recovery")
+    if "opkgtun1" not in (tmp / "dns-path.log").read_text().splitlines():
+        fail("the DNS probe must bind to the same adapter")
+    (tmp / "dns-path-up.opkgtun1").unlink()
+    (tmp / "secondary-dns-timeout.opkgtun1").unlink()
+    primary_unknown = tmp / "primary-unverified.opkgtun1"
+    primary_unknown.touch()
+    for _ in range(2):
+        if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pid1:
+            fail("local failure of the primary probe must not count as a network failure")
+    primary_unknown.unlink()
+    (tmp / "secondary-tcp-only.opkgtun1").touch()
+    engine("supervise")
     if engine("supervise") != ["result=changed"] or (run_ / "v0.pid").read_text() == pid1:
-        fail("no page through a switched-on adapter: Xray must start afresh")
+        fail("TCP alone without an HTTP reply must not keep a broken tunnel running")
+    (tmp / "secondary-tcp-only.opkgtun1").unlink()
+    if "probe_failed OpkgTun1|primary_rc=7|secondary_rc=52|secondary_http=000" not in (tmp / "engine.log").read_text():
+        fail("the failed checks must log separate curl codes and the HTTP status")
     for reason in ("adapter_cycle", "both_probes_failed"):
         if f"restart_attempted OpkgTun1 on its adapter|reason={reason}" not in (tmp / "engine.log").read_text():
             fail(f"the restart cause must be logged: {reason}")
@@ -269,6 +339,11 @@ esac
     for _ in range(3):
         if engine("supervise") != ["result=unchanged"] or (run_ / "v0.pid").read_text() != pidg:
             fail("no internet at the provider: the module must not restart Xray")
+    (tmp / "secondary.eth3").touch()
+    engine("supervise")
+    if engine("supervise") != ["result=changed"] or (run_ / "v0.pid").read_text() == pidg:
+        fail("an independent HTTP response on WAN distinguishes a dead tunnel from a primary endpoint failure")
+    (tmp / "secondary.eth3").unlink()
     del env["VWARD_PROFILE_LIB"], env["VWARD_ETC"]
     # Just restarted (the guard, the Panel): the minute check leaves it alone for 2 minutes.
     pid2 = (run_ / "v0.pid").read_text()
@@ -412,7 +487,13 @@ esac
         fail("the subscription is kept root-only with the server's number")
     (tmp / "ok.203.0.113.11").unlink()
     (tmp / "ok.203.0.113.12").write_text(""); (tmp / "ok.203.0.113.13").write_text("")
+    # An unexpected directory at the optional metadata path must not stop actual failover.
+    meta = etc / f"v{sn}.subscription"
+    meta.unlink(missing_ok=True); meta.mkdir(); (meta / "keep").write_text("foreign")
     out = engine("failover", tn)
+    if (meta / "keep").read_text() != "foreign":
+        fail("failover altered an unexpected metadata directory")
+    shutil.rmtree(meta)
     if out != ["info.server=3", "info.host=203.0.113.13:443", "result=changed"]:
         fail(f"failover to the other German server: {out}")
     if f"{tn}\t203.0.113.13:443\tde-vless" not in (etc / "tunnels.tsv").read_text() or (etc / f"v{sn}.idx").read_text().strip() != "3":
@@ -559,10 +640,19 @@ esac
     env["VWARD_SYSFS_NET"] = str(sysfs)
     env["VWARD_VLESS_SELF"] = str(tmp / "self.sh")
     (tmp / "self.sh").write_text(f'#!/bin/sh\necho "$*" >> "{tmp}/self.log"\n'); (tmp / "self.sh").chmod(0o755)
+    if engine("supervise") != ["result=unchanged"] or (tmp / "self.log").exists() or (run_ / f"v{sn}.miss").exists():
+        fail("without a verified WAN, even queued retries cannot change the server")
+    env["VWARD_PROFILE_LIB"] = str(initial_profile)
+    (tmp / "up.eth3").touch()
+    (run_ / f"v{sn}.fails").write_text("2\n")
+    (run_ / f"v{sn}.miss").write_text("")
     engine("supervise")
-    _t.sleep(0.5)
-    if (tmp / "self.log").read_text().split() != ["failover", tn] or (run_ / f"v{sn}.fails").exists():
-        fail("supervise starts a failover after two restarts that did not help")
+    for _ in range(50):
+        if (tmp / "self.log").exists():
+            break
+        _t.sleep(0.1)
+    if not (tmp / "self.log").exists() or (tmp / "self.log").read_text().split() != ["failover", tn] or (run_ / f"v{sn}.fails").exists():
+        fail("verified WAN allows failover after two restarts that did not help")
     # The subscription ran out (Viva 2026-10-16): the provider sends «⌛ Subscription expired» and
     # «Contact support» at 0.0.0.0. The servers kept stay (the list never turns into notes), no
     # server is tried, the tunnel is not restarted, the owner is told once; renewed: all as before.

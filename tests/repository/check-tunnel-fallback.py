@@ -8,6 +8,7 @@ samples and sums up the last 30 minutes."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -40,7 +41,11 @@ vward_note() {{ printf '%s|%s|%s\\n' "$1" "$2" "$4" >> "{tmp}/notes"; }}
 """)
     # The components agent, asked to restart a tunnel's module, does it at once (here: the module
     # program itself, as the real agent does; every request is written down).
-    (tmp / "admission.sh").write_text("vward_component_gate() { :; }\nvward_admission_enter() { :; }\nvward_admission_leave() { :; }\n"
+    admission = (ROOT / "components/runtime/lib/vward-runtime-admission.sh").read_text()
+    engine = re.search(r"^vward_agent_engine\(\) \(\n.*?^\)\n", admission, re.S | re.M)
+    if not engine:
+        fail("missing real engine identity predicate")
+    (tmp / "admission.sh").write_text(engine.group(0) + "vward_component_gate() { :; }\nvward_admission_enter() { :; }\nvward_admission_leave() { :; }\n"
                                       f'vward_agent_ask() {{ echo "$1" >> "{tmp}/asked"; t=${{1#*:}}; o=${{1%%:*}}; o=${{o#engine-}}; "$VWARD_VLESS_ENGINE_BIN" "$o" "$t" >/dev/null; }}\n')
     # The provider answers; every tunnel device fails curl (the guard's own check of the dead one).
     (bin_ / "curl").write_text('#!/bin/sh\ncase "$*" in *"--interface eth3"*) exit 0 ;; esac\nexit 7\n')
@@ -71,7 +76,9 @@ echo result=changed
                         "VWARD_TUNNEL_GUARD_DIR": str(gdir), "VWARD_TUNNEL_GUARD_LOG": str(tmp / "guard.log"),
                         "VWARD_TUNNEL_GUARD_LOCK": str(tmp / "lock"), "VWARD_ETC": str(etc),
                         "VWARD_TUNNEL_QUALITY_BIN": str(bin_ / "quality"), "VWARD_CONSOLE_CONFIG_BIN": str(bin_ / "helper"),
-                        "VWARD_CURL_BIN": str(bin_ / "curl"), "VWARD_NDMC": str(bin_ / "ndmc")}
+                        "VWARD_CURL_BIN": str(bin_ / "curl"), "VWARD_NDMC": str(bin_ / "ndmc"),
+                        "VWARD_VLESS_ETC": str(tmp / "no-vless"), "VWARD_VLESS_ENGINE_BIN": str(bin_ / "no-vless"),
+                        "VWARD_AWG_ETC": str(tmp / "no-awg"), "VWARD_AWG_ENGINE_BIN": str(bin_ / "no-awg")}
 
     events = tmp / "sentinel-events"
     events.mkdir()

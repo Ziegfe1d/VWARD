@@ -52,6 +52,15 @@ log_event()
 OFF_FLAG=${VWARD_COMPONENT_STATE:-/opt/etc/vward/components}/vward.off
 OFF_BIN=${VWARD_OFF_BIN:-/opt/bin/vward-off.sh}
 
+read_crond_pids()
+{
+    PIDS=$(pidof crond 2>/dev/null)
+    # pidof emits whitespace-separated numeric PIDs.
+    # shellcheck disable=SC2086
+    set -- $PIDS
+    CNT=$#
+}
+
 recover_critical()
 {
     # VWARD switched off as a whole: cron and the Panel only.
@@ -133,6 +142,50 @@ rss_kb()
     return 1
 }
 
+# Exact executable arguments and process birth time, never PID/file-name alone.
+# Checked only immediately before an exceptional action, not every poll.
+target_identity()
+{
+    TI_ID=$1 TI_PID=$2 TI_PROC=${PROC:-/proc}
+    case "$TI_PID" in ''|*[!0-9]*|0*|1) return 1;; esac
+    TI_STAT=; IFS= read -r TI_STAT 2>/dev/null < "$TI_PROC/$TI_PID/stat" || return 1
+    case "$TI_STAT" in "$TI_PID ("*") "*) ;; *) return 1;; esac
+    # shellcheck disable=SC2086
+    set -- ${TI_STAT##*) }
+    TI_BIRTH=${20:-}
+    case "$TI_BIRTH" in ''|*[!0-9]*) return 1;; esac
+    case "$TI_ID" in
+      panel) TI_BIN=/opt/sbin/lighttpd; TI_CONF=/opt/var/run/vward/console-lighttpd.conf; TI_KIND=p;;
+      routeengine|route-engine) TI_BIN=${BIN_DIR:-/opt/bin}/vward-route-engine.sh; TI_CONF=; TI_KIND=r;;
+      awg-t[0-9]*|awgt[0-9]*) TI_N=${TI_ID##*t}; TI_BIN=${VWARD_AWG_SHARE:-/opt/share/vward/awg-engine}/vward-awg; TI_CONF=${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}/t$TI_N.conf; TI_KIND=a;;
+      xray-v[0-9]*|vlessv[0-9]*) TI_N=${TI_ID##*v}; TI_BIN=${VWARD_VLESS_SHARE:-/opt/share/vward/vless-engine}/xray; TI_CONF=${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}/v$TI_N.json; TI_KIND=x;;
+      *) return 1;;
+    esac
+    # Match the executable inode too; the requested PID may have been reused.
+    case "$TI_KIND" in
+      r) [ "$TI_PROC/$TI_PID/exe" -ef "${VWARD_ROOT_PREFIX:-}/bin/sh" ] ||
+           [ "$TI_PROC/$TI_PID/exe" -ef "${VWARD_ROOT_PREFIX:-}/opt/bin/sh" ] || return 1;;
+      *) [ "$TI_PROC/$TI_PID/exe" -ef "${VWARD_ROOT_PREFIX:-}$TI_BIN" ] || return 1;;
+    esac
+    tr '\000' '\n' 2>/dev/null < "$TI_PROC/$TI_PID/cmdline" | LC_ALL=C awk -v b="$TI_BIN" -v c="$TI_CONF" -v k="$TI_KIND" '
+      { arg[NR]=$0 }
+      END {
+        if(k=="p") ok=(NR==3 && arg[1]==b && arg[2]=="-f" && arg[3]==c)
+        if(k=="r") ok=(NR==2 && (arg[1]=="/bin/sh" || arg[1]=="/opt/bin/sh") && arg[2]==b)
+        if(k=="x") ok=(NR==4 && arg[1]==b && arg[2]=="run" && arg[3]=="-c" && arg[4]==c)
+        if(k=="a") ok=(NR==7 && arg[1]==b && arg[2]=="-i" && arg[4]=="-c" && arg[5]==c && arg[6]=="-s")
+        exit !ok
+      }'
+}
+
+target_signal()
+{
+    TS_ID=$1 TS_PID=$2 TS_BIRTH=$3 TS_ACTION=$4 TS_FILE=$5
+    TS_CURRENT=; IFS= read -r TS_CURRENT 2>/dev/null < "$TS_FILE" || return 1
+    [ "$TS_CURRENT" = "$TS_PID" ] && target_identity "$TS_ID" "$TS_PID" && [ "$TI_BIRTH" = "$TS_BIRTH" ] || return 1
+    case "$TS_ACTION" in TERM) kill "$TS_PID" 2>/dev/null;; KILL) kill -9 "$TS_PID" 2>/dev/null;; *) return 1;; esac
+}
+
 # check_leak ID PIDFILE LIMIT_KB
 check_leak()
 {
@@ -154,7 +207,7 @@ check_leak()
         eval "OVER_$1=0"
         return 0
     fi
-    kill "$L_PID" 2>/dev/null
+    target_identity "$1" "$L_PID" && target_signal "$1" "$L_PID" "$TI_BIRTH" TERM "$2" &&
     log_event "MEM_RESTART|$1|rss_kb=$RSS|limit_kb=$3"
     eval "OVER_$1=0"
 }
@@ -208,6 +261,8 @@ doh_note()
 # holds their lock for minutes and is no reason to look away).
 agh_watched()
 {
+    # Native VWARD DNS installations have no legacy service to supervise.
+    [ -x "$AGH_INIT" ] || return 1
     command -v vward_agh_ensure >/dev/null 2>&1 || return 1
     vward_component_enabled ads-privacy-guard || return 1
     # Switched off in «Компоненты» (fix.32): not started again.
@@ -314,13 +369,7 @@ start_of()
 # engine_of TUNNEL: the module (AmneziaWG or VLESS) that runs this tunnel.
 engine_of()
 {
-    for EK in "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}|${VWARD_VLESS_ENGINE_BIN:-$BIN_DIR/vward-vless-engine.sh}" \
-              "${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}|${VWARD_AWG_ENGINE_BIN:-$BIN_DIR/vward-awg-engine.sh}"; do
-        EB=${EK#*|}
-        [ -x "$EB" ] && awk -F '\t' -v n="$1" '$2 == n {f = 1} END {exit !f}' "${EK%%|*}/tunnels.tsv" 2>/dev/null || continue
-        echo "$EB"; return 0
-    done
-    return 1
+    vward_agent_engine "$1" "$BIN_DIR"
 }
 
 # restart_allowed NAME: at most RESTART_MAX starts of one program within an hour (fix.32). One
@@ -330,24 +379,36 @@ RESTART_DIR=${VWARD_RESTART_DIR:-/tmp/vward-restarts}
 RESTART_MAX=${VWARD_RESTART_MAX:-5}
 restart_allowed()
 {
-    mkdir -p "$RESTART_DIR" 2>/dev/null || return 0
-    RA_F="$RESTART_DIR/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
-    RA_NOW=$(date +%s)
-    RA_N=$(awk -v n="$RA_NOW" '$1 == "t" && $2 + 3600 > n {c++} END {print c + 0}' "$RA_F" 2>/dev/null)
-    if [ "${RA_N:-0}" -ge "$RESTART_MAX" ]; then
-        RA_TOLD=$(awk '$1 == "told" {print $2}' "$RA_F" 2>/dev/null | tail -n 1)
-        if [ $((RA_NOW - ${RA_TOLD:-0})) -ge 21600 ]; then
-            echo "told $RA_NOW" >> "$RA_F"
+    case "$1" in ''|*[!A-Za-z0-9._-]*) return 1;; esac
+    mkdir -p "$RESTART_DIR" 2>/dev/null || return 1
+    RA_F="$RESTART_DIR/$1"
+    RA_NOW=$(date +%s) || return 1
+    case "$RA_NOW:$RESTART_MAX" in *[!0-9:]*|:*|*:) return 1;; esac
+    RA_N=0 RA_TOLD=0
+    if [ -e "$RA_F" ] || [ -L "$RA_F" ]; then
+        [ -f "$RA_F" ] && [ ! -L "$RA_F" ] || return 1
+        RA_V=$(awk -v now="$RA_NOW" '
+          NF!=2 || $2 !~ /^[0-9]+$/ || length($2)>11 || $2>now || ($1!="t" && $1!="told") {bad=1}
+          $1=="t" && $2+3600>now {n++}
+          $1=="told"{t=$2}
+          END{if(bad) exit 1; printf "%d %.0f",n,t}' "$RA_F") || return 1
+        RA_N=${RA_V%% *} RA_TOLD=${RA_V##* }
+    fi
+    if [ "$RA_N" -ge "$RESTART_MAX" ]; then
+        if [ $((RA_NOW - RA_TOLD)) -ge 21600 ]; then
+            echo "told $RA_NOW" >> "$RA_F" || return 1
             log_event "RESTART_LIMIT|$1|starts_last_hour=$RA_N"
             command -v vward_note >/dev/null 2>&1 ||
                 { [ ! -r "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}" ] || . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"; } 2>/dev/null
             ! command -v vward_note >/dev/null 2>&1 || vward_note err "Компонент $1 остановлен" \
-                "За час он запускался $RA_N раз и снова останавливался. Агент компонентов больше не запускает его до следующего часа, чтобы не нагружать роутер. Подробности: Система → Журналы." utils
+                "За час выполнено попыток запуска: $RA_N. Следующая попытка возможна после освобождения лимита. Подробности: Система → Журналы." utils
         fi
         return 1
     fi
-    { awk -v n="$RA_NOW" '($1 == "t" && $2 + 3600 > n) || $1 == "told"' "$RA_F" 2>/dev/null; echo "t $RA_NOW"; } > "$RA_F.$$" && mv -f "$RA_F.$$" "$RA_F"
-    return 0
+    RA_IN=$RA_F; [ -e "$RA_IN" ] || RA_IN=/dev/null
+    awk -v n="$RA_NOW" '$1=="t" && $2+3600>n {print} $1=="told"{t=$2}
+        END{if(t+21600>n)print "told",t; print "t",n}' "$RA_IN" > "$RA_F.$$" &&
+        mv -f "$RA_F.$$" "$RA_F"
 }
 
 # agent_do REQUEST: what another agent asked for.
@@ -363,26 +424,35 @@ agent_do()
         restart:*)
             AN=${1#restart:}
             AF=$(pidfile_of "$AN") || return 1
+            vward_agent_acts components "restart:$AN" "Перезапустить $AN (просит $RQ_BY)" || return 0
+            AP=; [ ! -e "$AF" ] || { IFS= read -r AP 2>/dev/null < "$AF" && target_identity "$AN" "$AP"; } ||
+                { log_event "RESTART_HELD|$AN|identity_unverified"; return 1; }
+            AS=${TI_BIRTH:-}
             restart_allowed "$AN" || return 0
-            ! command -v vward_agent_acts >/dev/null 2>&1 ||
-                vward_agent_acts components "restart:$AN" "Перезапустить $AN (просит $RQ_BY)" || return 0
-            AP=
-            [ ! -r "$AF" ] || read -r AP < "$AF" || :
-            case "$AP" in ''|*[!0-9]*) ;; *)
-                kill "$AP" 2>/dev/null
+            if [ -n "$AP" ]; then
+                target_signal "$AN" "$AP" "$AS" TERM "$AF" || { log_event "RESTART_HELD|$AN|identity_or_signal"; return 1; }
                 AW=0
-                while kill -0 "$AP" 2>/dev/null && [ "$AW" -lt 5 ]; do sleep 1; AW=$((AW + 1)); done
-                kill -9 "$AP" 2>/dev/null ;;
-            esac
-            start_of "$AN"
-            log_event "RESTARTED|$AN|asked-by=$RQ_BY" ;;
+                while [ "$AW" -lt 5 ] && target_identity "$AN" "$AP" && [ "$TI_BIRTH" = "$AS" ]; do sleep 1; AW=$((AW + 1)); done
+                if target_identity "$AN" "$AP" && [ "$TI_BIRTH" = "$AS" ]; then
+                    target_signal "$AN" "$AP" "$AS" KILL "$AF" || { log_event "RESTART_HELD|$AN|identity_or_signal"; return 1; }
+                fi
+            fi
+            if start_of "$AN"; then log_event "RESTARTED|$AN|asked-by=$RQ_BY"
+            else AR=$?; log_event "RESTART_FAILED|$AN|rc=$AR|asked-by=$RQ_BY"; return "$AR"; fi ;;
         engine-restart:*|engine-kick:*)
             AT=${1#*:}
-            AB=$(engine_of "$AT") || return 0
             AO=restart; case "$1" in engine-kick:*) AO=kick ;; esac
+            vward_agent_acts network "$1" "Восстановить туннель $AT" &&
+                vward_agent_acts components "$1" "Запустить восстановление $AT" || return 0
+            AB=$(engine_of "$AT") || {
+                AR=$?; [ "$AR" != 75 ] || log_event "MODULE_HELD|$AT|owner_unverified"
+                return 0
+            }
             restart_allowed "module-$AT" || return 0
-            "$AB" "$AO" "$AT" </dev/null >/dev/null 2>&1
-            log_event "MODULE_$(echo "$AO" | tr 'a-z' 'A-Z')|$AT|asked-by=$RQ_BY" ;;
+            if AU=$("$AB" "$AO" "$AT" </dev/null 2>/dev/null); then
+                case "$AU" in *result=unchanged*) log_event "MODULE_UNCHANGED|$AT|asked-by=$RQ_BY";;
+                    *) log_event "MODULE_$(echo "$AO" | tr 'a-z' 'A-Z')|$AT|asked-by=$RQ_BY";; esac
+            else AR=$?; log_event "MODULE_FAILED|$AT|action=$AO|rc=$AR|asked-by=$RQ_BY"; return "$AR"; fi ;;
         *) return 64 ;;
     esac
 }
@@ -393,6 +463,7 @@ recover_interrupted_requests()
 {
     for RQ in "$REQ_DIR"/.running.*; do
         [ -f "$RQ" ] || continue
+        vward_agent_key "${RQ##*/.running.}" || continue
         log_event "AGENT_REQUEST_INTERRUPTED|${RQ##*/.running.}"
         rm -f "$RQ"
     done
@@ -428,6 +499,7 @@ process_requests()
 {
     for RQ in "$REQ_DIR"/*; do
         [ -f "$RQ" ] || continue
+        vward_agent_key "${RQ##*/}" || continue
         agent_process_request "$RQ" || return 0
     done
 }
@@ -485,25 +557,32 @@ DNS_MEDIA_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
 DNS_MEDIA_BIN=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
 dns_media_tick()
 {
-    [ -e "$DNS_MEDIA_STATE/media-owned" ] || [ -e "$DNS_MEDIA_STATE/media-enabled" ] || return 0
+    [ -e "$DNS_MEDIA_STATE/media-owned" ] || [ -L "$DNS_MEDIA_STATE/media-owned" ] ||
+        [ -e "$DNS_MEDIA_STATE/media-enabled" ] || [ -L "$DNS_MEDIA_STATE/media-enabled" ] || return 0
     [ -x "$DNS_MEDIA_BIN" ] || return 0
-    # The helper shares the existing route lock. When VWARD is switched off,
-    # finish removing any owned bindings left by an interrupted operation.
+    # Existing DNS rows can still point here even when VWARD is switched off.
+    # Keep the legacy listener until a verified replacement is admitted.
     DMT_ACTION=media-reconcile
-    [ ! -e "$OFF_FLAG" ] || DMT_ACTION=media-disable
     ( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )
 }
 
 dns_auto_tick()
 {
     [ -x "$DNS_MEDIA_BIN" ] || return 0
-    if [ ! -e "$DNS_MEDIA_STATE/auto/media-owned" ] && [ ! -e "$DNS_MEDIA_STATE/auto/media-enabled" ]; then
-        [ ! -e "$OFF_FLAG" ] && [ ! -e "${VWARD_ROUTE_ENGINE_ETC:-/opt/etc/vward/route-engine}/dns-auto.off" ] || return 0
-        [ -r "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" ] || return 0
-        { IFS= read -r DMT_HEADER && IFS= read -r DMT_OWNER && IFS= read -r DMT_OBSERVED && IFS= read -r DMT_NAME; } < "${VWARD_DNS_AUTO_STATE:-/tmp/vward-dns-auto.targets}" || return 0
-        [ -n "$DMT_NAME" ] || return 0
-    fi
+    # Newly detected targets cannot attach legacy DNS rows. Avoid spawning a
+    # no-op helper every minute when there is no previous ownership to keep.
+    [ -e "$DNS_MEDIA_STATE/auto/media-owned" ] || [ -L "$DNS_MEDIA_STATE/auto/media-owned" ] ||
+        [ -e "$DNS_MEDIA_STATE/auto/media-enabled" ] || [ -L "$DNS_MEDIA_STATE/auto/media-enabled" ] || return 0
     ( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )
+}
+
+dns_front_tick()
+{
+    # Only an explicitly opted-in, owner-selected existing native profile.
+    # The binary revalidates the profile and all protected paths before serving.
+    [ -e "${VWARD_ROOT_PREFIX:-}/opt/var/lib/vward/dns-front/selection" ] || return 0
+    [ -x "$DNS_MEDIA_BIN" ] || return 0
+    ( $UNNICE "$DNS_MEDIA_BIN" front-supervise </dev/null >/dev/null 2>&1 & )
 }
 
 keep_route_engine()
@@ -574,33 +653,16 @@ vward-update-watch.sh|updates|/opt/var/log/vward/updater-watch.log|3600|0
 "
 AGENT_NOTED=" "
 
-# age_of PID: seconds the process has run (its start in /proc/PID/stat, 100 ticks a second).
-age_of()
-{
-    AS=
-    read -r AS 2>/dev/null < "$PROC/$1/stat" || return 1
-    AS=${AS##*) }
-    # shellcheck disable=SC2086
-    set -- $AS
-    [ "$#" -ge 20 ] || return 1
-    shift 19
-    AU=; read -r AU _ 2>/dev/null < "$UPTIME_FILE" || return 1
-    echo $(( ${AU%%.*} - $1 / 100 ))
-}
-
-# ppid_of PID
-ppid_of() { PS_=; read -r PS_ 2>/dev/null < "$PROC/$1/stat" || return 1; PS_=${PS_##*) }; set -- $PS_; echo "$2"; }
-
 watch_agents()
 {
     WA_UP=; [ ! -r "$UPTIME_FILE" ] || read -r WA_UP _ < "$UPTIME_FILE" || :
     WA_UP=${WA_UP%%.*}; case "$WA_UP" in ''|*[!0-9]*) WA_UP=0 ;; esac
     WA_NOW=$(date +%s)
     WA_NET=ok WA_UPD=ok WA_MNT=ok
-    # The runs going on now, once: «pid script» of every agent script.
+    # A single snapshot of running jobs, as space-separated script:pid tokens.
     WA_RUNS=$(ps w 2>/dev/null | awk -v jobs="$AGENT_JOBS" '
         BEGIN {n = split(jobs, j, "\n"); for (i = 1; i <= n; i++) if (split(j[i], f, "|") >= 5) s[f[1]] = 1}
-        {for (k in s) if (index($0, "/" k) && $0 !~ /awk/) {print $1, k; break}}')
+        $1 ~ /^[0-9]+$/ {for (k in s) if (index($0, "/" k) && $0 !~ /awk/) {printf "%s:%s ", k, $1; break}}')
     OLDIFS_A=$IFS
     IFS='
 '
@@ -623,19 +685,35 @@ watch_agents()
                 WST=late
                 case "$AGENT_NOTED" in *" late:$WS "*) ;; *) log_event "AGENT_LATE|$WG|$WS|last=$WT"; AGENT_NOTED="$AGENT_NOTED late:$WS " ;; esac
             else
-                AGENT_NOTED=$(printf '%s' "$AGENT_NOTED" | sed "s/ late:$WS //")
+                case "$AGENT_NOTED" in
+                    *" late:$WS "*) AGENT_NOTED=${AGENT_NOTED%%" late:$WS "*}" "${AGENT_NOTED#*" late:$WS "} ;;
+                esac
             fi
         fi
         # Runs of this script that are not a part of another run of it (its own subshells are).
         WN=0
-        for WP in $(printf '%s\n' "$WA_RUNS" | awk -v s="$WS" '$2 == s {print $1}'); do
-            WPP=$(ppid_of "$WP") || continue
-            printf '%s\n' "$WA_RUNS" | awk -v p="$WPP" -v s="$WS" '$1 == p && $2 == s {f = 1} END {exit !f}' && continue
+        for WR in $WA_RUNS; do
+            case "$WR" in "$WS":*) WP=${WR#*:} ;; *) continue ;; esac
+            read -r WSTAT 2>/dev/null < "$PROC/$WP/stat" || continue
+            # After the process name: parent PID is field 2 and start time
+            # (in clock ticks) is field 20.
+            # shellcheck disable=SC2086
+            set -- ${WSTAT##*) }
+            [ "$#" -ge 20 ] || continue
+            WSTART=${20}
+            case "$WSTART" in ''|*[!0-9]*|0[0-9]*) continue ;; esac
+            case " $WA_RUNS" in *" $WS:$2 "*) continue ;; esac
             WN=$((WN + 1))
-            WAGE=$(age_of "$WP") || continue
+            WAGE=$(( WA_UP - WSTART / 100 ))
             if [ "$WH" -gt 0 ] && [ "$WAGE" -gt "$WH" ] &&
                { ! command -v vward_agent_acts >/dev/null 2>&1 ||
                  vward_agent_acts components "hung:$WS" "$WS работает $WAGE с (больше $WH с): остановить зависший запуск"; }; then
+                # Approval may take time. If the PID now represents a
+                # different process, the earlier observation is not authority.
+                read -r WNEW 2>/dev/null < "$PROC/$WP/stat" || continue
+                # shellcheck disable=SC2086
+                set -- ${WNEW##*) }
+                [ "${20:-}" = "$WSTART" ] || continue
                 kill "$WP" 2>/dev/null && log_event "AGENT_HUNG|$WG|$WS|pid=$WP|age=$WAGE|stopped"
                 WST=hung
             fi
@@ -956,8 +1034,7 @@ while :; do
     date > "$HEARTBEAT"
 
     CROND_RECOVERED=0
-    PIDS=$(pidof crond 2>/dev/null)
-    CNT=$(echo "$PIDS" | wc -w)
+    read_crond_pids
 
     if [ "$CNT" -eq 0 ]; then
 
@@ -968,8 +1045,7 @@ while :; do
 
         sleep 2
 
-        PIDS=$(pidof crond 2>/dev/null)
-        CNT=$(echo "$PIDS" | wc -w)
+        read_crond_pids
 
         if [ "$CNT" -eq 1 ]; then
 
@@ -1004,6 +1080,7 @@ while :; do
     if [ $((TICK % WATCH_EVERY)) -eq 0 ]; then
         dns_media_tick
         dns_auto_tick
+        dns_front_tick
     fi
 
     # Until the next round; what another agent asks is done at once, the rounds keep their time.

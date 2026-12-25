@@ -39,7 +39,7 @@ func TestServiceRouteTransaction(t *testing.T) {
 	}
 	routes := r.m.RoutesOf(group)
 	if got := r.m.Groups[group]; len(got.Include) != 2 || len(got.Exclude) != 1 || len(routes) != 1 ||
-		routes[0].Target != "OpkgTun0" || routes[0].Options != "" {
+		routes[0].Target != "OpkgTun0" || routes[0].Options != "auto reject" {
 		t.Fatalf("incomplete group or wrong route: %+v %+v", got, routes)
 	}
 	if _, err := BuildServiceRoute(r.m, "video.example.com", "OpkgTun0", decision, nil); err == nil {
@@ -256,5 +256,48 @@ func TestServiceCommitOwnershipSurvivesProcessRestart(t *testing.T) {
 	}
 	if owned, err := RecoverServiceRouteOwnership(j, r.m, service); err != nil || owned != nil {
 		t.Fatalf("obsolete ownership survived withdrawal: %+v %v", owned, err)
+	}
+}
+
+func TestKeenetic51GlobalExclusiveUsesDocumentedAutoReject(t *testing.T) {
+	const service, tunnel = "video.example.com", "OpkgTun0"
+	in := ServicePolicyDecision{Policy: ServiceAutomaticVPN, RequireVPN: true,
+		Domains: []string{"media.example.com"}}
+	m := ndm.ParseRunning(serviceRouteConfig)
+	g := ServiceRouteGroup(service)
+	p, err := BuildServiceRoute(m, service, tunnel, in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range p.Steps {
+		if err := m.Apply(step.Cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := m.RoutesOf(g)
+	if len(routes) != 1 || routes[0].Options != "auto reject" {
+		t.Fatalf("global route must have KeeneticOS 5.1 auto reject, got %+v", routes)
+	}
+}
+
+func TestKeenetic51GlobalExclusiveRequiresBothOptions(t *testing.T) {
+	const tunnel = "OpkgTun0"
+	d := ServicePolicyDecision{RequireVPN: true, Domains: []string{"media.example.com"}}
+	for _, tc := range []struct {
+		name, options string
+		want          bool
+	}{
+		{"non-exclusive", "", false},
+		{"floating", " auto", false},
+		{"reject-without-auto", " reject", false},
+		{"guarded", " auto reject", true},
+		{"unknown", " auto reject future", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := ndm.ParseRunning("object-group fqdn Video\n include media.example.com\n!\ndns-proxy\n route object-group Video " + tunnel + tc.options + "\n!\n")
+			if err := VerifySelectedServiceRoute(m, "Video", tunnel, d); (err == nil) != tc.want {
+				t.Fatalf("exclusive proof = %v, want %t (%v)", err == nil, tc.want, err)
+			}
+		})
 	}
 }

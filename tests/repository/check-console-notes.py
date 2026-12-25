@@ -113,23 +113,23 @@ def js_section(start, end):
 downloads = js_section("else if (a === 'log-save')", "\n});")
 fixture = r'''
 const assert = require('node:assert/strict');
-const notices = [], saved = [], posted = [], links = [];
+const notices = [], saved = [], posted = [], requests = [];
 const S = {notes: {read_at: 5, items: [
   {at: 6, sev: 'ok', title: 'Журнал скачивается'},
   {at: 6, sev: 'ok', title: 'Архив журналов скачивается'},
   {at: 6, sev: 'warn', title: 'Агент VPN выключен', to: 'vpn', text: 'при падении туннеля сайты из списков VPN будут недоступны'},
   {at: 6, sev: 'ok', title: 'Установлено обновление fix.39.21'}
 ]}};
-const API = '/cgi-bin/api.cgi', logTab = 'wan', today = () => '2026-12-04';
+const LOG_HOURS = 24, logTab = 'wan', today = () => '2026-12-04';
 let response = 'journal line', savedSheet = '';
 const popup = n => notices.push(n), renderNav = () => {};
 const apiPost = (action, fields) => { posted.push({ action, fields }); return Promise.resolve(); };
-const apiText = async () => { if (response instanceof Error) throw response; return response; };
-const LOG_TABS = [{id: 'wan', label: 'Интернет'}, {id: 'tunnel', label: 'VPN'}, {id: 'cron', label: 'Расписание'}];
-const logNewest = true, mergeLogs = parts => parts.map(p => p.text.trim()).join('\n');
+const apiText = async (action, params) => { requests.push({ action, params }); if (response instanceof Error) throw response; return response; };
+
+const logNewest = true;
 const download = (name, data) => saved.push({ name, data });
 const store = {get: () => []};
-const document = { body: { appendChild() {} }, createElement: () => ({ click() { links.push(this.href); }, remove() {} }) };
+
 const notifications = () => [], ico = () => '', esc = String, noteWhen = String;
 const verHuman = String, tunLabel = String, empty = String;
 const openSheet = (name, html) => { savedSheet = html; };
@@ -137,6 +137,7 @@ const openSheet = (name, html) => { savedSheet = html; };
 fixture += js_section('const noteTun =', 'const SEARCH_INDEX')
 fixture += js_section('const NOTE_QUIET =', '// One line and the time;')
 fixture += js_section('function noteKeep(', '// An input error stays')
+fixture += js_section('const LOG_TABS =', 'const DETAILS =')
 fixture += js_section('const logFailed =', 'async function loadLogOnce')
 fixture += js_section('function logSplit(', 'const LOGPARTS')
 fixture += "function click(a) { if (false) {} " + downloads + "\n}\n"
@@ -162,14 +163,24 @@ fixture += r'''
   await new Promise(setImmediate);
   assert.equal(saved.length, 1);
   assert.equal(notices.at(-1).sev, 'err');
+  response = '@@VWARD-TZ +0000\n@@VWARD-LOG wan\n2026-12-04 12:00:00|WAN fixture';
+  response += '\n@@VWARD-LOG keenetic\n2026-12-04 12:01:00+0000|KEENETIC|info|ndm|Keenetic fixture';
   click('log-save-all');
-  assert.deepEqual(links, ['/cgi-bin/api.cgi?action=log-archive']);
+  await new Promise(setImmediate);
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1].name, 'keenetic-vward-2026-12-04.txt');
+  assert.match(saved[1].data, /Keenetic fixture/);
+  assert.match(saved[1].data, /WAN fixture/);
+  assert.match(saved[1].data, /источник отсутствует в ответе/);
+  assert.deepEqual(requests.at(-1), {action: 'log', params: {name: 'all', timeline: 1, history: 1, hours: 24}});
   assert.equal(notices.at(-1).sev, 'info');
-  assert.equal(posted.length, 2, 'only the two failures reach history');
-  response = '@@VWARD-LOG wan\nInternet log';
-  await assert.rejects(logFull('all'), /нет журнала «VPN»/);
-  response += '\n@@VWARD-LOG tunnel\nVPN log';
-  assert.equal(await logFull('all'), 'Internet log\nVPN log');
+  assert.equal(posted.length, 2, 'successful downloads do not add history');
+  response = new Error('ответ роутера оборвался');
+  click('log-save-all');
+  await new Promise(setImmediate);
+  assert.equal(saved.length, 2, 'failed combined export must not save a file');
+  assert.equal(notices.at(-1).sev, 'err');
+  assert.match(posted.at(-1).fields.title, /Журналы не скачаны/);
 })().catch(err => { console.error(err); process.exitCode = 1; });
 '''
 r = subprocess.run(["node", "-"], input=fixture, capture_output=True, text=True, timeout=30)

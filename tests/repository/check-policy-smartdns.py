@@ -214,6 +214,6 @@ api = (ROOT / "web/cgi-bin/api.cgi").read_text()
 js = (ROOT / "web/assets/vward-console.js").read_text()
 if "(IP-категория $SD_CAT)" not in api or "smartdns_held:$smartdns_held" not in api:
     fail("the diagnostics or the API do not name the category")
-if "в ней адрес Smart DNS" not in js:
+if "в ней адрес DoH" not in js:
     fail("the Panel does not say why the category is off")
 print("POLICY_SMARTDNS=PASS")

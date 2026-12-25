@@ -76,10 +76,27 @@ case "$dev" in eth3) printf '000 6.001 '; exit 28 ;; nwg0) printf '451 0.210 ' ;
         if site(bad).get("error") != "invalid_domain":
             fail(f"{bad!r} must be refused")
 
+    # Fresh no-VPN or deliberately paused mode uses the real provider-only
+    # CGI branch, never tries a second tunnel, and refuses an unknown path
+    # before making a TCP request. The provider proof itself is separately
+    # exercised against the production profile and actual fixture ip entry.
+    source=(tmp/"profile.sh").read_text()
+    (tmp/"profile.sh").write_text(source+"\nvward_profile_load(){ VWARD_SETUP_WAITING_VPN=1; return 1; }\n"
+        "vward_provider_profile_load(){ VWARD_WAN_DEVICE=eth3; VWARD_WAN_INTERFACE=ISP; [ \"${TEST_PROVIDER:-yes}\" = yes ]; }\n"
+        "vward_provider_route_get(){ [ \"${TEST_PATH:-yes}\" = yes ] && printf 'provider eth3\\n'; }\n")
+    start=(tmp/"curl.args").read_text()
+    direct=site("example.com")
+    assert direct.get("ok") and [r["via"] for r in direct["results"]]==["direct"],direct
+    delta=(tmp/"curl.args").read_text()[len(start):];assert delta.count("--interface eth3")==1 and "nwg" not in delta,delta
+    env["TEST_PATH"]='no';start=(tmp/"curl.args").read_text();assert site("example.com").get("error")=="provider_path_unverified"
+    env["TEST_PROVIDER"]='no';assert site("example.com").get("error")=="vpn_waiting" and (tmp/"curl.args").read_text()==start
+    print("PROVIDER_ONLY_SITE_TEST=PASS")
+
 js = (ROOT / "web/assets/vward-console.js").read_text()
 for need in ("return loadError(['route']) + sitePanel()", "apiGet('site-test'",
-             "btn('site-fix'", "function siteFix(", "await tunnelState('restart', tun)", "btn('tunnel-up'", "btn('tunnel-restart'",
-             "])) + adsCheckPanel() + aghTopPanel() +", "view: 'check'", "setting: 'user-rule'"):
+             "btn('site-fix'", "function siteFix(", "await tunnelState('restart', tun)",
+             "btn('tunnel-up'", "btn('tunnel-restart'",
+             '''tunnelState(a === 'tunnel-up' ? 'up' : 'restart', t.dataset.name)'''):
     if need not in js:
         fail(f"the Panel lacks {need}")
 helper = (ROOT / "components/console/scripts/vward-console-config.sh").read_text()
@@ -87,13 +104,75 @@ for need in ("tunnel-state) op_tunnel_state", 'ndm "interface $2 down"', "save_r
     if need not in helper:
         fail(f"the helper lacks {need}")
 # «Перезапустить» saves nothing: the save is only on «Включить» and «Выключить».
-body = helper[helper.index("op_tunnel_state() {"):helper.index("op_tunnel_delete() {")]
+body = helper[helper.index("op_tunnel_state() {"):helper.index("# dns_on_move OLD NEW:")]
 down = body[body.index('if [ "$1" = down ]; then'):body.index('done_ok "tunnel-state down $2" changed')]
 if body.count("save_router") != 2 or down.count("save_router") != 1 or '[ "$1" != up ] || save_router' not in body:
     fail("a restart must not save the router's settings")
-# One address check: in «Маршрутизация» only; the Ads page's is «Проверка блокировки» (owner 2026-10-12).
-if js.count("sitePanel()") != 2 or "panel('Проверка блокировки', inputBar({ form: 'ads-check'" not in js:
-    fail("the address check stands once (routing), the ads check is named for what it does")
+# One ordinary address check, on Routing. Legacy ads rendering is covered in
+# check-console-native-ads-path.py, not by an unconditional JS concatenation.
+if js.count("sitePanel()") != 2:
+    fail("the ordinary routing address check must stand once")
+def grab(name):
+    a = js.index(name)
+    return js[a:js.index("\n}\n", a) + 3]
+
+harness = r'''
+const assert = require('node:assert/strict');
+const S = { status: null, cached: {}, errors: {} };
+const IPV4 = /^\d+\.\d+\.\d+\.\d+$/;
+let RPROBE, calls = [], pendingAds;
+const render = () => {};
+const apiGet = (op, args) => {
+  calls.push([op, args]);
+  if (op === 'ads-view' && pendingAds) return new Promise(resolve => pendingAds.resolve = resolve);
+  return Promise.resolve(op === 'ads-view' ? { ok: true, blocked: true } : { ok: true });
+};
+function status(mode, extra={}) {
+  return { services: {adguard_installed: true, adguard: true, components: [{id:'dns-mode', state:mode}], ...extra} };
+}
+(async () => {
+  for (const [label, snapshot, cached, error] of [
+    ['cold', null, false, false],
+    ['native with a prior install', status('native'), false, false],
+    ['unknown DNS mode', status('unknown'), false, false],
+    ['stale legacy', status('agh'), true, false],
+    ['failed status read', status('agh'), false, true],
+    ['legacy disabled', status('agh', {adguard_disabled:true}), false, false]
+  ]) {
+    S.status = snapshot; S.cached.status = cached; S.errors.status = error; calls = [];
+    await siteCheck('safe.example');
+    assert.deepEqual(calls, [
+      ['route-probe', {type:'domain', value:'safe.example'}], ['site-test', {domain:'safe.example'}]
+    ], label + ': routing/site check must not ask legacy DNS');
+    assert(RPROBE.t.ok && RPROBE.x.ok && RPROBE.b === null, label + ': independent verdicts');
+  }
+  S.status = status('agh'); calls = [];
+  await siteCheck('safe.example');
+  assert.deepEqual(calls.map(x => x[0]), ['route-probe', 'site-test', 'ads-view']);
+  assert.deepEqual(calls[2][1], {view:'check', search:'safe.example'});
+  assert.equal(RPROBE.b.blocked, true);
+  calls = [];
+  await siteCheck('192.0.2.1');
+  assert.deepEqual(calls, [['route-probe', {type:'ip', value:'192.0.2.1'}]]);
+  pendingAds = {}; calls = [];
+  const previous = siteCheck('example.net');
+  S.status = status('native');
+  pendingAds.resolve({ok:true, blocked:true});
+  await previous;
+  assert(RPROBE.x.ok && RPROBE.t.ok && RPROBE.b === null, 'pending reply must not keep legacy after switch to native');
+  pendingAds = {}; S.status = status('agh');
+  const earlier = siteCheck('old.example');
+  S.status = status('native');
+  await siteCheck('new.example');
+  pendingAds.resolve({ok:true, blocked:true});
+  await earlier;
+  assert(RPROBE.value === 'new.example' && RPROBE.b === null, 'older check replaced current result');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+'''
+ui = subprocess.run(["node", "-e", grab("function legacyAdsDNS()") + grab("async function siteCheck(") + harness],
+                    capture_output=True, text=True, timeout=30)
+if ui.returncode:
+    fail(f"routing UI checked independently from legacy: {ui.stderr.strip()[-1800:]}")
 # fix.35.4: «проверяется…» always ends - an error clears it, and the late answer of an older check
 # is not taken for the result of the new one.
 a = js.index("let AISEQ = 0;"); b = js.index("\n}\n", js.index("async function aiCheck(")) + 3

@@ -33,6 +33,7 @@ policy-sync	components/policy-sync/scripts/vward-policy-reconcile.sh	/opt/bin/vw
 policy-sync	components/policy-sync/scripts/vward-policy-sync.sh	/opt/bin/vward-policy-sync.sh	0755
 runtime	components/runtime/scripts/vward-housekeeping.sh	/opt/bin/vward-housekeeping.sh	0755
 runtime	components/runtime/init.d/S89vward-update-recovery	/opt/etc/init.d/S89vward-update-recovery	0755
+runtime	components/runtime/scripts/vward-busybox-recover.sh	/opt/bin/vward-busybox-recover.sh	0755
 runtime	components/runtime/scripts/vward-cron-supervisor.sh	/opt/bin/vward-cron-supervisor.sh	0755
 runtime	tools/vward-dns/pilot.sh	/opt/bin/vward-dns-media.sh	0755
 runtime	tools/vward-dns/domains.txt	/opt/share/vward/dns-media/domains.txt	0644

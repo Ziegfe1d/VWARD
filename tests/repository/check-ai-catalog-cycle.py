@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Every bundled AI service, real writer over a stateful transport, no network."""
 import json
-import os
+import sys
 import tempfile
 from pathlib import Path
 import service_fixture as fixture
 from doh_fixture import responder
 from agh_fixture import install as agh_install
+from ai_bulk_fixture import launch_bulk, wait_bulk
 
 catalog = json.loads((fixture.ROOT / 'components/console/data/services-catalog.json').read_text())
 services = [s for s in catalog['services'] if s['category'] == 'ai']
@@ -25,7 +26,8 @@ if cmd.startswith('dns-proxy https upstream ') or cmd.startswith('dns-proxy no h
     save()
 '''
 
-for store in ('keenetic', 'agh'):
+bulk_only = '--bulk-only' in sys.argv[1:]
+for store in (() if bulk_only else ('keenetic', 'agh')):
     for service in services:
         with tempfile.TemporaryDirectory() as td:
             s = fixture.Services(Path(td))
@@ -55,13 +57,19 @@ with tempfile.TemporaryDirectory() as td:
     responder(Path(td), s.env)
     yaml = agh_install(Path(td), s.env)
     (s.etc/'smartdns.conf').write_text('SMARTDNS_STORE=agh\nSMARTDNS_URL=https://dns.example.test/dns-query/synthetic\n')
-    r = s.run('ai', 'all', 'vpn')
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert {l.split('\t')[0] for l in s.state.read_text().splitlines()} == {s['id'] for s in services}
-    r = s.run('ai', 'all', 'dns')
-    assert r.returncode == 0 and not s.state.read_text() and '[/' in yaml.read_text(), r.stdout + r.stderr
-    assert 'object-group fqdn ' not in s.cfg.read_text()
-    r = s.run('ai', 'all', 'isp')
-    assert r.returncode == 0 and not s.state.read_text(), r.stdout + r.stderr
-    assert '[/' not in yaml.read_text()
-print(f'AI_CATALOG_CYCLE=PASS services={len(services)} x 2 stores + group VPN/DNS/ISP')
+    timings = []
+    for mode in ('auto', 'dns', 'isp'):
+        receipt, ack = launch_bulk(s, mode)
+        outcome, elapsed = wait_bulk(s, receipt)
+        assert outcome["finished"] and outcome["rc"] == 0, outcome
+        seen = {m["id"] for m in outcome["members"] if m["state"] == "verified"}
+        assert seen == {row["id"] for row in services}, (mode, outcome)
+        if mode == 'auto':
+            assert {l.split('\t')[0] for l in s.state.read_text().splitlines()} == seen
+        else:
+            assert not s.state.read_text() and 'object-group fqdn ' not in s.cfg.read_text()
+            assert ('[/' in yaml.read_text()) == (mode == 'dns')
+        timings.append(f"{mode}:ack={ack:.3f}s/completion={elapsed:.3f}s")
+        print("AI_CATALOG_BULK=" + timings[-1], flush=True)
+matrix = "bulk VPN/DNS/ISP only" if bulk_only else "2 stores + group VPN/DNS/ISP"
+print(f'{"AI_CATALOG_BULK_ONLY" if bulk_only else "AI_CATALOG_CYCLE"}=PASS services={len(services)} {matrix} ({"; ".join(timings)})')

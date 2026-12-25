@@ -46,6 +46,9 @@ manifest_ok() { jq -e --arg v "$VERSION" --argjson s "$SEQUENCE" '.signed.versio
 check 'manifest names this VERSION and sequence' manifest_ok
 check 'manifest package digest matches the candidate' \
     test "$(jq -r '.signed.package.sha256' "$MANIFEST")" = "$(sha256sum "$PACKAGE" | awk '{print $1}')"
+V2_MANIFEST=$WORK/release/v2/manifest.json
+floor=$(sed -n 's/^VU_DNS_MIGRATION_ENGINE_FLOOR=//p' "$UPDATER/vward-update-common-base.sh")
+check 'v1 and v2 require the DNS-preserving updater floor' sh -c '[ "$(jq -r .signed.min_updater_version "$1")" = "$3" ] && [ "$(jq -r .signed.min_updater_version "$2")" = "$3" ]' sh "$MANIFEST" "$V2_MANIFEST" "$floor"
 
 ROOT=$WORK/root
 mkdir -p "$ROOT/opt/etc/vward" "$ROOT/opt/share/vward" "$ROOT/opt/var/lib/vward/updater"
@@ -77,6 +80,23 @@ CONFIG=$ROOT/opt/etc/vward/update.conf
     printf '%s\n' 'minimum_free_kb=1' 'barrier_integration_ready=1' 'apply_window=any'
 } > "$CONFIG"
 printf '# seed=%s\n' "$seed"
+# Production fix.40 requires the independently adopted signed v2 engine,
+# even when delivering the v1 archive. Seed a previous slot from exact 39.31
+# blobs, then adopt this rehearsal's signed engine before product apply.
+SLOTS=$ROOT/opt/share/vward/updater
+mkdir -p "$SLOTS/slots/A" "$WORK/adopt-engine"
+old=$REPO/tests/updater/fixtures/39.31/v2.json
+jq -r '.signed.engine.files[] | [.name,.sha256,.mode] | @tsv' "$old" |
+while IFS="$(printf '\t')" read -r name sha mode; do
+    cp "$REPO/updates/dev/v2/files/$sha" "$SLOTS/slots/A/$name" && chmod "$mode" "$SLOTS/slots/A/$name" || exit 1
+done
+ln -s "$SLOTS/slots/A" "$SLOTS/current"
+jq -r '.signed.engine.files[] | [.name,.sha256,.mode] | @tsv' "$V2_MANIFEST" |
+while IFS="$(printf '\t')" read -r name sha mode; do
+    cp "$WORK/release/v2/files/$sha" "$WORK/adopt-engine/$name" && chmod "$mode" "$WORK/adopt-engine/$name" || exit 1
+done
+check 'signed updater adopts before v1 package apply' env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" VWARD_UPDATER_ROOT="$SLOTS" "$WORK/adopt-engine/vward-update.sh" --engine-adopt "$WORK/adopt-engine" "$V2_MANIFEST"
+check 'the active updater has the exact signed v2 receipt' cmp -s "$SLOTS/current/engine-release-manifest.json" "$V2_MANIFEST"
 
 # Snapshot of the beta root: every file with its digest.
 snapshot() { (cd "$ROOT/opt" && find . -type f ! -path './var/*' ! -path './etc/vward/update.conf' -exec sha256sum {} + | LC_ALL=C sort -k2); }
@@ -84,7 +104,7 @@ snapshot > "$WORK/before.sums"
 
 run_update() {
     VWARD_ROOT_PREFIX=$ROOT VWARD_UPDATE_CONFIG=$CONFIG VWARD_TEST_MANIFEST=$MANIFEST VWARD_TEST_PACKAGE=$PACKAGE \
-        "$UPDATER/vward-update.sh" "$@"
+        "$SLOTS/current/vward-update.sh" "$@"
 }
 
 set +e
@@ -103,7 +123,7 @@ while IFS="$(printf '\t')" read -r target sha mode; do
 done < "$WORK/targets.tsv"
 check 'every package target matches its signed digest and mode' test "$mismatch" -eq 0
 
-health_ok() { VWARD_ROOT_PREFIX=$ROOT VWARD_UPDATE_CONFIG=$CONFIG "$UPDATER/vward-update-health.sh" full >/dev/null 2>&1; }
+health_ok() { VWARD_ROOT_PREFIX=$ROOT VWARD_UPDATE_CONFIG=$CONFIG "$SLOTS/current/vward-update-health.sh" full >/dev/null 2>&1; }
 check 'full health profile passes on the upgraded root' health_ok
 
 # Files the candidate does not own stay as they were on the beta router.
@@ -121,7 +141,7 @@ set -e
 check 'the same manifest is not applied twice' test "$code" -ne 0 -a "$code" -ne 40 -a "$code" -ne 41
 
 set +e
-env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" "$UPDATER/vward-update-rollback.sh" > "$WORK/rollback.out" 2>&1
+env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" "$SLOTS/current/vward-update-rollback.sh" > "$WORK/rollback.out" 2>&1
 code=$?
 set -e
 [ "$code" -eq 0 ] || sed 's/^/  # /' "$WORK/rollback.out"

@@ -61,9 +61,12 @@ if a[0] == "list-upgradable":
 elif a[0] == "files":
     for f in files.get(a[1], []): print(f)
 elif a[:2] == ["upgrade", "--noaction"]:
+    if __import__("os").path.exists(tmp + "/noaction-fail"): sys.exit(1)
     for l in open(tmp + "/upgradable"):
         n, old, new = [x.strip() for x in l.split(" - ")]
         if n == a[2]: print(f"Upgrading {{n}} on root from {{old}} to {{new}}...")
+    if a[2] == "curl" and __import__("os").path.exists(tmp + "/pull-busybox"):
+        print("Upgrading busybox on root from 1.37.0-6 to 1.38.0-5...")
 elif a[0] == "upgrade":
     lines = open(tmp + "/upgradable").read().splitlines()
     left = [l for l in lines if l.split(" - ")[0] != a[1]]
@@ -125,6 +128,27 @@ case "$a" in */rci/) cat "{tmp}/fw.json" ;; --version) echo curl ;; *) exit 7 ;;
     rc, out = run("ext-upgrade", "busybox", "manual")
     if out[-1:] != ["error=confirmation_required"]:
         fail(f"busybox without confirmation: {out}")
+
+    # #179: the existing generic critical confirmation is not enough for shell replacement.
+    old_calls = (tmp / "opkg-calls").read_text()
+    rc, out = run("ext-upgrade", "busybox", "critical")
+    if out[-1:] != ["error=busybox_recovery_required"] or (tmp / "opkg-calls").read_text() != old_calls:
+        fail(f"BusyBox upgrade without a proven independent recovery path must not reach opkg: {out}")
+
+    (tmp / "noaction-fail").touch()
+    rc, out = run("ext-upgrade", "curl", "manual")
+    if out[-1:] != ["error=package_plan_unverified"] or "upgrade curl" in (tmp / "opkg-calls").read_text().splitlines():
+        fail(f"failed dependency plan must not authorize upgrade: {out}")
+    (tmp / "noaction-fail").unlink()
+    (tmp / "pull-busybox").touch()
+    rc, out = run("ext-upgrade", "curl", "manual")
+    calls = (tmp / "opkg-calls").read_text().splitlines()
+    if out[-1:] != ["error=busybox_recovery_required"] or "upgrade curl" in calls:
+        fail(f"dependency upgrade must not replace BusyBox: {out} {calls}")
+    (tmp / "pull-busybox").unlink()
+    # The refused dependency preview made no backup; remove only test's preview dir.
+    for d in (tmp / "backups").iterdir():
+        if not (d / "files.list").exists(): shutil.rmtree(d)
 
     # A good AdGuard Home: installed, service restarted, recorded.
     rc, out = run("ext-upgrade", "adguardhome-go", "manual")
@@ -255,6 +279,13 @@ esac
         time.sleep(0.1)
     if (tmp / "helper-args").read_text().split() != ["ext-check", "now"]:
         fail("the API must start the helper's check")
+    request = "op=upgrade&pkg=busybox&confirm=EXT_UPGRADE_CRITICAL"
+    api_env["CONTENT_LENGTH"] = str(len(request))
+    r = subprocess.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], input=request, env=api_env, text=True, capture_output=True)
+    body = json.loads(r.stdout.split("\n\n", 1)[1])
+    if body.get("error") != "busybox_recovery_required" or (tmp / "helper-args").read_text().split() != ["ext-check", "now"]:
+        fail(f"unsafe BusyBox POST reached helper: {body}")
+
 
 # The console: the list comes from the last check, a test firmware channel and a
 # system package need a confirmation, the daily run starts from housekeeping.
@@ -288,6 +319,39 @@ if _sh.which("jq"):
         _v = {p["name"]: p["installed"] for p in _d.get("vward", [])}
         if list(_v) != _want or _v["jq"] != "1.8.1-1" or _v["curl"] != "8.11.0-1" or _v["cron"] is not None or _d.get("installed_count") != 3:
             raise SystemExit(f"EXT_UPDATE=FAIL: RED: VWARD's packages with their versions: {_v} {_d.get('installed_count')}")
+# #179: compare the actually executed Entware binary, not the SSH greeting or package DB alone.
+if _sh.which("busybox"):
+    with _tf.TemporaryDirectory() as _t:
+        _root = Path(_t); (_root / "opt/bin").mkdir(parents=True)
+        _bb = _root / "opt/bin/busybox"; _sh.copy2(_sh.which("busybox"), _bb); _bb.chmod(0o755)
+        (_root / "opt/bin/sh").symlink_to("busybox")
+        _actual = _sp.check_output([str(_bb), "--help"], text=True).splitlines()[0].split()[1].lstrip("v")
+        _db = _root / "status"; _db.write_text("Package: busybox\nVersion: 9.99.0-5\nStatus: install hold installed\n\n")
+        _e = _os.environ | {"REQUEST_METHOD": "GET", "QUERY_STRING": "action=ext-update-data", "VWARD_OPKG_STATUS": str(_db), "JQ": _sh.which("jq"), "VWARD_PROFILE_LIB": str(_root / "none"), "VWARD_ROOT_PREFIX": _t, "VWARD_EXT_STATE": str(_root / "ext")}
+        def _readbb():
+            _out = _sp.run(["sh", str(ROOT / "web/cgi-bin/api.cgi")], env=_e, capture_output=True, text=True, timeout=10).stdout.split("\n\n", 1)[-1]
+            return _js.loads(_out).get("busybox")
+        _b = _readbb()
+        if not _b or _b.get("state") != "mismatch" or _b.get("actual") != _actual or _b.get("package") != "9.99.0-5" or _b.get("held") is not True: fail(f"BusyBox actual/OPKG mismatch not reported: {_b}")
+        _db.write_text(f"Package: busybox\nVersion: {_actual}-6\nStatus: install hold installed\n\n")
+        _b = _readbb()
+        if _b.get("state") != "version_match" or _b.get("held") is not True: fail(f"matching upstream version: {_b}")
+        import hashlib
+        if _b.get("sha256") != hashlib.sha256(_bb.read_bytes()).hexdigest() or _b.get("shell_ok") is not True: fail(f"binary and shell check: {_b}")
+        _bb.chmod(0o777)
+        if _readbb().get("actual") is not None: fail("replaceable executable invoked")
+        _bb.chmod(0o755)
+
+        _db.write_text(f"Package: busybox\nVersion: {_actual}-6\nStatus: install ok installed\n\n")
+        _b = _readbb()
+        if _b.get("held") is not False or _b.get("state") != "version_match": fail(f"not-held status: {_b}")
+        _db.write_text(f"Package: busybox\nVersion: {_actual}-6\nVersion: 9.99.0-5\nStatus: install hold installed\n\n")
+        if _readbb().get("state") != "unverified": fail("ambiguous package version accepted")
+        _db.write_text(f"Package: busybox\nVersion: {_actual}-6\nStatus: install hold installed\n\n")
+        _bb.write_text("#!/bin/sh\nexit 139\n"); _bb.chmod(0o755)
+        _b = _readbb()
+        if _b.get("state") != "unverified" or _b.get("actual") is not None: fail(f"crashed binary must not be reported healthy: {_b}")
+        if not _db.read_text().endswith("Status: install hold installed\n\n"): fail("read-only BusyBox check modified package state")
 _js_src = (ROOT / "web/assets/vward-console.js").read_text(encoding="utf-8")
 _pg = _js_src[_js_src.index("  'u-opkg'() {"):_js_src.index("  'u-vward'() {")]
 for _need in ("panel('Пакеты VWARD'", "panel('Действия', '<div class=\"panel-actions\">' + extCheckBtn('Проверить обновления')", "['Проверено',", "['Обновления',"):

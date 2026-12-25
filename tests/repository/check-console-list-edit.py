@@ -24,6 +24,7 @@ RUNNING = "\n".join([
     "    include video.example", "    include cdn.example", "    exclude music.video.example", "!",
     "object-group fqdn domain-list0", "    include my.example", "!",
     "object-group fqdn domain-list7", "    include svc.example", "!",
+    "object-group fqdn DetachedManual", "    include manual.example", "!",
     "object-group fqdn domain-list5", "    description \"video\"", "    include video.example", "    include extra.example", "!",
     "object-group fqdn AdaptiveAuto", "    include auto.example", "!",
     # fix.38.1: a list with no domain and a route (the owner's «Canva», 12.11.2026).
@@ -137,6 +138,35 @@ with tempfile.TemporaryDirectory() as tmp:
             fail(f"{args}: {run(*args)} != {want}")
     same = lambda: sorted(cfg.read_text().splitlines()) == sorted(RUNNING.splitlines())
 
+    # Explicit creation is routed only to the guarded Go writer. A missing
+    # core must NOT fall back to unverified native shell creation.
+    fake_core = tools / "vward-core"
+    fake_core.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" > '" + str(tmp / "core-call") + "'\nprintf 'RESULT=changed\\n'\n")
+    fake_core.chmod(0o755)
+    env["VWARD_CORE_BIN"] = str(fake_core)
+    if run("create", "NewList", "first.example.org") != "result=changed" or not (tmp / "core-call").read_text().strip().endswith("create NewList first.example.org") or not same():
+        fail("creation routing to guarded Go writer")
+    env["VWARD_CORE_BIN"] = str(tmp / "absent-core")
+    if run("create", "OtherList", "first.example.org") != "error=core_failed" or not same():
+        fail("creation must fail closed with missing guarded writer")
+    if run("delete", "DetachedManual") != "error=core_failed" or run("clear", "DetachedManual") != "error=core_failed" or not same():
+        fail("detached list delete/clear must not fall through without core")
+    r = subprocess.run(["sh", str(HELPER), "list-domain", "add", "DetachedManual", "another.example"], env=env, text=True, capture_output=True)
+    if not r.stdout.strip().endswith("error=core_failed") or not same():
+        fail("detached membership must not fall through without core")
+    env["VWARD_CORE_BIN"] = str(fake_core)
+    if run("delete", "DetachedManual") != "result=changed" or not (tmp / "core-call").read_text().strip().endswith("--detached delete DetachedManual") or not same():
+        fail("detached list delete must explicitly use guarded writer")
+    r = subprocess.run(["sh", str(HELPER), "list-domain", "add", "DetachedManual", "another.example"], env=env, text=True, capture_output=True)
+    if not r.stdout.strip().endswith("result=changed") or not (tmp / "core-call").read_text().strip().endswith("--detached add DetachedManual another.example") or not same():
+        fail("detached membership must explicitly use guarded writer")
+    if run("move", "DetachedManual", "DetachedDestination", "manual.example") != "result=changed" or not (tmp / "core-call").read_text().strip().endswith("--detached move DetachedManual DetachedDestination manual.example") or not same():
+        fail("move must dispatch guarded two-phase writer")
+    env["VWARD_CORE_BIN"] = str(tmp / "absent-core")
+    if run("move", "DetachedManual", "DetachedDestination", "manual.example") != "error=core_failed" or not same():
+        fail("move must not fall through to shell without guarded writer")
+    del env["VWARD_CORE_BIN"]
+
     # A refused step: everything back as it was.
     Path(str(cfg) + ".fail").write_text("no object-group fqdn domain-list4\n")
     if run("delete", "domain-list4") != "error=router_rejected" or not same():
@@ -181,7 +211,8 @@ with tempfile.TemporaryDirectory() as tmp:
     if len(copies) != 1:
         fail(f"one copy before the first list change of the day, none after it: {sorted(p.name for p in copies)}")
     API = (ROOT / "web/cgi-bin/api.cgi").read_text()
-    if 'list) set -- "$OP" "$ACT" "$TARGET"; case "$ACT" in clear) REQUIRED=LIST_CLEAR ;; merge) set -- "$OP" "$ACT" "$TARGET" "$VALUE"; REQUIRED=LIST_MERGE ;; *) REQUIRED=LIST_DELETE ;; esac ;;' not in API:
-        fail("the API asks for a confirmation")
+    for required in ('REQUIRED=LIST_MOVE','REQUIRED=LIST_CLEAR','REQUIRED=LIST_MERGE','REQUIRED=LIST_DELETE'):
+        if required not in API:
+            fail("the API asks for confirmation: " + required)
 
 print("CONSOLE_LIST_EDIT=PASS")

@@ -101,8 +101,14 @@ prepare_config()
 {
     [ -r "$VWARD_PROFILE_LIB" ] && [ -r "$TEMPLATE" ] || return 1
     . "$VWARD_PROFILE_LIB"
-    vward_profile_load || return 1
-    mkdir -p /opt/var/run/vward || return 1
+    if command -v vward_console_bind_values >/dev/null 2>&1; then
+        CB=$(vward_console_bind_values) || return 1
+        VWARD_LAN_ADDRESS=${CB% *} VWARD_CONSOLE_PORT=${CB##* }
+    else
+        # Older library during an update: do not relax its profile check.
+        vward_profile_load || return 1
+    fi
+    mkdir -p "${CONF%/*}" || return 1
     TMP="$CONF.new.$$"
     sed -e "s/@VWARD_CONSOLE_BIND@/$VWARD_LAN_ADDRESS/g" \
         -e "s/@VWARD_CONSOLE_PORT@/$VWARD_CONSOLE_PORT/g" \

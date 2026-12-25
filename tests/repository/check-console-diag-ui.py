@@ -25,7 +25,7 @@ if "Проверка выполняется" not in js or "diagRunNote() +" not 
 if "'выключено: ' + n :" in js or "off.join(', ')" not in js:
     fail("«Управление» must name the switched-off components")
 # Smart DNS (01.11): a server that does not answer is said so; «Убрать свой сервер» tells what was cleared.
-if "sd.alive === 'no'" not in js or "Smart DNS не отвечает" not in js:
+if "sd.alive === 'no'" not in js or "DoH не отвечает" not in js:
     fail("the Panel must say that the Smart DNS server does not answer")
 if "в Keenetic строк ' + (c.keenetic || 0)" not in js or "Убирать нечего" not in js:
     fail("«Убрать свой сервер» must report what was cleared, and say when there was nothing")
@@ -52,6 +52,7 @@ if 'Автоподбор его не берёт' not in src or src.count('ip: tr
     fail("the sources page must say what each source is for, as the core of fix.39.2 uses them")
 at = js.index('  const status = s => {', js.index('function aiPage()'))
 status = js[at:js.index('\n  };', at)+5]
+scope_helpers = js[js.index('const DOH_MODES = '):js.index('function dohScopeEditor(')]
 at = js.index('function aiSlider(')
 slider = js[at:js.index('\n}', at)+2]
 # The owner's «Smart DNS» switch (08.11) the slider reads; S.ai has no smartdns_enabled here (on).
@@ -67,7 +68,7 @@ const AICHK={},SVC_VERDICT={},aiPrev={}; const AIBUSY=null;
 const AI_VIA=[['vpn','VPN'],['dns','Smart DNS'],['isp','Провайдер']];
 const wayName={vpn:'VPN',dns:'Smart DNS',isp:'Провайдер'};
 let sdDown=false,sdServerDown=false,sdReason='';
-'''+status+'\n'+slider+'''
+'''+scope_helpers+'\n'+status+'\n'+slider+'''
 assert(status({id:'s',via:'vpn',selected:'vpn'}).includes('VPN · не проверен'));
 // Owner 16.11.2026: while a check runs only the button's icon turns - no «проверяется…» line; the
 // line keeps what it said before (the card does not jump), empty before the first check.
@@ -84,11 +85,11 @@ delete AICHK.s; sdDown=true; sdServerDown=true;
 for(const why of ['сервер не отвечает','сервер не настроен','ответ сервера не подтверждён']) {
   sdReason=why;
   text=status({id:'s',via:'dns',selected:'dns'});
-  assert(text.includes('Smart DNS · '+why) && text.includes('dot crit'));
+  assert(text.includes('DoH · '+why) && text.includes('dot crit'));
   text=aiSlider('s','vpn','service',false,true,why);
   const dns=text.match(/<button[^>]*data-ai-via="dns"[^>]*>/)[0];
   assert(dns.includes(' disabled') && dns.includes('title="'+why+'"'));
-  assert(text.includes('Smart DNS: '+why));
+  assert(text.includes('DoH: '+why));
   for(const way of ['vpn','isp'])
     assert(!text.match(new RegExp('<button[^>]*data-ai-via="'+way+'"[^>]*>'))[0].includes(' disabled'));
 }
@@ -102,13 +103,32 @@ if r.returncode:
 # consume its width. Render the real card template, then inspect semantic DOM.
 at=js.index('  const row = s =>',js.index('function aiPage()'))
 card=js[at:js.index('  // Smart DNS first:',at)]
+# Keep the real service-title and route-source helpers in the isolated renderer.
+# The shared layout and routing inputs below are fixtures, not a second copy of the card.
+card_helpers = js[js.index('const AI_SITES = {'):js.index('function aiPage()')]
+esc_helper = re.search(r'^const esc = .*$', js, re.M).group()
 prepared_note=re.search(r'^function routingOutcomeNote\(o\) \{.*?^\}\n',js,re.M|re.S).group()
 markup=subprocess.check_output(['node','-e', '''
-const esc=String,AICHK={},AIRES={},tuns=[],sdDown=false,sdReason='';
+const assert=require('node:assert/strict');
+const AICHK={},AIRES={},tuns=[],sdDown=false,sdReason='',S={},sd={};
+const fmtInt=String,tunLabel=String;
+const ico=(name, cls)=>'<span class="'+cls+'" data-icon="'+name+'"></span>';
+const kv=rows=>'<dl>'+rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')+'</dl>';
 const status=()=>'<span class="stat">Длинный статус сервиса с подробной причиной</span>';
 const btn=(a,i,t,c,x)=>'<button '+x+'>'+t+'</button>';
 const busyBtn=()=>false,aiSlider=()=>'',aiReferenceChoice=()=>'',detail=()=>'';
-'''+prepared_note+card+'''console.log(row({id:'canva',title:'Canva',domain:'canva.example',selected:'vpn',via:'vpn'}));'''],text=True)
+'''+esc_helper+'\n'+card_helpers+prepared_note+card+'''
+const svc={id:'canva.com',title:'Canva',domain:'canva.com',selected:'vpn',via:'vpn'};
+const markup=row({...svc,paths:[{group:'AdaptiveAuto',route:'ISP'}]});
+assert(markup.includes('href="https://www.canva.com/"') && markup.includes('rel="noopener noreferrer"'));
+assert(markup.includes('data-icon="aiCanva"') && markup.includes('data-icon="external"'));
+assert(markup.includes('<details class="ai-route-sources">') && markup.includes('data-icon="chevron"'));
+assert(markup.includes('Автоподбор доменов') && markup.includes('Провайдер'));
+const noPaths=row({...svc,id:'other',title:'<Сервис>',url:'https://other.example/',paths:[null,{}]});
+assert(noPaths.includes('<b>&lt;Сервис&gt;</b>') && !noPaths.includes('href='));
+assert(!noPaths.includes('ai-route-sources'));
+console.log(markup);
+'''],text=True)
 class Card(HTMLParser):
     def __init__(self):super().__init__();self.stack=[];self.parents={}
     def handle_starttag(self,tag,attrs):
@@ -129,6 +149,31 @@ if "if (id === 'awg' && S.awg && !S.awg.installed) return [b('install', 'primary
 cc = js[js.index("function compCard("):js.index("const TUN_TYPE =")]
 if "f.installed ? [['Автопроверка обновлений'" not in cc or "mgmtNote(" not in cc or "(f.installed ? loadError(['status']) : '')" not in cc:
     fail("a not installed package: state, source, use and «Управление» only, no data warning")
-if "fix.3" in js[js.index("function soonPanel("):js.index("function soonPanel(") + 600] or "<span class=\"tag soon\">скоро</span>" not in js:
-    fail("«В разработке» shows «скоро», not a fix number")
+# Feature readiness is independent of the router's live health. One renderer,
+# no redundant “soon” chips, and no active send action for deferred telemetry.
+mark = re.search(r"^function maturityTag\(state\) \{.*?^\}\n", js, re.M | re.S)
+if not mark:
+    fail("shared feature maturity label missing")
+if "opts.beta" in js or "beta: true" in js or 'class="tag soon"' in js:
+    fail("legacy divergent maturity labels remain")
+start = js.index('const SOON = {')
+planned = js[start:js.index('// Observation mode', start)]
+report = re.search(r"^function localReportPanel\(\) \{.*?^\}\n", js, re.M | re.S).group()
+if "maturityTag('preview')" not in js[js.index('function portableBackups('):js.index('async function portableLoadLists(')]:
+    fail("read-only import preview must be labeled")
+r = subprocess.run(['node', '-e', "const assert=require('node:assert/strict'); const esc=String; " + mark.group() + planned + report + """
+const panel=(title,body,opt={})=>`<section><h2>${title}</h2>${maturityTag(opt.maturity)}${body}</section>`;
+const btn=(a,b,c)=>`<button>${c}</button>`;
+const LOCAL_REPORT_BUSY=false;
+for (const [k,v] of [['beta','Бета'],['development','В разработке'],['preview','Предпросмотр']]) {
+  const h=maturityTag(k); assert(h.includes('class="tag ') && h.includes('>'+v+'</span>'));
+}
+for(const k of ['ready','unknown','__proto__',undefined]) assert.equal(maturityTag(k),'');
+for(const key of ['system','vless']) { const h=soonPanel(key); assert(h && (h.match(/В разработке/g)||[]).length===1 && !h.includes('>скоро<')); }
+assert.equal(soonPanel('unused'),'');
+const h=localReportPanel(); assert(h.includes('Сохранить диагностику') && h.includes('Отправка диагностики') && h.includes('Сервер приёма отчётов пока не подключён'));
+assert.equal((h.match(/В разработке/g)||[]).length,1); assert.equal((h.match(/ disabled/g)||[]).length,3);
+"""],capture_output=True,text=True)
+if r.returncode:
+    fail('feature maturity render: ' + r.stderr[-1000:])
 print("CONSOLE_DIAG_UI=PASS")

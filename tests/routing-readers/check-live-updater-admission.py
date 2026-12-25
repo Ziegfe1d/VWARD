@@ -149,7 +149,7 @@ for old_child in (True,False):
         prefix,state=installed(f)
         pause=f.p/'marker-paused';resume=f.p/'marker-resume';held=f.p/'new-edit-held'
         fault='''IFS=' ' read -r fixture_pid _ < /proc/self/stat || exit 96
-printf '%s\\n' "$fixture_pid" > "$PAUSED"
+printf '%s\\n' "$fixture_pid" > "$PAUSED.tmp" && mv "$PAUSED.tmp" "$PAUSED" || exit 96
 while [ ! -f "$RESUME" ]; do sleep .02; done
 '''
         publish=function_source(UPDATER/'vward-update-common-base.sh','vu_barrier_request_publish')

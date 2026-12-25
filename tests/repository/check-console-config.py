@@ -486,6 +486,14 @@ with tempfile.TemporaryDirectory() as tmp:
             elif cur == name and line.split()[:1] == [k]:
                 out.append(line.split()[1])
         return out
+    # This fixture deliberately lacks a Go core and a saved-flash readback.
+    # Detached list mutation must fail closed; the legacy mode is tested only
+    # after adding the actual existing native route that makes it applicable.
+    before_list_edit = cfg.read_bytes()
+    run("list-domain", "add", "domain-list1", "YTimg.com", expect="error=core_failed", rc=1)
+    if cfg.read_bytes() != before_list_edit:
+        fail("an unverified detached-list fallback wrote to the router")
+    cfg.write_text(cfg.read_text() + "dns-proxy\n    route object-group domain-list1 Wireguard0 auto\n!\n")
     run("list-domain", "add", "domain-list1", "YTimg.com", expect="result=changed", rc=0)
     if kind("domain-list1", "include") != ["youtube.com", "ytimg.com"]:
         fail(f"list add: {kind('domain-list1', 'include')}")
@@ -518,13 +526,16 @@ with tempfile.TemporaryDirectory() as tmp:
         "VWARD_DEVICE_CONFIG=${VWARD_DEVICE_CONFIG:-" + str(devconf) + "}\nVWARD_DEVICE_MAP_CACHE=" + str(tmp / "map.cache") + "\n"
         "vward_profile_load(){ VWARD_TUNNEL_INTERFACE=Wireguard0; VWARD_TUNNEL_DEVICE=nwg0;"
         " [ -n \"${VWARD_POLICY_GROUP:-}\" ] || VWARD_POLICY_GROUP=$(awk -F= '$1==\"VWARD_POLICY_GROUP\"{print $2}' \"$VWARD_DEVICE_CONFIG\"); }\n")
-    cfg.write_text(cfg.read_text() + "dns-proxy\n    route object-group domain-list1 Wireguard0 auto\n    route object-group MyVPN nwg0 auto\n"
-                   "    route object-group AdaptiveAuto Wireguard0 auto\n    route object-group Other ISP auto\n!\n")
+    cfg.write_text(cfg.read_text() + "dns-proxy\n    route object-group MyVPN nwg0 auto\n"
+                   "    route object-group AdaptiveAuto Wireguard0 auto\n    route object-group Other ISP auto\n!\n"
+                   "ip policy CustomVPN\n    dns-proxy\n        route object-group policy-only Wireguard0 auto reject\n    !\n!\n"
+                   "object-group fqdn policy-only\n    include policy-only.example\n!\n")
     genv = env | {"VWARD_PROFILE_LIB": str(gprofile), "VWARD_DEVICE_CONFIG": str(devconf)}
     def grun(*args):
         r = subprocess.run(["sh", str(HELPER), *args], env=genv, text=True, capture_output=True)
         return r.returncode, (r.stdout.strip().splitlines() or [""])[-1]
-    for bad, want in (("Other", (1, "error=group_not_routed")), ("AdaptiveAuto", (64, "error=invalid_value")),
+    for bad, want in (("Other", (1, "error=group_not_routed")), ("policy-only", (1, "error=group_not_routed")),
+                      ("AdaptiveAuto", (64, "error=invalid_value")),
                       ("x;y", (64, "error=invalid_value")), ("missing", (1, "error=group_not_routed"))):
         if grun("policy-group", bad) != want:
             fail(f"policy-group {bad}: {grun('policy-group', bad)}")

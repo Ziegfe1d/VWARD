@@ -58,7 +58,11 @@ for case in ('retarget', 'refresh-failure', 'save-failure', 'capacity', 'rollbac
 with tempfile.TemporaryDirectory() as d:
     s = Services(Path(d))
     s.cfg.write_text(s.cfg.read_text() + 'interface OpkgTun1\n!\n')
-    r = s.run('service', 'on', 'claude.ai', 'OpkgTun1')
+    # Construct an older legacy group first; a NEW explicitly pinned OpkgTun
+    # service now takes the independent exclusive bootstrap path.
+    r = s.run('service', 'on', 'claude.ai', 'auto')
+    assert r.returncode == 0, r.stdout
+    r = s.run('service', 'tunnel', 'claude.ai', 'OpkgTun1')
     assert r.returncode == 0, r.stdout
     before = s.cfg.read_text().replace('domain-list0 OpkgTun1 auto', 'domain-list0 OpkgTun1').replace(
         '    include claude.ai\n', '    include claude.ai\n    include learned.example\n')

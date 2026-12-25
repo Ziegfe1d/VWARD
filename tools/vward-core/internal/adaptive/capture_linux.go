@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"syscall"
+	"time"
 )
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
@@ -30,7 +31,11 @@ var dnsFilter = []syscall.SockFilter{
 }
 
 // Capture: a packet socket that receives the devices' DNS queries only.
-type Capture struct{ fd int }
+type Capture struct {
+	fd      int
+	ifIndex int
+	origins captureOriginGuard
+}
 
 // OpenCapture on dev (the LAN bridge).
 func OpenCapture(dev string) (*Capture, error) {
@@ -59,20 +64,31 @@ func OpenCapture(dev string) (*Capture, error) {
 		syscall.Close(fd)
 		return nil, fmt.Errorf("receive timeout: %w", err)
 	}
-	return &Capture{fd: fd}, nil
+	c := &Capture{fd: fd, ifIndex: ifi.Index, origins: captureOriginGuard{load: func() (*captureSelfInventory, error) { return readCaptureSelfInventory(ifi.Index) }}}
+	// This is a local kernel inventory only. While it cannot be verified,
+	// the passive capture drains packets without producing route evidence.
+	c.origins.refresh(time.Now())
+	return c, nil
 }
 
 // Next: the next asked name; "" on a timeout (1 s) or a packet that is not a query.
 func (c *Capture) Next(buf []byte) (string, error) {
-	n, _, err := syscall.Recvfrom(c.fd, buf, 0)
+	n, sender, err := syscall.Recvfrom(c.fd, buf, 0)
 	if err != nil {
 		if err == syscall.EAGAIN || err == syscall.EINTR {
+			// Refresh on the existing one-second receive timeout; no new poller.
+			c.origins.refresh(time.Now())
 			return "", nil
 		}
 		return "", err
 	}
-	return queryName(buf[:n]), nil
+	link, _ := sender.(*syscall.SockaddrLinklayer)
+	return c.admitPacket(buf[:n], link, time.Now()), nil
 }
+
+// OriginReady is observed only by the sequential capture reader, to report
+// inventory hold/recovery without an extra polling goroutine.
+func (c *Capture) OriginReady() bool { return c.origins.self != nil }
 
 // Close the socket.
 func (c *Capture) Close() { syscall.Close(c.fd) }

@@ -223,11 +223,30 @@ func desired(cur *ndm.Model, op Op, want plan.Desired, allow map[string]bool) (p
 
 // Run reads the router, plans and executes one operation.
 func Run(r exec.Router, j *journal.Journal, op Op, now time.Time) (*Result, error) {
+	return runList(r, j, op, now, false)
+}
+
+// RunRouted prevents a concurrent removal of the last route from turning an
+// ordinary panel edit into an unguarded detached-list operation.
+func RunRouted(r exec.Router, j *journal.Journal, op Op, now time.Time) (*Result, error) {
+	return runList(r, j, op, now, true)
+}
+func runList(r exec.Router, j *journal.Journal, op Op, now time.Time, mustRoute bool) (*Result, error) {
 	res := &Result{Op: fmt.Sprintf("panel-%d-%s", now.UnixNano(), op.Kind)}
 	cur, err := r.Read([]string{"groups", "routes"})
 	res.Reads++
 	if err != nil {
 		return nil, fmt.Errorf("read: %w", err)
+	}
+	requireRoute := func(m *ndm.Model) error {
+		if m == nil || !m.Read["routes"] || (len(m.RoutesOf(op.Group)) == 0 || op.Kind == "merge" && len(m.RoutesOf(op.Src)) == 0) {
+			return fmt.Errorf("detached list requires independent saved proof")
+		}
+		return nil
+	}
+	if mustRoute && requireRoute(cur) != nil {
+		res.State, res.Why = "refused", "detached list requires independent saved proof"
+		return res, nil
 	}
 	want, err := Desired(cur, op)
 	if err != nil {
@@ -258,7 +277,12 @@ func Run(r exec.Router, j *journal.Journal, op Op, now time.Time) (*Result, erro
 		res.State, res.Why = "blocked", err.Error()
 		return res, nil
 	}
-	er, err := exec.Run(r, j, res.Op, cur, p)
+	opt := exec.Options{}
+	if mustRoute {
+		opt.BeforeWriteRead = []string{"routes"}
+		opt.BeforeWrite = requireRoute
+	}
+	er, err := exec.RunWith(r, j, res.Op, cur, p, opt)
 	if er != nil {
 		res.Reads += er.Reads
 		res.Batches += er.Batches

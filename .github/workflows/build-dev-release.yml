@@ -57,6 +57,8 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox
 
+      - uses: ./.github/actions/v1-gzip-host
+
       - name: Validate repository
         shell: bash
         run: |
@@ -83,6 +85,10 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin beta:refs/remotes/origin/beta || echo "beta branch unavailable: minimal seed"
           tests/updater/run-release-rehearsal.sh
+
+      - name: Install emulators for component version readback
+        if: github.event_name == 'workflow_dispatch'
+        run: sudo apt-get install -y qemu-user-static
 
       - name: Prepare and stage signed dev feed
         if: github.event_name == 'workflow_dispatch'

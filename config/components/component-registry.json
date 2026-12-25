@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "platform": "VWARD Platform",
-  "platform_version": "0.2.0-rc.2.fix.39.31",
+  "platform_version": "0.2.0-rc.2.fix.40",
   "component_version_policy": "platform-release",
   "components": [
     {
@@ -195,6 +195,7 @@
       "runtime_targets": [
         "/opt/etc/init.d/S89vward-update-recovery",
         "/opt/bin/vward-housekeeping.sh",
+        "/opt/bin/vward-busybox-recover.sh",
         "/opt/bin/vward-cron-supervisor.sh",
         "/opt/bin/vward-dns-media.sh",
         "/opt/share/vward/dns-media/domains.txt",

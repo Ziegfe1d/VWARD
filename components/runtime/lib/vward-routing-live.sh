@@ -558,7 +558,7 @@ vrl_map_prepare() {
         vrb_data_ancestry "$vrl_mp_map" || return 75
         vrl_cold_map_bind || return 75
         vrl_mp_map=$(vrl_legacy_source map) || return 75
-        (vward_device_map >/dev/null) || return 75
+        vward_device_map_private >/dev/null || return 75
     fi
     [ -f "$vrl_mp_map" ] && [ ! -L "$vrl_mp_map" ] && [ -O "$vrl_mp_map" ] && [ -r "$vrl_mp_map" ] || return 75
     # Public interface-map data may be0644; other users cannot supply its bytes.

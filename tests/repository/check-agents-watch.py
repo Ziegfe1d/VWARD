@@ -23,7 +23,7 @@ read = lambda p: (ROOT / p).read_text(encoding="utf-8")
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     conf, prop = tmp / "etc/agents.conf", tmp / "proposed.tsv"
-    env = {"PATH": "/usr/bin:/bin", "VWARD_AGENTS_CONF": str(conf), "VWARD_PROPOSED": str(prop)}
+    env = {"PATH": "/usr/bin:/bin", "VWARD_ROOT_PREFIX": str(tmp), "VWARD_AGENTS_CONF": str(conf), "VWARD_PROPOSED": str(prop)}
 
     def sh(script):
         r = subprocess.run(["sh", "-c", f'. "{LIB}"; {script}'], env=env, text=True, capture_output=True, timeout=30)
@@ -124,7 +124,7 @@ const ctrlRow = () => '', sw = () => '', cfgOk = () => true, modeSlider = () => 
 const kv = () => '<button data-q>Подсказка</button>';
 const panel = (title, body, options) => '<section title="' + title + '">' + (options?.desc || '') + body + '</section>';
 const AGENT_LOCKED = [], AGENT_ACTIONS_SHOWN = false;
-""" + catalog + "\nconst pages = {\n" + view + "};\n" + """
+""" + js[js.index("function agentGroupMode"):js.index("// «Песочница | Вкл»")] + catalog + "\nconst pages = {\n" + view + "};\n" + """
 function scenarios() {
   const page = pages['d-agents']();
   const block = page.match(/<section title="Сценарии агентов">([\\s\\S]*?)<\\/section>/);

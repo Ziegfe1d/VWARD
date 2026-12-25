@@ -177,6 +177,7 @@ with Fixture() as f:
     lib = (ROOT/'components/ads-privacy-guard/lib/vward-ads-privacy-common.sh').read_text()
     patched = agh/'lib.sh'; patched.write_text(lib.replace('case "$ads_auth_meta" in "0 -rw-------"', f'case "$ads_auth_meta" in "{os.getuid()} -rw-------"'))
     aenv = dict(env, VWARD_ADS_LIB=str(patched), VWARD_ADS_ETC=str(etc), VWARD_ADS_STATE=str(agh/'state'), VWARD_ADS_LOG_DIR=str(agh/'log'),
+                VWARD_ADS_BACKUP_ROOT=str(agh/'backups'), VWARD_ADS_CONTROL_LOCK=str(agh/'control.lock'),
                 VWARD_ADS_JQ=shutil.which('jq'), VWARD_ADS_CURL=str(curl), VWARD_ADS_AGH_AUTH_FILE=str(auth),
                 AGH_API_BASE='http://192.0.2.1:3001/control', VWARD_ROOT_PREFIX=str(agh/'root'),
                 VWARD_ADMISSION_LIB=str(ROOT/'components/runtime/lib/vward-runtime-admission.sh'), TMPDIR=str(agh))
@@ -196,7 +197,7 @@ with Fixture() as f:
                            env=dict(aenv, VWARD_AGH_RECOVERY_DIR=str(rec)), text=True, capture_output=True)
         now = base/'agh-now'; agh_image(now)
         assert sh('vward_journal_finish "$1" op-1 "$2"', j, now).returncode == 0
-        assert state(j) == want, (edit, state(j), r.stdout)
+        assert state(j) == want, (edit, state(j), r.returncode, r.stdout, r.stderr)
         if edit:   # the user's row survives, the evidence is kept, the gate stays closed
             assert '[/user.example/]https://u.example/q' in json.loads(st.read_text())['up'] and gate(j) == 75
             assert (rec/'dns.before.json').is_file() and (j/'op-1/pre').is_file()

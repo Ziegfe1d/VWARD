@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Routed domains are resolved through Keenetic's DNS, so its routes learn them.
-
-Stand-ins for ndmc (Keenetic's running-config) and curl (AdGuard Home's API)
-keep the router in a JSON file.  The AdGuard Home stand-in enforces the one rule
-that matters: a row sending domains to Keenetic's DNS may exist only while the
-router's own client (with servers of its own) exists, or queries would loop.
+"""Regression: legacy reverse relay may trigger proxy-loop even with the dedicated
+client and a successful pre-insertion probe. Exercise actual production script
+with bounded, complete native frames and an independent API state model.
+Never recreate the known loop; only exact corroborated old row is removable.
 """
 
 import json
@@ -43,14 +41,27 @@ def check():
         st.setdefault("violations", []).append(method + " " + path)
 def save(obj=None):
     check(); p.write_text(json.dumps(st))
-    Path(out).write_text(json.dumps(obj) if obj is not None else "OK"); sys.exit(0)
+    reply = json.dumps(obj) if obj is not None else "OK"
+    if path == "dns_info" and st.get("multi_doc"): reply += "\n" + reply
+    Path(out).write_text(reply); sys.exit(0)
 if path == "dns_info" and method == "GET":
-    save({"upstream_dns": st["upstream_dns"], "bootstrap_dns": ["9.9.9.10"], "upstream_mode": "parallel"})
+    st["reads"] = st.get("reads", 0) + 1
+    if st.get("race") and st["reads"] == 2:
+        st["upstream_dns"].append("https://owner-added.example/dns-query")
+    save({"upstream_dns": st["upstream_dns"], "upstream_dns_file":st.get("upstream_dns_file", ""), "bootstrap_dns": ["9.9.9.10"], "upstream_mode": "parallel"})
 if path == "clients" and method == "GET":
     save({"clients": st["clients"] or None, "auto_clients": []})
 if method != "POST": sys.exit(22)
 if path == "dns_config":
-    st["upstream_dns"] = body["upstream_dns"]; save()
+    if st.get("reject_post"):
+        p.write_text(json.dumps(st)); sys.exit(22)
+    st["upstream_dns"] = body["upstream_dns"]
+    if any(ours(r) for r in st["upstream_dns"]):
+        st["keenetic_dns"] = False
+        st["chain_down"] = True
+    if st.get("lost_ack"):
+        p.write_text(json.dumps(st)); sys.exit(22)
+    save()
 if path == "cache_clear": st["cache_clears"] = st.get("cache_clears", 0) + 1; save()
 if path == "test_upstream_dns":
     ok = not st.get("chain_down") and any(c["name"] == "Keenetic DNS (VWARD)" for c in st["clients"])
@@ -76,6 +87,7 @@ cat "$FAKE_RC"
 '''
 
 FAKE_PROFILE = r'''
+. "$REAL_PROFILE"
 vward_profile_load() {
     VWARD_LAN_ADDRESS=192.168.1.1
     VWARD_LAN_SUBNET=192.168.1.0/24
@@ -134,6 +146,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "VWARD_ADS_DEVICE_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_NDMC": str(bindir / "ndmc"),
         "VWARD_ROUTE_DNS_STATUS": str(status), "VWARD_ROUTE_DNS_LOCK": str(tmp / "route-dns.lock"),
         "FAKE_AGH": str(agh), "FAKE_RC": str(rc), "FAKE_AGH_YAML": str(tmp / "agh.yaml"),
+        "REAL_PROFILE": str(ROOT / "components/runtime/lib/vward-device-profile.sh"),
+        "VWARD_ADS_CONTROL_LOCK": str(tmp / "control.lock"),
         "VWARD_ROOT_PREFIX": str(tmp / "root"), "TMPDIR": str(tmp),
         "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
     }
@@ -159,120 +173,99 @@ with tempfile.TemporaryDirectory() as tmp:
     def ours():
         return [r for r in S()["upstream_dns"] if r.endswith("]192.168.1.1:53")]
 
+    frame = "! $$$ Model: Fixture\nsystem\n!\ninterface ISP\n!\n" + RC_VIA_AGH + RC_REST
+    own_client = {"name": CLIENT, "ids": ["127.0.0.1", "192.168.1.1"], "upstreams": BASE,
+                  "use_global_settings": True, "upstreams_cache_enabled": True, "upstreams_cache_size": 1048576}
+    user_client = {"name": "owner", "ids": ["192.168.1.139"], "upstreams": ["9.9.9.9"]}
     for shell in shells:
-        tag = shell[0]
-        status.unlink(missing_ok=True)
-        (etc / "route-dns.enabled").unlink(missing_ok=True)
-        rc.write_text(RC_VIA_AGH + RC_REST)
-        # Off by default: rows left by an earlier version go at the first tick.
-        agh.write_text(json.dumps({"upstream_dns": BASE[:2] + ["[/ggpht.com/]192.168.1.1:53"] + BASE[2:],
-                                   "clients": [{"name": CLIENT, "ids": ["127.0.0.1", "192.168.1.1"], "upstreams": BASE}]}))
-        r = run("tick", shell)
-        if ours() or client() or st()["result"] != "off" or "enabled=0" not in run("status", shell).stdout:
-            fail(f"{tag} default must be off and clean up: {r.stdout} {S()['upstream_dns']}")
-        (etc / "route-dns.enabled").write_text("")
-        # The router as left by the manual test: one row and the client already there.
-        agh.write_text(json.dumps({
-            "upstream_dns": BASE[:2] + ["[/ggpht.com/]192.168.1.1:53"] + BASE[2:],
-            "clients": [{"name": "HONOR 600", "ids": ["192.168.1.139"]},
-                        {"name": CLIENT, "ids": ["127.0.0.1", "192.168.1.1"], "upstreams": BASE,
-                         "use_global_settings": True, "upstreams_cache_enabled": True, "upstreams_cache_size": 1048576}]}))
-
-        r = run("apply", shell)
-        if r.returncode != 0 or "ROUTE_DNS=OK" not in r.stdout:
-            fail(f"{tag} first apply: {r.returncode} {r.stdout} {r.stderr[-400:]}")
-        if S()["upstream_dns"] != BASE + [WANT_ROW]:
-            fail(f"{tag} rows: {S()['upstream_dns']}")
-        c = client()
-        if c["upstreams"] != BASE or sorted(c["ids"]) != ["127.0.0.1", "192.168.1.1"]:
-            fail(f"{tag} client: {c}")
-        s = st()
-        if (s["result"], s["domains"], s["skipped"]) != ("ok", "4", "1"):
-            fail(f"{tag} status: {s}")
-        if not S().get("cache_clears"):
-            fail(f"{tag} the cache must be cleared once the row changes")
-
-        # A tick right after: no call at all.
-        calls = len(S()["calls"])
-        run("tick", shell)
-        if len(S()["calls"]) != calls:
-            fail(f"{tag} tick within 5 minutes must not call AdGuard Home: {S()['calls'][calls:]}")
-
-        # Nothing changed: an apply reads, and writes nothing.
-        calls = len(S()["calls"])
-        r = run("apply", shell)
-        if [x for x in S()["calls"][calls:] if x.startswith("POST")]:
-            fail(f"{tag} unchanged apply wrote: {S()['calls'][calls:]}")
-
-        # The owner changes AdGuard Home's servers: the router's client follows.
-        s = S(); s["upstream_dns"] = ["https://dns.example/dns-query"] + s["upstream_dns"]; agh.write_text(json.dumps(s))
-        run("apply", shell)
-        if client()["upstreams"] != ["https://dns.example/dns-query"] + BASE or ours() != [WANT_ROW]:
-            fail(f"{tag} servers changed: {client()['upstreams']} {ours()}")
-
-        # A domain added to a routed group joins the row.
-        rc.write_text(RC_VIA_AGH + RC_REST.replace("    include clients3.google.com\n", "    include clients3.google.com\n    include new.example\n"))
-        run("apply", shell)
-        if ours() != [WANT_ROW.replace("googlevideo.com/", "googlevideo.com/new.example/")]:
-            fail(f"{tag} new domain: {ours()}")
-
-        # Keenetic's DNS stops asking AdGuard Home: the row goes, then the client.
-        rc.write_text(RC_REST)
-        r = run("apply", shell)
-        if ours() or client() or st()["result"] != "not_via_agh" or r.returncode != 0:
-            fail(f"{tag} not via AdGuard Home: {r.stdout} {ours()} {client()}")
-
-        # Back, but the chain does not answer: nothing of ours stays.
-        rc.write_text(RC_VIA_AGH + RC_REST)
-        s = S(); s["chain_down"] = True; agh.write_text(json.dumps(s))
-        r = run("apply", shell)
-        if ours() or client() or st()["result"] != "chain_failed" or r.returncode == 0:
-            fail(f"{tag} chain down: {r.stdout} {ours()} {client()}")
-        s = S(); s["chain_down"] = False; agh.write_text(json.dumps(s))
-
-        # Another client holds the router's address: left alone, no row.
-        s = S(); s["clients"].append({"name": "router by hand", "ids": ["192.168.1.1"]}); agh.write_text(json.dumps(s))
-        r = run("apply", shell)
-        if ours() or client() or st()["result"] != "client_conflict" or not any(c["name"] == "router by hand" for c in S()["clients"]):
-            fail(f"{tag} conflict: {r.stdout} {S()['clients']}")
-        s = S(); s["clients"] = [c for c in s["clients"] if c["name"] != "router by hand"]; agh.write_text(json.dumps(s))
-        run("apply", shell)
-        if ours() != [WANT_ROW] or not client():
-            fail(f"{tag} back on: {ours()}")
-
-        # AdGuard Home down: nothing changes, reported.
-        s = S(); s["down"] = True; agh.write_text(json.dumps(s))
-        r = run("apply", shell)
-        s = S(); s["down"] = False; agh.write_text(json.dumps(s))
-        if st()["result"] != "agh_unavailable" or ours() != [WANT_ROW]:
-            fail(f"{tag} AdGuard Home down: {r.stdout}")
-
-        # Switched off: the row first, then the client; a tick after that is free.
-        r = run("off", shell)
-        if ours() or client() or st()["result"] != "off" or "enabled=0" not in run("status", shell).stdout:
-            fail(f"{tag} off: {r.stdout} {ours()} {client()}")
-        if S()["upstream_dns"] != ["https://dns.example/dns-query"] + BASE:
-            fail(f"{tag} off must leave the owner's rows as they were: {S()['upstream_dns']}")
-        calls = len(S()["calls"])
-        run("tick", shell)
-        if len(S()["calls"]) != calls:
-            fail(f"{tag} tick while off must do nothing: {S()['calls'][calls:]}")
-        r = run("on", shell)
-        if ours() != [WANT_ROW] or not client():
-            fail(f"{tag} on: {r.stdout}")
-
-        # Keenetic's own DNS stops answering while the chain is on: it goes at once and the switch turns off.
-        s = S(); s["keenetic_dns"] = False; agh.write_text(json.dumps(s))
-        status.write_text(status.read_text().replace("ts=", "old_ts=", 1))
-        r = run("tick", shell)
-        if ours() or client() or st()["result"] != "dns_lost" or (etc / "route-dns.enabled").exists():
-            fail(f"{tag} Keenetic DNS lost: {r.stdout} {ours()} {client()}")
-        calls = len(S()["calls"])
-        run("tick", shell)
-        if len(S()["calls"]) != calls:
-            fail(f"{tag} after the automatic off a tick must do nothing")
-
-        if S().get("violations"):
-            fail(f"{tag} a row existed without the router's client: {S()['violations']}")
+        tag=shell[0]
+        flag=etc / "route-dns.enabled"
+        req=etc / "route-dns.requested"
+        def seed(rows=None, clients=None, native=frame, **opts):
+            status.unlink(missing_ok=True); flag.unlink(missing_ok=True); req.unlink(missing_ok=True)
+            rc.write_text(native)
+            agh.write_text(json.dumps({"upstream_dns": BASE if rows is None else rows,
+                                       "clients": [] if clients is None else clients,
+                                       "keenetic_dns": True, **opts}))
+        def posts():
+            return [x for x in S().get("calls", []) if x.startswith("POST")]
+        def expect(result):
+            assert st()["result"] == result, (tag, result, st(), S())
+        # RED on old production code: pre-insertion probe succeeds, then the row
+        # makes native DNS inaccessible, yet old on returns ROUTE_DNS=OK.
+        seed(); assert run("status",shell).returncode == 0 and not req.exists() and not status.exists() and not S().get("calls")
+        r=run("on", shell)
+        assert r.returncode != 0 and not posts() and S()["keenetic_dns"] and not ours(), (tag,r.stdout,S())
+        expect("legacy_loop_retired")
+        assert not flag.exists() and req.read_text()=="1\n" and "enabled=0" in run("status",shell).stdout and "requested=1" in run("status",shell).stdout
+        calls = len(S()["calls"]); run("tick",shell); assert len(S()["calls"]) == calls
+        # Existing exact generated row withdrawn, foreign DoH and device policy
+        # unchanged; no client recreation or deletion. A disabled path cannot
+        # resurrect it on reapply, tick, or explicit on.
+        seed(BASE+[WANT_ROW], [user_client,own_client]); flag.touch()
+        assert run("apply", shell).returncode == 0; expect("legacy_loop_retired")
+        assert S()["upstream_dns"] == BASE and S()["clients"] == [user_client,own_client]
+        assert not flag.exists() and req.read_text()=="1\n", "old fallback guard still present or owner intent lost"
+        assert posts() == ["POST dns_config", "POST cache_clear"]
+        calls = len(S()["calls"]); run("tick",shell); assert len(S()["calls"]) == calls
+        for op in ("apply", "on", "off"):
+            run(op,shell); assert S()["upstream_dns"] == BASE and posts() == ["POST dns_config", "POST cache_clear"]
+        expect("off"); assert not flag.exists() and req.read_text()=="0\n"
+        # Off-by-default migration handles an old owned row too.
+        seed(BASE+[WANT_ROW],[own_client]); assert run("tick",shell).returncode == 0; expect("off")
+        assert S()["upstream_dns"] == BASE
+        # Removal after native forward row was already inactivated.
+        seed(BASE+[WANT_ROW],[own_client],native=frame.replace(RC_VIA_AGH,"")); assert run("tick",shell).returncode == 0
+        assert S()["upstream_dns"] == BASE
+        # Foreign same-port row, stale generated scope, duplicate row, custom
+        # client or absent client/partial native snapshot: do not infer ownership.
+        for rows,clients,native in [
+          (BASE+["[/home.arpa/]192.168.1.1:53"],[own_client],frame),
+          (BASE+[WANT_ROW.replace("youtube.com/", "old.example/")],[own_client],frame),
+          (BASE+[WANT_ROW,WANT_ROW],[own_client],frame),
+          (BASE+[WANT_ROW],[{**own_client,"upstreams":["1.1.1.1"]}],frame),
+          (BASE+[WANT_ROW],[],frame),
+          (BASE+[WANT_ROW],[own_client],frame.rstrip().removesuffix("!")),
+        ]:
+            seed(rows,clients,native); flag.touch(); assert run("apply",shell).returncode != 0; expect("legacy_cleanup_hold")
+            assert S()["upstream_dns"] == rows and S()["clients"] == clients and not posts()
+            assert flag.exists() and req.read_text()=="1\n", "fallback must remain suppressed until cleanup is verified"
+        # Explicit off cannot report successful cleanup when the old effective
+        # guard remains and the AGH backend has no configured connection.
+        seed(BASE+[WANT_ROW],[own_client]); flag.touch(); auth.unlink()
+        base_url=env.pop("AGH_API_BASE")
+        try:
+            assert run("off",shell).returncode != 0; expect("not_connected")
+            assert flag.exists() and req.read_text()=="0\n" and not posts()
+        finally:
+            env["AGH_API_BASE"]=base_url; auth.write_text("admin:pw\n"); auth.chmod(0o600)
+        # A foreign row without any earlier effective flag is not an excuse
+        # to suppress unrelated fallback. A corroborated historical failed off
+        # can, however, leave the exact old row but no guard; protect that case.
+        seed(BASE+["[/home.arpa/]192.168.1.1:53"],[own_client]); assert run("apply",shell).returncode != 0
+        expect("legacy_cleanup_hold"); assert not flag.exists() and not req.exists() and not posts()
+        seed(BASE+[WANT_ROW],[own_client],reject_post=True); assert run("apply",shell).returncode != 0
+        expect("legacy_cleanup_hold"); assert flag.exists() and req.read_text()=="0\n" and posts()==["POST dns_config"]
+        # File-backed upstreams, concurrent edit before POST and actual backend
+        # rejection must preserve untouched/foreign state; never rollback by
+        # reinstating the dangerous row after a lost ACK.
+        seed(BASE+[WANT_ROW],[own_client],multi_doc=True)
+        assert run("apply",shell).returncode != 0 and not posts(); expect("legacy_cleanup_hold")
+        seed(BASE+[WANT_ROW],[own_client],upstream_dns_file="/user/upstreams")
+        assert run("apply",shell).returncode != 0 and not posts(); expect("legacy_cleanup_hold")
+        seed(BASE+[WANT_ROW],[own_client],race=True)
+        assert run("apply",shell).returncode != 0 and not posts(); expect("legacy_cleanup_hold")
+        assert S()["upstream_dns"] == BASE+[WANT_ROW,"https://owner-added.example/dns-query"]
+        seed(BASE+[WANT_ROW],[own_client],reject_post=True); flag.touch()
+        assert run("off",shell).returncode != 0; expect("legacy_cleanup_hold")
+        assert S()["upstream_dns"] == BASE+[WANT_ROW] and posts()==["POST dns_config"]
+        assert flag.exists() and req.read_text()=="0\n", "explicit off must survive failed cleanup"
+        recovered=S(); recovered["reject_post"]=False; agh.write_text(json.dumps(recovered))
+        assert run("apply",shell).returncode==0; expect("off")
+        assert S()["upstream_dns"]==BASE and not flag.exists() and req.read_text()=="0\n"
+        seed(BASE+[WANT_ROW],[own_client],lost_ack=True)
+        assert run("apply",shell).returncode == 0; expect("off")
+        assert S()["upstream_dns"] == BASE and posts()==["POST dns_config", "POST cache_clear"]
+        print(f"ADS_ROUTE_DNS_{tag}=PASS (loop refusal, exact withdrawal, foreign/race/ACK guards)")
 
 print("ADS_ROUTE_DNS=PASS")

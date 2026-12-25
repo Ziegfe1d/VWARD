@@ -43,12 +43,12 @@ CRON_BACKUP=
 MADE_DEVICE_CONF=0
 MADE_ADAPTIVE_GROUP=0
 MADE_ADAPTIVE_ROUTE=0
-DNS_FIXED=
 DEAD_TUNNELS=
 LOST=
 TUNNEL=
 TUNNEL_DEV=
 LAN_CHOICE=
+VPNLESS=0
 
 # ---------- output ----------
 
@@ -63,7 +63,7 @@ fail() {
     line "[ FAIL ] $*"
     undo
     line ""
-    line "Установка не выполнена. Роутер оставлен как был."
+    line "Установка не выполнена. Проверьте сообщения возврата настроек."
     exit 1
 }
 
@@ -130,14 +130,8 @@ ndm() {
 installed() { [ -e "$UPDATER_STATE/committed.state" ] || [ -e /opt/etc/init.d/S91vward-route-engine ] || [ -e "$SHARE/VERSION" ]; }
 beta_present() { [ -e /opt/etc/init.d/S91adaptive-live ] || [ -e /opt/bin/agh-adaptive-live.sh ]; }
 agh_present() { [ -r /opt/etc/AdGuardHome/AdGuardHome.yaml ] || [ -x /opt/bin/AdGuardHome ] || [ -x /opt/sbin/AdGuardHome ]; }
-# stale_dns: Keenetic's DNS settings left by an AdGuard Home that is no longer here (owner 12.11.2026:
-# a reformatted USB drive takes AdGuard Home with it, Keenetic keeps asking the router's :65053 or keeps
-# its own DNS off). One line each, as in the running configuration; nothing when AdGuard Home is here.
-# dead_routes: the routes Keenetic still sends into VWARD engine tunnels whose settings went with the
-# old USB drive (DEAD_TUNNELS, owner 12.11.2026: «старый VPN туннель»). One line each, tab-separated:
-#   L GROUP TUNNEL «route object-group GROUP TUNNEL ...»   a domain list (AdaptiveAuto is moved apart)
-#   S -     TUNNEL «ip route ...»                          a subnet
-#   D -     TUNNEL «ip name-server SERVER DOMAIN on TUNNEL» DNS through the tunnel (owner 12.11.2026)
+# Read-only diagnostic: stale-looking native rows are not proof of ownership.
+# They are never removed or migrated on installation.
 dead_routes() {
     [ -n "$DEAD_TUNNELS" ] || return 0
     ndmc -c 'show running-config' 2>/dev/null | awk -v dead=" $DEAD_TUNNELS " -v g="$ADAPTIVE_GROUP" '
@@ -147,17 +141,147 @@ dead_routes() {
             if (index(dead, " " t " ")) print "S\t-\t" t "\t" $0; next}
         $1 == "ip" && $2 == "name-server" && $(NF - 1) == "on" && index(dead, " " $NF " ") {print "D\t-\t" $NF "\t" $0}'
 }
-# no_ip_route LINE: the command that takes a subnet route out (as vward-off.sh: the tunnel kept).
-no_ip_route() {
-    # shellcheck disable=SC2086
-    set -- $1
-    if [ "${3#*/}" != "$3" ]; then echo "no ip route $3 $4"; else echo "no ip route $3 $4 $5"; fi
-}
+# Read-only notice; port 65053 and dns-override do not identify their owner.
 stale_dns() {
-    agh_present && return 0
     ndmc -c 'show running-config' 2>/dev/null | awk '
         $1 == "ip" && $2 == "name-server" && $3 ~ /:65053$/ && $0 !~ / on / {print; next}
         $1 == "opkg" && $2 == "dns-override" && NF == 2 {print}'
+}
+
+# New AdaptiveAuto bootstrap only. Unknown/truncated images, existing groups,
+# dangling references and unsaved edits cannot authorize any mutation.
+adaptive_snapshot() {
+    command -v timeout >/dev/null 2>&1 || return 1
+    ( ulimit -f 1024 || exit 1; timeout 4 ndmc -c "$1" ) > "$2.raw" 2>"$2.err" || return 1
+    [ ! -s "$2.err" ] && [ "$(wc -c < "$2.raw")" -lt 524288 ] || return 1
+    sed 's/\r$//' "$2.raw" > "$2" || return 1
+    awk '
+        length($0)>8192 || NR>16384 {bad=1}
+        /^[!][ ][$][$][$] Model: / {model++}
+        /^system([[:space:]]|$)/ {sys++}
+        /^interface[[:space:]]/ {iface++}
+        NF {last=$0; low=tolower($0)}
+        low ~ /^[[:space:]]*(error:|unknown command|access denied|--more--|[.][.][.]|([a-z0-9_]+::)+[a-z0-9_]+[[:space:]]+(error|warning|failed))/ {bad=1}
+        END {exit !(model==1 && sys==1 && iface>0 && last=="!" && !bad)}
+    ' "$2" || return 1
+}
+
+adaptive_pair() {
+    adaptive_snapshot 'show running-config' "$1" &&
+    adaptive_snapshot 'more flash:startup-config' "$1.saved" &&
+    adaptive_snapshot 'show running-config' "$1.again" &&
+    cmp -s "$1" "$1.saved" && cmp -s "$1" "$1.again"
+}
+
+# Existing or unfamiliar group/reference is a veto, not an instruction to
+# adopt it. The independent RCI configuration groups/routes are also checked.
+adaptive_absent() {
+    ! grep -qiF "$ADAPTIVE_GROUP" "$1" || return 1
+    # Bound independent reads; decode JSON before comparison (escaped group
+    # names must not bypass the case-insensitive reservation).
+    (ulimit -f 1024 && rci_json object-group/fqdn) > "$WORK/adaptive-rci-groups" || return 1
+    (ulimit -f 1024 && rci_json dns-proxy) > "$WORK/adaptive-rci-dns" || return 1
+    for jf in "$WORK/adaptive-rci-groups" "$WORK/adaptive-rci-dns"; do
+        [ "$(wc -c < "$jf")" -lt 524288 ] || return 1
+        jq -e --arg g "$ADAPTIVE_GROUP" '
+            type == "object" and (has("status")|not) and (has("error")|not) and
+            ([$g|ascii_downcase] as $reserved |
+             [.. | objects | keys[] | ascii_downcase] + [.. | strings | ascii_downcase] |
+             all(. as $s | ($s|contains($reserved[0])|not)))
+        ' "$jf" >/dev/null 2>&1 || return 1
+    done
+    jq -e '
+        def ascii_alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+        (if keys==["fqdn"] then .fqdn else . end) |
+        type == "object" and all(to_entries[]; (.key|length>0 and (explode|.[0]|ascii_alnum) and
+            all(explode[]; ascii_alnum or .==95 or .==46 or .==45)) and
+            (.value|type=="object" and (keys - ["description","include","exclude"]|length==0)))
+    ' "$WORK/adaptive-rci-groups" >/dev/null 2>&1 || return 1
+
+}
+
+# Remove ONLY our expected empty declaration and exact route from a verified
+# frame. All other lines (including other DNS and route rows) must compare
+# equal, otherwise no global save/rollback will be attempted.
+adaptive_outside() {
+    awk -v g="$ADAPTIVE_GROUP" -v t="$TUNNEL" -v wantg="$2" -v wantr="$3" '
+        function flush() {if (dns && n) {print "dns-proxy"; for(i=1;i<=n;i++)print lines[i]; print "!"}; dns=n=0}
+        /^!/ {if ($0=="!" && group) {group=0;next}; if ($0=="!" && dns) {flush();next}}
+        group {bad=1; next}
+        dns {
+            if ($1=="route" && $2=="object-group" && $3==g && $4==t && $5=="auto" && NF==5) {r++; next}
+            if ($0 !~ /^[ 	]/) {bad=1}
+            lines[++n]=$0;next
+        }
+        $0=="object-group fqdn " g {group=1;d++;next}
+        $0=="dns-proxy" {dns=1;next}
+        {print}
+        END {if(group || dns || d!=wantg || r!=wantr || bad)exit 1}
+    ' "$1"
+}
+
+configure_adaptive() {
+    command -v jq >/dev/null 2>&1 || { warn "AdaptiveAuto: HOLD (нет независимого чтения)"; return 0; }
+    case "$TUNNEL" in ''|*[!A-Za-z0-9_.-]*) warn "AdaptiveAuto: HOLD (неизвестный интерфейс)"; return 0;; esac
+    [ -z "$LOST" ] || { warn "AdaptiveAuto: HOLD (VPN без настроек)"; return 0; }
+    adaptive_pair "$WORK/adaptive-before" || { warn "AdaptiveAuto: HOLD (рабочие и сохранённые настройки не подтверждены)"; return 0; }
+    if ! adaptive_absent "$WORK/adaptive-before"; then
+        warn "AdaptiveAuto: существующие списки, ссылки и маршруты оставлены без изменений"
+        return 0
+    fi
+    adaptive_outside "$WORK/adaptive-before" 0 0 > "$WORK/adaptive-outside" || return 1
+    # Reconfirm immediately before the first write.
+    adaptive_snapshot 'show running-config' "$WORK/adaptive-last" &&
+        cmp -s "$WORK/adaptive-before" "$WORK/adaptive-last" || { warn "AdaptiveAuto: HOLD (настройки изменились)"; return 0; }
+    ndm "object-group fqdn $ADAPTIVE_GROUP" || return 1
+    adaptive_snapshot 'show running-config' "$WORK/adaptive-created" &&
+        adaptive_outside "$WORK/adaptive-created" 1 0 > "$WORK/adaptive-after-outside" &&
+        cmp -s "$WORK/adaptive-outside" "$WORK/adaptive-after-outside" || return 1
+    MADE_ADAPTIVE_GROUP=1
+    ndm "dns-proxy route object-group $ADAPTIVE_GROUP $TUNNEL auto" || return 1
+    adaptive_snapshot 'show running-config' "$WORK/adaptive-routed" &&
+        adaptive_outside "$WORK/adaptive-routed" 1 1 > "$WORK/adaptive-after-outside" &&
+        cmp -s "$WORK/adaptive-outside" "$WORK/adaptive-after-outside" || return 1
+    MADE_ADAPTIVE_ROUTE=1
+    # Never commit the native configuration if its independent saved image
+    # changed while we created our own group.
+    adaptive_snapshot 'more flash:startup-config' "$WORK/adaptive-pre-save" &&
+        cmp -s "$WORK/adaptive-before" "$WORK/adaptive-pre-save" &&
+        adaptive_snapshot 'show running-config' "$WORK/adaptive-pre-save-running" &&
+        cmp -s "$WORK/adaptive-routed" "$WORK/adaptive-pre-save-running" || return 1
+    ndm "system configuration save" || return 1
+    adaptive_pair "$WORK/adaptive-committed" &&
+        cmp -s "$WORK/adaptive-routed" "$WORK/adaptive-committed" || return 1
+    ok "создан новый список $ADAPTIVE_GROUP и его маршрут; прежние настройки сохранены"
+}
+
+undo_adaptive() {
+    [ "$MADE_ADAPTIVE_GROUP" = 1 ] || return 0
+    expected="$WORK/adaptive-created"
+    [ "$MADE_ADAPTIVE_ROUTE" != 1 ] || expected="$WORK/adaptive-routed"
+    # Unknown partial write or any intervening edit: preserve all rows.
+    adaptive_snapshot 'show running-config' "$WORK/adaptive-undo-current" &&
+        cmp -s "$expected" "$WORK/adaptive-undo-current" || { warn "AdaptiveAuto: HOLD (состояние изменилось, откат не подтверждён)"; return 1; }
+    adaptive_snapshot 'more flash:startup-config' "$WORK/adaptive-undo-saved" || return 1
+    if ! cmp -s "$WORK/adaptive-before" "$WORK/adaptive-undo-saved" &&
+       ! cmp -s "$expected" "$WORK/adaptive-undo-saved"; then
+        warn "AdaptiveAuto: HOLD (сохранённые настройки изменились)"
+        return 1
+    fi
+    if [ "$MADE_ADAPTIVE_ROUTE" = 1 ]; then
+        ndm "dns-proxy no route object-group $ADAPTIVE_GROUP $TUNNEL" &&
+            adaptive_snapshot 'show running-config' "$WORK/adaptive-undo-group" &&
+            cmp -s "$WORK/adaptive-created" "$WORK/adaptive-undo-group" || return 1
+    fi
+    ndm "no object-group fqdn $ADAPTIVE_GROUP" &&
+        adaptive_snapshot 'show running-config' "$WORK/adaptive-undo-base" &&
+        cmp -s "$WORK/adaptive-before" "$WORK/adaptive-undo-base" || return 1
+    # If original native startup was never changed by us, no global save.
+    if ! cmp -s "$WORK/adaptive-before" "$WORK/adaptive-undo-saved"; then
+        ndm "system configuration save" &&
+            adaptive_pair "$WORK/adaptive-undone" &&
+            cmp -s "$WORK/adaptive-before" "$WORK/adaptive-undone" || return 1
+    fi
 }
 
 # A package counts as there by Entware's own list or by its file: Entware moves files between
@@ -204,10 +328,10 @@ preflight() {
     fi
     beta_present && fail "на роутере бета VWARD - для неё есть отдельный переход (scripts/beta-to-dev-cutover.sh)"
     ok "VWARD ещё не установлен"
-    if agh_present; then ok "AdGuard Home найден - раздел «Реклама» будет работать"
-    else skip "AdGuard Home не найден - раздел «Реклама» будет выключен, остальное работает"; fi
+    if agh_present; then ok "AdGuard Home найден - доступна прежняя интеграция"
+    else skip "VWARD DNS доступен без AdGuard Home; прежняя интеграция выключена"; fi
     sd=$(stale_dns)
-    [ -z "$sd" ] || warn "в Keenetic остались настройки DNS от AdGuard Home, которого нет: $(printf '%s' "$sd" | tr '\n' ';' | sed 's/;$//; s/;/; /g'). Установщик их уберёт: DNS снова будет отвечать сам Keenetic"
+    [ -z "$sd" ] || warn "в Keenetic найдены DNS-настройки :65053 или dns-override. Их принадлежность не подтверждена; установщик оставит их без изменений"
 }
 
 packages() {
@@ -243,7 +367,20 @@ network() {
     VWARD_WAN_DEVICE=$wan; export VWARD_WAN_DEVICE
 
     tunnels=$(vward_map_vpns "$map" "$wan")
-    [ -n "$tunnels" ] || fail "в Keenetic нет VPN-подключения. Настройте VPN (WireGuard, OpenVPN и др.) в Keenetic и запустите установку снова"
+    VPNLESS=0
+    if [ -z "$tunnels" ]; then
+        # A fresh setup may wait for a VPN. Never infer absence from an empty
+        # filtered/cached map alone, and never adopt previous policy settings.
+        for sd in "$ETC" "$SHARE" "$UPDATER_STATE" "${ETC%/etc/vward}/var/lib/vward" "${ETC%/etc/vward}/var/cache/vward"; do
+            if [ -e "$sd" ] || [ -L "$sd" ]; then
+                [ -d "$sd" ] && [ ! -L "$sd" ] &&
+                    se=$(ls -A "$sd" 2>/dev/null) && [ -z "$se" ] ||
+                    fail "режим без VPN: найдены прежние настройки VWARD; безопасный переход не подтверждён"
+            fi
+        done
+        VPNLESS=1
+        skip "VPN не настроен: проверяется возможность начального режима"
+    else
     ifaces=$(rci_json show/interface)
 
     routed=$(vward_select_tunnel "$map" 2>/dev/null | awk '{print $1}')
@@ -281,16 +418,13 @@ network() {
     else
         ok "VPN: $TUNNEL (из $n; сменить: Панель VWARD → VPN → туннель → «Использовать для маршрутов»)"
     fi
-    # What still goes into a tunnel without settings: nowhere today (its routes are «auto», so
-    # Keenetic sends it straight to the provider).
-    # Counted per tunnel, not listed: a router that lived before has hundreds of subnets (owner 12.11.2026).
+    # Diagnostic only: a missing local tunnel definition is not proof of a dead
+    # native connection or permission to retarget its DNS/routes.
     dr=$(dead_routes | awk -F '\t' '{k = $1 == "L" ? $2 : $4; if (s[$3 SUBSEP k]++) next; t[$3]; if ($1 == "L") l[$3]++; else if ($1 == "D") dn[$3]++; else n[$3]++}
         END {for (x in t) {o = ""; if (l[x]) o = "списков доменов " l[x]; if (n[x]) o = o (o ? ", " : "") "подсетей " n[x]; if (dn[x]) o = o (o ? ", " : "") "DNS через туннель " dn[x]; printf "%s%s: %s", (c++ ? ", " : ""), x, o}}')
-    if [ -n "$dr" ] && [ -n "$lost" ]; then
-        warn "через туннели VWARD без настроек идут: $dr - пока туннель не добавлен заново, они идут напрямую. Панель VWARD → VPN → «Добавить туннель», затем «Использовать для маршрутов»: всё это переедет туда само"
-    elif [ -n "$dr" ]; then
-        warn "через туннели VWARD без настроек (флешка заменена) идут: $dr. Установщик перенесёт их в $TUNNEL"
-    fi
+    [ -z "$dr" ] || warn "Найдены настройки туннелей без локальных данных VWARD: $dr. Установщик не изменяет эти маршруты и DNS."
+
+    fi # observed VPN selection; zero mode is validated below
 
     # The home network: the profile's own choice, or the owner's when there are several.
     lan=$(vward_discover_lan_record "$wan" "$map")
@@ -311,15 +445,29 @@ network() {
 
     # The whole profile, as VWARD will load it.
     {
-        printf 'VWARD_TUNNEL_INTERFACE=%s\n' "$TUNNEL"
+        if [ "$VPNLESS" = 1 ]; then
+            printf 'VWARD_SETUP_WAITING_VPN=1\n'
+        else
+            printf 'VWARD_TUNNEL_INTERFACE=%s\n' "$TUNNEL"
+        fi
         [ -z "$LAN_CHOICE" ] || printf 'VWARD_LAN_ADDRESS=%s\n' "$LAN_CHOICE"
     } > "$WORK/device.conf"
     chmod 600 "$WORK/device.conf"
+    if [ "$VPNLESS" = 1 ]; then
+        probe=$(VWARD_DEVICE_CONFIG=$WORK/device.conf VWARD_DEVICE_MAP_CACHE=$WORK/map2.tsv sh -c '
+            . "$1"; vward_setup_values && vward_setup_native_clear' sh "$WORK/profile.sh" 2>&1) ||
+            fail "нулевой VPN или отсутствие существующих зависимостей не подтверждены: HOLD"
+        set -- $probe
+        [ "$#" = 4 ] || fail "не удалось определить параметры начального режима"
+        LAN_ADDR=$1 CONSOLE_PORT=$2
+        ok "локальная панель готова к начальной настройке; маршруты VPN не применяются"
+    else
     probe=$(VWARD_DEVICE_CONFIG=$WORK/device.conf VWARD_DEVICE_MAP_CACHE=$WORK/map2.tsv sh -c '
         . "$1"; vward_profile_load && printf "%s %s %s\n" "$VWARD_LAN_ADDRESS" "$VWARD_TUNNEL_INTERFACE" "${VWARD_CONSOLE_PORT:-8088}"' sh "$WORK/profile.sh" 2>&1) ||
         fail "настройки сети не сходятся: $probe"
     set -- $probe
     LAN_ADDR=$1 CONSOLE_PORT=$3
+    fi
     curl --fail --silent --connect-timeout 10 --max-time 20 -o /dev/null "$BASE_URL/VERSION" ||
         fail "GitHub недоступен с роутера"
     ok "интернет есть"
@@ -333,27 +481,14 @@ undo() {
     if [ "$STAGE" = installed ]; then
         remove_program quiet
     fi
-    if [ "$MADE_ADAPTIVE_ROUTE" = 1 ]; then ndm "dns-proxy no route object-group $ADAPTIVE_GROUP $TUNNEL" || :; fi
-    # Lists and subnets moved off a tunnel without settings go back where they were.
-    if [ -s "$WORK/dead-added" ]; then while IFS= read -r c; do [ -z "$c" ] || ndm "$c" || :; done < "$WORK/dead-added"; fi
-    if [ -s "$WORK/dead-removed" ]; then while IFS= read -r c; do [ -z "$c" ] || ndm "$c" || :; done < "$WORK/dead-removed"; fi
-    # The list's old routes go back as they were.
-    if [ -s "$WORK/adaptive-moved" ]; then
-        while IFS= read -r r; do [ -z "$r" ] || ndm "dns-proxy $r" || :; done < "$WORK/adaptive-moved"
-    fi
-    if [ "$MADE_ADAPTIVE_GROUP" = 1 ]; then ndm "no object-group fqdn $ADAPTIVE_GROUP" || :; fi
-    # The DNS settings taken out go back as they were.
-    if [ -n "$DNS_FIXED" ] && [ -s "$WORK/dns-removed" ]; then
-        while IFS= read -r l; do [ -z "$l" ] || ndm "$l" || :; done < "$WORK/dns-removed"
-    fi
-    if [ "$MADE_ADAPTIVE_ROUTE" = 1 ] || [ "$MADE_ADAPTIVE_GROUP" = 1 ] || [ -n "$DNS_FIXED" ] || [ -s "$WORK/dead-removed" ]; then ndm "system configuration save" || :; fi
+    if ! undo_adaptive; then warn "Нативный откат не подтверждён; чужие настройки не изменяются"; fi
     [ -z "$CRON_BACKUP" ] || crontab_cmd "$CRON_BACKUP" >/dev/null 2>&1 || :
     rm -rf "${UPDATER_ROOT:?}" "${UPDATER_STATE:?}" /opt/var/cache/vward/updater
     rm -f "$ETC/update.conf" "$ETC/update-public.pem" "$INSTALL_STATE"
     [ "$MADE_DEVICE_CONF" = 0 ] || rm -f "$ETC/device.conf"
     rmdir "$ETC/components" "$ETC" "$SHARE" /opt/var/lib/vward /opt/var/cache/vward /opt/var/run/vward 2>/dev/null || :
     STAGE=none
-    line "[ OK ] изменения возвращены"
+    line "Возврат завершён; неподтверждённые нативные настройки оставлены без изменений."
 }
 
 install_engine() {
@@ -405,12 +540,15 @@ install_engine() {
 
 configure() {
     step "5. Настройка"
-    # Ads without AdGuard Home: the component stays installed and switched off.
+    # Keep only the legacy AGH worker disabled; native rule selection is standalone.
+    # Preserve preexisting owner decisions verbatim.
     if ! agh_present; then
         mkdir -p "$ETC/components" || fail "не записать состояние компонентов"
-        printf 'disabled by install.sh %s: AdGuard Home not found\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$ETC/components/ads-privacy-guard.disabled" ||
-            fail "не выключить раздел «Реклама»"
-        skip "«Реклама» выключена (нет AdGuard Home); включается в VWARD → Компоненты"
+        if [ ! -e "$ETC/components/ads-privacy-guard.disabled" ] && [ ! -L "$ETC/components/ads-privacy-guard.disabled" ]; then
+            printf 'disabled by install.sh %s: legacy AdGuard Home not found\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$ETC/components/ads-privacy-guard.disabled" ||
+                fail "не выключить прежнюю интеграцию рекламы"
+        fi
+        skip "VWARD DNS доступен; прежняя интеграция выключена"
     fi
     # Lightened VWARD (owner 11.11.2026): only Adaptive auto and the VPN run; the guards and the
     # night check of IP categories start switched off (Панель VWARD → Компоненты switches them on).
@@ -425,93 +563,12 @@ configure() {
     [ ! -e "$ETC/components/ads-privacy-guard.disabled" ] || : > "$ETC/components/ads-privacy-guard.lite"
     [ -z "$lite_list" ] || skip "агент VPN, восстановление интернета, контроль Wi-Fi и ночная сверка категорий выключены; включаются в Панели VWARD → Компоненты"
 
-    # DNS left by an AdGuard Home that is gone: out, so Keenetic answers by itself (owner 12.11.2026).
-    stale_dns > "$WORK/dns-stale"
-    while IFS= read -r l; do
-        [ -n "$l" ] || continue
-        ndm "no $l" || fail "Keenetic не убрал «$l»"
-        printf '%s\n' "$l" >> "$WORK/dns-removed"
-        DNS_FIXED=1
-        ok "убрано «$l»: AdGuard Home на флешке нет"
-    done < "$WORK/dns-stale"
-    [ -z "$DNS_FIXED" ] || { ndm "system configuration save" || fail "Keenetic не сохранил настройки"; ok "DNS отвечает сам Keenetic"; }
-
-    # VWARD's own domain list, routed to the VPN: what autopick finds goes there.
-    rc_now=$(ndmc -c 'show running-config' 2>/dev/null)
-    if printf '%s\n' "$rc_now" | grep -qx "object-group fqdn $ADAPTIVE_GROUP"; then
-        ok "список $ADAPTIVE_GROUP уже есть"
+    # The native DNS and all existing lists/routes are left as-is. The installer
+    # does not infer migration authority from a missing package or tunnel file.
+    if [ "$VPNLESS" = 1 ]; then
+        skip "AdaptiveAuto: ожидание VPN; родные маршруты и DNS сохранены"
     else
-        ndm "object-group fqdn $ADAPTIVE_GROUP" || fail "Keenetic не создал список $ADAPTIVE_GROUP"
-        MADE_ADAPTIVE_GROUP=1
-        ok "создан список $ADAPTIVE_GROUP (сюда автоподбор добавляет сайты для VPN)"
-    fi
-    # The list's routes as they are («route object-group AdaptiveAuto TUNNEL auto» each). A router that
-    # lived before may route it elsewhere (owner 12.11.2026: an old engine's tunnel gone with the USB
-    # drive, another VPN): autopick checks through $TUNNEL, so the list goes there too; the old route
-    # comes back if the installation fails.
-    ad_routes=$(printf '%s\n' "$rc_now" | awk -v g="$ADAPTIVE_GROUP" '
-        /^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)} /^!/ {ctx = 0}
-        ctx && $1 == "route" && $2 == "object-group" && $3 == g {sub(/^[ \t]+/, ""); print}')
-    if printf '%s\n' "$ad_routes" | awk -v t="$TUNNEL" '$4 == t {f = 1} END {exit !f}'; then
-        ok "маршрут списка $ADAPTIVE_GROUP уже есть: через $TUNNEL"
-    else
-        ndm "dns-proxy route object-group $ADAPTIVE_GROUP $TUNNEL auto" || fail "Keenetic не принял маршрут $ADAPTIVE_GROUP → $TUNNEL"
-        MADE_ADAPTIVE_ROUTE=1
-        ad_from=
-        while IFS= read -r r; do
-            [ -n "$r" ] || continue
-            # shellcheck disable=SC2086
-            set -- $r
-            ndm "dns-proxy no route object-group $ADAPTIVE_GROUP $4" || fail "Keenetic не убрал прежний маршрут $ADAPTIVE_GROUP → $4"
-            printf '%s\n' "$r" >> "$WORK/adaptive-moved"
-            ad_from="$ad_from${ad_from:+, }$4"
-        done <<EOF_ROUTES
-$ad_routes
-EOF_ROUTES
-        if [ -n "$ad_from" ]; then ok "маршрут списка $ADAPTIVE_GROUP перенесён: $ad_from → $TUNNEL"
-        else ok "список $ADAPTIVE_GROUP идёт через $TUNNEL"; fi
-    fi
-    # The owner's lists and subnets on VWARD engine tunnels without settings go to $TUNNEL, as the
-    # Panel's «Использовать для маршрутов» moves them off such a tunnel (Viva 2026-10-19); nothing is
-    # moved when the chosen tunnel is itself one of them. Undone with the rest on a failure.
-    DEAD_MOVED= dm_l=0 dm_n=0 dm_d=0 dm_from=
-    if [ -z "$LOST" ] && [ -n "$DEAD_TUNNELS" ]; then
-        dead_routes > "$WORK/dead-routes"
-        tab=$(printf '\t')
-        while IFS="$tab" read -r kind grp from rest; do
-            [ -n "$kind" ] || continue
-            if [ "$kind" = L ]; then
-                if ! printf '%s\n' "$rc_now" | awk -v g="$grp" -v t="$TUNNEL" '/^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)} /^!/ {ctx = 0}
-                        ctx && $1 == "route" && $2 == "object-group" && $3 == g && $4 == t {f = 1} END {exit !f}'; then
-                    ndm "dns-proxy route object-group $grp $TUNNEL auto" || fail "Keenetic не принял маршрут $grp → $TUNNEL"
-                    printf '%s\n' "dns-proxy no route object-group $grp $TUNNEL" >> "$WORK/dead-added"
-                fi
-                ndm "dns-proxy no route object-group $grp $from" || fail "Keenetic не убрал маршрут $grp → $from"
-                printf '%s\n' "dns-proxy $rest" >> "$WORK/dead-removed"
-                dm_l=$((dm_l + 1))
-            elif [ "$kind" = D ]; then
-                new="${rest% on *} on $TUNNEL"
-                ndm "$new" || fail "Keenetic не принял «$new»"
-                printf '%s\n' "no $new" >> "$WORK/dead-added"
-                ndm "no $rest" || fail "Keenetic не убрал «$rest»"
-                printf '%s\n' "$rest" >> "$WORK/dead-removed"
-                dm_d=$((dm_d + 1))
-            else
-                new=$(printf '%s\n' "$rest" | awk -v f="$from" -v t="$TUNNEL" '{for (i = 4; i <= NF; i++) if ($i == f) {$i = t; break}; print}')
-                ndm "$new" || fail "Keenetic не принял «$new»"
-                no_ip_route "$new" >> "$WORK/dead-added"
-                ndm "$(no_ip_route "$rest")" || fail "Keenetic не убрал «$rest»"
-                printf '%s\n' "$rest" >> "$WORK/dead-removed"
-                dm_n=$((dm_n + 1))
-            fi
-            DEAD_MOVED=1
-            case " $dm_from " in *" $from "*) ;; *) dm_from="${dm_from:+$dm_from }$from" ;; esac
-        done < "$WORK/dead-routes"
-        # One line, not one per subnet: a router that lived before has hundreds (owner 12.11.2026).
-        [ -z "$DEAD_MOVED" ] || ok "перенесено в $TUNNEL: списков доменов $dm_l, подсетей $dm_n, DNS через туннель $dm_d (было через $dm_from - туннель VWARD без настроек)"
-    fi
-    if [ "$MADE_ADAPTIVE_GROUP" = 1 ] || [ "$MADE_ADAPTIVE_ROUTE" = 1 ] || [ -n "$DEAD_MOVED" ]; then
-        ndm "system configuration save" || fail "Keenetic не сохранил настройки"
+        configure_adaptive || fail "создание AdaptiveAuto не подтверждено; возможна незавершённая запись"
     fi
 
     # Scheduled jobs: VWARD's lines are added, the owner's lines stay.
@@ -543,7 +600,7 @@ start_all() {
     [ -x /opt/etc/init.d/S90crond ] && /opt/etc/init.d/S90crond start >/dev/null 2>&1
     pidof crond >/dev/null 2>&1 || fail "cron не запустился"
     ok "cron работает"
-    /opt/etc/init.d/S91vward-route-engine start >/dev/null 2>&1 </dev/null
+    [ "$VPNLESS" = 1 ] || /opt/etc/init.d/S91vward-route-engine start >/dev/null 2>&1 </dev/null
     /opt/etc/init.d/S92vward-runtime start >/dev/null 2>&1 </dev/null
     /opt/etc/init.d/S93vward-console start >/dev/null 2>&1 </dev/null
     t=0
@@ -553,12 +610,16 @@ start_all() {
         sleep 1
     done
     ok "Панель VWARD отвечает"
+    if [ "$VPNLESS" = 1 ]; then
+        skip "автоподбор: ожидание VPN"
+    else
     t=0
     until [ -r /opt/var/run/vward/route-engine.pid ] && kill -0 "$(sed -n 1p /opt/var/run/vward/route-engine.pid)" 2>/dev/null; do
         t=$((t + 1)); [ "$t" -lt 10 ] || { warn "автоподбор ещё не запустился - cron поднимет его в течение минуты"; break; }
         sleep 1
     done
     [ "$t" -ge 10 ] || ok "автоподбор работает"
+    fi
     # The catalogs of known services, so autopick has hints from the first day.
     [ -x /opt/bin/vward-route-hints-update.sh ] && nohup /opt/bin/vward-route-hints-update.sh </dev/null >/dev/null 2>&1 &
     STAGE=finished
@@ -603,7 +664,11 @@ cmd_install() {
     mkdir -p /opt/var/log/vward && LOG_OK=1
     line ""
     # Running the command is the consent (owner 2026-10-18): no question here.
-    line "Устанавливается: VWARD в /opt, задания cron, список $ADAPTIVE_GROUP через $TUNNEL."
+    if [ "$VPNLESS" = 1 ]; then
+        line "Устанавливается начальный режим VWARD: локальная панель, без записи маршрутов и DNS."
+    else
+        line "Устанавливается: VWARD в /opt, задания cron; новый $ADAPTIVE_GROUP только если его отсутствие подтверждено."
+    fi
     trap 'fail "прервано"' INT TERM HUP
     install_engine
     configure
@@ -612,16 +677,77 @@ cmd_install() {
     line ""
     pass "VWARD установлен"
     line "Панель VWARD: http://$LAN_ADDR:$CONSOLE_PORT"
-    line "Сайты, которые не открываются напрямую, VWARD сам отправит через $TUNNEL."
+    if [ "$VPNLESS" = 1 ]; then
+        line "Начальный режим: панель доступна. Добавьте VPN в настройках Keenetic. Маршруты VPN и фильтрация VWARD пока не активированы."
+    else
+        line "Настройки автоподбора доступны в Панели VWARD. Существующие маршруты и DNS установщик не переносит."
+    fi
     line "Обновления приходят сами. Удаление:"
     line "  curl -fsSL $BASE_URL/install.sh -o /opt/tmp/vward-install.sh && sh /opt/tmp/vward-install.sh --uninstall"
 }
 
+# Coordinate queue retirement with the updater and the sole executor. This
+# uses the existing admission request only: do not stop the shared cron, DNS
+# or active tunnels just to acquire an uninstall barrier.
+agent_uninstall_finish() {
+    if [ -n "${UN_AGENT_TICKET:-}" ]; then
+        vlg_claim=$UN_AGENT_TICKET; vward_lock_gate_leave /tmp/vward-cron-supervisor.lock || :
+        UN_AGENT_TICKET=
+    fi
+    if [ "${UN_AGENT_COORD:-0}" = 1 ]; then
+        vu_barrier_leave || warn "не удалось снять запрос остановки VWARD"
+        vu_lock_release || warn "не удалось снять блокировку обновления"
+        UN_AGENT_COORD=0
+    fi
+    if [ "${UN_AGENT_RESUME:-0}" = 1 ] && [ -x /opt/etc/init.d/S92vward-runtime ]; then
+        UN_AGENT_RESUME=0
+        /opt/etc/init.d/S92vward-runtime start >/dev/null 2>&1 || warn "агент компонентов не возобновил работу"
+    fi
+}
+agent_uninstall_prepare() {
+    un_q=/tmp/vward-agent-components
+    # Pre-agent installations never had a queue or this service.
+    if [ ! -e "$un_q" ] && [ ! -L "$un_q" ] && [ ! -x /opt/etc/init.d/S92vward-runtime ]; then return 0; fi
+    un_lib=/opt/lib/vward/vward-runtime-admission.sh
+    SELF_DIR=$UPDATER_ROOT/current
+    [ -r "$un_lib" ] && [ -r "$SELF_DIR/vward-update-common.sh" ] || return 75
+    . "$un_lib" && . "$SELF_DIR/vward-update-common.sh" || return 75
+    command -v vward_lock_gate_enter >/dev/null && command -v vu_activity_clear >/dev/null &&
+        command -v vu_barrier_request >/dev/null || return 75
+    vu_lock_acquire || return 75
+    UN_AGENT_COORD=1
+    vu_barrier_request || return 75
+    un_wait=0
+    if command -v vward_agent_queue_quiet >/dev/null 2>&1; then un_quiet=vward_agent_queue_quiet
+    else un_quiet=vu_activity_clear; fi
+    while ! "$un_quiet"; do
+        [ "$un_wait" -lt 6 ] || return 75
+        sleep 1; un_wait=$((un_wait + 1))
+    done
+    if [ -x /opt/etc/init.d/S92vward-runtime ]; then
+        /opt/etc/init.d/S92vward-runtime status >/dev/null 2>&1 && UN_AGENT_RESUME=1
+        /opt/etc/init.d/S92vward-runtime stop >/dev/null 2>&1 || return 75
+    fi
+    vward_lock_gate_enter /tmp/vward-cron-supervisor.lock || return 75
+    UN_AGENT_TICKET=$vlg_claim
+    if command -v vward_agent_retire_queue >/dev/null 2>&1; then
+        vward_agent_retire_queue || return 75
+    elif [ -e "$un_q" ] || [ -L "$un_q" ]; then
+        # Older binaries had no producer lease. Preserve pending work, don't
+        # claim a safe drain while a writer's result is unknown.
+        warn "старая очередь агентов: остановка не подтверждена; содержимое сохранено"
+        return 75
+    fi
+}
 cmd_uninstall() {
     [ "$(id -u)" = 0 ] || fail "запустите от root"
     installed || [ -e "$ETC" ] || { pass "VWARD не установлен"; exit 0; }
     line "VWARD будет удалён. Настройки сохранятся в /opt/var/backups/vward."
     ask "Удалить VWARD?" || { line "Отменено."; exit 0; }
+    if ! agent_uninstall_prepare; then
+        warn "удаление отложено: очередь или работа агента не подтверждена; программа сохранена"
+        return 75
+    fi
     tun=$(sed -n 's/^tunnel=//p' "$INSTALL_STATE" 2>/dev/null)
     g=$(sed -n 's/^adaptive_group_created=//p' "$INSTALL_STATE" 2>/dev/null)
     r=$(sed -n 's/^adaptive_route_created=//p' "$INSTALL_STATE" 2>/dev/null)
@@ -663,7 +789,7 @@ for a in "$@"; do
     esac
 done
 WORK=$(mktemp -d /tmp/vward-install.XXXXXX) || { echo "[ FAIL ] нет места в /tmp"; exit 1; }
-trap 'rm -rf "${WORK:?}"' EXIT
+trap 'agent_uninstall_finish; rm -rf "${WORK:?}"' EXIT
 
 case "$MODE" in
     uninstall) cmd_uninstall ;;

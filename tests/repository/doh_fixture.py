@@ -7,6 +7,9 @@ def responder(tmp, env):
     curl.write_text('''#!/usr/bin/env python3
 import sys
 from pathlib import Path
+# Only curl -K - consumes stdin; profile discovery must not drain a CGI body.
+if '-K' not in sys.argv or sys.argv[sys.argv.index('-K') + 1] != '-':
+    sys.exit(22)
 sys.stdin.read()
 Path(sys.argv[sys.argv.index('-o')+1]).write_bytes(bytes.fromhex(
     '000081800001000100000000076578616d706c6503636f6d0000010001c00c000100010000012c00045db8d822'))

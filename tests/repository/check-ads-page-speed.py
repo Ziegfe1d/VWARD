@@ -46,13 +46,15 @@ def check_overview_response(shell: list[str], fixture: Path) -> None:
         "ADS_TEST_GUARD_CALLS": str(calls),
     }
 
-    def summary() -> dict:
+    def request(view="summary") -> dict:
+        env["QUERY_STRING"] = "action=ads-data&view=" + view
         r = subprocess.run(shell + [str(ROOT / "web/cgi-bin/api.cgi")], env=env,
                            capture_output=True, text=True, timeout=10, check=True)
         return json.loads(r.stdout.split("\n\n", 1)[1])
 
+    summary = request
     expected = {"ok": True, "component": "ads-privacy-guard", "component_enabled": True,
-                "paused": False, "dns_guard": {}}
+                "native_filter_enabled": True, "paused": False, "dns_guard": {}}
     assert summary() == expected, "overview must only return public status fields, even before the first guard run"
     assert not calls.exists(), "overview must not start DNS guard status and its active probes"
 
@@ -61,11 +63,44 @@ def check_overview_response(shell: list[str], fixture: Path) -> None:
     (chain / "state").write_text("out\n")
     (chain / "reason").write_text("silent_10min\n")
     (chain / "since").write_text("1796110000\n")
-    assert summary() == (expected | {"paused": True, "component_enabled": False,
+    assert summary() == (expected | {"paused": True, "component_enabled": False, "native_filter_enabled": False,
                                     "dns_guard": {"chain_state": "out", "chain_reason": "silent_10min",
                                                   "chain_since": "1796110000"}})
+    (chain / "reason").write_text("legacy_restore_unverified\n")
+    assert summary()["dns_guard"] == {"chain_state":"out", "chain_reason":"legacy_restore_unverified", "chain_since":"1796110000"}
+    (chain / "reason").write_text("PRIVATE_NATIVE_SCOPE_TOKEN\n")
+    (chain / "since").write_text("PRIVATE_EPOCH_TOKEN\n")
+    sanitized = summary()
+    assert sanitized["dns_guard"] == {"chain_state":"out", "chain_reason":"unknown","chain_since":""}
+    assert "PRIVATE_" not in json.dumps(sanitized)
     (chain / "state").unlink()
     assert summary()["dns_guard"] == {}, "leftover reason and time must not show a DNS warning after recovery"
+    assert not calls.exists()
+    # Legacy bootstrap is not a native component disable. No scope or raw
+    # challenge may leave the summary/full native page.
+    marker = state / "ads-privacy-guard.disabled"
+    marker.write_text("disabled by install.sh 2026-12-20T12:15:00+0300: legacy AdGuard Home not found\n")
+    assert summary()["native_filter_enabled"] is True
+    stats = fixture / "stats"; stats.mkdir()
+    (stats / "filter-receipt").write_text("PRIVATE_RECEIPT_TOKEN")
+    binary = fixture / "report"; calls_report = fixture / "report.calls"
+    binary.write_text('#!/bin/sh\nprintf "%s\n" "$1" >> "$REPORT_CALLS"\n[ "$1" = filter-report ] || exit 1\ncat "$REPORT_JSON"\n')
+    binary.chmod(0o700)
+    report = fixture / "report.json"
+    metric = {"scope":"global_listener","generation":"b"*64,"enabled":True,"identity":"direct_binding_partial","total":5,"blocked":2,"unknown_total":3,"unknown_blocked":1,"devices":[{"id":11,"total":2,"blocked":1}]}
+    report.write_text(json.dumps(dict(metric,coverage="all_clients",token="PRIVATE_RECEIPT_TOKEN",client_ip="PRIVATE_CLIENT_IP",devices=[dict(metric["devices"][0],mac="PRIVATE_MAC",domain="PRIVATE_DOMAIN")])))
+    env.update(VWARD_FILTER_STATS_DIR=str(stats),VWARD_DNS_BIN=str(binary),REPORT_CALLS=str(calls_report),REPORT_JSON=str(report),
+               VWARD_ADS_CLIENTS_BIN=str(guard),VWARD_ADS_ROUTE_DNS_BIN=str(guard),VWARD_RCI_BASE="http://127.0.0.1:1")
+    assert "filter_metrics" not in summary() and not calls_report.exists()
+    native = request("native")
+    assert native["filter_metrics"] == (metric | {"coverage":"listener_only"}), native
+    assert native["native_filter_enabled"] is True and native["component_enabled"] is False
+    assert native["agh_connected"] is False and native["dns_guard"] == {"hosts":[]} and native["clients"] == {} and native["route_dns"] == {}
+    assert "PRIVATE_" not in json.dumps(native) and not calls.exists()
+    assert calls_report.read_text().splitlines() == ["filter-report"]
+    # Repeated overview does not repeat probes or query the scope receipt.
+    assert "filter_metrics" not in summary()
+    assert calls_report.read_text().splitlines() == ["filter-report"]
     assert not calls.exists()
 
 
@@ -79,6 +114,10 @@ if shutil.which("jq"):
 
 if "{ id: 'ads', title: 'Реклама и трекеры', icon: 'block', group: 'Сеть', data: ['ads', 'security', 'adspub'] }" not in JS:
     fail("the Ads page must load only ads, security and adspub")
+if "ads: () => apiGet('ads-data', legacyAdsDNS() === 'legacy' ? {} : {view:'native'})" not in JS:
+    fail("ordinary Ads page must request native data without legacy probes")
+if "if (key === 'ads') return 'ads:' + (legacyAdsDNS() === 'legacy' ? 'legacy' : 'native')" not in JS:
+    fail("ads native and legacy responses must not share cache identity")
 a = JS.index("  ads() {")
 page = JS[a:JS.index("  'd-adrecent'() {", a)]
 # AdGuard Home's day numbers at the top (fix.34): the overview's copy, else fetched after the page.

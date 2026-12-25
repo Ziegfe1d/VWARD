@@ -43,13 +43,35 @@ jobs:
         with:
           go-version: "1.25.1"
           cache-dependency-path: tools/vward-dns/go.sum
-      - name: Install BusyBox
-        run: sudo apt-get update && sudo apt-get install -y busybox
+      - name: Install BusyBox and network lab tools
+        id: dns_network_tools
+        run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux iputils-ping
       - name: Test DNS listener and Keenetic recovery
         run: |
           (cd tools/vward-dns && go vet ./... && go test -race -count=1 ./...)
           busybox sh -n tools/vward-dns/pilot.sh
           python3 tools/vward-dns/test-pilot.py
+      - name: Verify the DNS answer and actual VPN or WAN path after reconnect
+        run: |
+          (cd tools/vward-dns && CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/vward-dns.test")
+          sudo python3 tests/perf/check-viva-network-path.py "$RUNNER_TEMP/vward-dns.test"
+      - name: Verify IPv4/IPv6 packet interface identity on an isolated LAN
+        id: direct_identity
+        timeout-minutes: 3
+        run: |
+          (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_direct_namespace -o "$RUNNER_TEMP/vward-direct.test")
+          sudo env VWARD_DIRECT_NS_TEST=1 VWARD_DIRECT_PARENT_NS="$(readlink /proc/self/ns/net)" timeout -k 5s 75s unshare --net "$RUNNER_TEMP/vward-direct.test" -test.run '^TestDirectTwoInterfaceNamespace$' -test.v -test.timeout=60s
+      - name: Verify one-way stock DNS relay and actual Linux route paths
+        if: ${{ !cancelled() && (success() || steps.direct_identity.conclusion == 'failure') }}
+        timeout-minutes: 8
+        run: |
+          sudo timeout -k 10s 210s python3 tests/perf/check-stock-dns-route-path.py "$RUNNER_TEMP/vward-dns.test"
+          (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_stock_route_lan -o "$RUNNER_TEMP/vward-stock-route-lan.test")
+          sudo env VWARD_STOCK_ROUTE_FRONT_ADDR=192.168.90.1 timeout -k 10s 210s python3 tests/perf/check-stock-dns-route-path.py "$RUNNER_TEMP/vward-stock-route-lan.test"
+      - name: Experiment — local-only stock socket filter (kernel lab, no firmware claim)
+        if: ${{ !cancelled() && steps.dns_network_tools.conclusion == 'success' }}
+        timeout-minutes: 2
+        run: sudo timeout -k 5s 90s python3 tests/perf/check-stock-dns-socket-bpf.py
       - name: Build vward-dns
         run: |
           tools/vward-dns/build.sh "$RUNNER_TEMP/vward-dns"
@@ -73,9 +95,14 @@ jobs:
           go-version: "1.25.1"
           cache: false
       - name: Install BusyBox (decision parity with the shell core on sh and BusyBox)
-        run: sudo apt-get update && sudo apt-get install -y busybox
+        run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux
       - name: "Go routing core - vet, tests, parity with the shell decisions"
         run: cd tools/vward-core && GOTOOLCHAIN=go1.25.1 go vet ./... && GOTOOLCHAIN=go1.25.1 go test -count=1 ./...
+      - name: "Go routing core - actual bridge DNS capture and source admission (isolated Linux)"
+        timeout-minutes: 3
+        run: |
+          (cd tools/vward-core && CGO_ENABLED=0 go test -c -tags vward_capture_namespace -o "$RUNNER_TEMP/vward-capture.test" ./internal/adaptive)
+          sudo env VWARD_CAPTURE_NS_TEST=1 VWARD_CAPTURE_PARENT_NS="$(readlink /proc/self/ns/net)" timeout -k 5s 40s unshare --net "$RUNNER_TEMP/vward-capture.test" -test.run '^TestCaptureOriginKernelNamespace$' -test.v -test.timeout=30s
       - name: "Go routing core - reproducible build equals the pinned sums and the prototype builds"
         run: |
           sh tools/vward-core/build.sh "$PWD/core-out" --check
@@ -95,6 +122,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: ./.github/actions/v1-gzip-host
+
       - name: Install emulator dependencies
         run: sudo apt-get update && sudo apt-get install -y jq openssl busybox strace gcc libc6-dev
 
@@ -111,22 +140,32 @@ jobs:
         run: sudo python3 tests/perf/check-stabilization-emulated.py
 
       - name: Beta to 0.2 cutover on the router emulator
-        run: sudo python3 tests/perf/check-cutover-emulated.py
+        run: sudo env VWARD_V1_LIBDEFLATE="$VWARD_V1_LIBDEFLATE" python3 tests/perf/check-cutover-emulated.py
 
       - name: First install on a clean router emulator
-        run: sudo python3 tests/perf/check-install-emulated.py
+        run: sudo env VWARD_V1_LIBDEFLATE="$VWARD_V1_LIBDEFLATE" python3 tests/perf/check-install-emulated.py
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.1"
+          cache: false
+
+      - name: Build exact host routing core for legacy DNS emulator
+        run: |
+          cd tools/vward-core
+          GOTOOLCHAIN=go1.25.1 CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/vward-emulator-core" .
 
       - name: Chaos run on the router emulator (faults minute by minute)
-        run: sudo python3 tests/perf/check-chaos-emulated.py
+        run: sudo env VWARD_EMULATOR_CORE_BIN="$RUNNER_TEMP/vward-emulator-core" python3 tests/perf/check-chaos-emulated.py
 
       - name: Automation scenarios on the router emulator (VPN, internet, AdGuard Home, route engine)
-        run: sudo python3 tests/perf/check-automation-emulated.py
+        run: sudo env VWARD_EMULATOR_CORE_BIN="$RUNNER_TEMP/vward-emulator-core" python3 tests/perf/check-automation-emulated.py
 
       - name: Panel API under hostile input on the router emulator
         run: sudo python3 tests/perf/check-api-fuzz-emulated.py
 
       - name: Stress on the router emulator (races, load, full disk, big data, an hour of random faults)
-        run: sudo python3 tests/perf/check-stress-emulated.py --minutes 60
+        run: sudo env VWARD_EMULATOR_CORE_BIN="$RUNNER_TEMP/vward-emulator-core" python3 tests/perf/check-stress-emulated.py --minutes 60
 
       - name: Every page of the Panel in Chromium on the router emulator
         run: |
@@ -137,6 +176,8 @@ jobs:
           done
           sudo env "PATH=$PATH" VWARD_CHROMIUM="$(command -v google-chrome || command -v chromium)" \
             python3 tests/perf/check-panel-toggles-emulated.py
+          NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-filter-intent-panel.cjs
+          NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-portable-live-panel.cjs
 
       - name: Resource budget on the router emulator
         run: |
@@ -149,6 +190,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - uses: ./.github/actions/v1-gzip-host
 
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox
@@ -172,6 +215,9 @@ jobs:
             test "$mode" = 100755
           done
 
+      - name: Dense v1 gzip and unchanged updater cap
+        run: python3 tests/repository/check-v1-dense-gzip.py
+
       - name: Base updater simulations
         run: tests/updater/run-simulations.sh
 
@@ -186,6 +232,10 @@ jobs:
 
       - name: Update Engine 2 per-file and self-update simulations
         run: tests/updater/run-v2-simulations.sh
+      - name: Published 39.31 updater migration to DNS-preserving engine
+        run: python3 tests/updater/check-fix40-engine-migration.py
+      - name: Cold install signed engine and payload admission
+        run: python3 tests/updater/check-fix40-cold-install.py
 
       - name: Release rehearsal over beta
         run: |
@@ -211,6 +261,10 @@ jobs:
           test "$tracked_count" = "$manifest_count"
           printf 'SHA256 coverage: %s/%s tracked files\n' "$manifest_count" "$tracked_count"
 
+  # The draft-only TPROXY experiment was falsified on C23/C24; automatic
+  # per-device interception was explicitly deferred on 25.12.2026. Preserve
+  # its manual test and failed-run evidence; it is not an implemented release
+  # path and must not be activated by this workflow.
   dispatch-transition:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-transition]')
     needs:

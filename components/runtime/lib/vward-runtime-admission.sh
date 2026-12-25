@@ -329,9 +329,23 @@ vward_admission_leave() {
     VWARD_ADMISSION_SELF=
 }
 
+# Route-specific workers cannot enter over a last-tunnel lifecycle gate,
+# including a worker that read the older profile shortly before registration.
+# Provider-only WAN and local DNS/filter/control remain independent.
+vward_vpn_writer_gate() {
+    case "$1" in route-engine|route-reconciler|policy-sync|tunnel-guard|tunnel-health|route-sync|adaptive)
+        _vg_profile=${VWARD_DEVICE_CONFIG:-${VWARD_ROOT_PREFIX:-}/opt/etc/vward/device.conf}
+        for _vg_marker in first-tunnel.pending first-tunnel.paused; do
+            [ ! -e "${_vg_profile%/*}/$_vg_marker" ] && [ ! -L "${_vg_profile%/*}/$_vg_marker" ] || return 75
+        done ;;
+    esac
+    return 0
+}
+
 # A shell worker uses "self" if its actual PID differs from $$.
 vward_admission_enter() {
     va_component=${1:-runtime}
+    vward_vpn_writer_gate "$va_component" || return $?
     va_self=$$
     va_self_mode=${2:-}
     if [ "$va_self_mode" = self ]; then
@@ -380,7 +394,7 @@ vward_admission_enter() {
     VWARD_ADMISSION_SELF=$va_self_mode
     VWARD_ADMISSION_OWNED=1
     [ "${VWARD_ADMISSION_TEST_REQUEST_AFTER_REGISTER:-0}" != 1 ] || printf 'test-request\n' > "$va_request"
-    if [ -e "$va_request" ] || [ -L "$va_request" ] || [ -e "$va_barrier" ] || [ -L "$va_barrier" ]; then
+    if ! vward_vpn_writer_gate "$va_component" || [ -e "$va_request" ] || [ -L "$va_request" ] || [ -e "$va_barrier" ] || [ -L "$va_barrier" ]; then
         vward_admission_leave || return 1
         return 75
     fi
@@ -448,7 +462,10 @@ vward_lock_gate_number() {
     [ -f "$1/number" ] && [ ! -L "$1/number" ] && [ -O "$1/number" ] || return 1
     # shellcheck disable=SC2012
     vward_lock_ls "$1/number" && [ "$vl_lsmode $vl_lslinks" = '-rw------- 1' ] || return 2
-    vlg_n=;read -r vlg_n < "$1/number" || return 2
+    # A peer may leave after metadata was checked. The failed open is an
+    # expected transient read failure; keep rc=2 (wait/recheck), not a shell error.
+    # Redirect diagnostics before opening the file (BusyBox ash, dash).
+    vlg_n=;read -r vlg_n 2>/dev/null < "$1/number" || return 2
     case $vlg_n in ''|*[!0-9]*|0*) return 2 ;; esac
     [ "${#vlg_n}" -le 10 ] && [ "$vlg_n" -lt 2147483647 ] || return 2
     printf '%s\n' "$vlg_n"
@@ -727,6 +744,155 @@ vward_route_sources_publish()
     ' "$vrsp_old" "$2" > "$vrsp_tmp" && mv -f "$vrsp_tmp" "$1"
 )
 
+# Fresh, strict administrative readback. Runtime state and carrier are not
+# substitutes for Keenetic's admin switch. Bind an alias to the same stable ID
+# both around a down and when finishing a later recovery.
+vward_wan_admin_snapshot() (
+    vward_valid_ndm_name "$1" || exit 1
+    vwas_jq=${VWARD_JQ_BIN:-$(vward_tool jq)}
+    [ -n "$vwas_jq" ] || exit 1
+    vwas_json=$(vward_rci_get "show/interface?name=$1" 5) || exit 1
+    [ "${#vwas_json}" -le 32768 ] || exit 1
+    printf '%s\n' "$vwas_json" | "$vwas_jq" -ers --arg requested "$1" '
+        select(length==1) | .[0] |
+        select(type=="object" and (has("error")|not)) |
+        # Entware jq does not have Oniguruma. Accept only 1–63 ASCII
+        # letters, digits, period, underscore or hyphen as the stable ID.
+        select(.id | type=="string" and (length>=1 and length<=63) and
+            (explode | all(.[]; (.>=65 and .<=90) or (.>=97 and .<=122) or
+                (.>=48 and .<=57) or .==46 or .==95 or .==45))) |
+        select(.id==$requested or .name==$requested) |
+        .id as $id | .summary.layer.conf |
+        select(.=="running" or .=="disabled") |
+        $id + " " + .
+    ' 2>/dev/null
+)
+
+# vward_wan_bounce_step LOCK MARKER NDMC INTERFACE down|up
+# A separate shell owns the publication gate after the dispatching job dies.
+# An unverified attempt is recorded before the controller receives a command;
+# only a confirmed transaction promotes it to ownership of a future up.
+vward_wan_bounce_step() (
+    vwb_lock=$1 vwb_marker=$2 vwb_ndmc=$3 vwb_iface=$4 vwb_step=$5
+    trap '' HUP INT TERM
+    vward_lock_gate_enter "$vwb_lock" || exit 75
+    vwb_pending= vwb_reply=
+    trap '
+        if [ -n "$vwb_pending" ]; then rm -f "$vwb_pending"; fi
+        if [ -n "$vwb_reply" ]; then rm -f "$vwb_reply"; fi
+        vward_lock_gate_leave "$vwb_lock" || :
+    ' EXIT
+    vward_lock_gate_decimal_var "$vwb_lock/pid" && [ "$vlg_dec" = "$$" ] || exit 75
+    vward_lock_gate_decimal_var "$vwb_lock/pid_start" || exit 75
+    vwb_owner=$vlg_boot.$$.$vlg_dec
+    vward_lock_gate_live "$vwb_owner" || exit 75
+    vward_wan_recovery_dir_ok "${vwb_marker%/*}" || exit 2
+    umask 077
+
+    vwb_before=$(vward_wan_admin_snapshot "$vwb_iface") || exit 3
+    vwb_id=${vwb_before% *}
+    vward_valid_ndm_name "$vwb_id" || exit 3
+    if [ "$vwb_step" = up ]; then
+        vward_wan_marker_ok "$vwb_marker" || exit 2
+        {
+            IFS= read -r vwb_record && [ "$vwb_record" = "$vwb_iface" ] || exit 2
+            if IFS= read -r vwb_record; then
+                [ "$vwb_record" = "id=$vwb_id" ] || exit 3
+                if IFS= read -r vwb_record; then exit 2; fi
+            else
+                # A legacy one-line marker does not bind the alias to an ID.
+                # It may be retired read-only, never used to turn a port on.
+                [ "$vwb_before" = "$vwb_id running" ] || exit 3
+            fi
+        } < "$vwb_marker"
+        vwb_reply=$(mktemp "$vwb_marker.reply.XXXXXX") || exit 2
+        vwb_up_rc=0
+        vward_wan_bounce_up "$vwb_ndmc" "$vwb_iface" "$vwb_reply" "$vwb_id" &&
+            vward_lock_gate_exec rm -f "$vwb_marker" || vwb_up_rc=1
+        printf '%s\n' "$vwb_try"
+        exit "$vwb_up_rc"
+    fi
+    [ "$vwb_step" = down ] || exit 2
+    [ "$vwb_before" = "$vwb_id running" ] || exit 3
+    [ ! -e "$vwb_marker" ] && [ ! -L "$vwb_marker" ] &&
+        ! vward_wan_bounce_uncertain "$vwb_marker" || exit 75
+    vwb_pending=$(mktemp "$vwb_marker.pending.XXXXXX") || exit 2
+    vwb_reply=$(mktemp "$vwb_marker.reply.XXXXXX") || exit 2
+    printf '%s\nid=%s\n' "$vwb_iface" "$vwb_id" > "$vwb_pending" || exit 2
+    vward_lock_gate_live "$vwb_owner" || exit 75
+    vwb_uncertain=$vwb_marker.unverified
+    vward_lock_gate_exec mv -f "$vwb_pending" "$vwb_uncertain" || exit 2
+    vwb_down_rc=0
+    LD_LIBRARY_PATH= vward_lock_gate_exec "$vwb_ndmc" -c "interface $vwb_iface down" \
+        > "$vwb_reply" 2>&1 || vwb_down_rc=$?
+    vwb_after=$(vward_wan_admin_snapshot "$vwb_iface") || exit 4
+    [ "$vwb_down_rc" -eq 0 ] || exit 4
+    if ! vward_wan_ndmc_reply_ok "$vwb_reply"; then
+        # A refusal and the same running port are a definitive no-op.
+        if [ "$vwb_after" = "$vwb_before" ]; then
+            vward_lock_gate_exec rm -f "$vwb_uncertain" || exit 4
+            exit 1
+        fi
+        exit 4
+    fi
+    [ "$vwb_after" = "$vwb_id disabled" ] || exit 4
+    # Some accepted commands print nothing. rc=0 without this exact, fresh
+    # administrative transition can never create an owned-down marker.
+    if ! vward_lock_gate_exec mv -f "$vwb_uncertain" "$vwb_marker"; then
+        # The verified down belongs to this transaction, but publication
+        # failed. Compensate under the same gate, without granting a retry
+        # from a merely provisional marker on a later invocation.
+        vward_wan_bounce_up "$vwb_ndmc" "$vwb_iface" "$vwb_reply" "$vwb_id" &&
+            vward_lock_gate_exec rm -f "$vwb_uncertain" || :
+        exit 2
+    fi
+)
+
+vward_wan_bounce_uncertain() {
+    [ -e "$1.unverified" ] || [ -L "$1.unverified" ]
+}
+
+vward_wan_bounce_up() {
+    vwb_try=0
+    while [ "$vwb_try" -lt 3 ]; do
+        vwb_admin=$(vward_wan_admin_snapshot "$2") || return 1
+        case "$vwb_admin" in
+            "$4 running") return 0 ;;
+            "$4 disabled") ;;
+            *) return 1 ;;
+        esac
+        vwb_try=$((vwb_try + 1))
+        LD_LIBRARY_PATH= vward_lock_gate_exec "$1" -c "interface $2 up" > "$3" 2>&1 || :
+        # Clear authority only for the same, demonstrably running port.
+        # If the reply was lost but readback says running, never retry up.
+        vwb_admin=$(vward_wan_admin_snapshot "$2") || return 1
+        case "$vwb_admin" in
+            "$4 running") return 0 ;;
+            "$4 disabled") ;;
+            *) return 1 ;;
+        esac
+        [ "$vwb_try" = 3 ] || sleep 2
+    done
+    return 1
+}
+
+vward_wan_recovery_dir_ok() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" || return 1
+    case "$vl_lsmode" in d???[r-]-[xsS-][r-]-[xtT-]) return 0 ;; esac
+    return 1
+}
+
+vward_wan_marker_ok() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && vward_lock_ls "$1" || return 1
+    case "$vl_lsmode $vl_lslinks" in '-rw-'[r-]'--'[r-]'-- 1') return 0 ;; esac
+    return 1
+}
+
+vward_wan_ndmc_reply_ok() {
+    grep -Eqi '(^|[^a-z])(error|fail(ed|ure)?|invalid|unknown command|not found|refus(ed|al)?|denied|tim(e|ed) ?out|unable)' "$1" && return 1
+    [ "$?" -eq 1 ]
+}
+
 # Sweep and take participate in the SAME short election. The stale test is
 # inside it; a stale value observed before entering grants no deletion right.
 vward_locks_sweep() {
@@ -949,15 +1115,26 @@ vward_agent_mode() {
 # the last 200 kept).
 vward_agent_acts() {
     [ "$(vward_agent_mode "$1")" = watch ] || return 0
-    _vaa_now=$(date +%s)
-    mkdir -p "${VWARD_PROPOSED%/*}" 2>/dev/null || return 1
-    _vaa_last=$(awk -F'\t' -v a="$1" -v x="$2" '$2 == a && $3 == x {t = $1} END {print t + 0}' "$VWARD_PROPOSED" 2>/dev/null)
-    case "$_vaa_last" in ''|*[!0-9]*) _vaa_last=0 ;; esac
-    [ $((_vaa_now - _vaa_last)) -lt 3600 ] && return 1
-    printf '%s\t%s\t%s\t%s\n' "$_vaa_now" "$1" "$2" "$(printf '%s' "$3" | tr '\000-\037\177' ' ')" >> "$VWARD_PROPOSED" 2>/dev/null
-    [ "$(wc -l < "$VWARD_PROPOSED")" -le 220 ] ||
-        { tail -n 200 "$VWARD_PROPOSED" > "$VWARD_PROPOSED.$$" && mv -f "$VWARD_PROPOSED.$$" "$VWARD_PROPOSED"; } 2>/dev/null
-    return 1
+    # A proposal records intent only. Failure or contention never permits acting.
+    (
+        _vaa_now=$(date +%s) || exit 1
+        mkdir -p "${VWARD_PROPOSED%/*}" 2>/dev/null || exit 1
+        # Avoid locking at all for the common case of an already stored event.
+        _vaa_recent() {
+            [ -s "$VWARD_PROPOSED" ] && awk -F '\t' -v a="$1" -v x="$2" -v n="$_vaa_now" \
+                '$2==a && $3==x && $1+3600>n {found=1} END{exit !found}' "$VWARD_PROPOSED"
+        }
+        _vaa_recent "$1" "$2" && exit 1
+        _vaa_l="${VWARD_ROOT_PREFIX:-}/tmp/vward-agent-proposals.lock"
+        [ -d "${_vaa_l%/*}" ] || mkdir -p "${_vaa_l%/*}" || exit 1
+        if ! vward_lock_take "$_vaa_l"; then sleep 1; vward_lock_take "$_vaa_l" || exit 1; fi
+        trap 'vward_lock_release "$_vaa_l" || :' EXIT
+        _vaa_recent "$1" "$2" && exit 1
+        printf '%s\t%s\t%s\t%s\n' "$_vaa_now" "$1" "$2" "$(printf '%s' "$3" | tr '\000-\037\177' ' ')" >> "$VWARD_PROPOSED" 2>/dev/null || exit 1
+        [ "$(wc -l < "$VWARD_PROPOSED")" -le 220 ] ||
+            { tail -n 200 "$VWARD_PROPOSED" > "$VWARD_PROPOSED.$$" && mv -f "$VWARD_PROPOSED.$$" "$VWARD_PROPOSED"; } 2>/dev/null
+        exit 1
+    )
 }
 
 # ---- Agents ---------------------------------------------------------------------------
@@ -966,7 +1143,7 @@ vward_agent_acts() {
 # agent (the cron supervisor) starts, stops and restarts a program; the others ask it:
 #   agh-start | start:NAME | restart:NAME | engine-restart:TUNNEL | engine-kick:TUNNEL
 # A request is a file; a byte into the agent's pipe wakes it at once (a pipe opened for reading
-# and writing never blocks, and a byte nobody reads is simply dropped: the file stays).
+# and writing can still fill; failure to wake never loses the file).
 VWARD_AGENT_REQ=${VWARD_AGENT_REQ:-${VWARD_ROOT_PREFIX:-}/tmp/vward-agent-components}
 VWARD_AGENT_PIDFILE=${VWARD_AGENT_PIDFILE:-${VWARD_ROOT_PREFIX:-}/opt/var/run/vward/cron-supervisor.pid}
 
@@ -981,12 +1158,99 @@ vward_agent_request_pending() {
     [ -e "$VWARD_AGENT_REQ/$1" ] || [ -e "$VWARD_AGENT_REQ/.running.$1" ]
 }
 
-vward_agent_ask() {
-    # Capitals too: Keenetic names its tunnels with them (without them every
-    # «engine-kick:OpkgTun2» of the tunnel guard was refused before it was sent).
-    case "$1" in ''|.*|*[!A-Za-z0-9:._-]*) return 64 ;; esac
-    # During an update the components agent is stopped on purpose: asking would start it.
-    ! vward_update_pending || return 75
+# 0 = exactly one executable/configured owner, 1 = no VWARD-managed
+# engine, 75 = ambiguous/unreadable. A new assignment invalidates the
+# producer's observation, so its consumer calls the same resolver again.
+vward_agent_engine() (
+    va_found=
+    for va_entry in "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}|${VWARD_VLESS_ENGINE_BIN:-${2:-/opt/bin}/vward-vless-engine.sh}" \
+                    "${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}|${VWARD_AWG_ENGINE_BIN:-${2:-/opt/bin}/vward-awg-engine.sh}"; do
+        va_bin=${va_entry#*|}; va_table=${va_entry%%|*}/tunnels.tsv
+        [ -x "$va_bin" ] || continue
+        [ -e "$va_table" ] || { [ ! -L "$va_table" ] || return 75; continue; }
+        [ -f "$va_table" ] && [ -r "$va_table" ] || return 75
+        va_n=$(awk -F '\t' -v n="$1" '$2==n{c++} END{print c+0}' "$va_table") || return 75
+        case $va_n in 0) continue ;; 1) [ -z "$va_found" ] || return 75 ;; *) return 75 ;; esac
+        va_found=$va_bin
+    done
+    [ -n "$va_found" ] || return 1
+    printf '%s\n' "$va_found"
+)
+# Only protocol keys may be consumed. Unknown files in this shared /tmp
+# namespace are not requests, even when they happen to be regular files.
+vward_agent_key() {
+    case $1 in
+        agh-start|start:panel|start:route-engine|restart:panel|restart:route-engine) return 0 ;;
+        start:awg-t*|restart:awg-t*|start:xray-v*|restart:xray-v*)
+            va_num=${1##*-}; va_num=${va_num#?}
+            case $va_num in ''|*[!0-9]*) return 1 ;; esac ;;
+        engine-restart:*|engine-kick:*)
+            va_tun=${1#*:}
+            case $va_tun in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+            [ "${#va_tun}" -le 63 ] || return 1 ;;
+        *) return 1 ;;
+    esac
+}
+# Only an agent producer/executor pins the queue. Route-engine has a normal
+# long-lived slot and must not be stopped merely to decide whether we can
+# retire this queue. Unknown identity or incomplete slot always holds.
+vward_agent_queue_quiet() (
+    va_active=${VWARD_ROOT_PREFIX:-}/tmp/vward-runtime-active
+    [ -e "$va_active" ] || [ -L "$va_active" ] || return 0
+    vward_lock_gate_dir "$va_active" || return 75
+    IFS= read -r va_boot < /proc/sys/kernel/random/boot_id || return 75
+    for va_slot in "$va_active"/agent-produce.* "$va_active"/agent-request.*; do
+        [ -e "$va_slot" ] || [ -L "$va_slot" ] || continue
+        vward_lock_gate_dir "$va_slot" || return 75
+        vward_lock_gate_decimal_var "$va_slot/pid" || return 75; va_pid=$vlg_dec
+        vward_lock_gate_decimal_var "$va_slot/pid_start" || return 75; va_birth=$vlg_dec
+        [ "${va_slot##*/}" = "agent-produce.$va_pid.$va_birth" ] ||
+          [ "${va_slot##*/}" = "agent-request.$va_pid.$va_birth" ] || return 75
+        va_rc=0; vward_lock_gate_live "$va_boot.$va_pid.$va_birth" || va_rc=$?
+        [ "$va_rc" = 1 ] || return 75
+    done
+)
+# Caller holds the supervisor lifetime ticket and prevents new producer
+# admissions. Two passes: no destructive guess about a malformed entry.
+vward_agent_retire_queue() {
+    vward_update_pending && vward_agent_queue_quiet || return 75
+    va_lock=${VWARD_ROOT_PREFIX:-}/tmp/vward-cron-supervisor.lock
+    [ "${vlg_claim%/*}" = "$va_lock.gate" ] &&
+        vward_lock_gate_dir "$vlg_claim" || return 75
+    IFS=' ' read -r va_self _ < /proc/self/stat || return 75
+    vward_pid_start_var "$va_self" && read -r va_boot < /proc/sys/kernel/random/boot_id &&
+        [ "${vlg_claim##*/}" = "$va_boot.$va_self.$VA_PS" ] || return 75
+    vward_lock_gate_live "${vlg_claim##*/}" && vward_lock_gate_quiet "$vlg_claim" || return 75
+    [ -e "$VWARD_AGENT_REQ" ] || [ -L "$VWARD_AGENT_REQ" ] || return 0
+    [ -d "$VWARD_AGENT_REQ" ] && [ ! -L "$VWARD_AGENT_REQ" ] && [ -O "$VWARD_AGENT_REQ" ] || return 75
+    vward_lock_ls "$VWARD_AGENT_REQ" || return 75
+    case $vl_lsmode in drwx------|drwxr-x---|drwxr-xr-x) ;; *) return 75 ;; esac
+    for va_pass in check retire; do
+        for va_f in "$VWARD_AGENT_REQ"/* "$VWARD_AGENT_REQ"/.running.* "$VWARD_AGENT_REQ"/.wake; do
+            [ -e "$va_f" ] || [ -L "$va_f" ] || continue
+            va_k=${va_f##*/}
+            case $va_k in
+                .wake) [ -p "$va_f" ] && va_mode=prw------- || return 75 ;;
+                *) vward_agent_key "${va_k#.running.}" || continue
+                   [ -f "$va_f" ] && va_mode=-rw------- || return 75 ;;
+            esac
+            [ ! -L "$va_f" ] && [ -O "$va_f" ] && vward_lock_ls "$va_f" &&
+                [ "$vl_lsmode $vl_lslinks" = "$va_mode 1" ] || return 75
+            [ "$va_pass" = check ] || rm -f "$va_f" || return 75
+        done
+    done
+    # An unrecognized file stays at exactly the same path. Never rm -rf.
+    rmdir "$VWARD_AGENT_REQ" 2>/dev/null || :
+}
+
+vward_agent_publish() (
+    # Existing updater admission also drains a producer paused before mv.
+    # Do not keep this lease while waiting for the executor or its FIFO.
+    VWARD_FOREGROUND=1 vward_admission_enter agent-produce self || return $?
+    trap 'vward_admission_leave >/dev/null 2>&1 || :' EXIT
+    # A caller which loaded the library before uninstall must not recreate
+    # a request after the barrier and package were removed.
+    [ -x "${VWARD_ROOT_PREFIX:-}/opt/bin/vward-cron-supervisor.sh" ] || return 75
     mkdir -p "$VWARD_AGENT_REQ" 2>/dev/null || return 1
     [ ! -d "$VWARD_AGENT_REQ/$1" ] || return 1
     # Who asks (VWARD_ACTOR), for the journals: «started by the components agent, asked by…».
@@ -995,7 +1259,7 @@ vward_agent_ask() {
         rm -f "$_va_tmp"
         return 1
     fi
-    if vward_update_pending; then
+    if vward_update_pending || [ -e "$_va_off" ]; then
         rm -f "$_va_tmp"
         return 75
     fi
@@ -1003,11 +1267,27 @@ vward_agent_ask() {
         rm -f "$_va_tmp"
         return 1
     fi
-    [ ! -p "$VWARD_AGENT_REQ/.wake" ] || printf 'x\n' 1<>"$VWARD_AGENT_REQ/.wake" 2>/dev/null || :
+    return 0
+)
+
+vward_agent_ask() {
+    # Capitals too: Keenetic names its tunnels with them (without them every
+    # «engine-kick:OpkgTun2» of the tunnel guard was refused before it was sent).
+    case "$1" in ''|.*|*[!A-Za-z0-9:._-]*) return 64 ;; esac
+    # During an update the components agent is stopped on purpose: asking would start it.
+    _va_off=${VWARD_COMPONENT_STATE:-${VWARD_ROOT_PREFIX:-}/opt/etc/vward/components}/vward.off
+    ! vward_update_pending && [ ! -e "$_va_off" ] || return 75
+    vward_agent_key "$1" || return 64
+    vward_agent_publish "$1" || return $?
+    # The file is the durable request; wake is a best-effort hint only.
+    # A full pipe must not hold either the producer or update admission.
+    if [ -p "$VWARD_AGENT_REQ/.wake" ] && command -v timeout >/dev/null 2>&1; then
+        timeout -s KILL 1 sh -c 'printf "x\n" 1<>"$1"' sh "$VWARD_AGENT_REQ/.wake" 2>/dev/null || :
+    fi
     _va_p=
     [ ! -r "$VWARD_AGENT_PIDFILE" ] || read -r _va_p 2>/dev/null < "$VWARD_AGENT_PIDFILE" || :
     case "$_va_p" in ''|*[!0-9]*) _va_p=0 ;; esac
-    if { [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; } && ! vward_update_pending; then
+    if { [ "$_va_p" -le 1 ] || ! kill -0 "$_va_p" 2>/dev/null; } && ! vward_update_pending && [ ! -e "$_va_off" ]; then
         "${VWARD_AGENT_INIT:-/opt/etc/init.d/S92vward-runtime}" start </dev/null >/dev/null 2>&1 || :
     fi
     _va_w=${2:-0}
@@ -1016,3 +1296,92 @@ vward_agent_ask() {
     while vward_agent_request_pending "$1" && [ "$_va_n" -lt "$_va_w" ]; do sleep 1; _va_n=$((_va_n + 1)); done
     [ "$_va_w" = 0 ] || ! vward_agent_request_pending "$1"
 }
+
+# Return 0 for an exact valid saved selection, 1 for verified absent/unselected,
+# 75 for an unreadable or malformed selection. Do not treat unknown as absent.
+vward_doh_intent_presence() (
+    [ "$#" = 2 ] || return 75
+    [ -e "$1" ] || [ -L "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && [ -r "$1" ] || return 75
+    [ "$(LC_ALL=C ls -ld "$1" | cut -c1-10)" = -rw------- ] || return 75
+    dpi_size=$(wc -c < "$1") && [ "$dpi_size" -gt 0 ] && [ "$dpi_size" -le 49152 ] || return 75
+    dpi_raw=$(cat "$1") && [ "$(printf '%s\n' "$dpi_raw" | wc -c)" -eq "$dpi_size" ] || return 75
+    printf '%s\n' "$dpi_raw" | LC_ALL=C awk -F '\t' -v id="$2" '
+      NR==1{if(NF!=2||$1!="VWARD_DOH_INTENT_V1"||$2!~/^[1-9][0-9]*$/||length($2)>8)bad=1; next}
+      NF!=3||NR>513||length($1)>63||$1!~/^[a-z0-9][a-z0-9.@_-]*$/||seen[$1]++||
+      length($2)>9||$2!~/^s[1-9][0-9]*$/||$3!~/^(auto|vpn|isp|wait)$/{bad=1}
+      $1==id{found=1}
+      END{if(bad||!NR)exit 75;exit found?0:1}'
+)
+
+# A registry binding is not inferred from a group name. Validate the entire
+# bounded owner record, including case collisions and duplicate service/group
+# assignments. Verified absent/unbound does not need a native observation.
+vward_doh_registry_service() (
+    [ "$#" = 2 ] || return 75
+    [ -e "$1" ] || [ -L "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && [ -r "$1" ] &&
+      [ "$(wc -c < "$1")" -le 49152 ] || return 75
+    drm=$(LC_ALL=C ls -ld "$1" | cut -c1-10) || return 75
+    case "$drm" in -rw-------|-r--------|-rw-r--r--|-r--r--r--) ;; *) return 75;; esac
+    LC_ALL=C awk -F '\t' -v g="$2" '
+      NF!=3||NR>512||$1!~/^[a-z0-9][a-z0-9.@_-]*$/||length($1)>63||
+      $2!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/||length($2)>64||
+      $3!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/||length($3)>64{bad=1}
+      {if(ids[$1]++||groups[tolower($2)]++)bad=1}
+      tolower($2)==tolower(g){if($2!=g)bad=1;found=$1}
+      END{if(bad)exit 75;if(found=="")exit 1;print found}' "$1"
+)
+
+# A saved selection protects its exact service, NOT proof of traffic. This
+# is the same redacted, validated selection parser used by the Panel.
+vward_doh_selected_service() (
+    [ "$#" = 2 ] || return 1
+    printf '%s\n' "$2" | grep -Eq '^[a-z0-9][a-z0-9.@_-]{0,62}$' || return 1
+    printf '%s\n' "$1" | "${JQ:-jq}" -e --arg id "$2" '
+      .ok==true and .scope=="product_intent_only" and .active==false and
+      .client_path_verified==false and .fallback_applied==false and
+      (.token|type=="string" and length==64 and
+        (explode|all(.[]; (.>=48 and .<=57) or (.>=97 and .<=102)))) and
+      ([.services[]|select(.==$id)]|length==1) and
+      (.bindings[$id] as $b | $b!=null and
+        (["auto","vpn","isp","wait"]|index($b.mode)!=null) and
+        ([.endpoints[]|select(.id==$b.server)]|length==1)) and
+      (.domains[$id]|type=="array" and length>0 and length<=300 and all(.[];type=="string"))
+    ' >/dev/null 2>&1
+)
+
+# A valid identity with a known foreign exact member or explicit exclusion is
+# not the selected service's authoritative list. Partial/missing/unknown
+# membership is HOLD. No suffix alone grants ownership.
+vward_doh_selected_group_image() (
+    [ "$#" = 4 ] || return 75
+    ddg_id=$2; ddg_group=$3; ddg_cfg=$4
+    vward_doh_selected_service "$1" "$ddg_id" || return 75
+    [ -f "$ddg_cfg" ] && [ -r "$ddg_cfg" ] && [ "$(wc -c < "$ddg_cfg")" -le 524288 ] || return 75
+    ddg_have=$(LC_ALL=C awk -v g="$ddg_group" '
+      function domain(h, a,n,i){if(length(h)<1||length(h)>253)return 0;n=split(h,a,".");for(i=1;i<=n;i++)if(length(a[i])>63||a[i]!~/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/)return 0;return 1}
+      length($0)>8192||NR>16384{bad=1}
+      /^object-group fqdn / {if(active)bad=1;active=0;if(tolower($3)==tolower(g)){n++;if(NF!=3||$3!=g)bad=1;active=1};next}
+      /^!/ {if(active)closed++;active=0;next}
+      active && /^[^ \t]/ {bad=1;active=0}
+      active && $1=="description"{if(desc++)bad=1;next}
+      active && ($1=="include"||$1=="exclude")&&NF==2&&domain($2){h=tolower($2);if(seen[$1,h]++)bad=1; print $1 " " h;next}
+      active {bad=1}
+      END{if(bad||n!=1||closed!=1)exit 75}
+    ' "$ddg_cfg") || return 75
+    ddg_want=$(printf '%s\n' "$1" | "${JQ:-jq}" -er --arg id "$ddg_id" '.domains[$id][]' 2>/dev/null) || return 75
+    [ -n "$ddg_want" ] || return 75
+    # Compare exact DNS names. Confirmed explicit exclusions/foreign entries
+    # are an independently observed non-authoritative group, not a suffix guess.
+    if printf '%s\n' "$ddg_have" | grep -q '^exclude '; then return 1; fi
+    ddg_members=$(printf '%s\n' "$ddg_have" | sed -n 's/^include //p')
+    ddg_rc=0
+    printf '%s\n' "$ddg_members" | LC_ALL=C awk -v wanted="$ddg_want" '
+      BEGIN{n=split(wanted,a,"\n");for(i=1;i<=n;i++)want[a[i]]=1}
+      NF&&!( $0 in want ){foreign=1}
+      END{exit foreign?0:1}' || ddg_rc=$?
+    [ "$ddg_rc" != 0 ] || return 1
+    [ -n "$ddg_members" ] && [ "$(printf '%s\n' "$ddg_members" | LC_ALL=C sort)" = "$(printf '%s\n' "$ddg_want" | LC_ALL=C sort -u)" ] || return 75
+    return 0
+)

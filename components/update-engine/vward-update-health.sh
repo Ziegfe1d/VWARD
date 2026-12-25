@@ -112,7 +112,20 @@ if [ -z "$VU_ROOT_PREFIX" ]; then
         VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
         [ -r "$VWARD_PROFILE_LIB" ] || vu_die "$VU_HEALTH_ERROR" "device profile library is unavailable"
         . "$VWARD_PROFILE_LIB"
-        vward_profile_load || vu_die "$VU_HEALTH_ERROR" "device profile is incomplete"
+        if ! vward_profile_load; then
+            # This is not a downgrade of a broken full installation. Only
+            # a root-owned explicit fresh setup with positive zero inventory
+            # and complete unchanged native dependency frames is eligible.
+            command -v vward_setup_values >/dev/null 2>&1 &&
+                command -v vward_setup_native_clear >/dev/null 2>&1 ||
+                vu_die "$VU_HEALTH_ERROR" "device profile is incomplete"
+            _vh_setup=$(vward_setup_values) && vward_setup_native_clear ||
+                vu_die "$VU_HEALTH_ERROR" "setup network/dependencies unverified"
+            set -- $_vh_setup
+            [ "$#" = 4 ] || vu_die "$VU_HEALTH_ERROR" "setup listener values unverified"
+            VWARD_LAN_ADDRESS=$1 VWARD_CONSOLE_PORT=$2
+            vu_log INFO "Fresh setup: panel check only; VPN routing and filter activation not certified"
+        fi
         console_pid=$(cat /opt/var/run/vward-console-lighttpd.pid 2>/dev/null || true)
         [ -n "$console_pid" ] && kill -0 "$console_pid" 2>/dev/null ||
             vu_die "$VU_HEALTH_ERROR" "VWARD Panel service is unavailable"

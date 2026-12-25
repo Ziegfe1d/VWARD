@@ -59,7 +59,17 @@ die() { [ "$1" != router_rejected ] || [ -z "${NDM_REASON:-}" ] || printf 'reaso
 log() { mkdir -p "${ENGINE_LOG%/*}" 2>/dev/null; printf '%s|AWG_ENGINE|%s|by=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" "${VWARD_ACTOR:-shell}" >> "$ENGINE_LOG" 2>/dev/null; }
 
 TMPD=
-cleanup() { [ -z "$TMPD" ] || rm -rf "${TMPD:?}"; }
+AWG_LOCKED=0
+cleanup() {
+    if [ "$AWG_LOCKED" = 1 ]; then
+        rm -f "$ENGINE_RUN/.awg-install.lock/pid"
+        rmdir "$ENGINE_RUN/.awg-install.lock" 2>/dev/null || :
+    fi
+    [ -n "$TMPD" ] || return 0
+    # Keep before images if an interrupted or foreign commit still owns them.
+    grep -qxF "$TMPD" "$ENGINE_SHARE/install.pending" 2>/dev/null && return 0
+    rm -rf "${TMPD:?}"
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -84,22 +94,185 @@ sha256_of() {
     else openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'; fi
 }
 
-op_install() {
-    [ ! -x "$BIN" ] || [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" != "$AWG_VERSION" ] || { echo "result=unchanged"; return 0; }
+# Serializes tunnel creation with a binary/record update or recovery.
+awg_install_lock() {
+    mkdir -p "$ENGINE_RUN" || die write_failed
+    ai_lock="$ENGINE_RUN/.awg-install.lock"
+    if ! mkdir "$ai_lock" 2>/dev/null; then
+        ai_owner=
+        read -r ai_owner < "$ai_lock/pid" 2>/dev/null || :
+        case "$ai_owner" in ''|*[!0-9]*) die engine_in_use 75 ;; esac
+        if kill -0 "$ai_owner" 2>/dev/null || [ -d "/proc/$ai_owner" ]; then die engine_in_use 75; fi
+        mkdir "$ai_lock/reap" 2>/dev/null || die engine_in_use 75
+        if [ "$(cat "$ai_lock/pid" 2>/dev/null)" != "$ai_owner" ] ||
+           kill -0 "$ai_owner" 2>/dev/null || [ -d "/proc/$ai_owner" ]; then
+            rmdir "$ai_lock/reap" 2>/dev/null || :
+            die engine_in_use 75
+        fi
+        rm -f "$ai_lock/pid"
+        rmdir "$ai_lock/reap" && rmdir "$ai_lock" && mkdir "$ai_lock" 2>/dev/null || die engine_in_use 75
+    fi
+    AWG_LOCKED=1
+    printf '%s\n' "$$" > "$ai_lock/pid" || die write_failed
+}
+
+awg_dormant() {
+    [ ! -s "$TUNNELS" ] && [ ! -L "$TUNNELS" ] || return 1
+    for ad_path in "$ENGINE_ETC"/t[0-9].conf "$ENGINE_RUN"/t[0-9].pid; do
+        [ ! -e "$ad_path" ] && [ ! -L "$ad_path" ] || return 1
+    done
+    for ad_exe in "${VWARD_PROC:-/proc}"/[0-9]*/exe; do
+        [ ! "$BIN" -ef "$ad_exe" ] || return 1
+    done
+}
+
+awg_local_authority() {
+    [ ! -L "$1" ] && [ -O "$1" ] || return 1
+    LC_ALL=C ls -ld "$1" 2>/dev/null | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w" {ok=1} END{exit !ok}'
+}
+
+awg_exact_version() (
+    [ -f "$1" ] && [ -x "$1" ] && awg_local_authority "$1" && awg_local_authority "${1%/*}" || exit 1
+    command -v timeout >/dev/null 2>&1 || exit 1
+    umask 077
+    av_file=$(mktemp "${TMPDIR:-/tmp}/vward-awg-version.XXXXXX") || exit 1
+    trap 'rm -f "$av_file"' EXIT
+    ( ulimit -f 1 && exec timeout -s KILL 2 "$1" -v ) >"$av_file" 2>/dev/null || exit 1
+    LC_ALL=C awk 'NR == 1 && NF == 2 && $1 == "vward-awg" && length($2) <= 23 &&
+      $2 ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {v=$2}
+      END {if (NR != 1 || v == "") exit 1; print v}' "$av_file"
+)
+
+awg_digest() {
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || { printf '%s\n' -; return 0; }
+    [ -f "$1" ] && awg_local_authority "$1" || return 1
+    ag_hash=$(sha256_of "$1") || return 1
+    case "$ag_hash" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#ag_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$ag_hash"
+}
+
+# Refuse to overwrite foreign bytes. Restore from preserved copies, so even
+# interruption during rollback leaves enough evidence for the next recovery.
+awg_restore_file() (
+    af_file=$1 af_saved=$2 af_old=$3 af_new=$4
+    af_current=$(awg_digest "$af_file") || exit 1
+    [ "$af_current" = "$af_old" ] && exit 0
+    [ "$af_current" = "$af_new" ] || exit 1
+    if [ "$af_old" = - ]; then
+        rm -f "$af_file" || exit 1
+    else
+        [ "$(awg_digest "$af_saved")" = "$af_old" ] &&
+            cp -p "$af_saved" "$af_saved.restore" &&
+            mv -f "$af_saved.restore" "$af_file" || exit 1
+    fi
+    [ "$(awg_digest "$af_file")" = "$af_old" ]
+)
+
+awg_restore_install() {
+    awg_dormant || return 1
+    [ -f "$ENGINE_SHARE/install.pending" ] && awg_local_authority "$ENGINE_SHARE/install.pending" &&
+        awg_local_authority "$ENGINE_SHARE" || return 1
+    ai_dir=
+    read -r ai_dir < "$ENGINE_SHARE/install.pending" || return 1
+    case "$ai_dir" in "$ENGINE_SHARE"/.install.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;; *) return 1 ;; esac
+    [ -d "$ai_dir" ] && awg_local_authority "$ai_dir" &&
+        [ -f "$ai_dir/state" ] && awg_local_authority "$ai_dir/state" || return 1
+    read -r ai_ob ai_ov ai_nb ai_nv ai_extra < "$ai_dir/state" || return 1
+    [ -z "$ai_extra" ] && [ -n "$ai_ob" ] && [ -n "$ai_ov" ] && [ -n "$ai_nb" ] && [ -n "$ai_nv" ] || return 1
+    ai_current_bin=$(awg_digest "$BIN") && ai_current_ver=$(awg_digest "$ENGINE_SHARE/version") || return 1
+    { [ "$ai_current_bin" = "$ai_ob" ] || [ "$ai_current_bin" = "$ai_nb" ]; } &&
+        { [ "$ai_current_ver" = "$ai_ov" ] || [ "$ai_current_ver" = "$ai_nv" ]; } || return 1
+    [ "$(awg_digest "$ai_dir/bin.before")" = "$ai_ob" ] &&
+        [ "$(awg_digest "$ai_dir/version.before")" = "$ai_ov" ] || return 1
+    awg_restore_file "$BIN" "$ai_dir/bin.before" "$ai_ob" "$ai_nb" &&
+        awg_restore_file "$ENGINE_SHARE/version" "$ai_dir/version.before" "$ai_ov" "$ai_nv" || return 1
+    sync
+    grep -qxF "$ai_dir" "$ENGINE_SHARE/install.pending" && rm -f "$ENGINE_SHARE/install.pending" || return 1
+    sync
+    rm -rf "$ai_dir"
+}
+
+# The candidate describes the bundled pin, not the latest upstream release.
+# It is derived locally; no network request or installation lock during GET.
+awg_pinned_candidate() (
+    [ "$(uname -s)" = Linux ] || exit 1
+    awg_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || exit 1
+    ac_bin=$(awg_digest "$BIN") && ac_record=$(awg_digest "$ENGINE_SHARE/version") || exit 1
+    [ "$ac_bin" != - ] && [ "$ac_record" != - ] || exit 1
+    ac_old=$(awg_exact_version "$BIN") || exit 1
+    [ "$(head -c 64 "$ENGINE_SHARE/version")" = "$ac_old" ] || exit 1
+    LC_ALL=C awk -v old="$ac_old" -v new="$AWG_VERSION" 'BEGIN {
+        split(old,o,"."); split(new,n,".");
+        for (i=1;i<=3;i++) {
+            if (o[i] == n[i]) continue;
+            if (length(o[i]) != length(n[i])) exit (length(o[i]) < length(n[i]) ? 0 : 1);
+            exit (("s" o[i]) < ("s" n[i]) ? 0 : 1);
+        }
+        exit 1;
+    }' || exit 1
+    ac_arch=$(engine_arch) || exit 1
+    ac_pin=$(awg_sum "$ac_arch") || exit 1
+    ac_token=$(printf '%s\n' awg-update-v1 Linux "$ac_arch" "$ac_old" "$ac_bin" "$ac_record" "$AWG_VERSION" "$ac_pin" |
+        sha256sum | cut -d' ' -f1) || exit 1
+    [ "${#ac_token}" -eq 64 ] || exit 1
+    awg_dormant && [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] &&
+        [ "$(awg_digest "$BIN")" = "$ac_bin" ] && [ "$(awg_digest "$ENGINE_SHARE/version")" = "$ac_record" ] || exit 1
+    printf 'installed=%s\ncandidate=%s\nos=linux\narch=%s\ntoken=%s\n' "$ac_old" "$AWG_VERSION" "$ac_arch" "$ac_token"
+)
+
+op_install_inner() {
+    ai_pin=${1:-}
+    [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required 75
+    if [ -n "$ai_pin" ]; then
+        awg_dormant || die engine_in_use 75
+        [ "$(awg_pinned_candidate | sed -n 's/^token=//p')" = "$ai_pin" ] || die candidate_changed 75
+    fi
+    ai_old_bin=$(awg_digest "$BIN") && ai_old_ver=$(awg_digest "$ENGINE_SHARE/version") || die unsafe_install_target
+    if [ -x "$BIN" ] && [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" = "$AWG_VERSION" ] &&
+       [ "$(awg_exact_version "$BIN")" = "$AWG_VERSION" ]; then echo "result=unchanged"; return 0; fi
+    awg_dormant || die engine_in_use 75
     a=$(engine_arch) || die arch_unsupported
     want=$(awg_sum "$a") || die arch_unsupported
     mkdir -p "$ENGINE_SHARE" || die write_failed
+    awg_local_authority "$ENGINE_SHARE" || die unsafe_install_target
     TMPD=$(mktemp -d "$ENGINE_SHARE/.install.XXXXXX" 2>/dev/null) || die write_failed
     get -fsSL --connect-timeout 15 --max-time 300 --max-filesize 8388608 \
         -o "$TMPD/p.gz" "$AWG_URL/vward-awg-linux-$a.gz" 2>/dev/null || die download_failed
-    gunzip -c "$TMPD/p.gz" > "$TMPD/vward-awg" 2>/dev/null || die package_damaged
-    [ "$(sha256_of "$TMPD/vward-awg")" = "$want" ] || die checksum_mismatch
+    # Bound temporary expanded size as well as downloaded bytes.
+    ( ulimit -f 32768 && exec gunzip -c "$TMPD/p.gz" ) > "$TMPD/vward-awg" 2>/dev/null || die package_damaged
+    [ "$(awg_digest "$TMPD/vward-awg")" = "$want" ] || die checksum_mismatch
     chmod 0755 "$TMPD/vward-awg" || die write_failed
-    "$TMPD/vward-awg" -v >/dev/null 2>&1 || die binary_not_runnable
-    mv -f "$TMPD/vward-awg" "$BIN" || die write_failed
-    echo "$AWG_VERSION" > "$ENGINE_SHARE/version"
-    # The SOCKS program of earlier builds is no longer used.
-    rm -f "$ENGINE_SHARE/wireproxy"
+    [ "$(awg_exact_version "$TMPD/vward-awg")" = "$AWG_VERSION" ] || die binary_version_mismatch
+    printf '%s\n' "$AWG_VERSION" > "$TMPD/version.new" || die write_failed
+    ai_new_ver=$(awg_digest "$TMPD/version.new") || die write_failed
+    awg_dormant || die engine_in_use 75
+    [ -z "$ai_pin" ] || [ "$(awg_pinned_candidate | sed -n 's/^token=//p')" = "$ai_pin" ] || die candidate_changed 75
+    [ "$(awg_digest "$BIN")" = "$ai_old_bin" ] &&
+        [ "$(awg_digest "$ENGINE_SHARE/version")" = "$ai_old_ver" ] || die install_concurrent 75
+    [ "$ai_old_bin" = - ] || cp -p "$BIN" "$TMPD/bin.before" || die backup_failed
+    [ "$ai_old_ver" = - ] || cp -p "$ENGINE_SHARE/version" "$TMPD/version.before" || die backup_failed
+    [ "$(awg_digest "$TMPD/bin.before")" = "$ai_old_bin" ] &&
+        [ "$(awg_digest "$TMPD/version.before")" = "$ai_old_ver" ] || die backup_failed
+    printf '%s %s %s %s\n' "$ai_old_bin" "$ai_old_ver" "$want" "$ai_new_ver" > "$TMPD/state" &&
+        printf '%s\n' "$TMPD" > "$TMPD/pending" &&
+        mv -f "$TMPD/pending" "$ENGINE_SHARE/install.pending" || die write_failed
+    sync
+    if ! { mv -f "$TMPD/vward-awg" "$BIN" && mv -f "$TMPD/version.new" "$ENGINE_SHARE/version"; }; then
+        awg_restore_install || die install_recovery_required 75
+        die write_failed
+    fi
+    if ! { [ "$(awg_digest "$BIN")" = "$want" ] &&
+           [ "$(awg_digest "$ENGINE_SHARE/version")" = "$ai_new_ver" ] &&
+           [ "$(awg_exact_version "$BIN")" = "$AWG_VERSION" ]; }; then
+        awg_restore_install || die install_recovery_required 75
+        die install_readback_failed
+    fi
+    sync
+    grep -qxF "$TMPD" "$ENGINE_SHARE/install.pending" && rm -f "$ENGINE_SHARE/install.pending" ||
+        die install_recovery_required 75
+    sync
     log "installed vward-awg $AWG_VERSION arch=$a"
     echo "result=changed"
 }
@@ -175,22 +348,35 @@ engine_pids() {
     done
 }
 
+# A slot owner is a live engine with the exact -c argument. The start time
+# distinguishes a PID recycled between TERM and KILL. Never trust a stale PID file.
+slot_process_start() {
+    sp_p=$1 sp_slot=$2 sp_proc=${VWARD_PROC:-/proc}
+    [ "$(cat "$sp_proc/$sp_p/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-vward-awg}" ] || return 1
+    sp_stat=$(cat "$sp_proc/$sp_p/stat" 2>/dev/null) || return 1
+    sp_stat=${sp_stat##*) }
+    set -- $sp_stat
+    [ "$#" -ge 20 ] || return 1
+    case "$1" in Z|X|x) return 1 ;; esac
+    sp_start=${20}
+    case "$sp_start" in ''|*[!0-9]*) return 1 ;; esac
+    tr '\000' '\n' 2>/dev/null < "$sp_proc/$sp_p/cmdline" |
+        awk -v c="$ENGINE_ETC/t$sp_slot.conf" 'p=="-c" && $0==c {found=1} {p=$0} END {exit !found}' || return 1
+    printf '%s\n' "$sp_start"
+}
+
 procs_of() {
     for po_p in $(engine_pids); do
-        ! cmdline_has "$po_p" "$ENGINE_ETC/t$1.conf" || echo "$po_p"
+        slot_process_start "$po_p" "$1" >/dev/null || continue
+        echo "$po_p"
     done
 }
 
-# pid_of SLOT: the tunnel's program while it runs (a zombie left by a kill is not running);
-# found by its configuration when the pid file is stale.
+# pid_of SLOT: the tunnel's program while it runs, found by its own configuration.
 pid_of() {
     p=$(cat "$ENGINE_RUN/t$1.pid" 2>/dev/null)
     case "$p" in ''|*[!0-9]*) p= ;; esac
-    if [ -n "$p" ]; then
-        s=$(cat "${VWARD_PROC:-/proc}/$p/stat" 2>/dev/null) || p=
-        s=${s##*) }
-        case "$s" in Z*|X*) p= ;; esac
-    fi
+    [ -z "$p" ] || slot_process_start "$p" "$1" >/dev/null || p=
     [ -n "$p" ] || p=$(procs_of "$1" | head -n 1)
     [ -n "$p" ] || return 1
     echo "$p" > "$ENGINE_RUN/t$1.pid" 2>/dev/null
@@ -200,6 +386,7 @@ pid_of() {
 start_one() {
     # start_one SLOT NAME: the tunnel's program in the background on Keenetic's adapter.
     mkdir -p "$ENGINE_RUN" || return 1
+    [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || return 1
     [ -z "$(pid_of "$1")" ] || return 0
     rm -f "$ENGINE_RUN/t$1.down"
     # Measured on Viva (MT7621, 4 threads): two threads move as much as four (13-22 Mbit/s
@@ -272,13 +459,32 @@ recent() {
 }
 
 stop_one() {
-    # The pid file's program and any other copy on the same configuration.
-    pf=$(cat "$ENGINE_RUN/t$1.pid" 2>/dev/null)
-    case "$pf" in ''|*[!0-9]*) pf= ;; esac
-    # A pid from the file only when it still is the tunnel's program (pids are reused).
-    [ -z "$pf" ] || [ "$(cat "${VWARD_PROC:-/proc}/$pf/comm" 2>/dev/null)" = "${VWARD_ENGINE_COMM:-vward-awg}" ] || pf=
-    ps_=$( { [ -z "$pf" ] || echo "$pf"; procs_of "$1"; } | sort -u | tr '\n' ' ')
-    [ -z "$ps_" ] || { kill $ps_ 2>/dev/null; sleep 1; kill -9 $ps_ 2>/dev/null; }
+    # Capture only the current slot's owners. Revalidate each PID and start time
+    # before signalling it; a reused PID or a different slot is not ours to kill.
+    so_tokens=$(for so_pid in $(procs_of "$1"); do
+        so_start=$(slot_process_start "$so_pid" "$1") || continue
+        printf '%s:%s\n' "$so_pid" "$so_start"
+    done)
+    for so_token in $so_tokens; do
+        so_pid=${so_token%:*}
+        [ "$(slot_process_start "$so_pid" "$1")" = "${so_token#*:}" ] || continue
+        kill "$so_pid" 2>/dev/null || :
+    done
+    [ -z "$so_tokens" ] || sleep 1
+    for so_token in $so_tokens; do
+        so_pid=${so_token%:*}
+        [ "$(slot_process_start "$so_pid" "$1")" = "${so_token#*:}" ] || continue
+        kill -9 "$so_pid" 2>/dev/null || :
+    done
+    # Sending SIGKILL is not proof of death. Do not remove the state/PID or
+    # start on the same adapter until no live owner can be found. Bound a
+    # stalled stop separately from the unchanged handshake wait.
+    so_wait=0
+    while [ -n "$(procs_of "$1")" ]; do
+        [ "$so_wait" -lt 3 ] || { log "slot=$1 stop not confirmed"; return 1; }
+        so_wait=$((so_wait+1))
+        sleep 1
+    done
     rm -f "$ENGINE_RUN/t$1.pid" "$ENGINE_RUN/t$1.state"
 }
 
@@ -303,13 +509,14 @@ step() { { printf 'step=%s\n' "$1" >&3; } 2>/dev/null || :; }
 # «keep» (add, replace): the owner chose to keep the tunnel although the server did not answer
 # the first time: the wait is short and a silent server no longer undoes the work.
 op_add() {
+    [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required 75
     desc=$1 conf=$2 keep=${3:-}
     case "$desc" in ''|*'"'*|*"$(printf '\134')"*) die invalid_description 64 ;; esac
     [ "${#desc}" -le 64 ] || die invalid_description 64
     [ -f "$conf" ] && [ ! -L "$conf" ] && grep -qi '^\[Interface\]' "$conf" && grep -qi '^\[Peer\]' "$conf" || die conf_syntax 64
     addr=$(conf_address "$conf"); [ -n "$addr" ] || die conf_no_address 64
     [ -x "$BIN" ] && [ "$(cat "$ENGINE_SHARE/version" 2>/dev/null)" = "$AWG_VERSION" ] ||
-        { step download; ( trap cleanup EXIT; op_install ) >/dev/null; } || die engine_install_failed
+        { step download; ( AWG_LOCKED=0; trap cleanup EXIT; op_install_inner ) >/dev/null; } || die engine_install_failed
     mkdir -p "$ENGINE_ETC" && chmod 0700 "$ENGINE_ETC" || die write_failed
     n=$(free_slot) || die engine_full
     k=$(free_opkgtun) || die no_free_tunnel
@@ -317,7 +524,7 @@ op_add() {
     (umask 077; tr -d '\r' < "$conf" > "$ENGINE_ETC/t$n.conf") || die write_failed
     "$BIN" -n -c "$ENGINE_ETC/t$n.conf" >/dev/null 2>&1 || { rm -f "$ENGINE_ETC/t$n.conf"; die conf_rejected; }
     # Keenetic makes the connection and its adapter first; the program attaches to it.
-    undo() { stop_one "$n"; ndm "no interface $name" >/dev/null 2>&1; rm -f "$ENGINE_ETC/t$n.conf" "$ENGINE_RUN/t$n.err"; }
+    undo() { stop_one "$n" || die engine_stop_failed; ndm "no interface $name" >/dev/null 2>&1; rm -f "$ENGINE_ETC/t$n.conf" "$ENGINE_RUN/t$n.err"; }
     step router
     for c in "interface $name" "interface $name description \"$desc\"" "interface $name ip address $addr" \
              "interface $name security-level public" "interface $name ip tcp adjust-mss pmtu" "interface $name up"; do
@@ -362,17 +569,18 @@ op_replace() {
     oaddr=$(conf_address "$cur")
     (umask 077; cp "$cur" "$old") || { rm -f "$new"; die write_failed; }
     restore() {
+        # Never change the configuration of an owner we have not stopped.
+        stop_one "$n" || die engine_stop_failed
         mv -f "$old" "$cur"
         [ "$oaddr" = "$addr" ] || ndm "interface $name ip address $oaddr" >/dev/null 2>&1
-        stop_one "$n"
         [ -e "$ENGINE_ETC/t$n.off" ] || start_one "$n" "$name"
     }
     step router
+    stop_one "$n" || { rm -f "$new" "$old"; die engine_stop_failed; }
     if [ "$oaddr" != "$addr" ]; then
-        ndm "interface $name ip address $addr" || { rm -f "$new" "$old"; die router_rejected; }
+        ndm "interface $name ip address $addr" || { rm -f "$new" "$old"; [ -e "$ENGINE_ETC/t$n.off" ] || start_one "$n" "$name"; die router_rejected; }
     fi
-    mv -f "$new" "$cur" || { rm -f "$old"; die write_failed; }
-    stop_one "$n"
+    mv -f "$new" "$cur" || { restore; rm -f "$new"; die write_failed; }
     nohs=0
     if [ ! -e "$ENGINE_ETC/t$n.off" ]; then
         step program
@@ -401,7 +609,7 @@ op_remove() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     ndm "no interface $1" && ndm "system configuration save" || die router_rejected
     rm -f "$ENGINE_ETC/t$n.conf" "$ENGINE_ETC/t$n.wp" "$ENGINE_ETC/t$n.off" "$ENGINE_RUN/t$n.err"
     awk -F'\t' -v p="$1" '$2 != p' "$TUNNELS" > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
@@ -455,7 +663,7 @@ op_supervise() {
         [ -e "$ENGINE_RUN/t$n.down" ] || continue
         if recent "$n"; then rm -f "$ENGINE_RUN/t$n.down"; continue; fi
         restart_due "$n" "$name" || continue
-        stop_one "$n"
+        stop_one "$n" || continue
         start_one "$n" "$name" && started=$((started + 1)) && log "restarted $name on its adapter"
     done < "$TUNNELS"
     [ "$started" = 0 ] && echo "result=unchanged" || echo "result=changed"
@@ -476,7 +684,7 @@ op_restart() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     step program
     start_one "$n" "$1" || die engine_start_failed
     step handshake
@@ -496,7 +704,7 @@ op_start() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     start_one "$n" "$1" || die engine_start_failed
     log "started $1 by request"
     echo "result=changed"
@@ -504,7 +712,9 @@ op_start() {
 
 op_stop() {
     [ -f "$TUNNELS" ] || { echo "result=unchanged"; return 0; }
-    while IFS="$(printf '\t')" read -r n name port desc; do stop_one "$n"; done < "$TUNNELS"
+    stop_failed=0
+    while IFS="$(printf '\t')" read -r n name port desc; do stop_one "$n" || stop_failed=1; done < "$TUNNELS"
+    [ "$stop_failed" = 0 ] || die engine_stop_failed
     echo "result=changed"
 }
 
@@ -532,7 +742,7 @@ op_disable() {
     row=$(row_of "$1")
     [ -n "$row" ] || die unknown_tunnel 64
     n=$(printf '%s' "$row" | cut -f1)
-    stop_one "$n"
+    stop_one "$n" || die engine_stop_failed
     : > "$ENGINE_ETC/t$n.off" || die write_failed
     log "disabled $1"
     echo "result=changed"
@@ -552,8 +762,26 @@ op_enable() {
 sentinel_reload() { [ ! -x /opt/bin/vward-sentinel.sh ] || /opt/bin/vward-sentinel.sh reload </dev/null >/dev/null 2>&1 || :; }
 
 case "${1:-}" in
-    install) op_install ;;
-    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
+    install) awg_install_lock; op_install_inner ;;
+    install-fresh)
+        [ "$#" -eq 1 ] || die usage 64
+        awg_install_lock
+        [ ! -e "$ENGINE_SHARE/install.pending" ] && [ ! -L "$ENGINE_SHARE/install.pending" ] || die install_recovery_required 75
+        [ "$(awg_digest "$BIN")" = - ] && [ "$(awg_digest "$ENGINE_SHARE/version")" = - ] || die candidate_required 75
+        op_install_inner ;;
+    pinned-update) [ "$#" -eq 1 ] || die usage 64; awg_pinned_candidate || die candidate_unavailable 75 ;;
+    install-pinned)
+        [ "$#" -eq 2 ] || die usage 64
+        case "$2" in ''|*[!0-9a-f]*) die invalid_candidate 64 ;; esac
+        [ "${#2}" -eq 64 ] || die invalid_candidate 64
+        awg_install_lock
+        op_install_inner "$2" ;;
+    install-recover)
+        [ "$#" -eq 1 ] || die usage 64
+        awg_install_lock
+        awg_restore_install || die install_recovery_required 75
+        echo "result=recovered" ;;
+    add) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; awg_install_lock; op_add "$2" "$3" "${4:-}"; sentinel_reload ;;
     replace) [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die usage 64; op_replace "$2" "$3" "${4:-}"; sentinel_reload ;;
     remove) [ "$#" -eq 2 ] || die usage 64; op_remove "$2"; sentinel_reload ;;
     restart) [ "$#" -eq 2 ] || die usage 64; op_restart "$2" ;;

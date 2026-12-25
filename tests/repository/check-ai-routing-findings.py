@@ -47,7 +47,8 @@ with tempfile.TemporaryDirectory() as td:
 js = (fixture.ROOT/'web/assets/vward-console.js').read_text()
 at = js.index('  const status = s => {', js.index('function aiPage()'))
 status = js[at:js.index('\n  };',at)+5]
-render = ('const AICHK={},esc=String,tunLabel=String;\n'+status+'''
+scope_helpers = js[js.index('const DOH_MODES = '):js.index('function dohScopeEditor(')]
+render = ('const S={},AICHK={},esc=String,tunLabel=String;\n'+scope_helpers+status+'''
 const text=status({id:'claude.ai',selected:null,effective:'mixed',coverage:{routed:2,catalog:21},paths:[{group:'domain-list4',route:'Wireguard0'}]});
 // Partial coverage said in plain words with what to do (owner 16.11.2026: «Неполное покрытие каталога… Связь
 // сервиса не задана» was unclear) - the share of the service's domains and the list, not «crossing routes».

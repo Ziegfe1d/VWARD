@@ -33,7 +33,7 @@ dirty = re.search(r"^vward_keenetic_dirty\(\) \{.*\}$", LIB, re.M).group(0)
 code = func("_vward_kc_fresh") + func("vward_keenetic_config") + dirty + "\n"
 if "VWARD_ROUTING_CACHE_AGE:-${VWARD_KEENETIC_AGE:-55}" not in (ROOT / "components/runtime/lib/vward-routing-snapshot.sh").read_text():
     fail("the routing snapshot must use the same default age")
-for shell in [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else []):
+for shell in [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else []):
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
         (t / "ndmc").write_text('#!/bin/sh\necho x >> "$T/reads"\necho "interface Wireguard0"\n')

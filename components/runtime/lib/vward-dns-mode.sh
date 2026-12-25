@@ -24,15 +24,24 @@ vwd_ip() { printf '%s\n' "$1" | awk -F. 'NF == 4 {for (i = 1; i <= 4; i++) if ($
 vwd_port() { case $1 in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 vwd_domain() { printf '%s\n' "$1" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' && [ "${#1}" -le 253 ]; }
 
+# Executable presence is a configuration observation, never chain readback.
+# An orphaned YAML/init file is historic evidence, not an installed handler.
+vwd_legacy_executable() {
+    for vwd_bin in "$VWD_R/opt/sbin/AdGuardHome" "$VWD_R/opt/bin/AdGuardHome"; do
+        [ -f "$vwd_bin" ] && [ -x "$vwd_bin" ] && return 0
+    done
+    return 1
+}
+
 vward_dns_mode_get() (
     vwd_root
     f=$VWD_ETC/dns-mode.conf
     if [ ! -e "$f" ] && [ ! -L "$f" ]; then
-        # No choice recorded: AdGuard Home only where it is installed (owner 12.11.2026: a router
-        # without it is not «Keenetic :53 -> the router's :65053»), else Keenetic's own DNS.
-        if [ -r "$VWD_R/opt/etc/AdGuardHome/AdGuardHome.yaml" ] || [ -x "$VWD_R/opt/bin/AdGuardHome" ] ||
-           [ -x "$VWD_R/opt/sbin/AdGuardHome" ] || [ -x "$VWD_R/opt/etc/init.d/S99adguardhome" ]; then
+        if vwd_legacy_executable; then
             printf 'agh\tdefault\n'
+        elif [ -e "$VWD_R/opt/etc/AdGuardHome/AdGuardHome.yaml" ] || [ -L "$VWD_R/opt/etc/AdGuardHome/AdGuardHome.yaml" ] ||
+             [ -e "$VWD_R/opt/etc/init.d/S99adguardhome" ] || [ -L "$VWD_R/opt/etc/init.d/S99adguardhome" ]; then
+            printf 'unknown\tlegacy-backend-unverified\n'; return 75
         else
             printf 'native\tdefault-no-agh\n'
         fi
@@ -40,7 +49,13 @@ vward_dns_mode_get() (
     fi
     [ -f "$f" ] && [ ! -L "$f" ] || { printf 'unknown\tunsafe-file\n'; return 75; }
     m=$(awk -F= '$1 == "mode" {n++; v = $2} END {if (n == 1) print v}' "$f")
-    case $m in agh|dnsmasq|native) printf '%s\tconfigured\n' "$m" ;; *) printf 'unknown\tinvalid\n'; return 75 ;; esac
+    case $m in
+        agh)
+            vwd_legacy_executable || { printf 'unknown\tlegacy-backend-unverified\n'; return 75; }
+            printf 'agh\tconfigured\n' ;;
+        dnsmasq|native) printf '%s\tconfigured\n' "$m" ;;
+        *) printf 'unknown\tinvalid\n'; return 75 ;;
+    esac
 )
 
 # Render a dnsmasq configuration. UPSTREAMS: one "IP" or "IP#PORT" per line (plain DNS; DoH is

@@ -67,13 +67,15 @@ NS = "ip name-server 192.0.2.1:65053"
 # ---------------------------------------------------------------- the emulated router
 class Router:
     def __init__(self, tmp, spare=False):
-        self.root = chaos.build(tmp)
+        self.root = chaos.build(tmp, legacy_core=True)
         self.minute = 0
         self.log = []          # (minute, ndmc change)
         self.errors = []       # (minute, job, line)
         self.hangs = []
         self._seen = 0
         self.patch(spare)
+        chaos.select_legacy_fixture(self.root)
+        self.agh_proc = chaos.start_agh_fixture(self.root)
 
     def sh(self, cmd, timeout=60):
         return chaos.sh(self.root, cmd, timeout=timeout)
@@ -211,6 +213,8 @@ class Router:
         return NS in (self.root / "emu/running-config").read_text().splitlines()
 
     def close(self):
+        chaos.stop_agh_fixture(self.agh_proc)
+        self.agh_proc = None
         self.sh("/opt/etc/init.d/S91vward-route-engine stop", timeout=30)
         self.sh("/opt/etc/init.d/S92vward-runtime stop", timeout=30)
         for m in ("opt", "proc"):
@@ -326,6 +330,9 @@ def s_agh_update(r, out):
         (r.root / "emu/agh-pid").write_text(f"{pid}\n")
         r.run(1)
     expect(not r.chain_in(), "its restarts during the update change nothing", out)
+    # The planned synthetic restart is over. Expose the real identity again
+    # before checking restoration; the stand-in's two socket owners now match.
+    (r.root / "emu/agh-pid").write_text((r.root / "emu/agh-good-pid").read_text())
     r.sh(f"{g} planned-done")
     expect(r.chain_in(), "the update is over and it answers: back at once (no 3-minute wait)", out)
     done_at = r.minute
@@ -355,10 +362,60 @@ def s_agh_and_wan(r, out):
     expect(not r.chain_cmds("no " + NS) and r.chain_in(), "no internet at all: the chain is left as it is", out)
 
 
+def route_engine_process_evidence(root, rows):
+    """Diagnostic only: the old no-pile-up check still fails at >3 rows.
+
+    The raw matcher includes shell descendants as well as independent cores.
+    Collect identity and ancestry from the emulator's own procfs immediately
+    after the same list (not later, when the failed scenario has been deleted).
+    Do not log full argv, which can contain unrelated command arguments.
+    """
+    snapshot = {"processes": [], "uncertain": [], "root_candidates": []}
+    by_pid = {}
+    for row in rows:
+        try:
+            pid = int(row.split()[0])
+            if pid <= 0 or pid in by_pid:
+                raise ValueError("invalid or duplicate pid")
+            proc = root / "proc" / str(pid)
+            fields = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+            again = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+            if fields[19] != again[19] or fields[1] != again[1]:
+                raise ValueError("identity or parent changed")
+            identified = (b"/opt/bin/vward-route-engine.sh" in argv and
+                          again[0] not in ("Z", "X"))
+            info = {"pid": pid, "ppid": int(again[1]), "start": again[19],
+                    "state": again[0], "engine_argv": identified}
+            by_pid[pid] = info
+            if not identified:
+                snapshot["uncertain"].append(pid)
+        except (OSError, ValueError, IndexError):
+            # The process may already be gone. A missing identity is not evidence
+            # that the corresponding raw ps row was a lawful helper.
+            snapshot["uncertain"].append(row.split()[0] if row.split() else "?")
+    snapshot["processes"] = list(by_pid.values())
+    snapshot["root_candidates"] = sorted(
+        pid for pid, row in by_pid.items() if row["engine_argv"] and
+        not by_pid.get(row["ppid"], {}).get("engine_argv", False))
+    for label, rel in (
+            ("pidfile", "opt/var/run/vward/route-engine.pid"),
+            ("live_lock_pid", "tmp/vward-route-engine.lock/pid")):
+        try:
+            value = (root / rel).read_text().strip()
+            snapshot[label] = int(value) if value.isdecimal() else None
+        except (OSError, ValueError):
+            snapshot[label] = None
+    return snapshot
+
+
 def s_engine_kill(r, out):
+    def process_rows():
+        _, o, _ = r.sh("ps w 2>/dev/null | grep '[v]ward-route-engine.sh' | grep -v grep")
+        return o.splitlines()
+
     def pids():
-        rc, o, _ = r.sh("ps w 2>/dev/null | grep '[v]ward-route-engine.sh' | grep -v grep | wc -l")
-        return int((o or "0").strip() or 0)
+        return len(process_rows())
 
     def kill():
         r.sh("for p in $(ps w | grep '[v]ward-route-engine.sh' | awk '{print $1}'); do kill -9 $p; done; true")
@@ -376,8 +433,14 @@ def s_engine_kill(r, out):
     expect(within(25), "killed: running again within the agent's round", out)
     for _ in range(2):
         kill(); r.run(1); within(25)
-    n = pids()
-    expect(1 <= n <= 3, f"killed again and again: running, no pile-up ({n} processes)", out)
+    rows = process_rows()
+    n = len(rows)
+    evidence = route_engine_process_evidence(r.root, rows)
+    # Retain exactly the previous acceptance bound; diagnostics must not hide
+    # a failed process-count check while the cause is unresolved.
+    expect(1 <= n <= 3,
+           f"killed again and again: running, no pile-up ({n} processes); "
+           f"identity={json.dumps(evidence, sort_keys=True)}", out)
     # The agent's restart limit (fix.32: 5 starts an hour): a program that keeps dying is left
     # stopped and the owner told, not started in a loop.
     for _ in range(3):
@@ -468,6 +531,7 @@ def s_reboot_failopen(r, out):
         (r.root / f"sys/class/net/nwg1/{f}").write_text(v + "\n")
     subprocess.run(["mount", "-t", "proc", "proc", str(r.root / "proc")], check=True)
     subprocess.run(["mount", "--bind", str(r.root / "opt"), str(r.root / "opt")], check=True)
+    r.agh_proc = chaos.start_agh_fixture(r.root)
     r.run(6, ["tunnel", "link"])
     expect(r.guard().get("FAILOPEN_ACTIVE") == "1" and "Wireguard1" in (r.root / "emu/iface-down").read_text().split(),
            "after the reboot, still dead: taken out again (the guard remembered)", out)
@@ -518,6 +582,7 @@ def s_vward_off(r, out, nodns=False):
         shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
     subprocess.run(["mount", "-t", "proc", "proc", str(r.root / "proc")], check=True)
     subprocess.run(["mount", "--bind", str(r.root / "opt"), str(r.root / "opt")], check=True)
+    r.agh_proc = chaos.start_agh_fixture(r.root)
     m0 = r.minute
     r.run(3)
     expect(not [c for m, c in r.log if m > m0] and not [l for l in rc.read_text().splitlines() if "Wireguard1" in l and "route" in l],

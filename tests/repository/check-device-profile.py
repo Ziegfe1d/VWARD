@@ -311,3 +311,170 @@ with tempfile.TemporaryDirectory() as tmp:
     assert note.stat().st_size < 4200 and len(note.read_text().splitlines()) >= 100, note.stat().st_size
 
 print("DEVICE_PROFILE=PASS")
+
+# The local maintenance panel needs a proven LAN bind, not a working VPN.
+# Run its real configuration generator; only the lighttpd syntax checker is
+# a fake. The normal worker profile must still reject a missing tunnel.
+with tempfile.TemporaryDirectory() as d:
+    t = Path(d)
+    env = keenetic(t, "interface Bridge2\n!\n") | {"VWARD_DEVICE_CONFIG_OWNER_UID":str(os.getuid())}
+    ifs = {k:v for k,v in INTERFACES.items() if v.get("type") != "Wireguard"}
+    (t / "interface.json").write_text(json.dumps(ifs))
+    init = (ROOT / "components/runtime/init.d/S93vward-console").read_text()
+    prep = init[init.index("prepare_config()"):init.index('\ncase "$1" in\n\nstart)')]
+    (t/"checker").write_text('#!/bin/sh\n[ "$1" = -tt ] && [ -f "$3" ]\n')
+    (t/"checker").chmod(0o755)
+    template = t/"template"
+    template.write_text('server.bind = "@VWARD_CONSOLE_BIND@"\nserver.port = @VWARD_CONSOLE_PORT@\n')
+    env |= {"VWARD_PROFILE_LIB": str(PROFILE), "LIGHTTPD": str(t/"checker"), "CONF":str(t/"out"), "TEMPLATE":str(template)}
+    def render():
+        return subprocess.run(['sh','-c',prep+'\nprepare_config'],env=env,capture_output=True,text=True,timeout=25)
+    assert run('vward_profile_load',env).returncode != 0, "ordinary VPN writers must stay closed"
+    r=render()
+    assert r.returncode==0 and (t/"out").read_text()=='server.bind = "10.77.0.1"\nserver.port = 8088\n', (r.stdout,r.stderr)
+    cfg=t/"absent.conf"
+    for extra in ("VWARD_CONSOLE_PORT=99999", "VWARD_LAN_ADDRESS=0.0.0.0", "VWARD_LAN_ADDRESS=10.77.0.99",
+                  "VWARD_LAN_INTERFACE=Bridge5", "VWARD_LAN_ADDRESS=100.64.0.10\nVWARD_LAN_DEVICE=eth2.4\nVWARD_LAN_INTERFACE=GigabitEthernet0/Vlan4"):
+        cfg.write_text(extra+"\n"); cfg.chmod(0o600)
+        assert render().returncode != 0, extra
+    cfg.write_text("VWARD_CONSOLE_PORT=8088\n"); cfg.chmod(0o644)
+    assert render().returncode != 0, "unsafe config permissions"
+    cfg.unlink()
+    # Do not publish a cached local bind after the live interface becomes public.
+    ifs["Bridge2"] = ifs["Bridge2"] | {"security-level":"public"}
+    (t/"interface.json").write_text(json.dumps(ifs))
+    assert render().returncode != 0, "changed native security level"
+print("NO_VPN_LOCAL_PANEL_BIND=PASS")
+
+# Setup-only acceptance: stock install command orchestration on a model,
+# with signed package acquisition and local service processes substituted.
+# No test here observes hardware DNS or actual provider packets.
+with tempfile.TemporaryDirectory() as td:
+    import shutil
+    t=Path(td)
+    frame="! $$$ Model: Fixture\nsystem\n!\ninterface Bridge2\n!\ninterface GigabitEthernet0/Vlan4\n!\n"
+    env=keenetic(t,frame)|{"VWARD_DEVICE_CONFIG_OWNER_UID":str(os.getuid())}
+    full_ip=(t/"tools/ip").read_text()
+    ifs={k:v for k,v in INTERFACES.items() if v.get("type")!="Wireguard"}
+    (t/"interface.json").write_text(json.dumps(ifs))
+    for n in ("nwg3","nwg8"):
+        shutil.rmtree(t/"sys"/n)
+    write_exec(t/"tools/ip", """#!/bin/sh
+case "$*" in
+    "-4 route show default") cat "$FIXTURE/routes" ;;
+    "-6 route show default") echo 'default via fe80::1 dev eth2.4' ;;
+    "-o -4 addr show scope global"|"-o -4 addr show")
+        printf '%s\n' '3: eth2.4 inet 100.64.0.10/24 scope global eth2.4' '5: br2 inet 10.77.0.1/24 scope global br2' ;;
+    "-4 route show dev br2 scope link") echo '10.77.0.0/24 proto kernel scope link src 10.77.0.1' ;;
+    *) echo "unexpected ip request" >&2; exit 64 ;;
+esac
+""")
+    (t/"startup").write_text(frame)
+    write_exec(t/"tools/ndmc",f"""#!/bin/sh
+echo "$2" >> "{t}/native.log"
+case "$2" in
+ "show running-config") cat "{t}/running-config" ;;
+ "more flash:startup-config") cat "{t}/startup" ;;
+ *) exit 91 ;;
+esac
+""")
+    curl=t/"tools/curl"
+    write_exec(curl,curl.read_text().replace("    *) exit 22 ;;\nesac", """    */VERSION) echo fixture ;;
+    */api.cgi?action=ping) echo '{"ok":true,"service":"vward-console"}' ;;
+    *) exit 22 ;;
+esac"""))
+    env|={"FIXTURE":str(t),"VWARD_NDMC":str(t/"tools/ndmc"),"PROFILE_SOURCE":str(PROFILE)}
+    cfg=t/"absent.conf"
+    cfg.write_text("VWARD_SETUP_WAITING_VPN=1\n");cfg.chmod(0o600)
+    def setup():
+        (t/"device-map.tsv").unlink(missing_ok=True)
+        return run("vward_setup_values",env)
+    r=setup()
+    assert r.returncode==0 and r.stdout=="10.77.0.1 8088 GigabitEthernet0/Vlan4 eth2.4\n",(r.stdout,r.stderr)
+    assert run("vward_profile_load",env).returncode!=0
+    assert run("vward_setup_native_clear",env).returncode==0
+    for extra in ("VWARD_TUNNEL_INTERFACE=Wireguard3","VWARD_POLICY_GROUP=SomeProtected"):
+        cfg.write_text("VWARD_SETUP_WAITING_VPN=1\n"+extra+"\n")
+        assert setup().returncode!=0,extra
+    cfg.write_text("VWARD_SETUP_WAITING_VPN=1\n")
+    for record in ({"type":"Wireguard","state":"down"},{"type":"UnknownFuture"},{"type":None}):
+        (t/"interface.json").write_text(json.dumps(ifs|{"Hidden":record}))
+        assert setup().returncode!=0,record
+    (t/"interface.json").write_text(json.dumps(ifs))
+    for dep in ("    route object-group Protected Missing auto reject","ip route 203.0.113.1 Missing auto",
+                "ipv6 route 2001:db8::/32 Missing auto","object-group fqdn Protected","interface OpkgTun8","interface MyMissing"):
+        (t/"running-config").write_text(frame+dep+"\n!\n");(t/"startup").write_text(frame+dep+"\n!\n")
+        assert run("vward_setup_native_clear",env).returncode!=0,dep
+    (t/"running-config").write_text(frame);(t/"startup").write_text(frame+"interface Unknown\n!\n")
+    assert run("vward_setup_native_clear",env).returncode!=0,"running/startup disagreement"
+    (t/"startup").write_text(frame)
+    cfg.unlink()
+    src=(ROOT/"install.sh").read_text()
+    network=src[src.index("network() {"):src.index("\n# ---------- changes ----------")]
+    prologue=r"""
+WORK=$1/etc-work ETC=$1/root/opt/etc/vward RCI=http://127.0.0.1:79/rci BASE_URL=fixture
+SHARE=$1/root/opt/share/vward LOG=$1/log ADAPTIVE_GROUP=AdaptiveAuto CRON_MARK='# TEST_VWARD'
+UPDATER_ROOT=$SHARE/updater UPDATER_STATE=$1/root/opt/var/lib/vward/updater CRONTAB_DIR=$1/root/opt/cron INSTALL_STATE=$ETC/install.state
+MODE=install LAN_CHOICE= ASSUME_YES=1 LOG_OK= TUNNEL= TUNNEL_DEV= LOST= DEAD_TUNNELS=
+MADE_ADAPTIVE_GROUP=0 MADE_ADAPTIVE_ROUTE=0 VPNLESS=0
+mkdir -p "$WORK" "$SHARE"
+step() { :; }; ok() { echo "$*"; }; warn() { echo "$*"; }; skip() { echo "skip:$*"; }
+line() { echo "$*"; }; pass() { echo "$*"; }
+fail() { echo "$*" >&2; exit 71; }
+fetch() { : > "$2"; }; repo_get() { cp "$PROFILE_SOURCE" "$2"; }
+rci_json() { "$VWARD_CURL_BIN" "$RCI/$1"; }
+dead_routes() { :; }
+preflight() { :; }; packages() { :; }; missing_packages() { :; }; agh_present() { return 1; }
+crontab_cmd() { cp "$1" "$FIXTURE/cron"; }
+configure_adaptive() { echo unsafe >> "$FIXTURE/writes"; return 1; }
+pidof() { [ "$1" = crond ]; }
+install_engine() {
+    unset VWARD_DEVICE_CONFIG VWARD_DEVICE_MAP_CACHE
+    mkdir -p "$ETC" "$FIXTURE/root/opt/etc/init.d"
+    cp "$WORK/device.conf" "$ETC/device.conf"; chmod 0600 "$ETC/device.conf"
+    CRON_BACKUP=$WORK/crontab.before
+    echo '17 * * * * /opt/bin/foreign-keep.sh' > "$CRON_BACKUP"
+    cp "$CRON_SOURCE" "$WORK/root.crontab"
+    for s in S90crond S91vward-route-engine S92vward-runtime S93vward-console; do
+        printf '#!/bin/sh\necho %s >> "%s/init.log"\n' "$s" "$FIXTURE" > "$FIXTURE/root/opt/etc/init.d/$s"
+        chmod +x "$FIXTURE/root/opt/etc/init.d/$s"
+    done
+}
+"""
+    configure=src[src.index("configure() {"):src.index("start_all() {")]+src[src.index("start_all() {"):src.index("remove_program() {")].replace("/opt/","$FIXTURE/root/opt/")
+    command=src[src.index("cmd_install() {"):src.index("cmd_uninstall() {")].replace("mkdir -p /opt/var/log/vward",'mkdir -p "$FIXTURE/root/opt/var/log/vward"')
+    result=subprocess.run(["sh","-c",prologue+network+configure+command+"\ncmd_install","stand",str(t)],
+                          env=env|{"CRON_SOURCE":str(ROOT/"config/cron/root.crontab")},text=True,capture_output=True,timeout=40)
+    assert result.returncode==0,(result.stdout,result.stderr)
+    assert (t/"root/opt/etc/vward/device.conf").read_text()=="VWARD_SETUP_WAITING_VPN=1\n"
+    assert (t/"init.log").read_text().splitlines()==["S90crond","S92vward-runtime","S93vward-console"]
+    assert not (t/"writes").exists()
+    jobs=(t/"cron").read_text()
+    assert jobs.count("/opt/bin/foreign-keep.sh")==1 and "/opt/bin/vward-route-reconciler.sh" in jobs and "TEST_VWARD" in jobs,jobs
+    assert (t/"running-config").read_text()==frame and (t/"startup").read_text()==frame
+    assert all(l.startswith("show ") or l=="more flash:startup-config" for l in (t/"native.log").read_text().splitlines())
+    print("NO_VPN_SETUP_INSTALL_MODEL=PASS (native writes=0, route engine not started; signed acquisition and processes simulated)")
+
+    health=(ROOT/"components/update-engine/vward-update-health.sh").read_text()
+    hstart=health.index('    if [ "$profile" = console ] || [ "$profile" = full ]; then')
+    hend=health.index("\nfi\n\nvu_log INFO",hstart)
+    hbody=health[hstart:hend].replace("/opt/var/run/vward-console-lighttpd.pid","$FIXTURE/panel.pid").replace("/opt/bin/curl","$FIXTURE/tools/curl").replace("/opt/bin/jq",shutil.which("jq"))
+    (t/"panel.pid").write_text(str(os.getpid()))
+    envh=env|{"VWARD_PROFILE_LIB":str(PROFILE),"VWARD_DEVICE_CONFIG":str(t/"root/opt/etc/vward/device.conf"),
+              "VU_CONSOLE_PING_TRIES":"1","VU_CONSOLE_PING_PAUSE":"0"}
+    hp="profile=full; VU_HEALTH_ERROR=72; vu_die() { echo \"$2\" >&2; exit \"$1\"; }; vu_log() { echo \"$*\"; }\n"
+    def healthcheck():
+        return subprocess.run(["sh","-c",hp+hbody],env=envh,text=True,capture_output=True,timeout=30)
+    r=healthcheck();assert r.returncode==0 and "Fresh setup" in r.stdout,(r.stdout,r.stderr)
+    (t/"startup").write_text(frame+"route object-group Protected Missing auto reject\n!\n")
+    r=healthcheck();assert r.returncode==72 and "unverified" in r.stderr,(r.stdout,r.stderr)
+    (t/"startup").write_text(frame)
+    # First tunnel can reappear through the ordinary native router setup, after
+    # which the old strict profile is available again (no imaginary dummy VPN).
+    (t/"interface.json").write_text(json.dumps(ifs|{"Wireguard3":INTERFACES["Wireguard3"]}))
+    (t/"sys/nwg3").mkdir();(t/"sys/nwg3/uevent").write_text("DEVTYPE=wireguard\n");write_exec(t/"tools/ip",full_ip)
+    (t/"device-map.tsv").unlink(missing_ok=True)
+    (t/"running-config").write_text(frame+"interface Wireguard3\n!\n")
+    result=run(SHOW,envh)
+    assert result.returncode==0 and "|Wireguard3|nwg3|" in result.stdout,(result.stdout,result.stderr)
+    print("NO_VPN_SETUP_HEALTH_MODEL=PASS (limited panel health); NATIVE_REAPPEARANCE=PASS")

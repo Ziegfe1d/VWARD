@@ -48,6 +48,7 @@ for CASE in \
     check-live-keenetic-dns.py \
     check-live-keenetic-dns-faults.py \
     check-live-dns-ack-boundary.py \
+    check-live-doh-selected-guard.py \
     check-live-agh-import.py \
     check-live-agh.py \
     check-live-agh-faults.py \

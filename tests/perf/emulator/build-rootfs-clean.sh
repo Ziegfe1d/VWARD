@@ -85,6 +85,9 @@ mkdir -p "$ROOT/sys/class/net/nwg1/wireguard"
 
 # Router answers: a VPN connection and nothing else.
 cat > "$ROOT/emu/running-config" <<'CFG'
+! $$$ Model: Emulated
+! $$$ Agent: Fixture
+! $$$ Version: 5.1.6
 system
     hostname Keenetic
 !
@@ -94,6 +97,8 @@ interface Wireguard1
 dns-proxy
 !
 CFG
+cp "$ROOT/emu/running-config" "$ROOT/emu/startup-config"
+: > "$ROOT/emu/install-native-model"
 cat > "$ROOT/emu/rci-interface.json" <<'JSON'
 {"Bridge0":{"type":"Bridge","security-level":"private"},"ISP":{"type":"GigabitEthernet","security-level":"public"},"Wireguard1":{"type":"Wireguard","security-level":"public","description":"My VPN","connected":"yes","link":"up"}}
 JSON

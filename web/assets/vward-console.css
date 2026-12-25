@@ -125,6 +125,12 @@ body::after{content:"";position:fixed;z-index:19;left:0;right:0;bottom:0;height:
 .panel-actions:empty{display:none}
 /* fix.38.1: a button as wide as its words at least; two that do not fit go one under another (a long label spilled its icon out of the button). */
 .panel-actions.even>.btn{flex:1 1 0;min-width:max-content;padding-inline:10px}
+/* Checks stay in the tunnel card; the controls fit a single-column mobile panel. */
+@media (max-width:359px){.panel-actions.even.tunnel-actions>.btn{padding-inline:8px;gap:4px}}
+.tprobe-controls{display:grid;gap:8px;margin:0 0 10px}
+.tprobe-timeout{display:grid;grid-template-columns:max-content minmax(0,1fr) 3.2em;align-items:center;gap:8px;font-size:.88rem}
+.tprobe-timeout input[type=range]{width:100%;min-width:0;margin:0;accent-color:var(--accent)}
+.tprobe-timeout output{white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
 /* One size of buttons on a phone: a single one takes the row (owner 2026-10-17). */
 @media (max-width:600px){.panel-actions>.btn:only-child{flex:1 1 auto}}
 .block-head .switch{margin-left:4px}
@@ -417,6 +423,23 @@ small.st .icon{width:14px;height:14px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
 /* Окно установки обновления */
+/* Native dialog: same Panel palette, top-layer focus and inert backdrop. */
+#updPreview{width:min(440px,calc(100% - 32px));max-width:440px;max-height:calc(100dvh - 32px);overflow:auto;margin:auto;padding:0;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:0 12px 40px rgba(0,0,0,.24)}
+#updPreview::backdrop{background:var(--overlay);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
+.upd-preview-body{padding:22px;overflow-wrap:anywhere}
+.upd-preview-title{font-size:var(--fs-sm);font-weight:650;color:var(--muted);margin:0 0 10px}
+.upd-preview-ver{font-size:30px;font-weight:700;letter-spacing:-.7px;line-height:1.15;margin:0 0 10px}
+.upd-preview-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:16px}
+.upd-preview-chip{display:inline-flex;padding:5px 9px;border-radius:var(--r-sm);background:var(--surface-2);color:var(--muted);font-size:12px;font-weight:600;max-width:100%;overflow-wrap:anywhere}
+.upd-preview-chip.new{color:var(--accent);background:var(--accent-soft)}
+.upd-preview-meta{margin:0 0 16px;color:var(--muted);font-size:14px;line-height:1.45}
+.upd-preview-section{font-size:var(--fs-sm);font-weight:650;margin:16px 0 6px}
+.upd-preview-list{padding-left:17px;margin:0 0 23px;font-size:14px;line-height:1.5}
+.upd-preview-list li+li{margin-top:7px}
+.upd-preview-components{margin:0 0 16px;font-size:14px}
+.upd-preview-actions{display:grid;grid-template-columns:1fr 1.25fr;gap:10px}
+.upd-preview-actions .btn{min-height:44px;font-size:14px;min-width:0;justify-content:center}
+@media(max-width:359px){#updPreview{width:calc(100% - 24px);max-height:calc(100dvh - 24px)}.upd-preview-body{padding:17px}.upd-preview-ver{font-size:27px}.upd-preview-list{font-size:13px}}
 #updOverlay,#tunOverlay{position:fixed;inset:0;z-index:60;overflow:auto;background:var(--bg)}
 .upd-page{max-width:520px;margin:0 auto;padding:40px 24px 32px}
 .upd-page h2{margin:0 0 6px;font-size:var(--fs-xl,24px);line-height:1.25}
@@ -526,6 +549,17 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .seg-slider.four.last-wide .seg-thumb{width:calc((100% - 8px) * .225);transition:transform .25s,width .25s}
 .seg-slider.four.last-wide[data-i="3"] .seg-thumb{width:calc((100% - 8px) * .325);transform:translateX(207.69%)}
 .seg-slider.four.last-wide button{padding-inline:2px;text-overflow:clip}
+/* DNS selections have two long Russian labels; keep their full text on 320px. */
+.doh-scope-edit .seg-slider.four.last-wide{grid-template-columns:17fr 15fr 34fr 34fr}
+.doh-scope-edit .seg-slider.four.last-wide .seg-thumb{width:calc((100% - 8px)*.17)}
+.doh-scope-edit .seg-slider.four.last-wide[data-i="1"] .seg-thumb{width:calc((100% - 8px)*.15);transform:translateX(113.3333%)}
+.doh-scope-edit .seg-slider.four.last-wide[data-i="2"] .seg-thumb{width:calc((100% - 8px)*.34);transform:translateX(94.1176%)}
+.doh-scope-edit .seg-slider.four.last-wide[data-i="3"] .seg-thumb{width:calc((100% - 8px)*.34);transform:translateX(194.1176%)}
+.doh-scope-edit .seg-slider.four.last-wide button{padding-inline:1px}
+.ai-row>.seg-slider:not(.two){grid-template-columns:4fr 4fr 7fr}
+.ai-row>.seg-slider:not(.two) .seg-thumb{width:calc((100% - 8px)*.2666667);transition:transform .25s,width .25s}
+.ai-row>.seg-slider:not(.two)[data-i="2"] .seg-thumb{width:calc((100% - 8px)*.4666667);transform:translateX(114.2857%)}
+@media (max-width:360px){.doh-scope-edit .seg-slider.four.last-wide button{font-size:var(--fs-xs)}}
 /* A switch that cannot be used now looks so (owner 2026-10-17). */
 .switch input:disabled+i{opacity:.4;cursor:not-allowed}
 @media (prefers-reduced-motion:reduce){.seg-thumb,.seg-slider button{transition:none}}
@@ -550,6 +584,8 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .fix-steps li.ok::marker{color:var(--ok)}
 .fix-steps li.crit{color:var(--crit)}
 /* VLESS servers by country (fix.28.2) */
+.vless-quota{display:block;width:100%;max-width:12rem;height:0.4rem;margin-top:0.25rem;accent-color:var(--accent)}
+.vless-announce{overflow-wrap:anywhere}
 .vhead{display:flex;align-items:center;gap:8px;padding:10px 8px 10px 16px}
 .vhead .row-main{flex:1;min-width:0;cursor:pointer}
 .vhead .row-main b{display:block}
@@ -576,6 +612,23 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 .btn.spinning .icon{animation:spin .9s linear infinite}
 .ai-detail{margin:0 16px 4px;color:var(--muted);font-size:var(--fs-xs)}
 .ai-detail summary{cursor:pointer}
+/* One row and one native disclosure, using the Panel chevron rather than the browser marker. */
+.ai-route-sources{margin:0 16px 4px;border-top:1px solid var(--line);font-size:var(--fs-sm)}
+.ai-route-toggle{display:flex;align-items:center;gap:8px;min-height:44px;padding-block:6px;cursor:pointer;list-style:none}
+.ai-route-toggle::-webkit-details-marker{display:none}
+.ai-route-title{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
+.ai-route-count{color:var(--muted);font-variant-numeric:tabular-nums}
+.ai-route-toggle .chev{width:18px;height:18px;color:var(--faint)}
+.ai-route-sources[open] .ai-route-toggle .chev{transform:rotate(90deg)}
+.ai-route-sources>.kv,.ai-route-sources>.panel-desc{padding-inline:0}
+.ai-route-sources .kv-row>dt{min-width:0;overflow-wrap:anywhere}
+.ai-service-link{display:inline-flex;align-items:center;gap:6px;min-height:44px;max-width:100%;color:var(--text);font-size:var(--fs-sm);font-weight:600;text-decoration:none}
+.ai-service-link>span{min-width:0;overflow-wrap:anywhere}
+.ai-service-link .ai-service-icon{color:var(--accent)}
+.ai-service-link .ai-service-external{width:13px;height:13px;color:var(--faint)}
+.ai-service-link:hover,.ai-service-link:focus-visible{color:var(--accent)}
+.ai-service-link:hover .ai-service-external,.ai-service-link:focus-visible .ai-service-external{color:var(--accent)}
+
 .seg-note{margin:2px 16px 0;color:var(--warn);font-size:var(--fs-xs)}
 /* Compact cards; the segments that cannot be chosen stay readable. */
 .seg-slider.off button{color:var(--muted)}
@@ -657,3 +710,13 @@ details.missing-comps>summary::-webkit-details-marker{display:none}
 /* The tunnel's server name at the top of its page, beside the state (owner 16.11.2026). */
 .block-head .head-left{flex:1 1 auto;min-width:0}
 .block-head .head-left span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* A standalone page; no dashboard or navigation behind the login form. */
+#panelApp[hidden],#panelAccess[hidden]{display:none}
+.login-page{display:grid;place-items:center;min-height:100vh;min-height:100dvh;padding:24px;position:relative;isolation:isolate;overflow:hidden;background:var(--bg)}
+.login-page::before{content:"";position:absolute;inset:-36px;z-index:-1;pointer-events:none;background:radial-gradient(ellipse at 16% 24%,var(--accent-soft),transparent 49%),radial-gradient(ellipse at 86% 77%,var(--accent-soft),transparent 46%);filter:blur(16px)}
+.login-card{width:min(100%,400px);background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:24px}
+.login-card h1{font-size:var(--fs-lg);margin:0 0 12px}
+.login-card form{display:grid;grid-template-columns:1fr;gap:12px}
+.login-card label{display:grid;gap:6px}
+.login-card .btn{width:100%}

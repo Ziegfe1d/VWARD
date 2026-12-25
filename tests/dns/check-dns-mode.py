@@ -29,8 +29,21 @@ with tempfile.TemporaryDirectory() as td:
     # with AdGuard Home installed the default stays AGH.
     if L('vward_dns_mode_get').stdout != 'native\tdefault-no-agh\n': fail('RED: without AdGuard Home the default must be native')
     (R/'opt/etc/AdGuardHome').mkdir(parents=True); (R/'opt/etc/AdGuardHome/AdGuardHome.yaml').write_text('dns:\n')
-    if L('vward_dns_mode_get').stdout != 'agh\tdefault\n': fail('default must be AGH where it is installed')
+    observed = L('vward_dns_mode_get')
+    if observed.returncode != 75 or observed.stdout != 'unknown\tlegacy-backend-unverified\n':
+        fail('stale YAML alone suggests legacy DNS: ' + observed.stdout)
     mc = R/'opt/etc/vward/dns-mode.conf'
+    mc.write_text('mode=agh\n')
+    if L('vward_dns_mode_get').stdout != 'unknown\tlegacy-backend-unverified\n': fail('saved choice is not evidence that its optional backend exists')
+    if mc.read_text() != 'mode=agh\n': fail('legacy choice must not be rewritten')
+    (R/'opt/sbin').mkdir()
+    binp = R/'opt/sbin/AdGuardHome'
+    binp.write_text(f'#!/bin/sh\necho legacy-binary-executed >> {trace}\nexit 99\n')
+    binp.chmod(0o755)
+    if L('vward_dns_mode_get').stdout != 'agh\tconfigured\n': fail('preserve configured installed legacy option')
+    mc.unlink()
+    if L('vward_dns_mode_get').stdout != 'agh\tdefault\n': fail('preserve default for already installed legacy')
+
     for text, want in (('mode=dnsmasq\n', 'dnsmasq\tconfigured\n'), ('mode=native\n', 'native\tconfigured\n'),
                        ('mode=both\n', 'unknown\tinvalid\n'), ('mode=agh\nmode=dnsmasq\n', 'unknown\tinvalid\n'), ('', 'unknown\tinvalid\n')):
         mc.write_text(text); r = L('vward_dns_mode_get')

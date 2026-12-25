@@ -7,6 +7,10 @@ VWARD_ACTOR=network-agent
 export VWARD_ACTOR
 
 
+VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
+[ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
+. "$VWARD_ADMISSION_LIB"
+vward_component_gate tunnel-guard
 VWARD_PROFILE_LIB=${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}
 [ -r "$VWARD_PROFILE_LIB" ] || { echo "VWARD device profile library is unavailable" >&2; exit 1; }
 . "$VWARD_PROFILE_LIB"
@@ -16,9 +20,6 @@ command -v vward_keenetic_config >/dev/null 2>&1 ||
 # The bell's history (fix.26); a library from before it records nothing, the agent works the same.
 command -v vward_note >/dev/null 2>&1 || vward_note() { :; }
 vward_profile_load || exit 1
-VWARD_ADMISSION_LIB=${VWARD_ADMISSION_LIB:-/opt/lib/vward/vward-runtime-admission.sh}
-[ -r "$VWARD_ADMISSION_LIB" ] || { echo "VWARD runtime admission library is unavailable" >&2; exit 1; }
-. "$VWARD_ADMISSION_LIB"
 vward_component_gate tunnel-guard
 vward_admission_enter tunnel-guard || exit $?
 
@@ -71,13 +72,7 @@ LW=""
 # program starts afresh on the adapter. Other tunnels: nothing.
 engine_of()
 {
-    for ek in "${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}|${VWARD_VLESS_ENGINE_BIN:-/opt/bin/vward-vless-engine.sh}" \
-              "${VWARD_AWG_ETC:-/opt/etc/vward/awg-engine}|${VWARD_AWG_ENGINE_BIN:-/opt/bin/vward-awg-engine.sh}"; do
-        ek_bin=${ek#*|}
-        [ -x "$ek_bin" ] && awk -F '\t' -v n="$1" '$2 == n {f = 1} END {exit !f}' "${ek%%|*}/tunnels.tsv" 2>/dev/null || continue
-        echo "$ek_bin"; return 0
-    done
-    return 1
+    vward_agent_engine "$1"
 }
 
 # The network agent decides, the components agent restarts (it alone touches programs): the

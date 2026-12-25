@@ -24,6 +24,10 @@ type MemberTarget struct {
 // MemberService distinguishes an unknown name from a catalogued name that
 // automatic membership must leave alone.
 func (c *ServiceCatalog) MemberService(raw string) (string, string) {
+	return c.memberService(raw, false)
+}
+
+func (c *ServiceCatalog) memberService(raw string, explicitVPN bool) (string, string) {
 	host := normalizeName(raw)
 	for name := host; name != ""; {
 		if len(c.owners[name]) == 0 {
@@ -40,7 +44,7 @@ func (c *ServiceCatalog) MemberService(raw string) (string, string) {
 				return "", "advertising or analytics hostname"
 			}
 		}
-		if service := c.ServiceForHost(host); service != "" {
+		if service := c.serviceForHost(host, explicitVPN); service != "" {
 			return service, ""
 		}
 		return "", "ambiguous or protected catalog name"
@@ -52,10 +56,19 @@ func (c *ServiceCatalog) MemberService(raw string) (string, string) {
 // current config. Scope is independent of historical ownership of the list.
 func (c *ServiceCatalog) ServiceMemberTarget(m *ndm.Model, service, host, tunnel string,
 	created func(*ndm.Model, string) bool) (MemberTarget, error) {
-	return c.serviceMemberTarget(m, service, host, tunnel, false, created)
+	return c.serviceMemberTarget(m, service, host, tunnel, singleMember, created)
 }
 
-func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel string, exactRoute bool,
+type memberMode int
+
+const (
+	singleMember memberMode = iota
+	exclusiveScope
+	manualExclusiveScope
+	autoScope
+)
+
+func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel string, mode memberMode,
 	created func(*ndm.Model, string) bool) (MemberTarget, error) {
 	for _, a := range memberAreas {
 		if !m.Read[a] {
@@ -66,7 +79,7 @@ func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel
 		!slices.ContainsFunc(m.Interfaces, func(name string) bool { return strings.EqualFold(name, tunnel) }) {
 		return MemberTarget{}, fmt.Errorf("tunnel %s is absent from the configuration", tunnel)
 	}
-	id, reason := c.MemberService(host)
+	id, reason := c.memberService(host, mode == manualExclusiveScope)
 	if reason != "" {
 		return MemberTarget{}, fmt.Errorf("domain %s: %s", host, reason)
 	}
@@ -91,7 +104,7 @@ func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel
 			if suffixOf(included, group.Exclude) != "" {
 				continue
 			}
-			owner, _ := c.MemberService(included)
+			owner, _ := c.memberService(included, mode == manualExclusiveScope)
 			switch owner {
 			case service:
 				matches = true
@@ -105,10 +118,17 @@ func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel
 		if !matches && !(name == requested && created(m, name)) {
 			continue
 		}
-		if foreignDomain != "" && !exactRoute {
+		if foreignDomain != "" && mode == singleMember {
 			return MemberTarget{}, fmt.Errorf("group %s contains more than one service: %s belongs to %s", name, foreignDomain, foreignService)
 		}
 		if target.Group != "" {
+			if mode == autoScope {
+				for _, conflict := range []string{target.Group, name} {
+					if routes := m.RoutesOf(conflict); len(routes) == 1 && !strings.EqualFold(routes[0].Target, tunnel) {
+						return MemberTarget{}, fmt.Errorf("conflicting groups %s and %s: %s routes via %s, expected %s auto", target.Group, name, conflict, routes[0].Target, tunnel)
+					}
+				}
+			}
 			return MemberTarget{}, fmt.Errorf("conflicting groups %s and %s", target.Group, name)
 		}
 		target.Group = name
@@ -124,21 +144,32 @@ func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel
 			return MemberTarget{}, fmt.Errorf("group %s has unsupported statements", target.Group)
 		}
 		for _, excluded := range group.Exclude {
-			if suffixOf(host, []string{excluded}) != "" || (!exactRoute && domainsOverlap(host, excluded)) {
+			if suffixOf(host, []string{excluded}) != "" || (mode == singleMember && domainsOverlap(host, excluded)) {
 				return MemberTarget{}, fmt.Errorf("group %s explicitly excludes %s", target.Group, excluded)
 			}
 		}
 		routes := m.RoutesOf(target.Group)
 		staged := len(routes) == 0 && target.Group == requested && created(m, target.Group)
-		if exactRoute {
+		if mode == autoScope {
+			if len(routes) != 1 {
+				return MemberTarget{}, fmt.Errorf("group %s has %d routes, expected one via %s auto", target.Group, len(routes), tunnel)
+			}
+			if routes[0].Options == ndm.GlobalDNSRouteExclusiveOptions {
+				return MemberTarget{}, fmt.Errorf("group %s now uses exclusive routing via %s, expected %s auto", target.Group, routes[0].Target, tunnel)
+			}
+			if !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != "auto" {
+				return MemberTarget{}, fmt.Errorf("group %s routes via %s %s, expected %s auto", target.Group, routes[0].Target, routes[0].Options, tunnel)
+			}
+		} else if mode == exclusiveScope || mode == manualExclusiveScope {
 			if staged {
 				return MemberTarget{}, ErrServiceGroupAbsent
 			}
-			if len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != "" {
+			if len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) || routes[0].Options != ndm.GlobalDNSRouteExclusiveOptions {
 				return MemberTarget{}, fmt.Errorf("group %s lacks the confirmed exclusive route via %s", target.Group, tunnel)
 			}
 		} else if !staged && (len(routes) != 1 || !strings.EqualFold(routes[0].Target, tunnel) ||
-			(routes[0].Options != "auto" && routes[0].Options != "")) {
+			(routes[0].Options != "auto" && routes[0].Options != "" &&
+				routes[0].Options != ndm.GlobalDNSRouteExclusiveOptions)) {
 			return MemberTarget{}, fmt.Errorf("group %s has an incompatible route", target.Group)
 		}
 		target.Covered = suffixOf(host, group.Include) != ""
@@ -175,7 +206,7 @@ func (c *ServiceCatalog) serviceMemberTarget(m *ndm.Model, service, host, tunnel
 
 func (c *ServiceCatalog) CommitServiceMember(r exec.Router, j *journal.Journal, op, service, host, tunnel string,
 	mayAdd bool, allowed func(MemberTarget) error, afterSave func(*ndm.Model, *ndm.Model, string) error) (MemberTarget, error) {
-	return c.commitServiceMembers(r, j, op, service, tunnel, []string{host}, nil, mayAdd,
+	return c.commitServiceMembers(r, j, op, service, tunnel, []string{host}, nil, singleMember, mayAdd,
 		func(_ *ndm.Model, target MemberTarget) error { return allowed(target) }, afterSave)
 }
 
@@ -186,12 +217,33 @@ func (c *ServiceCatalog) CommitServiceScope(r exec.Router, j *journal.Journal, o
 	if !decision.RequireVPN || len(decision.Domains) == 0 || decision.Incomplete {
 		return fmt.Errorf("service route: %s has incomplete required coverage", service)
 	}
-	_, err := c.commitServiceMembers(r, j, op, service, tunnel, decision.Domains, &decision, true, allowed, afterSave)
+	mode := exclusiveScope
+	if decision.Policy == ServiceManualVPN {
+		mode = manualExclusiveScope
+	}
+	_, err := c.commitServiceMembers(r, j, op, service, tunnel, decision.Domains, &decision, mode, true, allowed, afterSave)
+	return err
+}
+
+// CompleteAutoList is strictly additive. It cannot create a group, install
+// a route or change auto into Exclusive. Only mandatory functions count.
+func (c *ServiceCatalog) CompleteAutoList(r exec.Router, j *journal.Journal, op, tunnel string,
+	input ServicePolicyInput, allowed func(*ndm.Model, MemberTarget) error, afterSave func(*ndm.Model, *ndm.Model, string) error) error {
+	input.Dependencies = slices.DeleteFunc(slices.Clone(input.Dependencies), func(d ServiceDependency) bool { return !d.Required && !d.Excluded })
+	input.Policy = ServiceTrustedVPN
+	decision, err := c.Decide(input)
+	if err != nil {
+		return err
+	}
+	if decision.Incomplete || len(decision.Domains) == 0 {
+		return fmt.Errorf("service %s lacks unambiguous required bindings: %v", input.Service, decision.Unresolved)
+	}
+	_, err = c.commitServiceMembers(r, j, op, input.Service, tunnel, decision.Domains, &decision, autoScope, true, allowed, afterSave)
 	return err
 }
 
 func (c *ServiceCatalog) commitServiceMembers(r exec.Router, j *journal.Journal, op, service, tunnel string, hosts []string,
-	decision *ServicePolicyDecision, mayAdd bool, allowed func(*ndm.Model, MemberTarget) error,
+	decision *ServicePolicyDecision, mode memberMode, mayAdd bool, allowed func(*ndm.Model, MemberTarget) error,
 	afterSave func(*ndm.Model, *ndm.Model, string) error) (MemberTarget, error) {
 	created := func(m *ndm.Model, group string) bool {
 		if decision != nil {
@@ -205,11 +257,13 @@ func (c *ServiceCatalog) commitServiceMembers(r exec.Router, j *journal.Journal,
 	build := func(m *ndm.Model, created func(*ndm.Model, string) bool) (MemberTarget, []string, error) {
 		var target MemberTarget
 		var missing []string
+		anchored := false
 		for _, host := range hosts {
-			next, err := c.serviceMemberTarget(m, service, host, tunnel, decision != nil, created)
+			next, err := c.serviceMemberTarget(m, service, host, tunnel, mode, created)
 			if err != nil {
 				return target, nil, err
 			}
+			anchored = anchored || next.Covered
 			if target.Group == "" {
 				target = next
 			} else if target.Group != next.Group {
@@ -218,6 +272,9 @@ func (c *ServiceCatalog) commitServiceMembers(r exec.Router, j *journal.Journal,
 			if !next.Covered && suffixOf(host, missing) == "" {
 				missing = append(missing, host)
 			}
+		}
+		if mode == autoScope && !anchored {
+			return target, nil, fmt.Errorf("service %s has no required member in the selected list", service)
 		}
 		target.Covered = len(missing) == 0
 		if decision != nil {
@@ -285,8 +342,13 @@ func (c *ServiceCatalog) commitServiceMembers(r exec.Router, j *journal.Journal,
 		}
 	}
 	area := "route:" + target.Group
+	durable := false
+	if verifier, ok := r.(interface{ RequiresDurableReadback() bool }); ok {
+		durable = verifier.RequiresDurableReadback()
+	}
 	result, err := exec.RunWith(r, j, op, model, p, exec.Options{
-		BeforeWriteRead: memberAreas,
+		RequireSaveProof: durable,
+		BeforeWriteRead:  memberAreas,
 		BeforeWrite: func(current *ndm.Model) error {
 			next, planned, err := build(current, created)
 			if err != nil {

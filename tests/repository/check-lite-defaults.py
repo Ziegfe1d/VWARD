@@ -158,10 +158,40 @@ with tempfile.TemporaryDirectory() as td2:
     if got != ["on", "result=changed", "True", "off", "result=unchanged", "on", "result=changed", "False", "on"]:
         fail(f"RED: a part switched off with every part on must stay off: {got}")
 # fix.38: the switches are the parts' rows in «Компоненты», drawn from the registry the router sends.
-for need in ("function partRow(p) {", "'data-extra=\"' + p.id + '\"'", "cfgSet({ op: 'extra', target: id, value: t.checked ? '1' : '0' }",
-             "const MOVED = { 'd-components': 'utils' };"):
+for need in ("function partRow(p) {", "'data-extra=\"' + p.id + '\"'", "cfgSet({ op: 'extra', target: id, value: t.checked ? '1' : '0' }"):
     if need not in JSX:
         fail(f"the Panel lacks {need!r}")
+# Old bookmarks/notifications must still enter the merged pages. Exercise the
+# production go() dispatch instead of freezing an extensible alias map to a
+# one-entry string; the DNS redesign adds a second alias, not a component.
+route = JSX[JSX.index("const MOVED = "):JSX.index("/* ---------- Загрузка страницы")]
+probe = r'''
+const assert = require('node:assert/strict');
+let current = 'overview', editing, confirm, actionResult, FERR;
+let panelLocked = false;
+const history = { state: { d: 0 }, pushState(s, _, url) { this.state = s; this.url = url; },
+  replaceState(s, _, url) { this.state = s; this.url = url; } };
+const histDepth = () => history.state.d;
+const page = id => ['utils', 'ai', 'overview'].includes(id);
+const pathOf = id => ({utils:'/utilities', ai:'/ai', overview:'/'})[id];
+const closeLayer = () => {}, render = () => {}, window = {scrollTo() {}};
+let refreshed;
+const refreshPage = () => { refreshed = current; };
+''' + route + r'''
+go('d-components', null, 'replace');
+assert.equal(current, 'utils'); assert.equal(history.url, '/utilities');
+assert.equal(history.state.p, 'utils'); assert.equal(refreshed, 'utils');
+go('d-smartdns');
+assert.equal(current, 'ai'); assert.equal(history.url, '/ai');
+assert.equal(history.state.p, 'ai'); assert.equal(refreshed, 'ai');
+go('d-components', null, 'pop');
+assert.equal(current, 'utils'); assert.equal(refreshed, 'utils');
+go('missing');
+assert.equal(current, 'overview'); assert.equal(history.url, '/');
+'''
+r = subprocess.run(["node", "-e", probe], capture_output=True, text=True, timeout=30)
+if r.returncode:
+    fail("legacy component/DNS page dispatch: " + r.stderr[-1000:])
 API = (ROOT / "web/cgi-bin/api.cgi").read_text()
 if "extra) set -- \"$OP\" \"$TARGET\" \"$VALUE\" ;;" not in API or "extras:{all:($extras_all==\"1\")" not in API:
     fail("the API reads and switches the optional parts")

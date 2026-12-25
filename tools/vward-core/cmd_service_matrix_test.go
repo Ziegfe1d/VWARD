@@ -68,7 +68,7 @@ func (c matrixClient) request(t *testing.T, model *ndm.Model, host string, tunne
 		}
 		if tunnelUp {
 			egress = c.vpn
-		} else if route.Options == "" {
+		} else if route.Options == "auto reject" {
 			return "DROP"
 		}
 	}
@@ -122,7 +122,7 @@ func TestIssue190ServiceMatrix(t *testing.T) {
 					if !tc.manual {
 						running += " include " + svc.api + "\n include " + svc.media + "\n"
 					}
-					running += " exclude private." + svc.id + "\n!\ndns-proxy\n route object-group " + group + " " + tunnel + "\n!\n"
+					running += " exclude private." + svc.id + "\n!\ndns-proxy\n route object-group " + group + " " + tunnel + " auto reject\n!\n"
 				}
 				router := &serviceTestRouter{model: ndm.ParseRunning(running)}
 				j := &journal.Journal{Dir: t.TempDir()}
@@ -148,12 +148,13 @@ func TestIssue190ServiceMatrix(t *testing.T) {
 						}
 					}
 				}
-				decisions, err := inputs.trusted(paths, router.model, tunnel)
+				decisions, err := inputs.selectionPlan(paths, router.model, tunnel)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if decision, found := decisions[svc.id]; found {
-					err = applyServiceOperation(router, j, "selected", inputs, paths, paths.Etc, serviceOperation{Kind: "selected", Service: svc.id, Tunnel: tunnel}, true)
+				if request, found := decisions.operations[svc.id]; found {
+					decision := decisions.trusted[svc.id]
+					err = applyServiceOperation(router, j, "selected", inputs, paths, paths.Etc, request, true)
 					t.Logf("known policy=%s domains=%v verify=%v", decision.Policy, decision.Domains, err)
 				}
 				for _, host := range hosts {
@@ -236,7 +237,7 @@ func TestIssue190ExistingServiceScope(t *testing.T) {
 		}},
 	}}
 	const base = "interface OpkgTun0\n!\nobject-group fqdn OwnerService\n include instagram.com\n"
-	const vpn = " route object-group OwnerService OpkgTun0\n"
+	const vpn = " route object-group OwnerService OpkgTun0 auto reject\n"
 	foreign := "object-group fqdn Separate\n include fb.com\n!\n"
 	for _, tc := range []struct {
 		name, entries, groups, routes, wantError string
@@ -252,7 +253,7 @@ func TestIssue190ExistingServiceScope(t *testing.T) {
 			routes:    vpn + " route object-group AdaptiveAuto OpkgTun0 auto\n",
 			wantError: "instagram.com overlaps feed.instagram.com in group AdaptiveAuto"},
 		{name: "different exit", routes: strings.ReplaceAll(vpn, tunnel, "ISP"), wantError: "lacks the confirmed exclusive route"},
-		{name: "old failover exit", routes: strings.ReplaceAll(vpn, tunnel, tunnel+" auto"), wantError: "lacks the confirmed exclusive route"},
+		{name: "old failover exit", routes: strings.ReplaceAll(vpn, "auto reject", "auto"), wantError: "lacks the confirmed exclusive route"},
 		{name: "required exclusion", entries: " exclude cdninstagram.com\n", routes: vpn, wantError: "explicitly excludes cdninstagram.com"},
 		{name: "incomplete RCI", routes: vpn, incomplete: true, wantError: "incomplete router configuration"},
 	} {

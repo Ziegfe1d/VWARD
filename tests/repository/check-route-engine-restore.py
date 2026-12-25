@@ -34,7 +34,7 @@ def fail(msg):
 restore = ENGINE[ENGINE.index("valid_fqdn()\n"):ENGINE.index("# ADD TO VPN")]
 cleanup = ENGINE[ENGINE.index("cleanup()\n"):ENGINE.index("trap cleanup EXIT")]
 shared = ENGINE[ENGINE.index("\nshared_config()\n") + 1:ENGINE.index("\n}\n", ENGINE.index("\nshared_config()\n")) + 3]
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 
 def leftovers(pid=None):

@@ -59,6 +59,21 @@ with tempfile.TemporaryDirectory() as tmp:
     if not d.get("ok"):
         fail("ai-data: " + body[:300])
     sd = d["smartdns"]
+    # DNS page merges the domain inventory without asking the router for an extra full read.
+    inventory = sd.get("domain_inventory")
+    assert inventory == {"observed": True, "guard": True,
+                         "domains": ["chatgpt.com", "claude.ai", "copilot.microsoft.com", "oaistatic.com"],
+                         "sources": {"keenetic": ["copilot.microsoft.com"], "adguard": ["chatgpt.com", "claude.ai", "oaistatic.com"]},
+                         "legacy_limit_possible": False}, inventory
+    conf = etc / "route-engine/domain-lists.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text("smartdns_guard=0\n")
+    guard_off = subprocess.run(["sh", str(API)], env=env, text=True, capture_output=True, timeout=120, check=True)
+    assert json.loads(guard_off.stdout.split("\n\n", 1)[-1])["smartdns"]["domain_inventory"]["guard"] is False
+    (tmp / "running.cfg").write_text("!\n")
+    unavailable = subprocess.run(["sh", str(API)], env=env, text=True, capture_output=True, timeout=120, check=True)
+    assert json.loads(unavailable.stdout.split("\n\n", 1)[-1])["smartdns"]["domain_inventory"]["observed"] is False
+    (tmp / "running.cfg").write_text(running)
     assert sd.get('storage', {}).get('component') == 'AdGuard Home', sd
     assert sd['storage']['target'] == 'keenetic' and sd['store'] == 'auto', sd
     rows = {x["host"]: x for x in sd.get("server_rows", [])}

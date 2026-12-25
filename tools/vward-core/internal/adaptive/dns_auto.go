@@ -58,7 +58,7 @@ func readDNSAutoPolicy(m *ndm.Model, tunnel string) dnsAutoPolicy {
 			return dnsAutoPolicy{}
 		}
 		r := routes[name]
-		onVPN := len(r) == 1 && strings.EqualFold(r[0].Target, tunnel) && (r[0].Options == "" || r[0].Options == "auto")
+		onVPN := len(r) == 1 && strings.EqualFold(r[0].Target, tunnel) && (r[0].Options == "" || r[0].Options == "auto" || r[0].Options == ndm.GlobalDNSRouteExclusiveOptions)
 		for _, raw := range group.Include {
 			if h := normalizeName(raw); onVPN && h != "" {
 				p.vpn[h] = true

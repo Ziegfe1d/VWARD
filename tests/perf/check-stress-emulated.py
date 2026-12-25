@@ -492,10 +492,13 @@ def main():
         return 0
     stages = args.stage or ["api-race", "api-load", "disk-full", "big", "soak"]
     tmp = Path(tempfile.mkdtemp(prefix="vward-stress."))
-    root = chaos.build(tmp)
+    root = chaos.build(tmp, legacy_core=True)
     findings, info = [], {"seed": args.seed}
     minute = 0
+    agh_proc = None
     try:
+        chaos.select_legacy_fixture(root)
+        agh_proc = chaos.start_agh_fixture(root)
         chaos.sh(root, "/opt/etc/init.d/S91vward-route-engine start")
         for st in stages:
             t0 = time.time()
@@ -511,6 +514,7 @@ def main():
                 minute = stage_disk_full(root, minute, findings, info)
             print(f"{st:10} {time.time() - t0:6.0f} s", flush=True)
     finally:
+        chaos.stop_agh_fixture(agh_proc)
         chaos.sh(root, "/opt/etc/init.d/S91vward-route-engine stop", timeout=30)
         chaos.sh(root, "/opt/etc/init.d/S92vward-runtime stop", timeout=30)
         for m in ("opt", "proc"):

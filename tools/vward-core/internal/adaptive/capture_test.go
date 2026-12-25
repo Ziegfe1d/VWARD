@@ -3,11 +3,13 @@ package adaptive
 import (
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// The kernel filter hands over the query sent to port 53 on lo, and the name comes out.
+// The kernel filter hands over a query sent to port 53, but a router-local
+// sender on lo must never become automatic client-routing evidence.
 func TestCaptureOnLoopback(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("a packet socket needs root")
@@ -29,14 +31,25 @@ func TestCaptureOnLoopback(t *testing.T) {
 	for time.Now().Before(deadline) {
 		other.Write(dnsQuery("mdns.example.com", 1, false))
 		conn.Write(dnsQuery("captured.example.com", 1, false))
-		name, err := c.Next(buf)
+		n, sender, err := syscall.Recvfrom(c.fd, buf, 0)
+		if err == syscall.EAGAIN || err == syscall.EINTR {
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
+		name := queryName(buf[:n])
 		if name == "mdns.example.com" {
 			t.Fatal("port 5353 passed the filter")
 		}
 		if name == "captured.example.com" {
+			link, ok := sender.(*syscall.SockaddrLinklayer)
+			if !ok || link.Ifindex != c.ifIndex || !c.origins.refresh(time.Now()) {
+				t.Fatal("kernel sender/inventory unverified")
+			}
+			if got := c.admitPacket(buf[:n], link, time.Now()); got != "" {
+				t.Fatal("router self query became routing evidence", got)
+			}
 			return
 		}
 	}

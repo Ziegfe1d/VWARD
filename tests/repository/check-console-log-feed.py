@@ -52,9 +52,9 @@ if "Автоподбор:" in al or al.count('class="log-e') != 5:
 diagnostics = [
     ("START_DEFERRED", "При запуске Entware автоподбор передан агенту компонентов", "info"),
     ("DNS_RULES|result=mismatch|config=16|live=1|reapplied=15", "Активно 1 из 16 правил DNS через VPN. Keenetic принял 15 повторно поданных правил", "warn"),
-    ("DNS_RULES|result=ok|config=16|live=16|resolves=yes", "Активно 16 из 16 правил DNS через VPN", "ok"),
+    ("DNS_RULES|result=ok|config=16|live=16|resolves=yes", "Активно 16 из 16 правил DNS через VPN. Контрольный запрос вернул IPv4-адрес. Остальные домены не проверялись", "ok"),
     ("DNS_RULES|result=ok|config=16|live=16|resolves=no", "Активно 16 из 16 правил DNS через VPN. Контрольный запрос не вернул IPv4-адрес", "warn"),
-    ("DNS_RULES|result=ok|config=0|live=0|resolves=yes", "Правил DNS через VPN нет. Контрольный запрос не выполнялся", "info"),
+    ("DNS_RULES|result=ok|config=0|live=0|resolves=yes", "Правил DNS через VPN нет", "info"),
     ("DNS_RULES|result=ok|config=0|live=0|resolves=skipped", "Правил DNS через VPN нет. Контрольный запрос не выполнялся", "info"),
     ("DNS_RULES|result=unknown|config=16|live=0", "Не удалось подтвердить активные правила DNS через VPN", "warn"),
     ("DNS_RULES|result=gave_up|config=16|live=15|tries=3", "Активно 15 из 16 правил DNS через VPN. Попытки восстановления исчерпаны", "warn"),
@@ -157,7 +157,10 @@ h4 = h.split("const T = [")[0] + """
 const events = [
   '2026-11-09 20:32:29|VLESS_ENGINE|restart_attempted OpkgTun4|by=components-agent',
   '2026-11-09 20:33:10|VLESS_ENGINE|started OpkgTun4 by request|by=owner',
-  '2026-11-24 11:44:52|VLESS_ENGINE|restart_attempted OpkgTun0 on its adapter|reason=both_probes_failed|by=components-agent'
+  '2026-11-24 11:44:52|VLESS_ENGINE|restart_attempted OpkgTun0 on its adapter|reason=both_probes_failed|by=components-agent',
+  '2026-11-24 11:47:53|VLESS_ENGINE|restart_recovered OpkgTun0|probe=primary|by=components-agent',
+  '2026-11-24 11:48:53|VLESS_ENGINE|probe_fallback_ok OpkgTun0|primary_rc=7|secondary_rc=0|secondary_http=204|by=components-agent',
+  '2026-11-24 11:49:53|VLESS_ENGINE|probe_failed OpkgTun0|primary_rc=7|secondary_rc=28|secondary_http=000|by=components-agent'
 ].map(logEntry);
 console.log(JSON.stringify(events.map(e => [e.text, e.more.join(' '), e.level])));
 """
@@ -169,6 +172,11 @@ if events[0] != ["Xray: попытка перезапуска", "Туннель 
    events[1] != ["Xray: процесс запущен, соединение не проверено", "Туннель OpkgTun4 by: owner", "info"] or \
    events[2] != ["Xray: попытка перезапуска", "Туннель OpkgTun0 причина: оба контрольных адреса через туннель без ответа by: components-agent", "warn"]:
     fail(f"Xray recovery event truth / Panel rendering: {events}")
+if events[3][0] != "Xray: HTTP через туннель восстановился" or events[3][2] != "ok" or \
+   events[4][0] != "Резервная HTTP-проба через туннель прошла" or events[4][2] != "info" or \
+   events[5][0] != "Обе проверки через туннель завершились сбоем" or events[5][2] != "warn" or \
+   "код curl основной пробы: 7" not in events[5][1] or "код curl резервной пробы: 28" not in events[5][1]:
+    fail(f"VLESS probes must distinguish HTTP recovery, a successful backup and two failures: {events[3:]}")
 
 # The API cuts «Журналы» to the last 24 hours (hours=24); without hours a section page still sees
 # its last events however old; a journal without times is shown as it is; an empty window is said.
@@ -199,7 +207,7 @@ with tempfile.TemporaryDirectory() as tmp:
         fail("a journal without times is shown as it is")
     if "NEW_UTC" in api("ads", 1) or "NEW_LOCAL" not in api("ads", 3):
         fail("hours=N is N hours")
-if "hours: LOG_HOURS" not in JS or "const LOG_HOURS = 24" not in JS or "quiet: 'за 24 ч записей нет'" not in JS:
+if "count: want, hours: hours" not in JS or "let LOG_HOURS = 24" not in JS or "quiet: 'за выбранный период записей нет'" not in JS:
     fail("«Журналы» ask the API for the last 24 hours and name a quiet source")
 # An ambiguous TLS certificate is not evidence of direct access. The autopick
 # feed must show this as uncertainty, not as an ad or a confirmed good VPN.
@@ -231,5 +239,85 @@ console.log(JSON.stringify({entries: adFeedParse(feed).map(x => ({host:x.host, c
         fail("dns blocked advert classification regressed: " + repr(got))
     if "через VPN настоящий" in data["why"] or "доступ напрямую не подтверждён" not in data["why"]:
         fail("certificate tooltip claims an unverified VPN recovery: " + repr(data["why"]))
+
+
+# Real export categories, synthetic times and content. Non-adjacent periodic
+# records are collapsed only in Important; no DNS probe, warning or action is hidden.
+routine = h.split("const T = [")[0] + r"""
+const T = [
+ '[VPN] 2026-12-18 08:20:00+0300|DISABLED_BY_USER|restored=0',
+ '[Обновления] 2026-12-18 08:19:00+0300 [ERROR] dns_restore_unverified',
+ '[VPN] 2026-12-18 08:18:00+0300|DISABLED_BY_USER|restored=0',
+ '[Обслуживание] 2026-12-18 08:17:00+0300|rotated=0|errors=0',
+ '[Обслуживание] 2026-12-18 08:16:00+0300|retention_errors=0',
+ '[Обновления] 2026-12-18 08:15:00+0300 [INFO] Manifest unchanged; no pending update',
+ '[VPN] 2026-12-18 08:14:00+0300|DISABLED_BY_USER|restored=1',
+ '[DNS через VPN] 2026-12-18 08:13:00+0300|DNS_RULES|result=ok|config=0|live=0|tries=0|resolves=skipped',
+ '[Автоподбор (Go)] 2026-12-18 08:12:00+0300|SERVICE_LIST_VERIFIED|example.test|group=one host=sub.example.test result=covered',
+ '[DNS через VPN] 2026-12-18 08:10:00+0300|DNS_LISTENER_STATUS|role=auto result=unavailable',
+ '[Обслуживание] 2026-12-18 08:09:00+0300|rotated=0|errors=1'
+].join('\n');
+const important = logFeed(T), all = (logImportant = false, logFeed(T));
+console.log(JSON.stringify({important,all}));
+"""
+r = subprocess.run(["node", "-e", routine], capture_output=True, text=True, env=os.environ | {"TZ": "Europe/Moscow"})
+if r.returncode:
+    fail(r.stderr[-400:])
+v = json.loads(r.stdout)
+main, sep, brief = v["important"].partition('class="log-group log-routine"')
+if not sep or "Фоновые проверки: 5 записей" not in brief or "За день: 2 раза, 08:18:00–08:20:00" not in brief or "подряд" in brief:
+    fail("routine check counts must fold non-adjacent repeats without saying consecutive")
+for visible in ("dns_restore_unverified", "Команда включения туннеля принята, связь не проверена", "Контрольный запрос не выполнялся",
+                "Домен найден в группе. Путь трафика не проверялся",
+                "Не прочитана история DNS через VPN", "errors: 1"):
+    if visible not in main.replace("<wbr>", ""):
+        fail(f"important view hides or mislabels {visible!r}")
+if 'class="log-e err"><time>08:17:00' in v["all"] or 'class="log-e err"><time>08:16:00' in v["all"]:
+    fail("zero housekeeping errors must not be red even in All")
+if 'log-routine' in v["all"] or v["all"].count('class="log-e ') != 11:
+    fail("all view must not hide these eleven original entries by routine grouping")
+
+# Export status is a read of diagnostic history; an unverified transport is not DNS down.
+readback = h.split("const T = [")[0] + r"""
+const codes = [
+ 'DNS_LISTENER_HISTORY|role=media result=unavailable reason=profile_unavailable',
+ 'DNS_LISTENER_HISTORY|role=auto result=read_ok',
+ 'DNS_LISTENER_STATUS|role=auto result=unavailable',
+ 'DNS_RULES|result=ok|config=2|live=2|resolves=yes',
+ 'DNS_RULES|result=ok|config=2|live=2|resolves=skipped',
+ 'MAINT_STILL_BLOCKED|-|still=0 unknown=2',
+ 'MAINT_STILL_BLOCKED|-|still=1 unknown=2',
+ 'SERVICE_LIST_DEFERRED|video.example.test|host=cdn.example.test reason=route_lock_unavailable',
+ 'SERVICE_LIST_DEFERRED|video.example.test|host=cdn.example.test reason=unknown',
+ 'DIRECT_OK|video.example.test|tls: no application protocol',
+ 'PROBE_UNKNOWN|video.example.test|direct: tls: no application protocol'
+];
+console.log(JSON.stringify(codes.map(c => logEntry('2026-12-18T08:10:00+0300|' + c))));
+"""
+r = subprocess.run(["node", "-e", readback], capture_output=True, text=True)
+if r.returncode:
+    fail(r.stderr[-400:])
+v = json.loads(r.stdout)
+want = [
+    ('warn', 'Не прочитана история DNS через VPN'),
+    ('info', 'История DNS через VPN прочитана'),
+    ('warn', 'Не прочитана история DNS через VPN'),
+    ('ok', 'Контрольный запрос вернул IPv4-адрес. Остальные домены не проверялись'),
+    ('info', 'Контрольный запрос не выполнялся'),
+    ('warn', 'Неоднозначный результат: 2'),
+    ('warn', 'Напрямую не открываются: 1. Неоднозначный результат: 2'),
+    ('warn', 'Изменение списка сервиса отложено: не получен замок маршрутов'),
+    ('warn', 'Изменение списка сервиса отложено: причина не записана'),
+    ('warn', 'HTTPS не подтверждён: сервер не принял протокол проверки'),
+    ('warn', 'HTTPS не подтверждён: сервер не принял протокол проверки'),
+]
+for i, (level, phrase) in enumerate(want):
+    if v[i]["level"] != level or phrase not in v[i]["text"]:
+        fail(f"journal proof-or-deferral verdict {i}: {v[i]!r}")
+if 'Профиль устройства не прочитан' not in ' '.join(v[0]['more']):
+    fail('a known history-read error must get an actionable label')
+for i in range(3):
+    if 'работа слушателя не проверялась' not in ' '.join(v[i]['more']):
+        fail("history read is not a DNS health test, even when it succeeds")
 
 print("CONSOLE_LOG_FEED=PASS")

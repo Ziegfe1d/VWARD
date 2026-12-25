@@ -40,6 +40,13 @@ mkdir -p "$OUT"
 "$BUILD" "$OUT/candidate"
 
 VERSION="$(sed -n '1p' "$ROOT/VERSION")"
+# Both signed representations must refuse engines which still remove live
+# legacy DNS bindings before replacing runtime files. The published updater
+# can adopt this new engine independently via the signed v2 housekeeping path.
+ENGINE_VERSION="$(sed -n 's/^VU_ENGINE_VERSION=//p' "$ROOT/components/update-engine/vward-update-common-base.sh")"
+MIN_UPDATER_VERSION="$(sed -n 's/^VU_DNS_MIGRATION_ENGINE_FLOOR=//p' "$ROOT/components/update-engine/vward-update-common-base.sh")"
+[ -n "$ENGINE_VERSION" ] && [ -n "$MIN_UPDATER_VERSION" ] || fail "engine/version floor missing"
+[ "$(printf '%s\n%s\n' "$ENGINE_VERSION" "$MIN_UPDATER_VERSION" | sort -V | tail -n 1)" = "$ENGINE_VERSION" ] || fail "engine below migration floor"
 PACKAGE="$OUT/candidate/vward-$VERSION.tar.gz"
 PACKAGE_SHA="$(jq -r '.package_sha256' "$OUT/candidate/candidate-metadata.json")"
 PACKAGE_SIZE="$(jq -r '.package_size' "$OUT/candidate/candidate-metadata.json")"
@@ -56,8 +63,8 @@ fi
 jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequence "$SEQUENCE" \
     --arg published_at "$PUBLISHED_AT" --arg url "$URL" --arg sha256 "$PACKAGE_SHA" \
     --argjson size "$PACKAGE_SIZE" --argjson unpacked_size "$UNPACKED_SIZE" \
-    --arg min_vward "$MIN_VWARD" --argjson components "$COMPONENTS" --arg priority "$PRIORITY" \
-    '{schema:1,update_id:$update_id,sequence:$sequence,version:$version,channel:"dev",priority:$priority,published_at:$published_at,min_updater_version:"1.2.0",package:{url:$url,sha256:$sha256,size:$size,unpacked_size:$unpacked_size},compatibility:{min_vward:$min_vward,max_vward:$version},affected_components:$components,affected_services:[],health_profile:"full",requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"vward-prod-2026-01"}}' > "$OUT/signed.json"
+    --arg min_vward "$MIN_VWARD" --arg updater_floor "$MIN_UPDATER_VERSION" --argjson components "$COMPONENTS" --arg priority "$PRIORITY" \
+    '{schema:1,update_id:$update_id,sequence:$sequence,version:$version,channel:"dev",priority:$priority,published_at:$published_at,min_updater_version:$updater_floor,package:{url:$url,sha256:$sha256,size:$size,unpacked_size:$unpacked_size},compatibility:{min_vward:$min_vward,max_vward:$version},affected_components:$components,affected_services:[],health_profile:"full",requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"vward-prod-2026-01"}}' > "$OUT/signed.json"
 
 # sign_manifest SIGNED OUTPUT: the canonical signed part, signed and verified.
 sign_manifest() {
@@ -82,8 +89,6 @@ fi
 V2="$OUT/v2"
 mkdir -p "$V2/files"
 V2_BASE="https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/v2/files/"
-ENGINE_VERSION="$(sed -n 's/^VU_ENGINE_VERSION=//p' "$ROOT/components/update-engine/vward-update-common-base.sh")"
-[ -n "$ENGINE_VERSION" ] || fail "engine version missing"
 file_row() {
     # file_row SOURCE MODE: sha size mode, the file stored under its sha256.
     digest="$(sha256sum "$ROOT/$1" | awk '{print $1}')"
@@ -104,18 +109,21 @@ for source in components/update-engine/vward-update-bootstrap.sh components/upda
     case "$source" in *.sh) mode=0755 ;; *) mode=0644 ;; esac
     printf '%s\t%s\n' "${source##*/}" "$(file_row "$source" "$mode")" >> "$V2/engine.tsv"
 done
+COMPONENT_CANDIDATES="$(bash "$ROOT/scripts/read-component-candidates.sh" "$V2")"
 jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequence "$SEQUENCE" \
-    --arg published_at "$PUBLISHED_AT" --arg base "$V2_BASE" --arg min_vward "$MIN_VWARD" --arg engine "$ENGINE_VERSION" --arg priority "$PRIORITY" \
+    --arg published_at "$PUBLISHED_AT" --arg base "$V2_BASE" --arg min_vward "$MIN_VWARD" --arg updater_floor "$MIN_UPDATER_VERSION" --arg engine "$ENGINE_VERSION" --arg priority "$PRIORITY" \
+    --argjson component_candidates "$COMPONENT_CANDIDATES" \
     --rawfile files "$V2/files.tsv" --rawfile engine_files "$V2/engine.tsv" \
     '($files | split("\n") | map(select(length > 0) | split("\t")
         | {target: .[0], sha256: .[1], size: (.[2] | tonumber), mode: .[3], component: .[4]})) as $f
      | ($engine_files | split("\n") | map(select(length > 0) | split("\t")
         | {name: .[0], sha256: .[1], size: (.[2] | tonumber), mode: .[3]})) as $e
      | {schema:2,update_id:$update_id,sequence:$sequence,version:$version,channel:"dev",priority:$priority,
-        published_at:$published_at,min_updater_version:"2.0.0",files_base:$base,files:$f,
+        published_at:$published_at,min_updater_version:$updater_floor,files_base:$base,files:$f,
         engine:{version:$engine,files:$e},compatibility:{min_vward:$min_vward,max_vward:$version},
         affected_components:($f | map(.component) | unique),affected_services:[],health_profile:"full",
-        requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"vward-prod-2026-01"}}' > "$V2/signed.json"
+        requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"vward-prod-2026-01"}}
+     | if ($component_candidates | length) == 0 then . else . + {component_candidates:$component_candidates} end' > "$V2/signed.json"
 sign_manifest "$V2/signed.json" "$V2/manifest.json"
 
 if [ "$MODE" = --stage ]; then

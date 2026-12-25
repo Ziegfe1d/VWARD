@@ -2,15 +2,17 @@
 # Fake curl: Keenetic RCI and AdGuard Home answer from /emu; any other address
 # is a reachable site, except names in /emu/blocked-direct, which answer only
 # through the tunnel (nwg1). -w prints the HTTP code.
-url= out= write= hdr= iface= maxt=
+url= out= write= hdr= iface= maxt= cfg= failflag=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -o|--output) out=$2; shift 2 ;;
         -m|--max-time) maxt=$2; shift 2 ;;
         -D|--dump-header) hdr=$2; shift 2 ;;
         -w|--write-out) write=$2; shift 2 ;;
+        -K|--config) cfg=$2; shift 2 ;;
+        -f|--fail) failflag=1; shift ;;
         --interface) iface=$2; shift 2 ;;
-        --connect-timeout|--noproxy|-H|--header|-u|--user|-d|--data|--data-binary|--data-urlencode|-X|--request|-c|--cookie-jar|-b|--cookie|--cacert|--resolve|-e|--retry|--retry-delay|-A|--user-agent|--limit-rate|--max-filesize|-K|--config|--proto|--retry-max-time) shift 2 ;;
+        --connect-timeout|--noproxy|-H|--header|-u|--user|-d|--data|--data-binary|--data-urlencode|-X|--request|-c|--cookie-jar|-b|--cookie|--cacert|--resolve|-e|--retry|--retry-delay|-A|--user-agent|--limit-rate|--max-filesize|--proto|--retry-max-time) shift 2 ;;
         -*) shift ;;
         *) url=$1; shift ;;
     esac
@@ -44,10 +46,28 @@ if [ "$iface" != nwg1 ] && [ -r /emu/blocked-direct ] && grep -qx "$host" /emu/b
     exit 28
 fi
 # The repository on GitHub, when the emulated router has a copy (install.sh).
+# Delta file downloads use one generated curl config with exact URL/output rows.
+if [ -n "$cfg" ] && [ -d /emu/repo ]; then
+    [ -r "$cfg" ] || exit 22
+    while IFS= read -r line; do
+        case "$line" in 'url = "'*) u=${line#'url = "'}; u=${u%'"'};; *) exit 22;; esac
+        IFS= read -r line || exit 22
+        case "$line" in 'output = "'*) o=${line#'output = "'}; o=${o%'"'};; *) exit 22;; esac
+        case "$u" in https://raw.githubusercontent.com/*/*/*/updates/*) ;; *) exit 22;; esac
+        p=${u#*://raw.githubusercontent.com/*/*/*/}
+        [ -f "/emu/repo/$p" ] && cat "/emu/repo/$p" > "$o" || exit 22
+    done < "$cfg"
+    exit 0
+fi
 if [ -d /emu/repo ] && [ "$host" = raw.githubusercontent.com ]; then
     path=${url#*://raw.githubusercontent.com/*/*/*/}
-    [ -f "/emu/repo/$path" ] || exit 22
+    if [ ! -f "/emu/repo/$path" ]; then
+        [ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/404/g'
+        [ "$failflag" = 0 ] && [ -n "$write" ] && exit 0
+        exit 22
+    fi
     if [ -n "$out" ]; then cat "/emu/repo/$path" > "$out"; else cat "/emu/repo/$path"; fi
+    [ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/200/g'
     exit 0
 fi
 body() {

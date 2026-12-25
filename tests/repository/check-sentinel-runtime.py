@@ -123,9 +123,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for f in list(initd.iterdir()) + list(obin.iterdir()):
         f.chmod(0o755)
     (bin_ / "pidof").write_text("#!/bin/sh\nexit 1\n"); (bin_ / "pidof").chmod(0o755)
+    (tmp/"tmp").mkdir(exist_ok=True)
+    runner=tmp/"opt/bin/vward-cron-supervisor.sh"; runner.parent.mkdir(parents=True,exist_ok=True);runner.touch();runner.chmod(0o700)
     req = tmp / "req"
     agent_init = tmp / "agent-init"; agent_init.write_text(f'#!/bin/sh\necho "agent $1" >> "{tmp}/done"\n'); agent_init.chmod(0o755)
-    aenv = env | {"VWARD_INITD": str(initd), "VWARD_BIN_DIR": str(obin), "VWARD_CONSOLE_PIDFILE": str(run / "panel.pid"),
+    aenv = env | {"VWARD_ROOT_PREFIX":str(tmp), "VWARD_INITD": str(initd), "VWARD_BIN_DIR": str(obin), "VWARD_CONSOLE_PIDFILE": str(run / "panel.pid"),
                   "VWARD_ADMISSION_LIB": str(ROOT / "components/runtime/lib/vward-runtime-admission.sh"),
                   "VWARD_AGENT_REQ": str(req), "VWARD_AGENT_INIT": str(agent_init), "VWARD_AGENT_PIDFILE": str(tmp / "none.pid")}
 
@@ -166,17 +168,25 @@ with tempfile.TemporaryDirectory() as tmp:
             fail(f"missing supervisor function {name}")
         return match[0]
 
-    funcs = "".join(map(supervisor_function, ("pidfile_of", "start_of", "engine_of", "agh_keep", "restart_allowed",
+    funcs = "".join(map(supervisor_function, ("target_identity", "target_signal", "pidfile_of", "start_of", "engine_of", "agh_keep", "restart_allowed",
                                                 "agent_do", "agent_process_request", "process_requests")))
-    victim = subprocess.Popen(["sleep", "60"])
-    (run / "panel.pid").write_text(f"{victim.pid}\n")
+    # A fixture of the owned lighttpd process. No real process receives a signal.
+    proc = tmp / "panel-proc"
+    (proc / "42").mkdir(parents=True)
+    owned_program = tmp / "opt/sbin/lighttpd"
+    owned_program.parent.mkdir(parents=True, exist_ok=True)
+    owned_program.touch()
+    (proc / "42/exe").symlink_to(owned_program)
+    (proc / "42/cmdline").write_bytes(b"/opt/sbin/lighttpd\0-f\0/opt/var/run/vward/console-lighttpd.conf\0")
+    (proc / "42/stat").write_text("42 (lighttpd) S " + "0 " * 18 + "1234 0\n")
+    (run / "panel.pid").write_text("42\n")
     req.mkdir(exist_ok=True)
     for r_ in ("start:route-engine", "restart:panel", "agh-start", "bogus"):
         (req / r_).write_text("")
     # The request names who asked (vward_agent_ask writes VWARD_ACTOR into it).
     (req / "start:route-engine").write_text("realtime-agent\n")
     (tmp / "done").unlink(missing_ok=True)
-    (tmp / "tmp").mkdir()
+    (tmp / "tmp").mkdir(exist_ok=True)
     agent_config = tmp / "agents.conf"
     agent_config.write_text("components=act\n")
     agent_env = aenv | {"VWARD_ROOT_PREFIX": str(tmp), "VWARD_AGENTS_CONF": str(agent_config)}
@@ -185,23 +195,15 @@ with tempfile.TemporaryDirectory() as tmp:
               f'SUPERVISOR_TICKET=$vlg_claim\ntrap \'vward_lock_gate_leave "{tmp}/supervisor.lock"\' EXIT\n'
               f'RUN_DIR={run}; CONSOLE_PIDFILE={run}/panel.pid; CONSOLE_INIT={initd}/S93vward-console; INITD={initd}; BIN_DIR={obin}\n'
               f'AGH_INIT={initd}/S99adguardhome; REQ_DIR={req}; OFF_FLAG={tmp}/no-off; UNNICE=; RESTART_DIR={tmp}/restarts; RESTART_MAX=5\n'
+              f'PROC="{proc}"; kill() {{ if [ "$1" = 42 ]; then echo TERM > "{tmp}/owned-signal"; rm -f "$PROC/42/stat"; else command kill "$@"; fi; }}\n'
               f'log_event() {{ echo "$*" >> {tmp}/agent.log; }}\n'
               'vward_agh_ensure() { "$1" start; return 10; }\nagh_watched() { :; }\n' + funcs + "process_requests\n")
-    try:
-        r = subprocess.run(["sh", "-c", script], env=agent_env, text=True, capture_output=True, timeout=60)
-        try:
-            victim.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            fail(f"the components agent did not stop the panel: {r.returncode} {r.stderr}")
-    finally:
-        if victim.poll() is None:
-            victim.kill()
-            victim.wait()
+    r = subprocess.run(["sh", "-c", script], env=agent_env, text=True, capture_output=True, timeout=60)
     done = (tmp / "done").read_text().splitlines() if (tmp / "done").exists() else []
-    if r.returncode != 0 or sorted(done) != ["S91vward-route-engine start", "S93vward-console start", "S99adguardhome start"] or victim.returncode is None:
+    if r.returncode != 0 or sorted(done) != ["S91vward-route-engine start", "S93vward-console start", "S99adguardhome start"] or not (tmp / "owned-signal").is_file():
         fail(f"the components agent: start, restart (stopped first), AdGuard Home: {r.returncode} {done} {r.stderr}")
-    if list(req.iterdir()):
-        fail("requests stay after the components agent took them")
+    if sorted(x.name for x in req.iterdir()) != ["bogus"]:
+        fail("recognized requests are consumed; foreign files remain unchanged")
     log = (tmp / "agent.log").read_text()
     if "STARTED|route-engine|asked-by=realtime-agent" not in log or "RESTARTED|panel|asked-by=unknown" not in log or "AGH_STARTED|asked-by=unknown" not in log:
         fail(f"the components agent logs what it did: {log}")
@@ -209,7 +211,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (req / "start:route-engine").write_text(""); (tmp / "no-off").write_text("")
     (tmp / "done").unlink(missing_ok=True)
     disabled = subprocess.run(["sh", "-c", script], env=agent_env, text=True, capture_output=True, timeout=60)
-    if disabled.returncode or (tmp / "done").exists() or list(req.iterdir()):
+    if disabled.returncode or (tmp / "done").exists() or sorted(x.name for x in req.iterdir()) != ["bogus"]:
         fail("VWARD switched off: requests are dropped, nothing starts")
     # AdGuard Home silent in the chain: the DNS guard's tick first (the redirect off at once: the
     # ads scheduler runs every 5 minutes since 08.11), then it takes it out (it checks again itself).
@@ -245,10 +247,12 @@ if '"$SENTINEL_CTL" install && "$SENTINEL_CTL" reload' not in (ROOT / "component
     fail("housekeeping installs the watcher's program")
 # vward_agent_ask puts who asks into the request (letters, digits and a few signs only).
 with tempfile.TemporaryDirectory() as tmp:
+    Path(tmp,"tmp").mkdir(exist_ok=True)
+    runner=Path(tmp,"opt/bin/vward-cron-supervisor.sh");runner.parent.mkdir(parents=True,exist_ok=True);runner.touch();runner.chmod(0o700)
     reqd = Path(tmp) / "req"
     r = subprocess.run(["sh", "-c", f'. "{ROOT}/components/runtime/lib/vward-runtime-admission.sh"; vward_update_pending() {{ return 1; }}; '
                         'vward_agent_ask engine-kick:OpkgTun2 0'],
-                       env=os.environ | {"VWARD_AGENT_REQ": str(reqd), "VWARD_AGENT_PIDFILE": f"{tmp}/none", "VWARD_AGENT_INIT": "true",
+                       env=os.environ | {"VWARD_ROOT_PREFIX":str(tmp), "VWARD_AGENT_REQ": str(reqd), "VWARD_AGENT_PIDFILE": f"{tmp}/none", "VWARD_AGENT_INIT": "true",
                                          "VWARD_ACTOR": "network-agent;rm"},
                        text=True, capture_output=True, timeout=30)
     if (reqd / "engine-kick:OpkgTun2").read_text() != "network-agentrm\n":

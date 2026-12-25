@@ -57,6 +57,16 @@ with tempfile.TemporaryDirectory() as tmp:
         return {c["id"]: c for c in json.loads(r.stdout.split("\n\n", 1)[1])["checks"]}
 
     AET = "[/claude.ai/]https://tr.example:8443/dns-query/x"
+    env["VWARD_AGH_BIN_DIRS"] = str(tools)
+    (tools / "old-init").write_text("#!/bin/sh\nexit 0\n"); (tools / "old-init").chmod(0o755)
+    env["VWARD_AGH_INIT"] = str(tools / "old-init")
+    d = diag("ip name-server 192.0.2.53\n!\n", ["192.0.2.53", AET], 65053)
+    if d["dns-chain"]["status"] != "WARN" or "AdGuard" in d["dns-chain"]["detail"] or "старые настройки" not in d["dns-chain"]["detail"].lower():
+        fail(f"orphaned YAML/init shown as live DNS: {d['dns-chain']}")
+    if "не используется" not in d["smartdns"]["detail"]:
+        fail(f"old YAML counted as current DoH policy: {d['smartdns']}")
+    executable = tools / "AdGuardHome"
+    executable.write_text("#!/bin/sh\nexit 99\n"); executable.chmod(0o755)
     d = diag("ip name-server 192.168.1.1:65053\n!\n", ["9.9.9.10", AET], 65053)
     if d["dns-chain"]["status"] != "PASS" or "Keenetic → AdGuard Home (192.168.1.1:65053) → 9.9.9.10" not in d["dns-chain"]["detail"]:
         fail(f"chain Keenetic → AdGuard Home: {d['dns-chain']}")
@@ -110,8 +120,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # the DNS guard (vward_agh_dns_loops). A setting is not an event: only «main» is a loop of every
     # query (FAIL). fallback/bootstrap/per-domain rows loop only under a condition and only while
     # Keenetic forwards to AdGuard Home - a warning then, nothing out of the chain. Settings that are
-    # not applied (bootstrap with address-only servers, PTR with private resolvers off) or resolve
-    # locally (local zones, the router's own AdGuard Home client) are no loop at all.
+    # not applied (bootstrap with address-only servers, PTR with private resolvers off) are not
+    # active loops. A dedicated client no longer makes a reverse row safe by itself.
     IN, OUT = "ip name-server 192.168.1.1:65053\n!\n", "ip name-server 89.207.216.1\n!\n"
     def diag_extra(extra, up=("9.9.9.10",), conf=IN):
         running.write_text(conf)
@@ -138,13 +148,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, extra, up in (
             ("unused bootstrap (every server an address)", "  bootstrap_dns:\n    - 192.168.1.1\n", ("9.9.9.10",)),
             ("private resolvers off", "  local_ptr_upstreams:\n    - 192.168.1.1\n  use_private_ptr_resolvers: false\n", ("9.9.9.10",)),
-            ("the router's own client bypasses a public row", CLIENT, ("9.9.9.10", "[/chatgpt.com/]192.168.1.1:53")),
-            ("the router's own client bypasses a local zone row", CLIENT, ("9.9.9.10", "[/lan/]192.168.1.1")),
             ("external bootstrap", "  bootstrap_dns:\n    - 9.9.9.10\n", NAMED),
             ("another address, another port", "  bootstrap_dns:\n    - 192.168.1.10\n  fallback_dns:\n    - 192.168.1.1:5353\n", ("192.168.1.100:53",))):
         c = diag_extra(extra, up=up)
         if c["status"] != "PASS":
             fail(f"not a loop ({name}): {c}")
+    # The historic dedicated client did not prevent the reverse relay failure.
+    for row in ("[/chatgpt.com/]192.168.1.1:53", "[/lan/]192.168.1.1"):
+        c = diag_extra(CLIENT, up=("9.9.9.10", row))
+        if c["status"] != "WARN" or "отдельный клиент" not in c["detail"]:
+            fail(f"dedicated client must not mask risk of reverse relay: {c}")
     # Negative cases (fix.37 review): an address of the router or a local-looking name is no proof.
     def client(ids, ups, extra=""):
         return ("clients:\n  persistent:\n    - name: r\n      ids:\n" + "".join(f"        - {i}\n" for i in ids)
@@ -202,6 +215,10 @@ with tempfile.TemporaryDirectory() as tmp:
     d = diag("!\n", ["9.9.9.10"], 65053)
     if "перезапускался по кругу" not in d["dns-chain"]["detail"] or "вернётся сам" not in d["dns-chain"]["detail"]:
         fail(f"taken out for a restart loop: {d['dns-chain']}")
+    (chain / "reason").write_text("legacy_restore_unverified\n")
+    d = diag("!\n", ["9.9.9.10"], 65053)
+    if d["dns-chain"]["status"] != "WARN" or "безопасный возврат" not in d["dns-chain"]["detail"] or "3 раза" in d["dns-chain"]["detail"]:
+        fail(f"unknown restoration must not promise automatic return after three checks: {d['dns-chain']}")
     (tmp / "dns-guard.conf").write_text("CHAIN=0\n")
     if "выключен в настройках" not in diag("!\n", ["9.9.9.10"], 65053)["dns-chain"]["detail"]:
         fail("CHAIN=0: the owner's choice is named")

@@ -48,7 +48,7 @@ OTHER = ["chatgpt.com", "claude.ai", "rutracker.org"]
 CFG = "dns-proxy\n    route object-group AdaptiveAuto OpkgTun4 auto\n!\nobject-group fqdn AdaptiveAuto\n{inc}!\n"
 code = func(ENGINE, "shared_config") + func(ENGINE, "valid_fqdn") + func(ENGINE, "restore_time_up") + \
     func(ENGINE, "ru_zone") + func(ENGINE, "state_path") + func(ENGINE, "ru_clean_files") + func(ENGINE, "restore_adaptive_from_persist")
-shells = [["sh"]] + ([["busybox", "sh"]] if shutil.which("busybox") else [])
+shells = [["sh"]] + ([[str(Path(busybox).absolute()), "sh"]] if (busybox := shutil.which("busybox")) else [])
 
 for shell in shells:
     with tempfile.TemporaryDirectory() as tmp:

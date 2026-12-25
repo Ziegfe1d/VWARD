@@ -25,8 +25,11 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/domaininventory"
 	"io"
 	"os"
 	"os/exec"
@@ -42,10 +45,11 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/own"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/plan"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/rci"
+	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/routeobserve"
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
 
-var version = "proto-5"
+const componentVersion = "0.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -53,7 +57,12 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("vward-core %s %s/%s write=selftest,adaptive,list\n", componentVersion, runtime.GOOS, runtime.GOARCH)
+	case "domain-list-review":
+		result := domaininventory.ReviewNative(context.Background(), os.Args[2:])
+		if json.NewEncoder(os.Stdout).Encode(result) != nil || result.State != "observed" {
+			os.Exit(1)
+		}
 	case "probe":
 		probe(os.Args[2:])
 	case "dry-run":
@@ -73,6 +82,83 @@ func main() {
 		const maxConfig = 2 << 20
 		config, err := io.ReadAll(io.LimitReader(os.Stdin, maxConfig))
 		if err != nil || len(config) == maxConfig || !adaptive.VerifyDNSAutoScope(string(config), os.Args[2], os.Args[3]) {
+			os.Exit(1)
+		}
+	case "dns-legacy-scope":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		rows, e := domaininventory.LegacyEndpointScope(context.Background(), os.Args[2])
+		if e != nil {
+			os.Exit(1)
+		}
+		for _, row := range rows {
+			fmt.Println(row)
+		}
+	case "dns-chain-assess":
+		var p domaininventory.GlobalChainAssessment
+		switch len(os.Args) {
+		case 2:
+			p = domaininventory.ExistingGlobalChainAssessment(context.Background())
+		case 4:
+			p = domaininventory.ExistingGlobalChainAssessmentLAN(context.Background(), os.Args[2], os.Args[3])
+		default:
+			usage()
+		}
+		if json.NewEncoder(os.Stdout).Encode(p) != nil {
+			os.Exit(1)
+		}
+	case "dns-front-lan-plan":
+		var p domaininventory.FrontPlan
+		switch len(os.Args) {
+		case 4:
+			p = domaininventory.ExistingFrontLANPlan(context.Background(), os.Args[2], os.Args[3])
+		case 5:
+			p = domaininventory.ExistingFrontLANScopePlan(context.Background(), os.Args[2], os.Args[3], os.Args[4])
+		default:
+			usage()
+		}
+		if json.NewEncoder(os.Stdout).Encode(p) != nil || p.State != "observed" {
+			os.Exit(1)
+		}
+	case "dns-front-plan":
+		if len(os.Args) != 4 {
+			usage()
+		}
+		p := domaininventory.ExistingFrontPlan(context.Background(), os.Args[2], os.Args[3])
+		if json.NewEncoder(os.Stdout).Encode(p) != nil || p.State != "observed" {
+			os.Exit(1)
+		}
+	case "dns-front-observe":
+		if len(os.Args) != 4 {
+			usage()
+		}
+		seen := domaininventory.ExistingFrontProfile(context.Background(), os.Args[2], os.Args[3])
+		if json.NewEncoder(os.Stdout).Encode(seen) != nil || seen.State != "assigned" {
+			os.Exit(1)
+		}
+	case "native-route-observe":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		result := routeobserve.Read(context.Background(), os.Args[2], os.Args[3], os.Args[4])
+		if json.NewEncoder(os.Stdout).Encode(result) != nil || result.State != "observed" {
+			os.Exit(1)
+		}
+	case "ru-wan-preview":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := ruWANPreview(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "ru-wan-legacy-preview":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		if err := ruWANLegacyPreview(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	case "service-route-plan":
@@ -103,6 +189,27 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "service-bootstrap-off":
+		if len(os.Args) != 7 {
+			usage()
+		}
+		if err := serviceBootstrapOffCLI(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "service-bootstrap":
+		if len(os.Args) != 8 {
+			usage()
+		}
+		if err := serviceBootstrapCLI(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "portable-import":
+		if len(os.Args) != 5 {
+			usage()
+		}
+		portableImportCLI(os.Args[2], os.Args[3], os.Args[4])
 	case "list":
 		listCmd(os.Args[2:])
 	default:
@@ -111,10 +218,15 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: vward-core version | probe [--rci ADDR] | dry-run [--rci ADDR] [--etc DIR] [--full]\n"+
+	fmt.Fprintln(os.Stderr, "usage: vward-core domain-list-review LIST | SOURCE DESTINATION DOMAIN (read only)\n       vward-core version | probe [--rci ADDR] | dry-run [--rci ADDR] [--etc DIR] [--full]\n"+
 		"       | selftest [--rci ADDR] [--journal DIR] [--tunnel NAME] [--backup DIR] [--yes] | recover [--rci ADDR] [--journal DIR] [--yes]\n"+
 		"       | adaptive --tunnel-dev DEV [--lan br0] [--wan DEV] [--group AdaptiveAuto] [--apply] | check-host --tunnel-dev DEV [--wan DEV] HOST\n"+
 		"       | dns-auto-verify DEV SCOPE (running-config on stdin) | service-route-plan CATALOG (JSON on stdin)\n"+
+		"       | dns-chain-assess [native-segment LAN-IPv4] (read-only global DNS assessment; no ownership or write authority)\n"+
+		"       | dns-front-lan-plan SEGMENT LAN-IPv4 [QNAME] (read-only preview plan)\n"+
+		"       | native-route-observe DEST SOURCE DEV (read-only lookup; not client-path proof)\n"+
+		"       | ru-wan-preview WAN (saved running-config on stdin; no writes)\n"+
+		"       | ru-wan-legacy-preview WAN (offline fixture JSON on stdin; no writes)\n"+
 		"       | service-route-plan-fresh CATALOG (read-only running-config, JSON on stdin)\n"+
 		"       | list add|remove|exclude|unexclude|pin LIST DOMAIN | unadapt DOMAIN | clear|delete LIST | merge SRC DST\n"+
 		"       | list route LIST IFACE|none | retarget FROM TO GROUP...")
