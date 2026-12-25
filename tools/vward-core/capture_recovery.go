@@ -18,9 +18,32 @@ func readCapture(ctx context.Context, capt dnsCapture, open func() (dnsCapture, 
 			capt.Close()
 		}
 	}()
+	// Optional readiness keeps existing capture implementations unchanged.
+	// Report only state transitions: an unavailable local origin inventory
+	// pauses classification, without silently pretending the route engine is idle.
+	var originKnown, originReady bool
+	observeOrigin := func(c dnsCapture) {
+		source, ok := c.(interface{ OriginReady() bool })
+		if !ok {
+			originKnown = false
+			return
+		}
+		ready := source.OriginReady()
+		if originKnown && ready == originReady {
+			return
+		}
+		originKnown, originReady = true, ready
+		if ready {
+			log("CAPTURE_ORIGIN_READY", "local source inventory verified")
+		} else {
+			log("CAPTURE_ORIGIN_HOLD", "local source inventory unavailable; automatic classification paused")
+		}
+	}
+	observeOrigin(capt)
 	buf := make([]byte, 65536)
 	for ctx.Err() == nil {
 		name, err := capt.Next(buf)
+		observeOrigin(capt)
 		if err != nil {
 			log("CAPTURE_FAILED", err.Error())
 			if !errors.Is(err, syscall.ENETDOWN) && !errors.Is(err, syscall.ENODEV) {
@@ -45,6 +68,7 @@ func readCapture(ctx context.Context, capt dnsCapture, open func() (dnsCapture, 
 				if err == nil {
 					capt = next
 					log("CAPTURE_RECOVERED", "LAN capture reopened")
+					observeOrigin(capt)
 				}
 			}
 			continue

@@ -44,6 +44,7 @@ jobs:
           go-version: "1.25.1"
           cache-dependency-path: tools/vward-dns/go.sum
       - name: Install BusyBox and network lab tools
+        id: dns_network_tools
         run: sudo apt-get update && sudo apt-get install -y busybox iproute2 util-linux iputils-ping
       - name: Test DNS listener and Keenetic recovery
         run: |
@@ -66,6 +67,10 @@ jobs:
           sudo timeout -k 10s 210s python3 tests/perf/check-stock-dns-route-path.py "$RUNNER_TEMP/vward-dns.test"
           (cd tools/vward-dns && CGO_ENABLED=0 go test -c -tags vward_stock_route_lan -o "$RUNNER_TEMP/vward-stock-route-lan.test")
           sudo env VWARD_STOCK_ROUTE_FRONT_ADDR=192.168.90.1 timeout -k 10s 210s python3 tests/perf/check-stock-dns-route-path.py "$RUNNER_TEMP/vward-stock-route-lan.test"
+      - name: Experiment — local-only stock socket filter (kernel lab, no firmware claim)
+        if: ${{ !cancelled() && steps.dns_network_tools.conclusion == 'success' }}
+        timeout-minutes: 2
+        run: sudo timeout -k 5s 90s python3 tests/perf/check-stock-dns-socket-bpf.py
       - name: Build vward-dns
         run: |
           tools/vward-dns/build.sh "$RUNNER_TEMP/vward-dns"
