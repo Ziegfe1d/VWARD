@@ -126,17 +126,27 @@ jobs:
       - name: First install on a clean router emulator
         run: sudo env VWARD_V1_LIBDEFLATE="$VWARD_V1_LIBDEFLATE" python3 tests/perf/check-install-emulated.py
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.1"
+          cache: false
+
+      - name: Build exact host routing core for legacy DNS emulator
+        run: |
+          cd tools/vward-core
+          GOTOOLCHAIN=go1.25.1 CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/vward-emulator-core" .
+
       - name: Chaos run on the router emulator (faults minute by minute)
-        run: sudo python3 tests/perf/check-chaos-emulated.py
+        run: sudo env VWARD_EMULATOR_CORE_BIN="$RUNNER_TEMP/vward-emulator-core" python3 tests/perf/check-chaos-emulated.py
 
       - name: Automation scenarios on the router emulator (VPN, internet, AdGuard Home, route engine)
-        run: sudo python3 tests/perf/check-automation-emulated.py
+        run: sudo env VWARD_EMULATOR_CORE_BIN="$RUNNER_TEMP/vward-emulator-core" python3 tests/perf/check-automation-emulated.py
 
       - name: Panel API under hostile input on the router emulator
         run: sudo python3 tests/perf/check-api-fuzz-emulated.py
 
       - name: Stress on the router emulator (races, load, full disk, big data, an hour of random faults)
-        run: sudo python3 tests/perf/check-stress-emulated.py --minutes 60
+        run: sudo env VWARD_EMULATOR_CORE_BIN="$RUNNER_TEMP/vward-emulator-core" python3 tests/perf/check-stress-emulated.py --minutes 60
 
       - name: Every page of the Panel in Chromium on the router emulator
         run: |

@@ -492,7 +492,7 @@ def main():
         return 0
     stages = args.stage or ["api-race", "api-load", "disk-full", "big", "soak"]
     tmp = Path(tempfile.mkdtemp(prefix="vward-stress."))
-    root = chaos.build(tmp)
+    root = chaos.build(tmp, legacy_core=True)
     findings, info = [], {"seed": args.seed}
     minute = 0
     agh_proc = None

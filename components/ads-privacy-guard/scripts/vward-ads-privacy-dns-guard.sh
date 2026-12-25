@@ -435,10 +435,14 @@ legacy_configured_endpoint()
 legacy_ledger_safe()
 {
     [ -f "$AGH_BIND" ] && [ ! -L "$AGH_BIND" ] || return 1
-    ll_meta=$(stat -c '%u:%a:%s' "$AGH_BIND" 2>/dev/null) || return 1
+    # Keenetic's system BusyBox has no formatted stat. Use the same numeric
+    # metadata convention as the runtime lock/routing readers. Reject multi-line
+    # or unrecognized output, hardlinks, extended permissions and unsafe modes.
+    ll_line=$(LC_ALL=C ls -ldn "$AGH_BIND" 2>/dev/null) || return 1
+    ll_meta=$(printf '%s\n' "$ll_line" | awk 'NR==1 && NF>=5 && $2=="1" && $3~/^[0-9]+$/ && $5~/^[0-9]+$/ {m=$1;u=$3;s=$5;ok=1} END{if(NR!=1 || !ok)exit 1;print u ":" m ":" s}') || return 1
     ll_uid=${ll_meta%%:*}; ll_rest=${ll_meta#*:}; ll_mode=${ll_rest%%:*}; ll_size=${ll_rest#*:}
     [ "$ll_uid" = "$(id -u)" ] || return 1
-    case "$ll_mode" in 400|440|444|600|640|644) ;; *) return 1 ;; esac
+    case "$ll_mode" in -r--------|-r--r-----|-r--r--r--|-rw-------|-rw-r-----|-rw-r--r--) ;; *) return 1 ;; esac
     [ "$ll_size" -le 65536 ] 2>/dev/null
 }
 
@@ -468,7 +472,7 @@ legacy_fresh_nameservers()
     # requires the core's bounded complete-native RCI frame: the narrow
     # nameserver converter can lose malformed/duplicate rows.
     if [ -n "${VWARD_NDMC:-}" ]; then ndm_running; return; fi
-    /opt/bin/vward-core dns-legacy-scope "$1" 2>/dev/null
+    "${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}" dns-legacy-scope "$1" 2>/dev/null
 }
 
 legacy_global_only()
@@ -640,14 +644,13 @@ orphan_sync()
             case "$os_since" in ''|*[!0-9]*) os_since=$os_now; echo "$os_now" > "$CHAIN_DIR/orphan.$os_port.since" ;; esac
             would_take_out absent "$os_ns"
             chain_may_take_out "$os_ns" $((os_now - os_since)) || continue
-            chain_out_mark
-            rm -f "$CHAIN_DIR/orphan.$os_port.since"
         else
             [ "$(count_up "$os_f")" -ge 2 ] || continue
         fi
         os_n=$(ns_release "$os_ns" "$os_rc" absent)
-        rm -f "$os_f"
         [ "$os_n" = 0 ] && continue
+        rm -f "$os_f" "$CHAIN_DIR/orphan.$os_port.since"
+        [ "$CHAIN_OBSERVE" != 1 ] || chain_out_mark
         ndm "system configuration save" </dev/null || :
         ads_log "DNS_ORPHAN_OUT|ns=$os_ns|lines=$os_n|recorded legacy rows removed; remaining DNS path not verified"
         ( . "$ADS_DEVICE_PROFILE_LIB" >/dev/null 2>&1 && vward_note warn "DNS AdGuard Home убран из Keenetic" \
@@ -1031,7 +1034,7 @@ fi
 case "$OP" in
     chain-assess)
         [ "$#" = 1 ] || exit 64
-        exec /opt/bin/vward-core dns-chain-assess ;;
+        exec "${VWARD_CORE_BIN:-/opt/share/vward/core/vward-core}" dns-chain-assess ;;
     status)
         echo "enforce=$ENFORCE"
         echo "bypass=$BYPASS"

@@ -67,7 +67,7 @@ NS = "ip name-server 192.0.2.1:65053"
 # ---------------------------------------------------------------- the emulated router
 class Router:
     def __init__(self, tmp, spare=False):
-        self.root = chaos.build(tmp)
+        self.root = chaos.build(tmp, legacy_core=True)
         self.minute = 0
         self.log = []          # (minute, ndmc change)
         self.errors = []       # (minute, job, line)

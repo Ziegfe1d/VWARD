@@ -741,6 +741,21 @@ with tempfile.TemporaryDirectory() as tmp:
     r = subprocess.run([*guard_shell, str(GUARD), "release"], env=env, text=True, capture_output=True, timeout=60)
     if r.returncode or rc.read_text() != "ip name-server 192.168.1.1:5454 foreign.example\n" or not (tmp / "agh-bindings.txt").is_symlink():
         fail("release must not trust a symlink ledger")
+    # Real Keenetic ls metadata must reject writable/hardlinked/oversized
+    # ledgers even though the CI host has a more capable stat implementation.
+    ledger = tmp / "agh-bindings.txt"
+    ledger.unlink()
+    for bad in ("world_writable", "hardlinked", "oversized"):
+        ledger.write_text("foreign.example 192.168.1.1:5454\n" + ("x" * 65536 if bad == "oversized" else ""))
+        ledger.chmod(0o666 if bad == "world_writable" else 0o600)
+        alias = tmp / "ledger-alias"
+        if bad == "hardlinked":
+            os.link(ledger, alias)
+        r = subprocess.run([*guard_shell, str(GUARD), "release"], env=env, text=True, capture_output=True, timeout=60)
+        if r.returncode or rc.read_text() != "ip name-server 192.168.1.1:5454 foreign.example\n":
+            fail(f"release: unsafe ledger accepted: {bad}")
+        alias.unlink(missing_ok=True)
+        ledger.unlink()
     sched = (ROOT / "components/ads-privacy-guard/scripts/vward-ads-privacy-scheduler.sh").read_text()
     if sched.index('"$SCH_G" orphan') > sched.index("vward_component_gate ads-privacy-guard"):
         fail("the scheduler looks for dead DNS lines before the ads gate (ads off or never set up)")

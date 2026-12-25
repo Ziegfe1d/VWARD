@@ -149,7 +149,13 @@ def sh(root, command, timeout=JOB_TIMEOUT, background=False):
     # Refresh before each command, including directly injected PID changes.
     sync_dns_proc_net(root)
     cmd = ["env", "-i", f"PATH={PATH_ENV}", "HOME=/root", "VWARD_EMU_DNS_INTERVAL=1",
-           "VWARD_PROC_NET=/emu/proc-net", "chroot", str(root), "/bin/sh", "-c", command]
+           "VWARD_PROC_NET=/emu/proc-net",
+           # Some BusyBox builds prefer compiled applets over PATH. Explicit
+           # existing tool overrides keep the emulator's socket/DNS observation
+           # on its modeled tools, never host network or host socket luck.
+           "VWARD_NSLOOKUP=/opt/bin/nslookup", "VWARD_NETSTAT=/opt/bin/netstat",
+           "VWARD_PIDOF=/opt/bin/pidof",
+           "chroot", str(root), "/bin/sh", "-c", command]
     if background:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     t0 = time.time()
@@ -160,9 +166,27 @@ def sh(root, command, timeout=JOB_TIMEOUT, background=False):
         return "timeout", (e.stdout or "") if isinstance(e.stdout, str) else "", time.time() - t0
 
 
-def build(tmp):
+def build(tmp, legacy_core=False):
     root = tmp / "root"
     subprocess.run([str(REPO / "tests/perf/emulator/build-rootfs.sh"), str(root)], check=True, stdout=subprocess.DEVNULL)
+    if legacy_core:
+        core = os.environ.get("VWARD_EMULATOR_CORE_BIN")
+        if not core or not Path(core).is_file():
+            raise RuntimeError("legacy DNS emulator requires the pinned Linux host core in VWARD_EMULATOR_CORE_BIN")
+        target = root / "opt/share/vward/core/vward-core"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(core, target)
+        target.chmod(0o755)
+        # Native RCI returns a complete frame. Keep the emulator's raw mutable
+        # configuration in one place; the framing is part of the modeled RCI
+        # reply, never a fake implementation of core's scope check.
+        curl = root / "opt/bin/curl"
+        old = """\"$JQ\" -Rn '{message: [inputs]}' < /emu/running-config"""
+        frame = """{ printf '%s\\n' '! $$$ Model: Fixture' '! $$$ Version: 5.1.10' '! $$$ Agent: default' 'system' ' hostname emulated' '!'; cat /emu/running-config; if [ -e /emu/fault-native-frame ]; then printf '...\\n'; else printf '!\\n'; fi; } | "$JQ" -Rn '{message: [inputs]}'"""
+        raw = curl.read_text()
+        if raw.count(old) != 1:
+            raise RuntimeError("native RCI fixture source not found exactly once")
+        curl.write_text(raw.replace(old, frame, 1))
     # The clock moves a minute a round: date answers with the emulated time.
     (root / "emu/clock-offset").write_text("0\n")
     date = root / "opt/bin/date"
@@ -199,7 +223,7 @@ def build(tmp):
     nd = root / "bin/ndmc"
     nd.write_text(nd.read_text().replace("    show*) : ;;", "    'show ip name-server') if grep -Fqx 'ip name-server 192.0.2.1:65053' /emu/running-config; then printf '  address: 192.0.2.1\\n     port: 65053\\n'; fi; printf '  address: 198.51.100.53\\n' ;;\n"
                   "    show*) : ;;\n"
-                  "    'no ip name-server '*) printf '%s\\n' \"$cmd\" >> /emu/ndmc-changes.log; grep -vx \"ip name-server ${cmd#no ip name-server }\" /emu/running-config > /emu/rc.n; cat /emu/rc.n > /emu/running-config ;;\n"
+                  "    'no ip name-server '*) printf '%s\\n' \"$cmd\" >> /emu/ndmc-changes.log; arg=${cmd#no ip name-server }; case \"$arg\" in *\" \"*) grep -vx \"ip name-server $arg\" /emu/running-config > /emu/rc.n ;; *) awk -v n=\"$arg\" '!($1==\"ip\" && $2==\"name-server\" && $3==n)' /emu/running-config > /emu/rc.n ;; esac; cat /emu/rc.n > /emu/running-config ;;\n"
                   "    'ip name-server '*) printf '%s\\n' \"$cmd\" >> /emu/ndmc-changes.log; { echo \"$cmd\"; cat /emu/running-config; } > /emu/rc.n; cat /emu/rc.n > /emu/running-config ;;", 1))
     # Stand-ins a broken-environment profile switches to crashing (a flag in /emu): jq, BusyBox
     # wget of /opt/bin, AdGuard Home's program; its start script only counts its starts.
@@ -286,6 +310,10 @@ def check_agh_socket_observation(root):
     chain.mkdir(parents=True, exist_ok=True)
     since.write_text(f"{int(time.time()) - 660}\n")
     try:
+        scope = "/opt/share/vward/core/vward-core dns-legacy-scope " + AGH_ENDPOINT
+        status, out, _ = sh(root, scope)
+        if status != 0 or out.strip() != AGH_LINE:
+            raise RuntimeError(f"real core did not observe the selected exact legacy global row: {out}")
         # Even an old absence observation must be cleared when the modeled socket exists.
         status, out, _ = sh(root, command)
         if status != 0 or since.exists() or rc.read_text().splitlines() != initial:
@@ -295,6 +323,27 @@ def check_agh_socket_observation(root):
         status, out, _ = sh(root, command)
         if status != 0 or not since.exists() or rc.read_text().splitlines() != initial:
             raise RuntimeError(f"closed orphan socket view did not record absence: {out}")
+        since.write_text(f"{int(time.time()) - 660}\n")
+        # A foreign row at the same endpoint must prevent unqualified removal.
+        foreign = AGH_LINE + " foreign.example"
+        rc.write_text("\n".join(initial + [foreign]) + "\n")
+        status, out, _ = sh(root, command)
+        if status != 0 or rc.read_text().splitlines() != initial + [foreign] or AGH_REMOVE in ndmc_changes(root)[before:]:
+            raise RuntimeError("ambiguous same-endpoint scope was mutated")
+        # Any incomplete framed native response is non-proof. Only the exact
+        # live row, without foreign scope, may finally be removed.
+        rc.write_text("\n".join(initial) + "\n")
+        (root / "emu/fault-native-frame").touch()
+        status, out, _ = sh(root, scope)
+        if status == 0:
+            raise RuntimeError("truncated native frame accepted by real core")
+        status, out, _ = sh(root, command)
+        if status != 0 or rc.read_text().splitlines() != initial or AGH_REMOVE in ndmc_changes(root)[before:]:
+            raise RuntimeError("malformed native frame authorized orphan removal")
+        (root / "emu/fault-native-frame").unlink()
+        # A HOLD never consumes the successful-removal rate limit.
+        if (chain / "outs").exists():
+            raise RuntimeError("HOLD consumed the successful-removal budget")
         since.write_text(f"{int(time.time()) - 660}\n")
         status, out, _ = sh(root, command)
         if status != 0 or rc.read_text().splitlines() != [line for line in initial if line != AGH_LINE]:
@@ -312,6 +361,7 @@ def check_agh_socket_observation(root):
         print("AGH_SOCKET_VIEW=PASS healthy clears stale absence, closed port detected and restored", flush=True)
     finally:
         (root / "emu/fault-agh-down").unlink(missing_ok=True)
+        (root / "emu/fault-native-frame").unlink(missing_ok=True)
         setup_agh_scenario(root, "healthy")
 
 
@@ -439,7 +489,7 @@ def main():
     if os.geteuid() != 0:
         sys.exit("check-chaos-emulated: needs root")
     tmp = Path(tempfile.mkdtemp(prefix="vward-chaos."))
-    root = build(tmp)
+    root = build(tmp, legacy_core=True)
     findings, summary = [], []
     agh_proc = None
     try:
