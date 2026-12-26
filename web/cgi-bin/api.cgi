@@ -977,6 +977,33 @@ if [ "$ACTION" = notes ]; then
   exit 0
 fi
 
+# Only an authenticated direct IPv4 LAN origin may configure the optional name.
+# The HTTPS access guard above is unchanged; forwarded metadata is not authority.
+panel_name_local() {
+    [ "$PANEL_HTTPS" = 0 ] && [ "$PROFILE_READY" = true ] || return 1
+    [ "${HTTP_X_FORWARDED_PROTO:-}" = "" ] && [ "${HTTP_FORWARDED:-}" = "" ] &&
+        [ "${HTTP_X_FORWARDED_FOR:-}" = "" ] && [ "${HTTP_X_FORWARDED_HOST:-}" = "" ] || return 1
+    case "${HTTP_HOST:-}" in
+      "$VWARD_LAN_ADDRESS") ;;
+      "$VWARD_LAN_ADDRESS":*) pn_port=${HTTP_HOST##*:}; case "$pn_port" in ''|*[!0-9]*) return 1;; esac
+          [ "${#pn_port}" -le 5 ] && [ "$pn_port" -gt 0 ] && [ "$pn_port" -le 65535 ] || return 1 ;;
+      *) return 1;;
+    esac
+    [ "$CLIENT_IP" != "$VWARD_LAN_ADDRESS" ] || return 1
+    awk -v peer="$CLIENT_IP" -v lan="$VWARD_LAN_ADDRESS" -v subnet="$VWARD_LAN_SUBNET" '
+      function ipv4(s, a,n,i,v) {
+        n=split(s,a,"."); if(n!=4)return -1;
+        v=0; for(i=1;i<=4;i++) {if(a[i]!~/^[0-9]+$/ || length(a[i])>3 || a[i]+0>255)return -1; v=v*256+a[i]}
+        return v
+      }
+      BEGIN {
+        if(split(subnet,b,"/")!=2 || b[2]!~/^[0-9]+$/ || b[2]+0<1 || b[2]+0>32)exit 1;
+        p=ipv4(peer); l=ipv4(lan); n=ipv4(b[1]); if(p<0||l<0||n<0||p==l||p==0||int(p/16777216)==127)exit 1;
+        w=2^(32-b[2]); exit !(int(p/w)==int(n/w)&&int(l/w)==int(n/w))
+      }' </dev/null
+}
+
+
 if [ "$ACTION" = auth ]; then
     if [ "${REQUEST_METHOD:-GET}" = GET ]; then
         header_json
@@ -986,9 +1013,14 @@ if [ "$ACTION" = auth ]; then
         if [ "$DEVICES_ONLY" = 1 ] || [ "$(qget view)" != gate ]; then
             auth_device=$(device_state)
         fi
+        PN_EDIT=0
+        PN_EPOCH=${KEENDNS_EPOCH:-0}
+        case "$PN_EPOCH" in *[!0-9]*|0[0-9]*) PN_EPOCH=invalid;; esac
+        if [ "$LOGGED" = true ] && [ "$AUTH_ENABLED" = 1 ] && [ "$(qget view)" != gate ] &&
+           [ "$PN_EPOCH" != invalid ] && [ "${#PN_EPOCH}" -le 9 ] && panel_name_local; then PN_EDIT=1; fi
         "$JQ" -cn --argjson enabled "$([ "$AUTH_ENABLED" = 1 ] && echo true || echo false)" --argjson logged "$LOGGED" --arg login "$AUTH_LOGIN" --argjson hours "$AUTH_HOURS" \
-            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --argjson https "$PANEL_HTTPS" --argjson named "$PANEL_NAME_ACTIVE" --arg ip "$CLIENT_IP" --arg state "$auth_device" \
-            '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}} + (if $https==1 then {https_required:true} else {} end) + (if $named==1 then {keendns_enabled:true} else {} end)'
+            --argjson devices_only "$([ "$DEVICES_ONLY" = 1 ] && echo true || echo false)" --argjson https "$PANEL_HTTPS" --argjson named "$PANEL_NAME_ACTIVE" --arg ip "$CLIENT_IP" --arg state "$auth_device" --argjson pn_edit "$PN_EDIT" --arg pn_host "$KEENDNS_HOST" --arg pn_proxy "$KEENDNS_PROXY" --arg pn_epoch "$PN_EPOCH" \
+            '{ok:true,enabled:$enabled,logged_in:$logged,login:$login,session_hours:$hours,devices_only:$devices_only,device:{ip:$ip,state:$state}} + (if $https==1 then {https_required:true} else {} end)  + (if $named==1 then {keendns_enabled:true} else {} end) + (if $pn_edit==1 then {keendns_editable:true,keendns_host:$pn_host,keendns_proxy:$pn_proxy,keendns_epoch:$pn_epoch} else {} end)'
         exit 0
     fi
     read_body 1024 header
@@ -1104,6 +1136,38 @@ if [ "$ACTION" = auth ]; then
             AOUT="$("$CONFIG_HELPER" console-auth 0 2>/dev/null | tail -n 1)"
             case "$AOUT" in result=*) echo '{"ok":true}' ;; *) "$JQ" -cn --arg e "${AOUT#error=}" '{ok:false,error:$e}' ;; esac
             ;;
+        keendns-set|keendns-off)
+            header_json
+            [ "$AUTH_ENABLED" = 1 ] && auth_session_valid || { echo '{"ok":false,"error":"auth_required"}'; exit 0; }
+            panel_name_local || { echo '{"ok":false,"error":"local_access_settings_only"}'; exit 0; }
+            [ "${HTTP_ORIGIN:-}" = "http://$HTTP_HOST" ] || { echo '{"ok":false,"error":"request_guard_failed"}'; exit 0; }
+            [ -x "$CONFIG_HELPER" ] || { echo '{"ok":false,"error":"action_unavailable"}'; exit 0; }
+            if [ "$AOP" = keendns-set ]; then
+                form_only op confirm name epoch || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+                [ "$(form_value confirm)" = CONSOLE_KEENDNS_SET ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                PN_EPOCH=$(form_value epoch)
+                case "$PN_EPOCH" in ''|*[!0-9]*|0[0-9]*) echo '{"ok":false,"error":"keendns_conflict"}'; exit 0;; esac
+                [ "${#PN_EPOCH}" -le 9 ] || { echo '{"ok":false,"error":"keendns_conflict"}'; exit 0; }
+                PN_NAME=$(form_value name)
+                ads_valid_domain "$PN_NAME" || { echo '{"ok":false,"error":"invalid_domain"}'; exit 0; }
+                # UI cannot authorize an unverified terminating proxy. Retain the CLI-only
+                # loopback admission workflow and refuse implicit conversion of that mode.
+                [ "$KEENDNS_PROXY" != loopback ] || { echo '{"ok":false,"error":"local_access_settings_only"}'; exit 0; }
+                PN_OUT=$(VWARD_KEENDNS_EXPECT_EPOCH="$PN_EPOCH" "$CONFIG_HELPER" console-keendns "$PN_NAME" tls 2>/dev/null); PN_RC=$?
+            else
+                form_only op confirm epoch || { echo '{"ok":false,"error":"invalid_value"}'; exit 0; }
+                [ "$(form_value confirm)" = CONSOLE_KEENDNS_OFF ] || { echo '{"ok":false,"error":"confirmation_required"}'; exit 0; }
+                PN_EPOCH=$(form_value epoch)
+                case "$PN_EPOCH" in ''|*[!0-9]*|0[0-9]*) echo '{"ok":false,"error":"keendns_conflict"}'; exit 0;; esac
+                [ "${#PN_EPOCH}" -le 9 ] || { echo '{"ok":false,"error":"keendns_conflict"}'; exit 0; }
+                PN_OUT=$(VWARD_KEENDNS_EXPECT_EPOCH="$PN_EPOCH" "$CONFIG_HELPER" console-keendns off 2>/dev/null); PN_RC=$?
+            fi
+            PN_LAST=$(printf '%s\n' "$PN_OUT" | tail -n 1)
+            case "$PN_RC:$PN_LAST" in
+                0:result=changed|0:result=unchanged) echo '{"ok":true}' ;;
+                *) case "$PN_LAST" in error=*) ;; *) PN_LAST=error=action_unavailable;; esac
+                    "$JQ" -cn --arg e "${PN_LAST#error=}" '{ok:false,error:$e}' ;;
+            esac ;;
         devices)
             header_json
             [ "$AUTH_ENABLED" = 0 ] || auth_session_valid || { echo '{"ok":false,"error":"auth_required"}'; exit 0; }

@@ -336,6 +336,21 @@ set_kv() {
 panel_setting() { awk -F= -v k="$1" '$1==k {value=substr($0,index($0,"=")+1)} END {print value}' "$AUTH_CONF" 2>/dev/null; }
 op_console_keendns() {
     pk_name=$1; pk_proxy=$2
+    # Optional UI compare-and-set: this runs inside SETTINGS_LOCK. CLI callers
+    # without the expected epoch keep the established behavior.
+    if [ "${VWARD_KEENDNS_EXPECT_EPOCH+x}" = x ]; then
+        pk_expected=$VWARD_KEENDNS_EXPECT_EPOCH
+        pk_now=$(panel_setting KEENDNS_EPOCH)
+        [ -n "$pk_now" ] || pk_now=0
+        case "$pk_now:$pk_expected" in *[!0-9:]*) die keendns_conflict 75 ;; esac
+        case "$pk_now" in 0[0-9]*) die keendns_conflict 75 ;; esac
+        [ -n "$pk_expected" ] && [ "${#pk_now}" -le 9 ] && [ "$pk_now" = "$pk_expected" ] ||
+            die keendns_conflict 75
+        [ "$(panel_setting AUTH_ENABLED)" = 1 ] || die local_auth_required
+        if [ "$pk_name" != off ] && [ "$(panel_setting KEENDNS_PROXY)" = loopback ]; then
+            die keendns_conflict 75
+        fi
+    fi
     if [ "$pk_name" = off ]; then
         [ -z "$pk_proxy" ] || die usage 64
         pk_name=; pk_proxy=

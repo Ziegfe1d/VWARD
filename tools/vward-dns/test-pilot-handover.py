@@ -106,15 +106,32 @@ int main(int argc,char **v){
   int selected=flag(argc,v,"-service-intents");
   char *dir=arg(argc,v,"-service-approval-dir"),*stats=arg(argc,v,"-filter-stats-dir"),p[2048],st[128];
   start(st);
-  int held=flag(argc,v,"-service-hold-until-approval");
+  int held=flag(argc,v,"-service-hold-until-approval"), started_held=held;
+  char applied_digest[128]="", pending_digest[128]="";
+  double pending_at=0;
   if(*stats){path(p,stats,"filter-receipt");FILE*f=fopen(p,"w");if(!f)return 40;fprintf(f,"{\"PID\":%d,\"Start\":\"%s\",\"Endpoint\":\"%s:%d\",\"Token\":\"fixture\"}",getpid(),st,arg(argc,v,"-address"),port);fclose(f);chmod(p,0600);}
   unsigned count=0,blocked=0;
   for(;;){
-   if(!OLD && held && *dir && !knob("no-approval") && !knob("doh-unavailable")){
+   // Like Go, accept only the current selection and support re-selection
+   // of a previously activated listener. Keep serving the old policy until
+   // the new exact approval has been applied.
+   if(!OLD && started_held && *dir && !knob("no-approval") && !knob("doh-unavailable")){
     path(p,dir,"doh-approved");FILE*f=fopen(p,"r");if(f){
       int pid;char a[128],digest[128];long stamp;
-      if(fscanf(f,"%d %127s %ld %127s",&pid,a,&stamp,digest)==4&&pid==getpid()&&!strcmp(a,st)){
-        fclose(f);path(p,dir,"doh-applied");f=fopen(p,"w");if(f){fprintf(f,"%d %s %s\n",pid,a,digest);fclose(f);chmod(p,0600);held=0;}f=NULL;
+      const char *wanted=knob("selection-b")?"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      if(fscanf(f,"%d %127s %ld %127s",&pid,a,&stamp,digest)==4&&pid==getpid()&&!strcmp(a,st)&&!strcmp(digest,wanted)&&strcmp(applied_digest,digest)){
+        fclose(f);f=NULL;
+        struct timeval now;gettimeofday(&now,NULL);
+        double seen=(double)now.tv_sec+(double)now.tv_usec/1000000;
+        if(strcmp(pending_digest,digest)){strcpy(pending_digest,digest);pending_at=seen;}
+        if(!knob("delay-selection-b")||!knob("selection-b")||seen-pending_at>=2){
+          char receipt[2048];path(receipt,dir,"doh-applied");
+          path(p,dir,".fixture-doh-applied");
+          FILE*ack=fopen(p,"w");
+          if(ack){fprintf(ack,"%d %s %s\n",pid,a,digest);fclose(ack);chmod(p,0600);
+            if(!rename(p,receipt)){strcpy(applied_digest,digest);held=0;}
+          }
+        }
       }
       if(f)fclose(f);
     }
@@ -195,6 +212,14 @@ with tempfile.TemporaryDirectory() as W:
         raise ValueError("unknown DNS_HANDOVER_SHELL: "+requested_shell)
     checks=[
         ("ordinary",False,[],0,"new:ordinary:unfiltered"),
+        ("modern_slow_snapshot",True,[],0,"new:selected:unfiltered"),
+        ("modern_snapshot_watchdog_late_arm",True,[],0,"new:selected:unfiltered"),
+        ("modern_snapshot_timeout",True,[],1,"prior:selected:unfiltered"),
+        ("modern_snapshot_malformed",True,[],1,"prior:selected:unfiltered"),
+        ("modern_snapshot_native_error",True,[],1,"prior:selected:unfiltered"),
+        ("modern_snapshot_stderr_error",True,[],1,"prior:selected:unfiltered"),
+        ("modern_snapshot_timeout_exit_zero",True,[],1,"prior:selected:unfiltered"),
+        ("modern_snapshot_foreign",True,[],1,"prior:selected:unfiltered"),
         ("modern_ordinary",False,[],0,"new:ordinary:unfiltered"),
         ("modern_auto_ordinary",True,[],0,"new:selected:unfiltered"),
         ("modern_auto_off_ack",True,[],0,"new:selected:unfiltered"),
@@ -226,6 +251,7 @@ with tempfile.TemporaryDirectory() as W:
         ("modern_auto_off_ack_lost",True,["lost-final-ack"],1,"prior:ordinary:unfiltered"),
         ("modern_unknown_argv",False,[],1,"prior:ordinary:unfiltered"),
         ("selected",True,["filter-on","selected"],0,"new:selected:filtered"),
+        ("selected_wait_reselect_pending",True,["selected","doh-unavailable"],0,"hold"),
         ("selected_wait",True,["selected","doh-unavailable"],0,"hold"),
         ("filter_blocked",False,["filter-on","filter-blocked"],0,"blocked"),
         ("preflight_failure",False,["preflight-fail"],1,"old:ordinary:unfiltered"),
@@ -274,10 +300,61 @@ with tempfile.TemporaryDirectory() as W:
             if "partial-scope" in knobs:rule=""
             if "foreign-preflight-binding" in knobs:rule+="\nip name-server 127.0.0.1:65157 other.example"
             ndmc.write_text(f'#!/bin/sh\n[ "$2" = "show running-config" ] || {{ echo MUTATION >> "$FIXTURE/mutations"; exit 1; }}\necho read >> "$FIXTURE/reads"\nprintf "%s\\n" "interface OpkgTun0" "!" "{rule}"\n');ndmc.chmod(0o700)
+            if name in ("modern_slow_snapshot", "modern_snapshot_watchdog_late_arm", "modern_snapshot_timeout", "modern_snapshot_malformed", "modern_snapshot_native_error", "modern_snapshot_stderr_error", "modern_snapshot_timeout_exit_zero", "modern_snapshot_foreign"):
+                ndmc.write_text(r"""#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+t = Path(os.environ["FIXTURE"])
+if sys.argv[2] != "show running-config":
+    with (t/"mutations").open("a") as f: print("MUTATION",file=f)
+    sys.exit(1)
+first = not (t/"reads").exists()
+with (t/"reads").open("a") as f: print("read",file=f)
+mode = os.environ["SNAPSHOT_FIXTURE"]
+if mode == "modern_snapshot_watchdog_late_arm":
+    deadline = time.monotonic() + 3
+    ready = t/"watchdog-prearm"
+    while not ready.exists() and time.monotonic() < deadline: time.sleep(.005)
+    if not ready.exists(): sys.exit(1)
+    ready.unlink()
+if first and mode == "modern_snapshot_timeout_exit_zero":
+    def terminated(*_):
+        # The client emits an apparently valid but incomplete configuration
+        # and reports success after the controller's timeout signal.
+        print("interface OpkgTun0\n!",flush=True)
+        print(os.environ["SNAPSHOT_RULE"],flush=True)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM,terminated)
+    time.sleep(60)
+if first and mode == "modern_snapshot_timeout":
+    print("interface OpkgTun0\n!",flush=True)
+    time.sleep(60)
+if first and mode == "modern_slow_snapshot": time.sleep(13)
+if mode == "modern_snapshot_malformed": print("!"); sys.exit(0)
+print("interface OpkgTun0\n!")
+print(os.environ["SNAPSHOT_RULE"])
+if mode == "modern_snapshot_native_error": print("Command::Base error[123]: incomplete running-config")
+if mode == "modern_snapshot_stderr_error": print("Command::Base error[123]: incomplete running-config",file=sys.stderr)
+if mode == "modern_snapshot_foreign": print("ipv6 name-server 2001:db8::53 auto.example.edu")
+""")
+                ndmc.chmod(0o700)
             live=t/"live";live.write_text("dns_server = 192.0.2.53:53 .\n"+(f"dns_server = 192.168.1.1:{port} auto.example.edu\n" if rule else "")+("dns_server = 127.0.0.1:65157 other.example\n" if "foreign-preflight-binding" in knobs else ""))
             modern_case=name.startswith("modern_")
             initial=modern if modern_case else old
-            exe=t/"dns";shutil.copy2(initial,exe); script=t/"pilot.sh";script.write_text(pilot_text);script.chmod(0o700)
+            exe=t/"dns";shutil.copy2(initial,exe); script=t/"pilot.sh"
+            fixture_pilot=pilot_text
+            if name=="modern_snapshot_watchdog_late_arm":
+                # Deterministically model the observed TERM lost before the
+                # watchdog arms its cancellation trap. Only the test-local
+                # controller is instrumented; production has no test hook.
+                anchor='    "$NDMC" -c "$1" & nd_pid=$!\n    (\n'
+                assert fixture_pilot.count(anchor)==1
+                fixture_pilot=fixture_pilot.replace(anchor,anchor+
+                    '        trap "" TERM\n'
+                    '        : > "$FIXTURE/watchdog-prearm"\n'
+                    '        sleep .3\n'
+                    '        trap - TERM\n',1)
+            script.write_text(fixture_pilot);script.chmod(0o700)
             scopefile=t/"tmp/vward-dns-pilot.fixture/canonical-scope";scopefile.parent.mkdir();scopefile.write_text(scope)
             etc=t/"opt/etc/vward";etc.mkdir(parents=True)
             if "selected" in knobs:
@@ -292,6 +369,7 @@ with tempfile.TemporaryDirectory() as W:
             now=int(time.time());proof=f"tunnel=opkgtun0\nowner={os.getpid()} {proc_start(os.getpid())}\nobserved={now}\nauto.example.edu\n"
             for f in (t/"proof",t/"targets"):f.write_text(proof);f.chmod(0o600)
             env=os.environ|dict(FIXTURE=str(t),FIX_PORT=str(port),VWARD_ROOT_PREFIX=str(t),VWARD_PROFILE_LIB=str(profile),VWARD_DNS_BIN=str(exe),VWARD_NDMC=str(ndmc),VWARD_NDNPROXY_CONF=str(live),VWARD_ADMISSION_LIB=str(ROOT/"components/runtime/lib/vward-runtime-admission.sh"),VWARD_DNS_AUTO_ROLE="1" if auto else "0",VWARD_DNS_PILOT_STATE=str(state),VWARD_CORE_BIN=str(core),VWARD_DNS_AUTO_PROOF=str(t/"proof"),VWARD_DNS_AUTO_STATE=str(t/"targets"))
+            env.update(SNAPSHOT_FIXTURE=name,SNAPSHOT_RULE=rule)
             argv=[str(exe),"serve","-tunnel","opkgtun0","-port",str(port),"-address","192.168.1.1","-scope",str(scopefile)]
             if modern_case and auto:
                 argv += ["-service-intents",str(etc/"doh-service-intents.private"),
@@ -379,8 +457,32 @@ with tempfile.TemporaryDirectory() as W:
                     reserve=state/"handover-legacy";shutil.copy2(old,reserve)
                     (state/"handover").write_text(f"VWARD_DNS_HANDOVER_V1\n{scope_hash}\n{new_digest}\n{old_digest}\noff off\n")
                     proc.terminate();proc.wait(timeout=5)
-                r=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                if name == "modern_slow_snapshot":
+                    # While first native read is genuinely delayed, the
+                    # second reconciler must defer without another read.
+                    cmd=shell+[str(script),"media-reconcile"]
+                    with subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as pending:
+                        try:
+                            deadline=time.monotonic()+3
+                            while not (t/"reads").exists() and time.monotonic()<deadline: time.sleep(.02)
+                            assert (t/"reads").read_text()=="read\n"
+                            busy=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=5)
+                            assert busy.returncode and "route_change_busy" in busy.stderr,busy
+                            assert (t/"reads").read_text()=="read\n" and alive(proc.pid,old_start)
+                            assert not (state/"handover").exists() and not (t/"mutations").exists()
+                            out,err=pending.communicate(timeout=85)
+                            r=subprocess.CompletedProcess(cmd,pending.returncode,out,err)
+                        finally:
+                            if pending.poll() is None: pending.terminate();pending.wait(timeout=10)
+                else:
+                    r=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
                 assert (r.returncode==0)==(rc==0),(shell,name,r.stdout,r.stderr)
+                if name in ("modern_snapshot_timeout", "modern_snapshot_malformed", "modern_snapshot_native_error", "modern_snapshot_stderr_error", "modern_snapshot_timeout_exit_zero", "modern_snapshot_foreign"):
+                    assert alive(proc.pid,old_start), (name,r.stdout,r.stderr)
+                    assert not (state/"handover").exists()
+                    assert not (t/"mutations").exists()
+                    assert (state/"media-owned").read_text()==rec and (state/"media-enabled").read_text()==rec
+                    if name != "modern_snapshot_foreign": assert "media_dns_snapshot_unverified" in r.stderr
                 if "foreign-socket" in knobs:
                     for s in extra:s.close()
                     extra=[]
@@ -390,12 +492,12 @@ with tempfile.TemporaryDirectory() as W:
                     except OSError:q=None
                     assert q is None or q=="hold",(name,q,r.stdout,r.stderr)
                 if rc==0:
-                    expect_status = "waiting_doh" if name=="selected_wait" else "policy_blocked" if name=="filter_blocked" else "preserved"
-                    assert ("legacy_dns_handover_waiting_doh" if name=="selected_wait" else "legacy_dns_handover_policy_blocked" if name=="filter_blocked" else "legacy_dns_handover_completed") in r.stdout,(name,r.stdout,r.stderr)
-                    assert (state/"handover").exists()==(name=="selected_wait")
+                    expect_status = "waiting_doh" if name in ("selected_wait","selected_wait_reselect_pending") else "policy_blocked" if name=="filter_blocked" else "preserved"
+                    assert ("legacy_dns_handover_waiting_doh" if name in ("selected_wait","selected_wait_reselect_pending") else "legacy_dns_handover_policy_blocked" if name=="filter_blocked" else "legacy_dns_handover_completed") in r.stdout,(name,r.stdout,r.stderr)
+                    assert (state/"handover").exists()==(name in ("selected_wait","selected_wait_reselect_pending"))
                     assert not alive(proc.pid,old_start)
                     assert subprocess.check_output(shell+[str(script),"media-status"],env=env,text=True).strip()=="state="+expect_status
-                    if name=="selected_wait":
+                    if name in ("selected_wait","selected_wait_reselect_pending"):
                         pid_record=(run/"pid").read_text()
                         reads=(t/"reads").read_text()
                         journal_before=(state/"handover").read_bytes()
@@ -406,10 +508,34 @@ with tempfile.TemporaryDirectory() as W:
                         assert (state/"handover").read_bytes()==journal_before and (state/"handover-legacy").stat().st_mtime_ns==reserve_mtime
                         # A newer user selection replaces pending policy on the
                         # exact same candidate process, no permanent stale hold.
-                        (t/"selection-b").touch();(t/"doh-unavailable").unlink()
+                        if name=="selected_wait":
+                            # Deterministically activate the *previous* valid
+                            # approval immediately before replacing the intent.
+                            # The current Go daemon keeps that policy alive until
+                            # the new verified selection applies. Delay the new
+                            # ACK, so waiting for any PID-bound receipt is RED.
+                            (t/"doh-unavailable").unlink()
+                            deadline=time.monotonic()+3
+                            while time.monotonic()<deadline:
+                                applied=run/"doh-applied"
+                                if applied.exists() and applied.read_text().split()[-1]=="a"*64: break
+                                time.sleep(.025)
+                            else: raise AssertionError("previous valid approval was not applied")
+                            assert query(port)=="new:selected:unfiltered"
+                            assert (run/"pid").read_text()==pid_record
+                            (t/"delay-selection-b").touch()
+                        else:
+                            # Preserve original ordering: change selection
+                            # while A is still intentionally suspended. The
+                            # stale A approval must never start A.
+                            assert not (run/"doh-applied").exists() and query(port)=="hold"
                         intent.write_text("VWARD_DOH_INTENT_V1\t2\nexample\ts1\twait\n")
+                        (t/"selection-b").touch()
+                        if name=="selected_wait_reselect_pending":
+                            (t/"doh-unavailable").unlink()
                         r3=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
                         assert r3.returncode==0 and "handover_completed" in r3.stdout and query(port)=="new:selected:unfiltered",(r3.stdout,r3.stderr)
+                        assert (run/"doh-applied").read_text().split()[-1]=="c"*64
                         assert (run/"pid").read_text()==pid_record and not (state/"handover").exists()
                         # Loss of USB's executable path while active must not
                         # terminate or revert the installed selected process.
@@ -639,7 +765,7 @@ with tempfile.TemporaryDirectory() as W:
                     if name in ("foreign_pid","foreign_socket","foreign_preflight_binding","term_refused","preflight_failure","partial_scope","changed_owner"):
                         assert alive(proc.pid,old_start),name
                 assert not (t/"mutations").exists(),name
-                if name!="selected_wait":
+                if name not in ("selected_wait","selected_wait_reselect_pending"):
                     assert all(p.read_bytes()==v for p,v in persisted_before.items()),"persisted policy changed"
                 if foreign:assert foreign.poll() is None
                 print(shell[-1],name,"PASS",flush=True)

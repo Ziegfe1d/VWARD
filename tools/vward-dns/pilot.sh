@@ -52,17 +52,52 @@ SCOPE_AWK='
 fail() { MEDIA_REASON=$1; printf 'error=%s\n' "$1" >&2; exit 1; }
 
 ndmc_timed() {
+    # Cancel by a private completion receipt, not only a TERM signal. A fast
+    # ndmc may finish before the watchdog starts or arms its TERM trap.
+    nd_watch=$(mktemp -d "$WORK/.nd-watch.XXXXXX") || return 1
     "$NDMC" -c "$1" & nd_pid=$!
     (
-        sleep 8 & pause_pid=$!
-        trap 'kill "$pause_pid" 2>/dev/null; exit 0' TERM
-        wait "$pause_pid" && kill "$nd_pid" 2>/dev/null
+        [ ! -d "$nd_watch/decided" ] || exit 0
+        sleep "${2:-8}" & pause_pid=$!
+        trap 'kill "$pause_pid" 2>/dev/null; wait "$pause_pid" 2>/dev/null; exit 0' TERM
+        # The parent must not signal before this receipt: otherwise a signal
+        # can either be lost or kill an unarmed watcher and orphan its sleep.
+        if ! mkdir "$nd_watch/armed" 2>/dev/null; then
+            kill "$pause_pid" 2>/dev/null || :
+            wait "$pause_pid" 2>/dev/null || :
+            exit 125
+        fi
+        if [ -d "$nd_watch/decided" ]; then
+            kill "$pause_pid" 2>/dev/null || :
+            wait "$pause_pid" 2>/dev/null || :
+            exit 0
+        fi
+        if wait "$pause_pid"; then
+            # The winner of this private decision gate owns completion or
+            # expiration. Once armed for expiration, cancellation cannot hide
+            # actual TERM delivery, even if ndmc then exits zero.
+            trap '' TERM
+            if ! mkdir "$nd_watch/decided" 2>/dev/null; then
+                [ -d "$nd_watch/decided" ] && exit 0
+                exit 125
+            fi
+            kill "$nd_pid" 2>/dev/null || exit 0
+            exit 124
+        fi
     ) </dev/null >/dev/null 2>&1 & nd_timer=$!
     wait "$nd_pid"; nd_rc=$?
     nd_pid=
-    kill "$nd_timer" 2>/dev/null || :
-    wait "$nd_timer" 2>/dev/null || :
+    nd_decided=0
+    if mkdir "$nd_watch/decided" 2>/dev/null || [ -d "$nd_watch/decided" ]; then
+        nd_decided=1
+    fi
+    [ ! -d "$nd_watch/armed" ] || kill "$nd_timer" 2>/dev/null || :
+    nd_timeout_rc=0
+    wait "$nd_timer" 2>/dev/null || nd_timeout_rc=$?
     nd_timer=
+    rmdir "$nd_watch/decided" "$nd_watch/armed" "$nd_watch" 2>/dev/null || :
+    [ "$nd_decided" = 1 ] || return 1
+    case "$nd_timeout_rc" in 124|125) return "$nd_timeout_rc" ;; esac
     return "$nd_rc"
 }
 
@@ -71,7 +106,18 @@ ndmc_timed() {
 snapshot() {
     config_kind=${2:-running}
     case "$config_kind" in
-        running) ndmc_timed 'show running-config' > "$WORK/config" 2>/dev/null ;;
+        running)
+            # Live migration needs the complete native image, not the cached
+            # RCI fragments (which cannot prove all filter/IPv6 rules). A Viva
+            # measured 12.7s for this read, so 8s can reject a valid response.
+            # Only read-only media recovery gets the bounded 20s budget;
+            # historical restore startup and mutation commands retain 8s.
+            if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
+                ndmc_timed 'show running-config' 20 > "$WORK/config" 2>"$WORK/config.err" &&
+                    [ ! -s "$WORK/config.err" ]
+            else
+                ndmc_timed 'show running-config' > "$WORK/config" 2>/dev/null
+            fi ;;
         # A tunnel can exist in the running configuration before it is saved.
         startup) ndmc_timed 'more flash:startup-config' > "$WORK/config" 2>&1 ;;
         *) return 1 ;;
@@ -84,7 +130,7 @@ snapshot() {
         NF {last=$0}
         /^! [$][$][$] Model: / {seen_model=1}
         /^system([[:space:]]|$)/ {seen_system=1}
-        kind == "startup" && /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {bad=1}
+        /^([[:alnum:]_]+::)+[[:alnum:]_]+[[:space:]]+error([^[:alnum:]_]|$)/ {bad=1}
         ($1 == "ip" || $1 == "ipv6") && $2 == "name-server" && NF >= 4 && overlaps($4) {
             $1 = $1; print; next
         }
@@ -162,7 +208,13 @@ cleanup() {
     trap '' HUP INT TERM
     [ -z "${hold_pid:-}" ] || { kill "$hold_pid" 2>/dev/null; wait "$hold_pid" 2>/dev/null; }
     [ -z "${nd_pid:-}" ] || { kill "$nd_pid" 2>/dev/null; wait "$nd_pid" 2>/dev/null; }
-    [ -z "${nd_timer:-}" ] || { kill "$nd_timer" 2>/dev/null; wait "$nd_timer" 2>/dev/null; }
+    if [ -n "${nd_timer:-}" ]; then
+        [ -z "${nd_watch:-}" ] || mkdir "$nd_watch/decided" 2>/dev/null || :
+        if [ -z "${nd_watch:-}" ] || [ -d "$nd_watch/armed" ]; then
+            kill "$nd_timer" 2>/dev/null || :
+        fi
+        wait "$nd_timer" 2>/dev/null || :
+    fi
     if [ "$RECOVERY" = "$MEDIA_OWNED" ] && [ "$LOCKED" = 1 ] &&
        [ -d "$MEDIA_RUN" ] && [ ! -L "$MEDIA_RUN" ] && [ -O "$MEDIA_RUN" ]; then
         if [ "$status" != 0 ]; then
@@ -567,7 +619,10 @@ media_doh_wait() {
     owned_file "$MEDIA_RUN/doh-hold" || return 1
     for doh_wait in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
         media_current_pid || return 1
-        if media_doh_applied_current; then return 0; fi
+        # A re-selection can leave a valid PID-bound receipt for the old
+        # active digest while the verified replacement is starting. A caller
+        # with a pinned transaction must wait for that exact new digest.
+        if media_doh_applied_current && { [ "$#" -eq 0 ] || [ "$doh_ack_hash" = "$1" ]; }; then return 0; fi
         owned_file "$MEDIA_RUN/doh-approved" || return 1
         sleep 1
     done
@@ -1684,7 +1739,7 @@ media_handover() {
             return 0
         fi
         media_doh_reconcile
-        if ! media_doh_wait || ! media_doh_applied_current || [ "$doh_ack_hash" != "$tx_doh" ]; then
+        if ! media_doh_wait "$tx_doh" || ! media_doh_applied_current || [ "$doh_ack_hash" != "$tx_doh" ]; then
             media_doh_waiting_policy && [ "$wait_selection" = "$tx_doh" ] || return 1
             media_tx_wait_save || :
             echo "result=legacy_dns_handover_waiting_doh"
