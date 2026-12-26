@@ -397,17 +397,17 @@ const assert = require('node:assert/strict');
 let parsed = 0, replaced = 0, draft = '';
 const field = {get value() { return draft; }, defaultValue: ''};
 const old = [
-  {querySelectorAll: () => [field], isEqualNode: () => false, replaceWith: () => assert.fail('draft replaced')},
-  {querySelectorAll: () => [], isEqualNode: () => false, replaceWith: () => { replaced++; }}
+  {querySelector: () => null, querySelectorAll: () => [field], isEqualNode: () => false, replaceWith: () => assert.fail('draft replaced')},
+  {querySelector: () => null, querySelectorAll: () => [], isEqualNode: () => false, replaceWith: () => { replaced++; }}
 ];
-const box = {children: old, querySelectorAll: () => [], style: {}, offsetHeight: 100};
+const box = {children: old, querySelector: () => null, querySelectorAll: () => [], style: {}, offsetHeight: 100};
 const $ = () => box;
 const ddEnhance = () => {};
 const FERR = null;
 const requestAnimationFrame = () => {};
 const document = {createElement: () => {
   parsed++;
-  return {content: {children: [{}, {}], querySelectorAll: () => []}};
+  return {content: {children: [{querySelector: () => null}, {querySelector: () => null}], querySelector: () => null, querySelectorAll: () => []}};
 }};
 """ + patch + r"""
 renderedContent = 'same';
