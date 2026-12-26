@@ -4216,10 +4216,10 @@ const tqSpeed = q => !q || q.speed_mbps == null || ((S.tq || {}).auto || {}).spe
 // The quality in a tunnel's line of «Туннели»: its answer time and losses of the last 30 minutes
 // (not for one switched off or silent: the status says that).
 const tqShort = t => { const q = tq(t.name);
-  return !q || tunOff(t) || TUNBUSY[t.name] || q.last_loss >= 100 || q.avg_ms == null ? '' : q.avg_ms + ' мс' + (q.loss_pct ? ' · потери ' + q.loss_pct + '%' : ''); };
+  return !q || tunOff(t) || TUNBUSY[t.name] ? '' : q.last_loss == null ? 'Проверка не подтверждена' : q.last_loss >= 100 || q.avg_ms == null ? '' : q.avg_ms + ' мс' + (q.loss_pct ? ' · потери ' + q.loss_pct + '%' : ''); };
 // A VLESS tunnel is measured by a page's answer through it (Xray answers ping itself).
 const tqWhat = q => q && q.name && vlessOf(q.name) ? 'ответ страницы ' : 'пинг ';
-const tqText = q => !q ? 'замеров ещё нет' : q.last_loss >= 100 ? 'не отвечает' + (q.up_pct != null ? ' · доступен ' + q.up_pct + '% за 30 мин' : '') :
+const tqText = q => !q ? 'замеров ещё нет' : q.last_loss == null ? 'Проверка не подтверждена' : q.last_loss >= 100 ? 'не отвечает' + (q.up_pct != null ? ' · доступен ' + q.up_pct + '% за 30 мин' : '') :
   tqWhat(q) + (q.avg_ms != null ? q.avg_ms + ' мс' : '—') + ' · потери ' + (q.loss_pct != null ? q.loss_pct : '—') + '%' + (q.jitter_ms != null ? ' · разброс ' + q.jitter_ms + ' мс' : '') + tqSpeed(q);
 const TQ_CRITERIA = [['balanced', 'Баланс'], ['speed', 'Скорость'], ['ping', 'Отклик']];
 const TQ_SPEED = [['night', 'ночью'], ['6h', 'раз в 6 часов'], ['off', 'выключен']];
@@ -4315,7 +4315,10 @@ const TUNNEL_EV = {
   FAILOPEN_DOWN: ['bad', 'VPN не работает - трафик списков пущен напрямую'], FAILOPEN_DOWN_ERROR: ['bad', 'VPN не работает, а пустить трафик напрямую не удалось'],
   FAILOPEN_RESTORED: ['ok', 'VPN снова работает - трафик списков вернулся в VPN'], ABORT_WG_RECOVERED: ['ok', 'Туннель восстановился, списки не переключались'],
   WAIT_DOWN_CONFIRM: ['warn', 'VPN не отвечает - проверяем ещё раз'], WAIT_RECOVERING: ['warn', 'VPN восстанавливается'], WAIT_DEGRADED: ['warn', 'VPN работает с перебоями'],
-  HOLD_WAN_DOWN: ['warn', 'Нет интернета у провайдера - VPN не трогаем'], INTERFACE_DISABLED_EXTERNAL: ['info', 'Туннель выключен вручную'],
+  HOLD_WAN_DOWN: ['warn', 'Нет интернета у провайдера - VPN не трогаем'],
+  HOLD_WG_UNVERIFIED: ['warn', 'Проверка VPN не подтверждена'], RECOVERY_UNVERIFIED: ['warn', 'Восстановление VPN не подтверждено'],
+  HOLD_WAN_UNVERIFIED: ['warn', 'Проверка провайдера не подтверждена'], RECOVERY_HOLD_WAN_UNVERIFIED: ['warn', 'Проверка провайдера не подтверждена'],
+  UNKNOWN_HEALTH: ['warn', 'Проверка VPN не подтверждена'], INTERFACE_DISABLED_EXTERNAL: ['info', 'Туннель выключен вручную'],
   DISABLED_BY_USER: ['info', 'Агент VPN выключен'], HEALTH_STALE: ['warn', 'Проверка туннеля давно не приходила'], NO_HEALTH_STATE: ['warn', 'Проверка туннеля ещё не приходила']
 };
 const WAN_CLASS = {
@@ -4831,7 +4834,7 @@ function tunnelMorePanel(name, t, e, v, managed) {
   return panel('Подробнее', kv([
     // «23 / 256 МБ» (owner 16.11.2026): what the tunnel's program takes of the router's memory.
     p ? ['ОЗУ', ram && p.rss_kb != null && total ? (/ МБ$/.test(ram) && / МБ$/.test(fmtKB(total)) ? ram.replace(/ МБ$/, '') : ram) + ' / ' + fmtKB(total) : ram] : null,
-    ['Качество за 30 минут', tqText(q), !q ? '' : q.last_loss >= 100 ? 'crit' : q.loss_pct >= 20 ? 'warn' : ''],
+    ['Качество за 30 минут', tqText(q), !q ? '' : q.last_loss == null ? 'warn' : q.last_loss >= 100 ? 'crit' : q.loss_pct >= 20 ? 'warn' : ''],
     e ? ['Последнее рукопожатие', e.off ? 'туннель выключен' : e.handshake != null ? agoText(e.handshake) : e.running ? 'не было' : 'программа остановлена', !e.off && (e.handshake == null || e.handshake > 180) ? 'warn' : '']
       : v ? null : ['Последнее рукопожатие', hsSec(t) != null ? agoText(hsSec(t)) : t.handshake != null ? 'не было' : '—', t.handshake != null && (hsSec(t) == null || hsSec(t) > 180) ? 'warn' : ''],
     ['Канал связи', t.link === 'up' ? 'есть' : t.link === 'down' ? 'нет' : t.link || '—'],

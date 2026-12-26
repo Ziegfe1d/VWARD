@@ -73,6 +73,8 @@ fi
 body() {
     case "$url" in
         */cgi-bin/api.cgi\?action=ping) echo '{"ok":true,"service":"vward-console"}' ;;
+        http://1.1.1.1/cdn-cgi/trace|http://1.0.0.1/cdn-cgi/trace)
+            printf 'h=%s\nip=192.0.2.1\nloc=DE\ncolo=FRA\nvisit_scheme=http\n' "$host" ;;
         */rci/show/interface) cat /emu/rci-interface.json ;;
         */rci/show/interface/system-name\?name=*) n=${url##*name=}; "$JQ" -n --arg n "$n" '$n' | sed 's/Bridge0/br0/;s/Wireguard1/nwg1/;s/ISP/eth2.2/' ;;
         */rci/show/interface\?name=*) cat /emu/rci-isp.json ;;

@@ -2,6 +2,8 @@
 """Exercise the normal IP-category reconcile and restore entry points with a fake Keenetic."""
 
 import os
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -62,6 +64,17 @@ import sys
 from pathlib import Path
 p = Path(os.environ["FIXTURE"])
 cmd = sys.argv[2]
+if cmd == "more flash:startup-config":
+    with (p / "saved-reads").open("a") as f:
+        f.write("read\\n")
+    if os.getenv("FIXTURE_NO_SAVED_READBACK") == "1":
+        sys.exit(1)
+    saved = p / "saved"
+    if saved.exists():
+        print(saved.read_text(), end="")
+    else:
+        print((p / "running").read_text(), end="")
+    sys.exit(0)
 with (p / "writes").open("a") as f:
     f.write(cmd + "\\n")
 if cmd == "system configuration save":
@@ -72,6 +85,8 @@ if cmd == "system configuration save":
             print(reply)
             sys.exit(0)
         sys.exit(1)
+    if os.getenv("FIXTURE_SAVE_NO_EFFECT") != "1":
+        (p / "saved").write_text((p / "running").read_text())
     sys.exit(0)
 remove = cmd.startswith("no ")
 parts = cmd.removeprefix("no ").split()
@@ -175,7 +190,9 @@ def check_restore(shell):
         assert route(new) in f.running.read_text() and f.owned.read_text().splitlines() == [own, good]
         assert f.pending.exists()
         r = f.sync("--restore-last-good")
-        assert r.returncode != 0 and "RESTORED=0" in r.stdout and not f.writes(), r
+        # A previous lost running readback left the save obligation pending.
+        # Retry only that save, independently verify flash, never adopt/re-add.
+        assert r.returncode != 0 and "RESTORED=0" in r.stdout and f.writes() == [SAVE], r
         assert f.owned.read_text().splitlines() == [own, good] and f.pending.exists()
 
         # A noncanonical subnet or visibly shortened native config cannot authorize an add.
@@ -207,10 +224,171 @@ def check_save_retry(shell):
             assert "CONFIG_SAVE=NOT_NEEDED" in r.stdout and not f.writes(), r
 
 
+def check_conflicts(shell):
+    for native_form in ("ip route 203.0.113.5 ISP auto", "ip route 203.0.113.5 255.255.255.255 ISP auto", "ip route 203.0.113.5/32 ISP auto", "ip route 203.0.113.5 OpkgTun4 metric 10", "ip route 203.0.113.5 OpkgTun4 auto\nip route 203.0.113.5 ISP auto"):
+        with tempfile.TemporaryDirectory() as work:
+            f = Fixture(Path(work), shell)
+            before = LIVE + native_form + "\n"
+            f.running.write_text(before)
+            (f.state / "catalog/sample.cidr").write_text("203.0.113.5/32\n")
+            r = f.sync()
+            assert r.returncode != 0 and not f.writes(), (native_form, r.stdout, f.writes())
+            assert f.running.read_text() == before and not f.owned.read_text() and not f.last_good.exists()
+    # Corrupted category content (not a canonical prefix) must never reach NDM.
+    for invalid in ("203.0.113.5/24", "1.1.1.1/99", "192.0.2.1/32 extra"):
+        with tempfile.TemporaryDirectory() as work:
+            f = Fixture(Path(work), shell)
+            (f.state / "catalog/sample.cidr").write_text(invalid + "\n")
+            r = f.sync()
+            assert r.returncode != 0 and not f.writes(), (invalid, r.stdout, f.writes())
+    # A single conflict is scoped; a disjoint category route may still be added.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        foreign = "ip route 203.0.113.5 ISP auto\n"
+        f.running.write_text(LIVE + foreign)
+        (f.state / "catalog/sample.cidr").write_text(NET + "\n203.0.113.5/32\n")
+        r = f.sync()
+        assert r.returncode != 0 and f.owned.read_text() == NET + "\n" and foreign in f.running.read_text(), (r.stdout, f.writes())
+        assert f.writes() == ["ip route 198.51.100.0 255.255.255.0 OpkgTun4 auto", SAVE]
+    # A complete frame with the old owned interface is a valid move input.
+    # Native readback must confirm withdrawal before the owner can change.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        f.owned.write_text(NET + "\n")
+        (f.state / "owned.interface").write_text("OpkgTun3\n")
+        f.running.write_text(LIVE + route(NET, "OpkgTun3") + "\n")
+        r = f.sync()
+        assert r.returncode == 0 and "MOVED=1" in r.stdout and f.owned.read_text() == NET + "\n", (r.stdout, f.writes())
+        assert f.writes() == ["no ip route 198.51.100.0 255.255.255.0 OpkgTun3", "ip route 198.51.100.0 255.255.255.0 OpkgTun4 auto", SAVE]
+        assert (f.state / "owned.interface").read_text() == "OpkgTun4\n" and route(NET) in f.running.read_text()
+    # A recorded legacy route does not authorize removal after a user changed
+    # the native target/flags. Preserve it and the ownership journal for audit.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        changed = "ip route 203.0.113.5 ISP auto\n"
+        f.running.write_text(LIVE + route(NET) + "\n" + changed)
+        f.owned.write_text(NET + "\n203.0.113.5/32\n")
+        r = f.sync()
+        assert r.returncode != 0 and not f.writes(), (r.stdout, f.writes())
+        assert changed in f.running.read_text()
+    # No effect despite a successful command is not new ownership.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        r = f.sync(FIXTURE_NO_EFFECT="198.51.100.0")
+        assert r.returncode != 0 and not f.owned.read_text() and not f.last_good.exists(), (r.stdout, f.owned.read_text())
+    # A removal ACK without effect must preserve ownership and report partial.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        other = "203.0.113.5/32"
+        f.running.write_text(LIVE + route(NET) + "\n" + route(other) + "\n")
+        f.owned.write_text(NET + "\n" + other + "\n")
+        r = f.sync(FIXTURE_NO_EFFECT="203.0.113.5")
+        assert r.returncode != 0 and set(f.owned.read_text().splitlines()) == {NET, other} and not f.last_good.exists(), (r.stdout, f.writes())
+    # Lost post-write observation is not permission to claim or immediately save
+    # the row. A subsequent exact row is foreign/unmanaged unless already owned.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        r = f.sync(FIXTURE_NO_READBACK="1")
+        assert r.returncode != 0 and not f.owned.read_text() and not f.last_good.exists() and SAVE not in f.writes(), (r.stdout, f.writes())
+        r = f.sync()
+        assert not f.owned.read_text() and "EXISTING_UNMANAGED=1" in r.stdout and f.writes() == [SAVE], (r.stdout, f.writes())
+    # Save ACK without persistent readback cannot promote last-good.
+    for fault in ("FIXTURE_SAVE_NO_EFFECT", "FIXTURE_NO_SAVED_READBACK"):
+        with tempfile.TemporaryDirectory() as work:
+            f = Fixture(Path(work), shell)
+            (f.path / "saved").write_text(LIVE)
+            previous = "203.0.113.8/32\n"
+            f.last_good.write_text(previous)
+            r = f.sync(**{fault: "1"})
+            assert r.returncode != 0 and f.last_good.read_text() == previous and (f.state / "owned.dynamic.routes.save-pending").exists(), (fault, r.stdout, f.last_good.read_text())
+            r = f.sync()
+            assert r.returncode == 0 and f.last_good.read_text() == NET + "\n", (fault, r.stdout)
+            assert f.writes() == [SAVE], f.writes()
+    print("POLICY_ROUTE_CONFLICTS=PASS")
+
+
+def check_endpoints(shell):
+    def slot(f, host, verified=True):
+        etc = f.path / "opt/etc/vward/vless-engine"
+        etc.mkdir(parents=True, mode=0o700)
+        conf = etc / "v0.json"
+        conf.write_text(json.dumps({"inbounds": [{"tag": "tun", "protocol": "tun", "settings": {"name": "opkgtun4", "mtu": 1400}}], "outbounds": [{"tag": "vless", "protocol": "vless", "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": "fixture"}]}]}}, {"tag": "direct", "protocol": "freedom"}]}))
+        digest = hashlib.sha256(conf.read_bytes()).hexdigest() if verified else "0" * 64
+        (etc / "v0.applied").write_text(f"{digest}\n{host}:443\nfixture\n")
+        (etc / "tunnels.tsv").write_text(f"0\tOpkgTun4\t{host}:443\tfixture\n")
+        for p in (conf, etc / "v0.applied", etc / "tunnels.tsv"):
+            p.chmod(0o600)
+        return etc
+    # New broad CIDR contains a positively bound numeric endpoint: HOLD the
+    # proposal, never split it or create a competing direct route. An unrelated
+    # route must still be usable when no endpoint conflict exists.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        slot(f, "203.0.113.5")
+        (f.state / "catalog/sample.cidr").write_text("203.0.113.0/24\n")
+        r = f.sync()
+        assert r.returncode != 0 and "VPN_ENDPOINT" in r.stdout and not f.writes(), (r.stdout, f.writes())
+        assert "203.0.113.5" not in r.stdout and not f.owned.read_text()
+        (f.state / "catalog/sample.cidr").write_text(NET + "\n")
+        r = f.sync()
+        assert r.returncode == 0 and f.owned.read_text() == NET + "\n", (r.stdout, f.writes())
+        (f.state / "catalog/sample.cidr").write_text(NET + "\n203.0.113.0/24\n192.0.2.0/24\n")
+        r = f.sync()
+        assert r.returncode != 0 and "VPN_ENDPOINT_HOLD=1" in r.stdout and f.owned.read_text().splitlines() == ["192.0.2.0/24", NET], (r.stdout, f.writes())
+        assert f.writes() == ["ip route 192.0.2.0 255.255.255.0 OpkgTun4 auto", SAVE]
+    # Switching the whole owner's tunnel cannot withdraw the previously owned
+    # broad endpoint prefix and then skip the add: keep its old topology.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        slot(f, "203.0.113.5")
+        f.owned.write_text("203.0.113.0/24\n")
+        (f.state / "owned.interface").write_text("OpkgTun3\n")
+        before = LIVE + route("203.0.113.0/24", "OpkgTun3") + "\n"
+        f.running.write_text(before)
+        (f.state / "catalog/sample.cidr").write_text("203.0.113.0/24\n")
+        r = f.sync()
+        assert r.returncode != 0 and "ERROR=VPN_ENDPOINT_MOVE_HOLD" in r.stdout and not f.writes(), (r.stdout, f.writes())
+        assert f.running.read_text() == before and (f.state / "owned.interface").read_text() == "OpkgTun3\n"
+    # Last-good recovery uses the same scoped endpoint guard.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        slot(f, "203.0.113.5")
+        f.last_good.write_text(NET + "\n203.0.113.0/24\n")
+        r = f.sync("--restore-last-good")
+        assert r.returncode != 0 and "VPN_ENDPOINT_HOLD=1" in r.stdout and f.owned.read_text() == NET + "\n", (r.stdout, f.writes())
+        assert f.writes() == ["ip route 198.51.100.0 255.255.255.0 OpkgTun4 auto", SAVE]
+    # Unproven endpoint identity or a hostname is unknown; no guessing a WAN
+    # exemption, no removal or splitting of existing CIDRs. Never label it verified.
+    for host, good in (("vpn.example.org", True), ("203.0.113.5", False)):
+        with tempfile.TemporaryDirectory() as work:
+            f = Fixture(Path(work), shell)
+            slot(f, host, good)
+            f.owned.write_text(NET + "\n")
+            f.running.write_text(LIVE + route(NET) + "\n")
+            r = f.sync()
+            assert "VPN_ENDPOINT_PROOF=HOLD" in r.stdout and not f.writes(), (r.stdout, f.writes())
+            assert f.owned.read_text() == NET + "\n"
+    # A hostname profile is normal, not permission to stop IP-category sync.
+    # Many independent safe CIDRs and existing native/foreign rows still work.
+    with tempfile.TemporaryDirectory() as work:
+        f = Fixture(Path(work), shell)
+        slot(f, "vpn.example.org")
+        safe = [f"192.0.2.{i}/32" for i in range(1, 33)]
+        foreign = "ip route 203.0.113.5 ISP auto\n"
+        f.running.write_text(LIVE + route(NET) + "\n" + foreign)
+        f.owned.write_text(NET + "\n")
+        (f.state / "catalog/sample.cidr").write_text(NET + "\n" + "\n".join(safe) + "\n")
+        r = f.sync()
+        assert r.returncode == 0 and "VPN_ENDPOINT_PROOF=HOLD" in r.stdout and "ADDED=32" in r.stdout, (r.stdout, f.writes())
+        assert set(f.owned.read_text().splitlines()) == {NET, *safe} and foreign in f.running.read_text()
+        assert all("ISP" not in call and "no ip route" not in call for call in f.writes())
+    print("POLICY_VPN_ENDPOINT_HOLD=PASS")
+
+
 shells = [["sh"]]
 if busybox := shutil.which("busybox"):
     shells.append([busybox, "ash"])
-cases = {"empty": check_empty, "restore": check_restore, "save": check_save_retry}
+cases = {"empty": check_empty, "restore": check_restore, "save": check_save_retry, "conflicts": check_conflicts, "endpoints": check_endpoints}
 for shell in shells:
     for case in sys.argv[1:] or cases:
         cases[case](shell)

@@ -125,13 +125,14 @@ log() {{ :; }}
 ndm() {{ printf 'UNEXPECTED_MUTATION=%s\\n' "$*" >&2; return 99; }}
 '''
     if case == 'policy-sync-noop':
-        script += shell_functions('sync', 'prefix_mask', 'route_line', 'policy_route_change', 'policy_save', 'reconcile_routes')
+        script += shell_functions('sync', 'prefix_mask', 'route_line', 'policy_route_change', 'policy_save', 'policy_route_index', 'policy_route_states', 'policy_route_rows', 'policy_endpoint_snapshot', 'policy_endpoint_hold', 'restore_config_usable', 'reconcile_routes')
         for key, value in {'WORK': work, 'CATALOG': catalog, 'OWNED': payload / 'owned',
                            'OWNED_DEVICE': payload / 'owned-device', 'ACTIVE': payload / 'active',
                            'SHRINK_PENDING': payload / 'shrink.pending', 'LAST_GOOD': payload / 'last-good',
                            'LISTS_CONF': payload / 'lists.conf'}.items():
             script += f'{key}={q(str(value))}\n'
-        script += f'''RT=Wireguard0
+        script += f'''VWARD_ROOT_PREFIX={q(str(payload))}
+RT=Wireguard0
 WG=Wireguard0
 vward_running_config > "$WORK/running"
 reconcile_routes "$WORK/running" {q(str(directory / 'cats'))}

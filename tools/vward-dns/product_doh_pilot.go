@@ -89,7 +89,29 @@ type dohPilotRuntime struct {
 
 func (r *dohPilotRuntime) poll() {
 	wanted := pilotDoHApproval(r.dir)
-	if wanted == "" || wanted == r.live.Selection() {
+	if wanted == "" {
+		r.pollFallback()
+		return
+	}
+	if wanted == r.live.Selection() {
+		// A lost receipt is not a new policy. Only re-issue after a fresh
+		// PID-bound approval and direct verification of every selected
+		// endpoint, with desired bytes still identical. Never publish from
+		// an ordinary/fallback query or from stale in-memory selection alone.
+		if !pilotDoHApplied(r.dir, wanted) &&
+			(wanted != r.attempted || !time.Now().Before(r.nextTry)) {
+			r.attempted = wanted
+			r.nextTry = time.Now().Add(30 * time.Second)
+			if got, e := r.selection(); e == nil && got == wanted &&
+				r.live.AllHealthy(r.allowed) && pilotDoHApproval(r.dir) == wanted {
+				if got, e = r.selection(); e == nil && got == wanted &&
+					pilotDoHRestartGuard(r.dir) && pilotDoHApproval(r.dir) == wanted {
+					if got, e = r.selection(); e == nil && got == wanted {
+						pilotDoHWriteApplied(r.dir, wanted)
+					}
+				}
+			}
+		}
 		r.pollFallback()
 		return
 	}
@@ -135,11 +157,38 @@ func (r *dohPilotRuntime) poll() {
 	}
 	r.live.Replace(candidate)
 	// Diagnostic only; users cannot mistake it for native route proof.
+	pilotDoHWriteApplied(r.dir, wanted)
+}
+
+func pilotDoHApplied(dir, selection string) bool {
+	start, e := processIdentity(os.Getpid())
+	if e != nil {
+		return false
+	}
+	f, n, e := filterpack.PrivateInput(dir, "doh-applied", 160)
+	if e != nil {
+		return false
+	}
+	defer f.Close()
+	raw, e := io.ReadAll(io.LimitReader(f, 161))
+	if e != nil || len(raw) != n || string(raw) != fmt.Sprintf("%s %s %s\n", pidText(), start, selection) {
+		return false
+	}
+	g, nn, e := filterpack.PrivateInput(dir, "doh-hold", 5)
+	if e != nil {
+		return false
+	}
+	defer g.Close()
+	guard, e := io.ReadAll(io.LimitReader(g, 6))
+	return e == nil && nn == 5 && string(guard) == "hold\n"
+}
+
+func pilotDoHWriteApplied(dir, wanted string) {
 	start, e := processIdentity(os.Getpid())
 	if e != nil {
 		return
 	}
-	f, e := os.CreateTemp(r.dir, ".doh-applied-")
+	f, e := os.CreateTemp(dir, ".doh-applied-")
 	if e != nil {
 		return
 	}
@@ -152,7 +201,7 @@ func (r *dohPilotRuntime) poll() {
 	if e = f.Close(); e != nil {
 		return
 	}
-	_ = os.Rename(p, filepath.Join(r.dir, "doh-applied"))
+	_ = os.Rename(p, filepath.Join(dir, "doh-applied"))
 }
 
 func pilotDoHRestartGuard(dir string) bool {

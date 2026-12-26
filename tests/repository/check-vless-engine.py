@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -28,6 +29,110 @@ KCP = f"vless://{UUID}@203.0.113.9:443?security=none&type=kcp#KCP"
 
 def fail(message: str) -> None:
     raise SystemExit(f"VLESS_ENGINE=FAIL: {message}")
+
+
+# Live incident regression: do not confuse a reachable TUN TCP stack or DNS
+# request with verified HTTP data, and do not erase a confirmed failure streak
+# on an HTTP redirect or indeterminate local probe. Exercise the exact state
+# machine with disposable files and deterministic probe replies.
+def check_http_evidence(shell):
+    src = ENGINE.read_text()
+    probes = src[src.index("connected() {"):src.index("\nstep() {")]
+    supervise = src[src.index("op_supervise() {"):src.index("\n# if it happened to fill")]
+    wan = src[src.index("wan_alive() ("):src.index("\n# kick NAME")]
+    with tempfile.TemporaryDirectory() as area:
+        t = Path(area)
+        (t / "run").mkdir()
+        (t / "v0.json").write_text("{}")
+        (t / "tunnels").write_text("0\tOpkgTun0\t203.0.113.5:443\tfixture\n")
+        (t / "admission").write_text('vward_agent_acts() { [ "$MODE" = act ]; }\n')
+        (t / "xray").write_text("#!/bin/sh\n")
+        (t / "xray").chmod(0o755)
+        fixture = f"""
+ENGINE_ETC='{t}'
+ENGINE_RUN='{t}/run'
+TUNNELS='{t}/tunnels'
+BIN='{t}/xray'
+VWARD_ADMISSION_LIB='{t}/admission'
+CHECK_URL=http://1.1.1.1/cdn-cgi/trace
+PRIMARY_CHECK_HOST=1.1.1.1
+SECONDARY_CHECK_URL=http://connectivitycheck.gstatic.com/generate_204
+SECONDARY_CHECK_HTTP=204
+stop_orphans() {{ :; }}
+failover_busy() {{ return 1; }}
+pid_of() {{ echo 42; }}
+sha256_of() {{ echo abc; }}
+adapter_of() {{ echo opkgtun0; }}
+link_up() {{ return 0; }}
+recent() {{ return 1; }}
+guard_owns() {{ return 1; }}
+profile() {{ PROFILE_VERIFIED=1; VWARD_WAN_DEVICE=eth3; }}
+vward_valid_ifname() {{ return 0; }}
+expired_wait() {{ return 1; }}
+restart_due() {{ return 0; }}
+slot_operation_lock() {{ return 0; }}
+start_one() {{ echo RESTART >> '{t}/calls'; }}
+stop_one() {{ echo STOP >> '{t}/calls'; }}
+log() {{ echo "$*" >> '{t}/calls'; }}
+http_probe() {{
+    url=${{4:-$2}}
+    if [ "$1" = eth3 ]; then v=$WAN; else
+        case "$url" in "$CHECK_URL") v=$PRIMARY;; *) v=$SECONDARY;; esac
+    fi
+    case "$url" in "$CHECK_URL") echo "primary $1 $v" >> '{t}/calls';; *) echo "secondary $1 $v" >> '{t}/calls';; esac
+    case "$v" in
+        redirect) printf '301 0.000'; return 0;;
+        fail) printf '000 0.001'; return 28;;
+        dns) printf '000 0.000'; return 28;;
+        unknown) printf '000 0.000'; return 132;;
+        ok) if [ "$url" = "$CHECK_URL" ]; then printf '200 0.001'; else printf '204 0.001'; fi;;
+    esac
+}}
+secondary_dns_probe() {{ echo "dns $1" >> '{t}/calls'; secondary_dns=0; return 0; }}
+"""
+        run = t / "run"
+        miss = run / "v0.miss"
+        fails = run / "v0.fails"
+        prefix = probes + "\n" + supervise + "\n" + wan + "\n" + fixture
+        def tick(primary, secondary="fail", wan="ok", mode="act"):
+            (t / "calls").write_text("")
+            args = f"PRIMARY={primary} SECONDARY={secondary} WAN={wan} MODE={mode}\nop_supervise"
+            r = subprocess.run(shell + ["-c", prefix + "\n" + args], capture_output=True, text=True, timeout=10)
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+            return (t / "calls").read_text(), r.stdout
+
+        # Selection/add/restart must not commit a server on curl rc=0 alone.
+        for primary, want in (("redirect", False), ("dns", False), ("ok", True)):
+            r = subprocess.run(shell + ["-c", prefix + f"\nPRIMARY={primary} SECONDARY=fail WAN=ok MODE=act\nconnected OpkgTun0"], capture_output=True, text=True, timeout=10)
+            assert (r.returncode == 0) == want, ("connected without verified HTTP", primary, r.returncode)
+
+        tick("fail")
+        assert miss.exists(), "one certain HTTP failure must be remembered"
+        calls, _ = tick("redirect")
+        assert miss.exists() and "secondary opkgtun0 fail" in calls and "RESTART" not in calls, ("redirect erased failure or failed to check secondary", calls)
+        calls, _ = tick("fail")
+        assert "RESTART" in calls, "two certain HTTP outages separated by a redirect must not be forgotten"
+
+        tick("fail")
+        fails.write_text("1\n")
+        calls, _ = tick("fail", "dns")
+        assert miss.exists() and fails.read_text() == "1\n" and "RESTART" not in calls, ("DNS-only response erased failed HTTP", calls)
+        calls, _ = tick("unknown", "unknown")
+        assert miss.exists() and fails.read_text() == "1\n" and "RESTART" not in calls, ("local unknown must neither erase nor restart", calls)
+        calls, _ = tick("fail", "ok")
+        assert not miss.exists() and not fails.exists() and "RESTART" not in calls, ("verified secondary HTTP should recover", calls)
+        tick("fail")
+        calls, _ = tick("fail", "fail", "dns")
+        assert "RESTART" not in calls, ("DNS-only WAN proof must not authorize recovery", calls)
+        calls, _ = tick("fail", "fail", "ok", "watch")
+        assert "RESTART" not in calls, "watch mode must not restart"
+        print("VLESS_HTTP_EVIDENCE=PASS")
+
+
+for health_shell in [["sh"]] + ([[shutil.which("busybox"), "ash"]] if shutil.which("busybox") else []):
+    check_http_evidence(health_shell)
+if sys.argv[1:] == ["--health-only"]:
+    raise SystemExit(0)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -297,7 +402,8 @@ exit 2
             fail("local failure of the primary probe must not count as a network failure")
     primary_unknown.unlink()
     (tmp / "secondary-tcp-only.opkgtun1").touch()
-    engine("supervise")
+    # The earlier definite failure is still retained (DNS-only and unknown
+    # results are not recovery); this new confirmed dual failure can restart.
     if engine("supervise") != ["result=changed"] or (run_ / "v0.pid").read_text() == pid1:
         fail("TCP alone without an HTTP reply must not keep a broken tunnel running")
     (tmp / "secondary-tcp-only.opkgtun1").unlink()

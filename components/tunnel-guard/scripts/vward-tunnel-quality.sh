@@ -64,13 +64,53 @@ JQ=${JQ:-jq}
 # An Xray tunnel (VLESS) answers ping inside its own adapter (2 ms «through Germany», a Viva
 # 2026-10-12): only a page from the far end measures the path. The time to the first byte.
 HTTP_TARGET=${VWARD_QUALITY_HTTP_TARGET:-http://1.1.1.1/cdn-cgi/trace}
+trace_reply_ok()
+{
+    printf '%s\n' "$1" | LC_ALL=C awk -v host="${2#*://}" -v expected_scheme="${2%%://*}" '
+        BEGIN {sub(/\/.*/, "", host)}
+        function valid_ip(s, a,n,j,compressed,groups) {
+            if (s !~ /:/) {
+                n=split(s,a,"."); if (n!=4) return 0
+                for(j=1;j<=4;j++) if(a[j]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[j]+0>255) return 0
+                return 1
+            }
+            if (s!~/^[0-9A-Fa-f:]+$/ || s~/:::/) return 0
+            compressed=(s~/::/); n=split(s,a,":"); groups=0
+            for(j=1;j<=n;j++) if(a[j]!="") {if(length(a[j])>4) return 0; groups++}
+            if (compressed) {sub(/::/,"X",s); return s!~/::/ && groups<8}
+            return groups==8 && n==8
+        }
+        /^h=/ {h++; if (substr($0,3)==host) host_ok=1}
+        /^ip=/ {ip++; if (valid_ip(substr($0,4))) ip_ok=1}
+        /^loc=/ {loc++; if (substr($0,5)~/^[A-Z][A-Z]$/) loc_ok=1}
+        /^colo=/ {colo++; if (substr($0,6)~/^[A-Z][A-Z][A-Z]$/) colo_ok=1}
+        /^visit_scheme=/ {scheme++; if ($0=="visit_scheme=" expected_scheme) scheme_ok=1}
+        END {exit !(h==1 && host_ok && ip==1 && ip_ok && loc==1 && loc_ok && colo==1 && colo_ok && scheme==1 && scheme_ok)}'
+}
 http_probe() {
     hp_t=
+    hp_nl='
+'
     for hp_i in 1 2 3; do
-        hp_t="$hp_t $("$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$1" --connect-timeout 2 --max-time 4 \
-            -w '%{http_code}:%{time_starttransfer}' "$HTTP_TARGET" 2>/dev/null)"
+        hp_rc=0
+        hp_reply=$("$CURL" --http1.1 -4 -s --max-filesize 16384 -o - --noproxy '*' --interface "$1" --connect-timeout 2 --max-time 4 \
+            -w '\n%{http_code}:%{time_starttransfer}' "$HTTP_TARGET" 2>/dev/null) || hp_rc=$?
+        hp_frame=${hp_reply##*"$hp_nl"}
+        case "$hp_rc:$hp_frame" in
+            0:2??:*)
+                case "$HTTP_TARGET" in
+                    http://1.1.1.1/cdn-cgi/trace|http://1.0.0.1/cdn-cgi/trace|https://1.1.1.1/cdn-cgi/trace|https://1.0.0.1/cdn-cgi/trace)
+                        case "$hp_frame" in 200:*) trace_reply_ok "${hp_reply%"$hp_nl"*}" "$HTTP_TARGET" || hp_frame=unknown ;; *) hp_frame=unknown ;; esac ;;
+                    # Respect the pre-existing explicitly selected health endpoint (e.g. 204).
+                    *) hp_frame=200:${hp_frame#*:} ;;
+                esac ;;
+            7:000:*|28:000:*|52:000:*|55:000:*|56:000:*) hp_frame=000:0 ;;
+            *) hp_frame=unknown ;;
+        esac
+        hp_t="$hp_t $hp_frame"
     done
-    printf '%s\n' "$hp_t" | awk '{for (i = 1; i <= NF; i++) {split($i, a, ":"); if (a[1] + 0 > 0) {ms = a[2] * 1000; n++; s += ms; if (min == "" || ms < min) min = ms; if (ms > max) max = ms}}
+    printf '%s\n' "$hp_t" | awk '{for (i = 1; i <= NF; i++) {split($i, a, ":"); if ($i=="unknown") {unknown=1; continue} if (a[1] == "200" && a[2]~/^[0-9]+([.][0-9]+)?$/) {ms = a[2] * 1000; n++; s += ms; if (min == "" || ms < min) min = ms; if (ms > max) max = ms} else if (a[1]!="000") unknown=1}
+        if (unknown) {print "HTTP evidence unknown"; exit}
         printf "3 packets transmitted, %d received, %d%% packet loss\n", n, (3 - n) * 100 / 3
         if (n) printf "rtt min/avg/max/mdev = %.1f/%.1f/%.1f/0.0 ms\n", min, s / n, max}'
 }
@@ -78,21 +118,30 @@ http_probe() {
 summary() {
     [ -s "$SAMPLES" ] || return 0
     sp=/dev/null; [ ! -s "$SPEED_FILE" ] || sp=$SPEED_FILE
+    # Old Xray samples lack evidence identity: leave rows on disk but do not let an
+    # old redirect/unknown advance selection streaks. Native ping history stays valid.
+    qr=${VWARD_VLESS_ETC:-/opt/etc/vward/vless-engine}/tunnels.tsv
+    [ -r "$qr" ] || qr=/dev/null
     awk -F '\t' -v now="$(date +%s)" -v win="$WINDOW" '
-        FILENAME != ARGV[2] {mb[$1] = $4; mat[$1] = $3; next}
+        FILENAME == ARGV[1] {mb[$1] = $4; mat[$1] = $3; next}
+        FILENAME == ARGV[2] {xray[$2]=1; next}
         $1 >= now - win {
-            n = $2; if (!(n in cnt)) order[++k] = n
-            dev[n] = $3; cnt[n]++; lloss[n] = $4; lms[n] = $5
+            n = $2; if (!seen[n]++) order[++k] = n
+            dev[n] = $3; lloss[n] = $4; lms[n] = $5
+            if ($4 == "-" || ((n in xray) && $6 != "http-v2")) {
+                lloss[n]="-"; lms[n]="-"; streak[n]=0; fails[n]=0; delete prev[n]; next
+            }
+            cnt[n]++
             if ($4 < 100) { up[n]++; streak[n]++; fails[n] = 0; if ($5 != "-") { sum[n] += $5; num[n]++; if (prev[n] != "") { d = $5 - prev[n]; jit[n] += (d < 0 ? -d : d); jn[n]++ } prev[n] = $5 } }
             else { streak[n] = 0; fails[n]++ }
             loss[n] += $4
         }
         END {
             for (i = 1; i <= k; i++) { n = order[i]
-                printf "%s\t%s\t%d\t%s\t%d\t%d\t%d\t%s\t%s\t%d\t%d\t%s\t%s\n", n, dev[n], lloss[n], lms[n], streak[n], cnt[n],
-                    loss[n] / cnt[n], (num[n] ? sprintf("%d", sum[n] / num[n]) : "-"), (jn[n] ? sprintf("%d", jit[n] / jn[n]) : "-"), 100 * up[n] / cnt[n], fails[n],
+                printf "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", n, dev[n], lloss[n], lms[n], streak[n], cnt[n],
+                    (cnt[n] ? sprintf("%d", loss[n] / cnt[n]) : "-"), (num[n] ? sprintf("%d", sum[n] / num[n]) : "-"), (jn[n] ? sprintf("%d", jit[n] / jn[n]) : "-"), (cnt[n] ? sprintf("%d",100 * up[n] / cnt[n]) : "-"), fails[n],
                     (n in mb ? mb[n] : "-"), (n in mat ? mat[n] : "-") }
-        }' "$sp" "$SAMPLES"
+        }' "$sp" "$qr" "$SAMPLES"
 }
 
 conf_get() {
@@ -380,10 +429,11 @@ XRAY_TUNNELS=$(awk -F '\t' '{print $2}' "${VWARD_VLESS_ETC:-/opt/etc/vward/vless
 while read -r name dev; do
     vward_valid_ifname "$dev" 2>/dev/null && [ -e "$SYSFS/$dev" ] || continue
     k=$((k + 1))
-    printf '%s\t%s\t%s\n' "$DIR/p.$k" "$name" "$dev" >> "$DIR/map"
     if printf '%s\n' "$XRAY_TUNNELS" | grep -qx "$name"; then
+        printf '%s\t%s\t%s\t%s\n' "$DIR/p.$k" "$name" "$dev" http-v2 >> "$DIR/map"
         http_probe "$dev" > "$DIR/p.$k" 2>&1 &
     else
+        printf '%s\t%s\t%s\t%s\n' "$DIR/p.$k" "$name" "$dev" ping >> "$DIR/map"
         "$PING" -I "$dev" -c 3 -W 2 "$TARGET" > "$DIR/p.$k" 2>&1 &
     fi
 done <<TARGETS
@@ -397,9 +447,10 @@ i=0
 while [ "$i" -lt "$k" ]; do i=$((i + 1)); FILES="$FILES $DIR/p.$i"; done
 # shellcheck disable=SC2086
 [ "$k" -eq 0 ] || awk -v now="$now" '
-    function emit() {if (f != "") printf "%s\t%s\t%s\t%d\t%s\n", now, n[f], d[f], (loss == "" ? 100 : loss), (avg == "" ? "-" : sprintf("%d", avg + 0.5))}
-    NR == FNR {split($0, m, "\t"); n[m[1]] = m[2]; d[m[1]] = m[3]; next}
+    function emit() {if (f != "") printf "%s\t%s\t%s\t%s\t%s\t%s\n", now, n[f], d[f], (loss == "" ? 100 : loss), (avg == "" ? "-" : sprintf("%d", avg + 0.5)), mode[f]}
+    NR == FNR {split($0, m, "\t"); n[m[1]] = m[2]; d[m[1]] = m[3]; mode[m[1]]=m[4]; next}
     FNR == 1 {emit(); f = FILENAME; loss = ""; avg = ""}
+    /^HTTP evidence unknown$/ {loss="-"; avg=""}
     /packet loss/ {for (j = 1; j <= NF; j++) if ($j ~ /%$/) {loss = $j; sub(/%/, "", loss)}}
     /min\/avg\/max/ {split($0, a, "= "); split(a[2], b, "/"); avg = b[2]}
     END {emit()}' "$DIR/map" $FILES >> "$SAMPLES"

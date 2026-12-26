@@ -187,12 +187,12 @@ with tempfile.TemporaryDirectory() as td:
     (t / "running").write_text("ip route 74.125.247.128 OpkgTun2 auto\nip route 8.8.8.0 255.255.255.0 OpkgTun2 auto\n")
     (t / "owned").write_text("74.125.247.128/32\n8.8.8.0/24\n")
     script = "\n".join(extract_function(sync_source, name) for name in
-                       ("prefix_mask", "route_line", "policy_route_change", "policy_save", "reconcile_routes")) + f"""
+                       ("prefix_mask", "route_line", "policy_route_change", "policy_save", "policy_route_index", "policy_route_states", "policy_route_rows", "policy_endpoint_snapshot", "policy_endpoint_hold", "restore_config_usable", "reconcile_routes")) + f"""
 log() {{ :; }}
 ndm() {{ echo "$*" >> "{t}/ndm.log"; }}
 WORK="{t}/work"; CATALOG="{t}/catalog"; OWNED="{t}/owned"; OWNED_DEVICE="{t}/owned-device"; ACTIVE="{t}/active"
 SHRINK_PENDING="{t}/shrink.pending"; LAST_GOOD="{t}/last-good"; LISTS_CONF="{t}/lists.conf"
-RT=OpkgTun2; WG=OpkgTun2
+RT=OpkgTun2; WG=OpkgTun2; VWARD_ROOT_PREFIX="{t}"
 reconcile_routes "{t}/running" "{t}/cats"
 """
     r = run_shell(script, [])

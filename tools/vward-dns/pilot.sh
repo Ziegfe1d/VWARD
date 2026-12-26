@@ -402,7 +402,7 @@ media_pid() {
         "$STATE/handover-legacy")
             owned_file "$STATE/handover" && owned_file "$STATE/handover-legacy" &&
                 [ "/proc/$MEDIA_PID/exe" -ef "$STATE/handover-legacy" ] &&
-                media_exact_3931_binary "/proc/$MEDIA_PID/exe" || return 1 ;;
+                media_handover_reserve_binary "/proc/$MEDIA_PID/exe" || return 1 ;;
         *) return 1 ;;
     esac
     vward_pid_start_var "$MEDIA_PID" && [ "$VA_PS" = "$media_start_time" ]
@@ -429,12 +429,33 @@ media_probe() {
 # published 39.31 binaries after interrupted main update/rollback. Those
 # binaries accept ordinary pilot flags, but not the new DoH/consent flags.
 # Check the actual SHA at launch, not its reported version.
-media_exact_3931_binary() {
-    media_old_digest=$(sha256sum "${1:-$BIN}" 2>/dev/null) || return 1
-    case "${media_old_digest%% *}" in
+media_digest_3931() {
+    case "$1" in
         eba9339a829785bba1915a6841c510b61bf63d2d2ec37e11085808783e5ff63f|41fe202efd31508677bdb41e6072c5bc01255e54f177925e695624305b42705e|b6b20717909952a6de63d395f687f3be5b9e8f970971b04bdafd14832c51c93f|d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b) return 0 ;;
         *) return 1 ;;
     esac
+}
+media_exact_3931_binary() {
+    media_old_digest=$(media_sha "${1:-$BIN}") || return 1
+    media_digest_3931 "$media_old_digest"
+}
+
+# Exact DNS binaries from the signed fix.40.1 v2 manifest. They support
+# forwarding health and policy flags, unlike 39.31; active selected policy
+# requires independent current old-generation receipts before takeover.
+media_digest_401() {
+    case "$1" in
+        ae58392626eeed757ce751270a112858ab669b84fcae3f8d3926467afad35bd3|af895818520a9d272ecad21e042fe0d74becb11d4678dedae42db5c78877d3c9|c67ef4299bdb612050c55e3fed4830b3992fb585ac717f57dc80aa898af94b4c|261ebfb8ae75efe4ce32fd19e76a41f77c308f42f75a06c8480668a5df76ef30) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+media_exact_401_binary() {
+    media_old_digest=$(media_sha "${1:-$BIN}") || return 1
+    media_digest_401 "$media_old_digest"
+}
+media_handover_reserve_binary() {
+    media_old_digest=$(media_sha "${1:-$BIN}") || return 1
+    media_digest_3931 "$media_old_digest" || media_digest_401 "$media_old_digest"
 }
 
 # A rollback must not downgrade a previously selected persisted policy when
@@ -494,7 +515,9 @@ media_doh_reconcile() {
     case "$doh_selected" in ''|*[!0-9a-f]*) rm -f "$MEDIA_RUN/doh-approved" "$MEDIA_RUN/doh-vpn-approved"; return 0;; esac
     [ "${#doh_selected}" -eq 64 ] || { rm -f "$MEDIA_RUN/doh-approved" "$MEDIA_RUN/doh-vpn-approved"; return 0; }
     doh_same=0
-    if owned_file "$MEDIA_RUN/doh-applied" && [ "$(cat "$MEDIA_RUN/doh-applied")" = "$MEDIA_PID $media_start_time $doh_selected" ]; then doh_same=1; fi
+    if media_tx_exact_ack "$MEDIA_RUN/doh-applied" "$MEDIA_PID" "$media_start_time" "$doh_selected" &&
+       owned_file "$MEDIA_RUN/doh-hold" && [ "$(wc -c < "$MEDIA_RUN/doh-hold")" = 5 ] &&
+       [ "$(cat "$MEDIA_RUN/doh-hold")" = hold ]; then doh_same=1; fi
     # Renew the DNS-only VPN fallback lease while the already owned path and
     # live scope are still current. DoH endpoint failure is not a native route
     # failure. Re-read the full config only for new selection or expired
@@ -534,7 +557,10 @@ media_doh_applied_current() {
     owned_file "$MEDIA_RUN/doh-applied" && read -r doh_ack_pid doh_ack_start doh_ack_hash < "$MEDIA_RUN/doh-applied" &&
         [ "$doh_ack_pid $doh_ack_start" = "$MEDIA_PID $media_start_time" ] || return 1
     case "$doh_ack_hash" in ''|*[!0-9a-f]*) return 1;; esac
-    [ "${#doh_ack_hash}" -eq 64 ]
+    [ "${#doh_ack_hash}" -eq 64 ] &&
+        media_tx_exact_ack "$MEDIA_RUN/doh-applied" "$MEDIA_PID" "$media_start_time" "$doh_ack_hash" &&
+        owned_file "$MEDIA_RUN/doh-hold" && [ "$(wc -c < "$MEDIA_RUN/doh-hold")" = 5 ] &&
+        [ "$(cat "$MEDIA_RUN/doh-hold")" = hold ]
 }
 media_doh_wait() {
     present "$MEDIA_RUN/doh-hold" || return 0
@@ -870,6 +896,38 @@ media_tx_journal() {
     [ "${VWARD_DNS_AUTO_ROLE:-0}" != 1 ] || tx_pre_port=65158
 }
 
+# A reconciler killed just after recording a launch PID may leave an exec
+# pending. Wait a bounded interval for that private gate to settle; do not
+# signal an unrelated process or take over a foreign port.
+media_tx_clear_preflight() {
+    clear_digest=$1
+    clear_candidate=${2:-}
+    if present "$tx_pre_pid"; then
+        for clear_try in 1 2 3 4 5 6; do
+            clear_match=
+            if media_tx_identity "$tx_pre_pid" "$MEDIA_EXE" "$clear_digest"; then
+                clear_match=$clear_digest
+            elif [ -n "$clear_candidate" ] &&
+                 media_tx_identity "$tx_pre_pid" "$MEDIA_EXE" "$clear_candidate"; then
+                # A recorded exec pending across an atomic replacement may
+                # already have opened the new candidate path.
+                clear_match=$clear_candidate
+            fi
+            if [ -n "$clear_match" ]; then
+                if media_port_owned "$tx_pre_port" "$tx_pid" || media_port_owned "$tx_pre_port"; then
+                    media_tx_stop "$tx_pre_pid" "$MEDIA_EXE" "$clear_match" || return 1
+                    break
+                fi
+            fi
+            ! media_record_live "$tx_pre_pid" || { sleep 1; continue; }
+            break
+        done
+        ! media_record_live "$tx_pre_pid" && media_port_owned "$tx_pre_port" || return 1
+        rm -f "$tx_pre_pid" || return 1
+    fi
+    media_port_owned "$tx_pre_port"
+}
+
 # Test candidate bind + actual query with the exact selected generation, and
 # no native exposure: the spare listener binds loopback and never receives
 # a native binding. The persisted plan is tested without writing approval.
@@ -881,20 +939,16 @@ media_tx_preflight_attempt() {
     grep -Eq "[:#]$tx_pre_port([^0-9]|$)" "$WORK/config" "$live_file"
     # No match is 1; a read error is not proof of no configured destination.
     [ "$?" = 1 ] || return 1
-    if present "$tx_pre_pid"; then
-        if media_tx_identity "$tx_pre_pid" "$MEDIA_EXE" "$tx_candidate"; then
-            media_tx_stop "$tx_pre_pid" "$MEDIA_EXE" "$tx_candidate" || return 1
-        fi
-        ! media_record_live "$tx_pre_pid" || return 1
-        media_port_owned "$tx_pre_port" || return 1
-        rm -f "$tx_pre_pid"
-    fi
-    media_port_owned "$tx_pre_port" || return 1
+    media_tx_clear_preflight "$tx_candidate" || return 1
     set -- "$BIN" serve -tunnel "$DEVICE" -port "$tx_pre_port" -address 127.0.0.1
     if [ -n "$MEDIA_SCOPE" ]; then set -- "$@" -scope "$MEDIA_SCOPE"; fi
     if [ "$tx_doh" != off ]; then
         set -- "$@" -service-intents "$DOH_INTENTS" -service-catalog "$DOH_CATALOG" -service-inventory "$DOH_INVENTORY"
-        if [ "$pre_mode" = wait ]; then
+        if [ "$pre_mode" = selected ]; then
+            private_dir "$MEDIA_RUN/preflight-approval" || return 1
+            rm -f "$MEDIA_RUN/preflight-approval/doh-approved" "$MEDIA_RUN/preflight-approval/doh-applied" "$MEDIA_RUN/preflight-approval/doh-hold" "$MEDIA_RUN/preflight-approval/doh-vpn-approved" "$MEDIA_RUN/preflight-approval/doh-dns-fallback" || return 1
+            set -- "$@" -service-approval-dir "$MEDIA_RUN/preflight-approval" -service-hold-until-approval
+        elif [ "$pre_mode" = wait ]; then
             private_dir "$MEDIA_RUN/preflight-approval" &&
                 ! present "$MEDIA_RUN/preflight-approval/doh-approved" &&
                 ! present "$MEDIA_RUN/preflight-approval/doh-applied" || return 1
@@ -904,7 +958,7 @@ media_tx_preflight_attempt() {
     if [ "$MEDIA_FILTER_GENERATION" != off ]; then
         set -- "$@" -filter-store "$FILTER_STORE" -filter-generation "$MEDIA_FILTER_GENERATION" -filter-pilot-consent
     fi
-    if [ "$MEDIA_FILTER_GENERATION" != off ] || [ "$pre_mode" = wait ]; then
+    if [ "$MEDIA_FILTER_GENERATION" != off ] || [ "$pre_mode" = wait ] || [ "$pre_mode" = selected ]; then
         private_dir "$MEDIA_RUN/preflight-metrics" || return 1
         set -- "$@" -filter-stats-dir "$MEDIA_RUN/preflight-metrics"
     fi
@@ -916,7 +970,26 @@ media_tx_preflight_attempt() {
         if media_tx_identity "$tx_pre_pid" "$MEDIA_EXE" "$tx_candidate" &&
            media_port_owned "$tx_pre_port" "$tx_pid" &&
            "$BIN" health -port "$tx_pre_port" -address 127.0.0.1 -forwarding >/dev/null 2>&1; then
-            if [ "$pre_mode" = wait ]; then
+            if [ "$pre_mode" = selected ]; then
+                pre_pid=$tx_pid; pre_start=$tx_start
+                pre_approval="$MEDIA_RUN/preflight-approval"
+                pre_stamp=$(date +%s) || break
+                pre_file=$(mktemp "$pre_approval/.approve.XXXXXX") || break
+                printf '%s %s %s %s\n' "$pre_pid" "$pre_start" "$pre_stamp" "$tx_doh" > "$pre_file" &&
+                    mv -f "$pre_file" "$pre_approval/doh-approved" || { rm -f "$pre_file"; break; }
+                # The product writes applied only after the exact dynamic plan
+                # verifies every selected endpoint. No VPN fallback lease here.
+                for pre_ack_wait in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+                    media_tx_identity "$tx_pre_pid" "$MEDIA_EXE" "$tx_candidate" &&
+                        media_port_owned "$tx_pre_port" "$tx_pid" || break
+                    if media_tx_exact_ack "$pre_approval/doh-applied" "$pre_pid" "$pre_start" "$tx_doh"; then
+                        if media_probe -port "$tx_pre_port" -address 127.0.0.1; then tx_good=1; fi
+                        break
+                    fi
+                    sleep 1
+                done
+                rm -f "$pre_approval/doh-approved"
+            elif [ "$pre_mode" = wait ]; then
                 if media_scope_health "$MEDIA_RUN/preflight-metrics" &&
                    [ "$scope_observation" = policy_wait ]; then tx_good=1; fi
             elif media_probe -port "$tx_pre_port" -address 127.0.0.1; then
@@ -924,6 +997,11 @@ media_tx_preflight_attempt() {
             elif [ "$MEDIA_FILTER_GENERATION" != off ] &&
                  media_scope_health "$MEDIA_RUN/preflight-metrics"; then
                 case "$scope_observation" in policy_blocked_qname|policy_blocked_cname) tx_good=1 ;; esac
+            fi
+            if [ "$tx_good" = 1 ] && [ "$MEDIA_FILTER_GENERATION" != off ]; then
+                media_tx_identity "$tx_pre_pid" "$MEDIA_EXE" "$tx_candidate" &&
+                    media_port_owned "$tx_pre_port" "$tx_pid" &&
+                    media_tx_filter_receipt "$BIN" "$tx_pid" "$tx_start" "127.0.0.1:$tx_pre_port" "$MEDIA_RUN/preflight-metrics" || tx_good=0
             fi
             break
         fi
@@ -934,9 +1012,17 @@ media_tx_preflight_attempt() {
     ! media_record_live "$tx_pre_pid" || return 1
     media_port_owned "$tx_pre_port" || return 1
     rm -f "$tx_pre_pid"
+    if [ "$pre_mode" = selected ]; then
+        rm -f "$MEDIA_RUN/preflight-approval/doh-approved" "$MEDIA_RUN/preflight-approval/doh-applied" "$MEDIA_RUN/preflight-approval/doh-hold" || return 1
+    fi
     [ "$tx_good" = 1 ]
 }
 media_tx_preflight() {
+    # Never retire an active selected prior generation on WAIT-only proof.
+    if media_digest_401 "$tx_old" && [ "$tx_doh" != off ]; then
+        media_tx_preflight_attempt selected
+        return $?
+    fi
     media_tx_preflight_attempt normal && return 0
     [ "$tx_doh" != off ] && media_doh_wait_only || return 1
     # Deliberately unavailable selected WAIT is valid configuration. Test the
@@ -949,11 +1035,12 @@ media_tx_preflight() {
 # executable, never an arbitrary proc image, and never written over the signed
 # new component. It cannot authorize reverting a selected DoH/filter policy.
 media_tx_prepare() {
-    media_pid && media_exact_3931_binary "/proc/$MEDIA_PID/exe" || return 1
+    media_pid && media_handover_reserve_binary "/proc/$MEDIA_PID/exe" || return 1
     tx_old=$(media_sha "/proc/$MEDIA_PID/exe") || return 1
+    if media_digest_401 "$tx_old"; then media_tx_modern_policy || return 1; fi
     tx_old_pid="$MEDIA_PID $media_start_time"
     if present "$tx_reserve"; then
-        owned_file "$tx_reserve" && media_exact_3931_binary "$tx_reserve" &&
+        owned_file "$tx_reserve" && media_handover_reserve_binary "$tx_reserve" &&
             [ "$(media_sha "$tx_reserve")" = "$tx_old" ] || return 1
     else
         old_copy=$(mktemp "$STATE/.legacy.XXXXXX") || return 1
@@ -991,17 +1078,85 @@ media_tx_sync() {
     [ "$sync_rc" = 0 ]
 }
 
-media_tx_read_base() {
+# Validate the immutable journal frame independently of the installed
+# candidate: a later signed update may atomically replace that candidate.
+media_tx_read_record() {
     owned_file "$tx_journal" && owned_file "$tx_reserve" &&
         [ "$(wc -c < "$tx_journal")" -le 400 ] &&
         [ "$(tail -c 1 "$tx_journal" | wc -l)" = 1 ] &&
-        media_exact_3931_binary "$tx_reserve" || return 1
+        media_handover_reserve_binary "$tx_reserve" || return 1
     tx_old=$(media_sha "$tx_reserve") || return 1
-    awk 'function digest(s){return s=="off" || (length(s)==64 && s!~/[^0-9a-f]/)}
+    awk 'function hex(s){return length(s)==64 && s!~/[^0-9a-f]/}
+        function digest(s){return s=="off" || hex(s)}
+        NR>=2 && NR<=4 && !hex($0){bad=1}
         NR==5 && (NF!=2 || !digest($1)||!digest($2)||$0!=$1 " " $2){bad=1}
         END{exit bad||NR!=5}' "$tx_journal" || return 1
-    [ "$(sed -n '1,4p' "$tx_journal")" = "$(printf 'VWARD_DNS_HANDOVER_V1\n%s\n%s\n%s' "$MEDIA_SCOPE_SHA" "$tx_candidate" "$tx_old")" ]
+    [ "$(sed -n '1,2p' "$tx_journal")" = "$(printf 'VWARD_DNS_HANDOVER_V1\n%s' "$MEDIA_SCOPE_SHA")" ] &&
+        [ "$(sed -n '4p' "$tx_journal")" = "$tx_old" ] || return 1
+    tx_previous_candidate=$(sed -n '3p' "$tx_journal")
 }
+media_tx_read_base() {
+    media_tx_read_record && [ "$tx_previous_candidate" = "$tx_candidate" ]
+}
+
+# A new signed installation may supersede an incomplete same-policy
+# handover only while the exact old resolver still owns its socket.
+# Do not retire anything here. Keep the reserve, scope and backoff intact;
+# the new candidate must still pass the normal spare and native path proofs.
+media_tx_repin() {
+    media_tx_read_record && [ "$tx_previous_candidate" != "$tx_candidate" ] &&
+        [ "$(sed -n '5p' "$tx_journal")" = "$tx_policy" ] &&
+        media_pid && ! media_current_pid &&
+        media_handover_reserve_binary "/proc/$MEDIA_PID/exe" &&
+        [ "$(media_sha "/proc/$MEDIA_PID/exe")" = "$tx_old" ] &&
+        media_port_owned "$PORT" "$MEDIA_PID" && media_tx_listener_argv "$MEDIA_PID" || return 1
+    if media_digest_401 "$tx_old"; then
+        media_tx_modern_policy || return 1
+    else
+        [ "$tx_policy" = 'off off' ] && media_old_policy_safe &&
+            ! present "$MEDIA_RUN/doh-hold" && ! present "$MEDIA_RUN/doh-applied" || return 1
+    fi
+    repin_policy=$tx_policy
+    repin_pid="$MEDIA_PID $media_start_time"
+    repin_previous=$tx_previous_candidate
+    repin_old=$tx_old
+    # A prior updater might have died with the previous candidate's spare
+    # loopback listener alive. Its exact old journal digest, PID and exclusive
+    # socket are sufficient to retire only that spare, never an unknown owner.
+    # The complete native images were read by media_tx_scope above.
+    [ -r "$WORK/config" ] && [ -n "${live_file:-}" ] && [ -r "$live_file" ] || return 1
+    grep -Eq "[:#]$tx_pre_port([^0-9]|$)" "$WORK/config" "$live_file"
+    [ "$?" = 1 ] || return 1
+    media_tx_clear_preflight "$repin_previous" "$tx_candidate" || return 1
+    media_tx_policy && [ "$tx_policy" = "$repin_policy" ] &&
+        media_tx_scope && media_tx_read_record &&
+        [ "$tx_previous_candidate" = "$repin_previous" ] && [ "$tx_old" = "$repin_old" ] &&
+        [ "$(sed -n '5p' "$tx_journal")" = "$repin_policy" ] &&
+        [ "$(media_sha "$BIN")" = "$tx_candidate" ] &&
+        media_pid && [ "$MEDIA_PID $media_start_time" = "$repin_pid" ] &&
+        media_port_owned "$PORT" "$MEDIA_PID" && media_tx_listener_argv "$MEDIA_PID" || return 1
+    if media_digest_401 "$tx_old"; then media_tx_modern_policy || return 1; fi
+    media_tx_write
+}
+
+media_tx_repin_absent() {
+    media_tx_read_record && media_digest_401 "$tx_old" &&
+        [ "$(sed -n '5p' "$tx_journal")" = "$tx_policy" ] &&
+        [ "$tx_previous_candidate" != "$tx_candidate" ] &&
+        ! present "$MEDIA_RUN/pid" && media_port_owned "$PORT" &&
+        ! present "$tx_pre_pid" && media_port_owned "$tx_pre_port" || return 1
+    absent_old=$tx_old; absent_previous=$tx_previous_candidate; absent_policy=$tx_policy
+    media_tx_policy && [ "$tx_policy" = "$absent_policy" ] &&
+        media_tx_scope && media_tx_read_record &&
+        [ "$tx_old $tx_previous_candidate" = "$absent_old $absent_previous" ] &&
+        [ "$(sed -n '5p' "$tx_journal")" = "$absent_policy" ] &&
+        [ "$(media_sha "$BIN")" = "$tx_candidate" ] &&
+        ! present "$MEDIA_RUN/pid" && media_port_owned "$PORT" &&
+        ! present "$tx_pre_pid" && media_port_owned "$tx_pre_port" || return 1
+    media_tx_write
+}
+
+
 media_tx_read() {
     media_tx_read_base || return 1
     printf 'VWARD_DNS_HANDOVER_V1\n%s\n%s\n%s\n%s\n' "$MEDIA_SCOPE_SHA" "$tx_candidate" "$tx_old" "$tx_policy" > "$WORK/handover-expected" &&
@@ -1012,8 +1167,15 @@ media_tx_rollback() {
     # Old code must never be relaunched against active or unknown selections.
     # No rollback if actual DoH became effective, scope/identity changed, or
     # a new user selection appeared after the preflight.
-    media_old_policy_safe && ! present "$MEDIA_RUN/doh-hold" && ! present "$MEDIA_RUN/doh-applied" &&
-        [ "$tx_policy" = 'off off' ] && media_tx_scope && media_tx_read || return 1
+    media_old_policy_safe && [ "$tx_policy" = 'off off' ] && media_tx_scope && media_tx_read || return 1
+    if media_digest_401 "$tx_old"; then
+        # The modern reserve was admitted only with actual ordinary proof.
+        # A current candidate may have written a restart guard acknowledging
+        # that same empty plan. Unknown or selected receipts remain HOLD.
+        media_tx_modern_receipts_off 0 || return 1
+    else
+        ! present "$MEDIA_RUN/doh-hold" && ! present "$MEDIA_RUN/doh-applied" || return 1
+    fi
     if media_current_pid; then
         media_port_owned "$PORT" "$MEDIA_PID" &&
             media_tx_stop "$MEDIA_RUN/pid" "$MEDIA_EXE" "$tx_candidate" || return 1
@@ -1056,6 +1218,251 @@ media_tx_listener_argv() {
     ' "$WORK/handover-argv"
 }
 
+# Empty intent and off filter on disk are necessary but not sufficient
+# when the previous generation could have a dynamically selected DoH plan.
+# A guard/ack must be a complete receipt for exactly that empty selection;
+# live proof furthermore pins the ack/approval to the exact previous PID.
+media_tx_modern_receipts_off() {
+    modern_require_pid=$1
+    modern_off=
+    # A previous suspended or selected fallback observation cannot prove
+    # ordinary policy merely because its persisted intent is now empty.
+    ! present "$MEDIA_RUN/doh-wait-proof" && ! present "$MEDIA_RUN/doh-dns-fallback" || return 1
+    if present "$MEDIA_RUN/doh-hold"; then
+        owned_file "$MEDIA_RUN/doh-hold" && [ "$(wc -c < "$MEDIA_RUN/doh-hold")" = 5 ] &&
+            [ "$(wc -l < "$MEDIA_RUN/doh-hold")" = 1 ] && [ "$(cat "$MEDIA_RUN/doh-hold")" = hold ] || return 1
+        [ "$modern_require_pid" = 0 ] || present "$MEDIA_RUN/doh-applied" || return 1
+    fi
+    if present "$MEDIA_RUN/doh-applied" || present "$MEDIA_RUN/doh-approved" || present "$MEDIA_RUN/doh-vpn-approved"; then
+        [ -n "$MEDIA_SCOPE" ] || return 1
+        modern_off=$("$BIN" doh-pilot-selection -scope "$MEDIA_SCOPE" -service-intents "$DOH_INTENTS" -service-catalog "$DOH_CATALOG" -service-inventory "$DOH_INVENTORY" 2>/dev/null) || return 1
+        case "$modern_off" in ''|*[!0-9a-f]*) return 1 ;; esac
+        [ "${#modern_off}" = 64 ] || return 1
+    fi
+    if present "$MEDIA_RUN/doh-applied"; then
+        owned_file "$MEDIA_RUN/doh-applied" && [ "$(wc -c < "$MEDIA_RUN/doh-applied")" -le 160 ] &&
+            [ "$(wc -l < "$MEDIA_RUN/doh-applied")" = 1 ] &&
+            read -r modern_pid modern_start modern_digest modern_extra < "$MEDIA_RUN/doh-applied" &&
+            [ "$modern_digest" = "$modern_off" ] && [ -z "$modern_extra" ] &&
+            [ "$(cat "$MEDIA_RUN/doh-applied")" = "$modern_pid $modern_start $modern_digest" ] || return 1
+        for modern_number in "$modern_pid" "$modern_start"; do
+            case "$modern_number" in ''|*[!0-9]*) return 1 ;; esac
+        done
+        [ "$modern_require_pid" = 0 ] || [ "$modern_pid $modern_start" = "$MEDIA_PID $media_start_time" ] || return 1
+    fi
+    if present "$MEDIA_RUN/doh-approved"; then
+        owned_file "$MEDIA_RUN/doh-approved" && [ "$(wc -c < "$MEDIA_RUN/doh-approved")" -le 160 ] &&
+            [ "$(wc -l < "$MEDIA_RUN/doh-approved")" = 1 ] &&
+            read -r modern_pid modern_start modern_stamp modern_digest modern_extra < "$MEDIA_RUN/doh-approved" &&
+            [ "$modern_digest" = "$modern_off" ] && [ -z "$modern_extra" ] &&
+            [ "$(cat "$MEDIA_RUN/doh-approved")" = "$modern_pid $modern_start $modern_stamp $modern_digest" ] || return 1
+        for modern_number in "$modern_pid" "$modern_start" "$modern_stamp"; do
+            case "$modern_number" in ''|*[!0-9]*) return 1 ;; esac
+        done
+        [ "$modern_require_pid" = 0 ] || [ "$modern_pid $modern_start" = "$MEDIA_PID $media_start_time" ] || return 1
+    fi
+    if present "$MEDIA_RUN/doh-vpn-approved"; then
+        owned_file "$MEDIA_RUN/doh-vpn-approved" && [ "$(wc -c < "$MEDIA_RUN/doh-vpn-approved")" -le 240 ] &&
+            [ "$(wc -l < "$MEDIA_RUN/doh-vpn-approved")" = 1 ] &&
+            read -r modern_pid modern_start modern_stamp modern_digest modern_device modern_index modern_scope modern_extra < "$MEDIA_RUN/doh-vpn-approved" &&
+            [ "$modern_digest" = "$modern_off" ] && [ -z "$modern_extra" ] &&
+            [ "$modern_device $modern_index $modern_scope" = "$DEVICE $MEDIA_INTERFACE $MEDIA_SCOPE_SHA" ] &&
+            [ "$(cat "$MEDIA_RUN/doh-vpn-approved")" = "$modern_pid $modern_start $modern_stamp $modern_digest $modern_device $modern_index $modern_scope" ] || return 1
+        for modern_number in "$modern_pid" "$modern_start" "$modern_stamp" "$modern_index"; do
+            case "$modern_number" in ''|*[!0-9]*) return 1 ;; esac
+        done
+        [ "$modern_require_pid" = 0 ] || [ "$modern_pid $modern_start" = "$MEDIA_PID $media_start_time" ] || return 1
+    fi
+}
+
+media_tx_modern_ordinary() {
+    [ "$tx_policy" = 'off off' ] && media_old_policy_safe &&
+        media_tx_listener_argv "$MEDIA_PID" && media_port_owned "$PORT" "$MEDIA_PID" || return 1
+    # Admit only the known ordinary launch grammar. A static service plan,
+    # explicit filter, direct-policy binding, or any unknown flag is HOLD.
+    modern_mode=$(awk -v auto="${VWARD_DNS_AUTO_ROLE:-0}" -v intents="$DOH_INTENTS" -v catalog="$DOH_CATALOG" -v inventory="$DOH_INVENTORY" -v approval="$MEDIA_RUN" '
+        NR<=2{next}
+        pending!=""{if($0=="")bad=1; v[pending]=$0; pending=""; next}
+        {
+            if($0=="-service-hold-until-approval"){if(++seen[$0]!=1)bad=1; hold=1;next}
+            if($0!~/^-(tunnel|port|address|scope|service-intents|service-catalog|service-inventory|service-approval-dir)$/){bad=1;next}
+            if(++seen[$0]!=1)bad=1
+            pending=$0
+        }
+        END {
+            if(bad||pending!="")exit 1
+            n=seen["-service-intents"]+seen["-service-catalog"]+seen["-service-inventory"]+seen["-service-approval-dir"]
+            if(n==0){if(hold)exit 1; print "plain"; exit}
+            if(n!=4||auto!="1"||v["-service-intents"]!=intents||v["-service-catalog"]!=catalog||v["-service-inventory"]!=inventory||v["-service-approval-dir"]!=approval)exit 1
+            print hold?"dynamic_hold":"dynamic"
+        }' "$WORK/handover-argv") || return 1
+    case "$modern_mode" in
+        plain)
+            # A proven reserve created by this ordinary journal may retain a
+            # stale off receipt from the preceding candidate, not an active
+            # policy. An unrelated plain process cannot claim that exception.
+            if present "$MEDIA_RUN/doh-hold" || present "$MEDIA_RUN/doh-applied" || present "$MEDIA_RUN/doh-approved" ||
+               present "$MEDIA_RUN/doh-vpn-approved" || present "$MEDIA_RUN/doh-wait-proof" || present "$MEDIA_RUN/doh-dns-fallback"; then
+                [ "/proc/$MEDIA_PID/exe" -ef "$tx_reserve" ] &&
+                    media_tx_read_record && [ "$(sed -n '5p' "$tx_journal")" = 'off off' ] &&
+                    media_tx_modern_receipts_off 0 || return 1
+            fi ;;
+        dynamic|dynamic_hold)
+            # Exact 40.1 media_listener writes this record for every dynamic
+            # auto process, even with no DoH assignments. The plain scoped
+            # media listener and a verified ordinary reserve never require it.
+            owned_file "$MEDIA_RUN/doh-capable" &&
+                [ "$(wc -c < "$MEDIA_RUN/doh-capable")" -le 512 ] &&
+                [ "$(wc -l < "$MEDIA_RUN/doh-capable")" = 1 ] &&
+                [ "$(cat "$MEDIA_RUN/doh-capable")" = "$MEDIA_PID $media_start_time $DOH_INVENTORY" ] || return 1
+            [ "$modern_mode" != dynamic_hold ] || present "$MEDIA_RUN/doh-applied" || return 1
+            media_tx_modern_receipts_off 1 || return 1 ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+# A selected previous-generation listener needs evidence of the *effective*
+# plan, not merely persisted intent. Invoke the old exact inode for its
+# authenticated metrics because the newer binary cannot authenticate an
+# old-inode metrics receipt. The old scope argument may point at an expired
+# work directory; the durable owned native scope is independently re-read.
+media_tx_filter_receipt() {
+    fr_exe=$1; fr_pid=$2; fr_start=$3; fr_ep=$4; fr_dir=$5
+    fr_receipt=$fr_dir/filter-receipt
+    owned_file "$fr_receipt" && [ "$(wc -c < "$fr_receipt")" -le 512 ] &&
+        jq -e --arg pid "$fr_pid" --arg start "$fr_start" --arg ep "$fr_ep" '
+            ((.PID|tostring)==$pid) and .Start==$start and .Endpoint==$ep' "$fr_receipt" >/dev/null 2>&1 || return 1
+    "$fr_exe" filter-report -stats-dir "$fr_dir" > "$WORK/handover-generation-stats" 2>/dev/null &&
+        jq -e --arg gen "$MEDIA_FILTER_GENERATION" '
+            .scope=="scoped_listener" and .enabled==true and .generation==$gen
+        ' "$WORK/handover-generation-stats" >/dev/null 2>&1
+}
+
+media_tx_exact_ack() {
+    ack_file=$1; ack_pid=$2; ack_start=$3; ack_selection=$4
+    owned_file "$ack_file" && [ "$(wc -c < "$ack_file")" -le 160 ] &&
+        [ "$(wc -l < "$ack_file")" = 1 ] &&
+        [ "$(cat "$ack_file")" = "$ack_pid $ack_start $ack_selection" ]
+}
+
+media_tx_modern_selected_observation() {
+    if present "$MEDIA_RUN/doh-wait-proof"; then
+        # A previous WAIT can leave a runtime receipt even after the same
+        # process has an exact applied ACK. Accept only canonical identity,
+        # scope and selection from that *same* process; no other wait proof.
+        owned_file "$MEDIA_RUN/doh-wait-proof" &&
+            [ "$(wc -c < "$MEDIA_RUN/doh-wait-proof")" -le 256 ] &&
+            [ "$(wc -l < "$MEDIA_RUN/doh-wait-proof")" = 1 ] &&
+            read -r wpid wstart windex wchecked wscope wselection wextra < "$MEDIA_RUN/doh-wait-proof" &&
+            [ "$wpid $wstart $windex $wscope $wselection" = "$MEDIA_PID $media_start_time $MEDIA_INTERFACE $MEDIA_SCOPE_SHA $tx_doh" ] &&
+            [ -z "$wextra" ] &&
+            [ "$(cat "$MEDIA_RUN/doh-wait-proof")" = "$wpid $wstart $windex $wchecked $wscope $wselection" ] || return 1
+        case "$wchecked" in ''|*[!0-9]*) return 1 ;; esac
+    fi
+    if present "$MEDIA_RUN/doh-dns-fallback"; then
+        fback="$MEDIA_RUN/doh-dns-fallback"
+        owned_file "$fback" && [ "$(wc -c < "$fback")" -le 8192 ] &&
+            jq -e --arg pid "$MEDIA_PID" --arg start "$media_start_time" --arg sel "$tx_doh" --arg scope "$MEDIA_SCOPE_SHA" '
+                (.pid|tostring)==$pid and .start==$start and .selection==$sel and .scope_digest==$scope and
+                .scope=="existing_bound_vpn_dns_only" and .native_route_changed==false and
+                (.states|type)=="object" and (.states|length)>0 and all(.states[]; .=="doh") and
+                (.services==null or .services==[])
+            ' "$fback" >/dev/null 2>&1 || return 1
+        # Old exact executable verifies its own PID, selection, lease expiry
+        # and actual point-to-point interface. Never trust raw JSON alone.
+        "/proc/$MEDIA_PID/exe" doh-fallback-status -approval-dir "$MEDIA_RUN" \
+            -service-intents "$DOH_INTENTS" -service-catalog "$DOH_CATALOG" -service-inventory "$DOH_INVENTORY" \
+            > "$WORK/handover-fallback" 2>/dev/null &&
+            jq -e '.observed==true and .scope=="existing_bound_vpn_dns_only" and .native_route_changed==false and
+                (.states|type)=="object" and (.states|length)>0 and all(.states[]; .=="doh") and
+                (.services==null or .services==[])' "$WORK/handover-fallback" >/dev/null 2>&1 || return 1
+    fi
+}
+
+
+media_tx_modern_selected() {
+    [ "$tx_policy" != 'off off' ] &&
+        media_pid && media_exact_401_binary "/proc/$MEDIA_PID/exe" &&
+        media_tx_listener_argv "$MEDIA_PID" && media_port_owned "$PORT" "$MEDIA_PID" || return 1
+    selected_pid="$MEDIA_PID $media_start_time"
+    if [ -n "$MEDIA_SCOPE" ]; then
+        selected_scope_arg=$(awk 'previous=="-scope" {print} {previous=$0}' "$WORK/handover-argv")
+        case "$selected_scope_arg" in "$ROOT"/tmp/vward-dns-pilot.*/canonical-scope) ;; *) return 1 ;; esac
+        if present "$selected_scope_arg"; then
+            owned_file "$selected_scope_arg" && cmp -s "$selected_scope_arg" "$MEDIA_SCOPE" || return 1
+        fi
+    fi
+    # Exact launch grammar: no duplicate/surplus/unknown flags; only the
+    # dynamic scoped plan, explicit consent generation and private metrics.
+    awk -v auto="${VWARD_DNS_AUTO_ROLE:-0}" -v scope="$MEDIA_SCOPE" \
+        -v intents="$DOH_INTENTS" -v catalog="$DOH_CATALOG" -v inventory="$DOH_INVENTORY" \
+        -v approval="$MEDIA_RUN" -v metrics="$MEDIA_RUN/filter-metrics" \
+        -v store="$FILTER_STORE" -v gen="$MEDIA_FILTER_GENERATION" -v doh="$tx_doh" '
+        NR<=2{next}
+        pending!=""{if($0=="")bad=1; v[pending]=$0; pending=""; next}
+        {
+            if($0~/^-(service-hold-until-approval|filter-pilot-consent)$/){if(++seen[$0]!=1)bad=1;next}
+            if($0!~/^-(tunnel|port|address|scope|service-intents|service-catalog|service-inventory|service-approval-dir|filter-store|filter-generation|filter-stats-dir)$/){bad=1;next}
+            if(++seen[$0]!=1)bad=1
+            pending=$0
+        }
+        END {
+            if(bad||pending!="")exit 1
+            n=seen["-service-intents"]+seen["-service-catalog"]+seen["-service-inventory"]+seen["-service-approval-dir"]
+            if(n!=0 && (n!=4||auto!="1"||scope==""||v["-service-intents"]!=intents||v["-service-catalog"]!=catalog||v["-service-inventory"]!=inventory||v["-service-approval-dir"]!=approval))exit 1
+            if(doh!="off"&&n!=4)exit 1
+            if(n==0&&seen["-service-hold-until-approval"])exit 1
+            if(gen!="off"&&(seen["-filter-pilot-consent"]!=1||v["-filter-store"]!=store||v["-filter-generation"]!=gen||v["-filter-stats-dir"]!=metrics))exit 1
+            if(gen=="off"&&(seen["-filter-pilot-consent"]||seen["-filter-store"]||seen["-filter-generation"]))exit 1
+            if(seen["-filter-stats-dir"]&&v["-filter-stats-dir"]!=metrics)exit 1
+        }' "$WORK/handover-argv" || return 1
+    if [ "$MEDIA_FILTER_GENERATION" != off ]; then
+        media_tx_filter_receipt "/proc/$MEDIA_PID/exe" "$MEDIA_PID" "$media_start_time" "$PILOT_ADDRESS:$PORT" "$MEDIA_RUN/filter-metrics" || return 1
+    fi
+    if grep -qx -- -service-intents "$WORK/handover-argv"; then
+        owned_file "$MEDIA_RUN/doh-capable" &&
+            [ "$(wc -c < "$MEDIA_RUN/doh-capable")" -le 512 ] &&
+            [ "$(wc -l < "$MEDIA_RUN/doh-capable")" = 1 ] &&
+            [ "$(cat "$MEDIA_RUN/doh-capable")" = "$MEDIA_PID $media_start_time $DOH_INVENTORY" ] || return 1
+        if [ "$tx_doh" = off ]; then
+            media_tx_modern_receipts_off 1 || return 1
+        else
+            # A stale/suspended/fallback selection is not proof of the active
+            # selected DNS. No previous approval is copied to the candidate.
+            owned_file "$MEDIA_RUN/doh-hold" &&
+                [ "$(wc -c < "$MEDIA_RUN/doh-hold")" = 5 ] &&
+                [ "$(cat "$MEDIA_RUN/doh-hold")" = hold ] &&
+                media_tx_exact_ack "$MEDIA_RUN/doh-applied" "$MEDIA_PID" "$media_start_time" "$tx_doh" &&
+                media_tx_modern_selected_observation || return 1
+            if present "$MEDIA_RUN/doh-vpn-approved"; then
+                owned_file "$MEDIA_RUN/doh-vpn-approved" &&
+                    [ "$(wc -c < "$MEDIA_RUN/doh-vpn-approved")" -le 240 ] &&
+                    [ "$(wc -l < "$MEDIA_RUN/doh-vpn-approved")" = 1 ] &&
+                    read -r spid sstart stamp sdigest sdev sindex sscope extra < "$MEDIA_RUN/doh-vpn-approved" &&
+                    [ "$spid $sstart $sdigest $sdev $sindex $sscope" = "$MEDIA_PID $media_start_time $tx_doh $DEVICE $MEDIA_INTERFACE $MEDIA_SCOPE_SHA" ] &&
+                    [ -z "$extra" ] &&
+                    [ "$(cat "$MEDIA_RUN/doh-vpn-approved")" = "$spid $sstart $stamp $sdigest $sdev $sindex $sscope" ] || return 1
+                case "$stamp" in ''|*[!0-9]*) return 1 ;; esac
+            fi
+        fi
+    else
+        [ "$tx_doh" = off ] &&
+            ! present "$MEDIA_RUN/doh-hold" && ! present "$MEDIA_RUN/doh-applied" &&
+            ! present "$MEDIA_RUN/doh-vpn-approved" && ! present "$MEDIA_RUN/doh-wait-proof" &&
+            ! present "$MEDIA_RUN/doh-dns-fallback" || return 1
+    fi
+    media_pid && [ "$MEDIA_PID $media_start_time" = "$selected_pid" ] &&
+        media_exact_401_binary "/proc/$MEDIA_PID/exe" && media_port_owned "$PORT" "$MEDIA_PID"
+}
+
+media_tx_modern_policy() {
+    if [ "$tx_policy" = 'off off' ]; then media_tx_modern_ordinary
+    else media_tx_modern_selected
+    fi
+}
+
+
 media_tx_filter_applied() {
     media_current_pid || return 1
     media_tx_listener_argv "$MEDIA_PID" || return 1
@@ -1073,8 +1480,7 @@ media_tx_filter_applied() {
     owned_file "$receipt" && [ "$(wc -c < "$receipt")" -le 512 ] &&
         jq -e --arg pid "$MEDIA_PID" --arg start "$media_start_time" --arg ep "$PILOT_ADDRESS:$PORT" '
             ((.PID|tostring)==$pid) and .Start==$start and .Endpoint==$ep' "$receipt" >/dev/null 2>&1 || return 1
-    "$BIN" filter-report -stats-dir "$MEDIA_RUN/filter-metrics" > "$WORK/handover-stats" 2>/dev/null &&
-        jq -e '.scope=="scoped_listener" and .enabled==true' "$WORK/handover-stats" >/dev/null 2>&1 &&
+    media_tx_filter_receipt "$BIN" "$MEDIA_PID" "$media_start_time" "$PILOT_ADDRESS:$PORT" "$MEDIA_RUN/filter-metrics" &&
         media_current_pid
 }
 
@@ -1182,8 +1588,9 @@ media_handover() {
     media_tx_journal
     if present "$tx_journal" && media_tx_wait_tick; then return 0; fi
     MEDIA_DOH_SCOPE_PROOF=
+    MEDIA_HANDOVER_REASON=
     if ! present "$tx_journal"; then
-        media_pid && ! media_current_pid && media_exact_3931_binary "/proc/$MEDIA_PID/exe" || return 2
+        media_pid && ! media_current_pid && media_handover_reserve_binary "/proc/$MEDIA_PID/exe" || return 2
     fi
     [ -x "$BIN" ] && ! media_exact_3931_binary "$BIN" || return 1
     tx_candidate=$(media_sha "$BIN") || return 1
@@ -1192,29 +1599,43 @@ media_handover() {
     tx_policy_before=$tx_policy
     MEDIA_DOH_SCOPE_PROOF=$tx_doh
     if present "$tx_journal"; then
+        media_tx_read_record || return 1
+        if media_digest_401 "$tx_old" && [ "$(sed -n '5p' "$tx_journal")" != "$tx_policy" ]; then
+            MEDIA_HANDOVER_REASON=previous_generation_policy_hold
+            return 1
+        fi
         if ! media_tx_read; then
             # The user may change an unaccepted selection, including while
             # the candidate is deliberately waiting. Re-pin only the same
             # immutable candidate/scope/reserve and verified process state.
-            media_tx_read_base || return 1
-            if media_current_pid; then
+            if ! media_tx_read_base; then
+                media_tx_repin || media_tx_repin_absent || return 1
+            elif media_current_pid; then
                 media_port_owned "$PORT" "$MEDIA_PID" && media_tx_filter_applied || return 1
             elif media_pid; then
-                media_exact_3931_binary "/proc/$MEDIA_PID/exe" &&
+                media_handover_reserve_binary "/proc/$MEDIA_PID/exe" &&
                     [ "$(media_sha "/proc/$MEDIA_PID/exe")" = "$tx_old" ] &&
                     media_port_owned "$PORT" "$MEDIA_PID" &&
                     ! present "$MEDIA_RUN/doh-hold" && ! present "$MEDIA_RUN/doh-applied" || return 1
             else
                 ! media_record_live "$MEDIA_RUN/pid" && media_port_owned "$PORT" || return 1
             fi
-            media_tx_write || return 1
+            media_tx_read || media_tx_write || return 1
         fi
     else
+        if media_pid && media_exact_401_binary "/proc/$MEDIA_PID/exe" && ! media_tx_modern_policy; then
+            MEDIA_HANDOVER_REASON=previous_generation_policy_hold
+            return 1
+        fi
         media_tx_prepare || return 1
     fi
     if media_pid && ! media_current_pid; then
         # The old executable may now live in the private verified reserve.
-        media_exact_3931_binary "/proc/$MEDIA_PID/exe" || return 1
+        media_handover_reserve_binary "/proc/$MEDIA_PID/exe" || return 1
+        if media_digest_401 "$tx_old" && ! media_tx_modern_policy; then
+            MEDIA_HANDOVER_REASON=previous_generation_policy_hold
+            return 1
+        fi
         tx_old_exe=$(readlink "/proc/$MEDIA_PID/exe") || return 1
         tx_old_exe=${tx_old_exe% (deleted)}
         tx_old_pid="$MEDIA_PID $media_start_time"
@@ -1237,6 +1658,10 @@ media_handover() {
             media_pid && [ "$MEDIA_PID $media_start_time" = "$tx_old_pid" ] &&
             media_port_owned "$PORT" "$MEDIA_PID" && media_tx_listener_argv "$MEDIA_PID" ||
             return 1
+        if media_digest_401 "$tx_old" && ! media_tx_modern_policy; then
+            MEDIA_HANDOVER_REASON=previous_generation_policy_hold
+            return 1
+        fi
         media_tx_stop "$MEDIA_RUN/pid" "$tx_old_exe" "$tx_old" || return 1
     fi
     if ! media_current_pid; then
@@ -1279,6 +1704,9 @@ media_handover() {
     media_tx_policy && [ "$tx_policy" = "$tx_policy_before" ] &&
         media_tx_scope && media_current_pid &&
         media_port_owned "$PORT" "$MEDIA_PID" && media_tx_filter_applied || return 1
+    if [ "$tx_doh" != off ]; then
+        media_tx_exact_ack "$MEDIA_RUN/doh-applied" "$MEDIA_PID" "$media_start_time" "$tx_doh" || return 1
+    fi
     rm -f "$tx_journal" "$tx_reserve" "$MEDIA_RUN/handover-backoff" "$MEDIA_RUN/handover-wait" || return 1
     if [ "$MEDIA_STATUS" = policy_blocked ]; then
         echo "result=legacy_dns_handover_policy_blocked"
@@ -1312,7 +1740,7 @@ media_reconcile() {
     case "$media_handover_rc" in
         0) return 0 ;;
         2) ;;
-        *) fail legacy_dns_handover_pending ;;
+        *) fail "${MEDIA_HANDOVER_REASON:-legacy_dns_handover_pending}" ;;
     esac
     if media_doh_wait_tick; then return 0; fi
     # Renew scoped fallback admission even during DoH failure, before
@@ -1398,6 +1826,40 @@ media_reconcile() {
     echo "result=legacy_dns_preserved"
 }
 
+# Lock/admission failure cannot overwrite the current owner's status or
+# forwarding proof. Keep only a short-lived diagnostic in our private run
+# directory; a fresh verified current generation may still be serving traffic.
+media_mark_deferred() {
+    defer_reason=$1
+    case "$defer_reason" in route_change_busy|updater_busy|auto_sync_busy) ;; *) return 1 ;; esac
+    private_dir "$MEDIA_RUN" || return 1
+    defer_now=$(date +%s) || return 1
+    defer_tmp=$(mktemp "$MEDIA_RUN/.deferred.XXXXXX") || return 1
+    if ! printf '%s %s\n' "$defer_reason" "$defer_now" > "$defer_tmp" ||
+       ! mv -f "$defer_tmp" "$MEDIA_RUN/reconcile-deferred"; then
+        rm -f "$defer_tmp"; return 1
+    fi
+}
+
+media_deferred_reason() {
+    defer_reason=none
+    if owned_file "$MEDIA_RUN/reconcile-deferred" &&
+       read -r defer_value defer_stamp defer_extra < "$MEDIA_RUN/reconcile-deferred" &&
+       [ -z "$defer_extra" ]; then
+        case "$defer_value:$defer_stamp" in
+            route_change_busy:*|updater_busy:*|auto_sync_busy:*)
+                case "$defer_stamp" in ''|*[!0-9]*) ;; *)
+                    if [ "${#defer_stamp}" -le 12 ]; then
+                        defer_now=$(date +%s) || defer_now=0
+                        if [ "$defer_now" -ge "$defer_stamp" ] &&
+                           [ "$((defer_now-defer_stamp))" -lt 180 ]; then defer_reason=$defer_value; fi
+                    fi ;;
+                esac ;;
+        esac
+    fi
+    printf '%s\n' "$defer_reason"
+}
+
 # Reconcile a separate scope. A nested invocation uses the existing
 # guarded DNS controller, with its own port, PID and recovery record.
 auto_sync() {
@@ -1412,9 +1874,16 @@ auto_sync() {
     [ "$1" != auto-suspend ] || fail legacy_dns_migration_required
     [ -r "$ADMISSION" ] || fail admission_library_missing
     . "$ADMISSION"
-    vward_admission_enter dns-auto || exit 1
+    if ! vward_admission_enter dns-auto; then
+        (MEDIA_RUN=$ROOT/tmp/vward-dns-auto; media_mark_deferred updater_busy) || :
+        exit 1
+    fi
     auto_lock=$ROOT/tmp/vward-dns-auto-sync.lock
-    if ! vward_lock_take "$auto_lock"; then vward_admission_leave; exit 0; fi
+    if ! vward_lock_take "$auto_lock"; then
+        (MEDIA_RUN=$ROOT/tmp/vward-dns-auto; media_mark_deferred auto_sync_busy) || :
+        vward_admission_leave
+        exit 0
+    fi
     trap 'vward_lock_release "$auto_lock"; vward_admission_leave' EXIT
     trap 'exit 130' HUP INT TERM
     # The immutable legacy journal, not newly discovered targets or toggles,
@@ -1473,13 +1942,23 @@ media_observed_status() {
                     . "$ADMISSION"
                     if ! media_interface 2>/dev/null; then
                         media_result=waiting_vpn
-                    elif [ "$MEDIA_INTERFACE" = "$status_index" ] && media_pid &&
+                    elif [ "$MEDIA_INTERFACE" = "$status_index" ] && media_current_pid &&
                          [ "$MEDIA_PID $media_start_time" = "$status_pid $status_start" ] && media_answer_fresh; then
                         media_result=preserved
                     fi ;;
                 esac
             fi ;;
-        waiting_vpn|waiting_doh|policy_blocked) ;;
+        waiting_vpn) ;;
+        waiting_doh|policy_blocked)
+            # A policy receipt from the replaced executable is not current.
+            media_select_binary
+            MEDIA_EXE=$(readlink -f "$BIN") || MEDIA_EXE=$BIN
+            if [ ! -r "$ADMISSION" ]; then
+                media_result=recovering
+            else
+                . "$ADMISSION"
+                media_current_pid || media_result=recovering
+            fi ;;
         legacy_dns_migration_required) media_result=migration_required ;;
         dns_auto_route_unverified|media_dns_snapshot_unverified) media_result=route_unverified ;;
         dns_auto_snapshot_changed|media_dns_snapshot_changed) media_result=snapshot_changed ;;
@@ -1487,6 +1966,48 @@ media_observed_status() {
         *) media_result=recovering ;;
     esac
     printf 'state=%s\n' "$media_result"
+}
+
+# Read-only installed-versus-active generation observation. File installation
+# and a previous generation's health record are never forwarding certification.
+# This intentionally does not probe external services or take the route lock,
+# so the full updater may call it while its own admission is held.
+media_generation() {
+    media_select_binary
+    MEDIA_EXE=$(readlink -f "$BIN") || MEDIA_EXE=$BIN
+    generation_installed=0
+    [ -x "$BIN" ] && [ -f "$BIN" ] && generation_installed=1
+    generation=unverified
+    activation=degraded
+    generation_state=$(media_observed_status)
+    generation_state=${generation_state#state=}
+    case "$generation_state" in
+        off) generation=not_required; activation=not_required ;;
+        *)
+            if [ -r "$ADMISSION" ] && [ "$generation_installed" = 1 ]; then
+                . "$ADMISSION"
+                if media_pid; then
+                    generation_pid="$MEDIA_PID $media_start_time"
+                    if media_current_pid; then
+                        generation=current
+                        # Re-read current generation's forwarding receipt and
+                        # verify the identical PID again before claiming active.
+                        if [ "$generation_state" = preserved ] &&
+                           [ "$(media_observed_status)" = state=preserved ] &&
+                           media_current_pid && [ "$MEDIA_PID $media_start_time" = "$generation_pid" ]; then
+                            activation=active
+                        fi
+                    elif media_exact_3931_binary "/proc/$MEDIA_PID/exe"; then
+                        generation=legacy
+                    else
+                        generation=previous
+                    fi
+                fi
+            fi ;;
+    esac
+    generation_deferred=$(media_deferred_reason)
+    printf 'installed=%s\ngeneration=%s\nactivation=%s\nstate=%s\ndeferred=%s\n' \
+        "$generation_installed" "$generation" "$activation" "$generation_state" "$generation_deferred"
 }
 
 [ "$#" = 1 ] || fail usage
@@ -1510,6 +2031,8 @@ case "$1" in
     auto-sync|auto-suspend) auto_sync "$1"; exit $? ;;
     auto-status) auto_status; exit $? ;;
     media-status) media_observed_status; exit $? ;;
+    media-generation) media_generation; exit $? ;;
+    auto-generation) VWARD_DNS_AUTO_ROLE=1 VWARD_DNS_PILOT_STATE="$STATE/auto" "$0" media-generation; exit $? ;;
     media-enable|trial) fail legacy_dns_migration_required ;;
     media-reconcile|media-disable) RECOVERY=$MEDIA_OWNED ;;
     serve|probe|plan|restore|faults) ;;
@@ -1662,11 +2185,18 @@ if [ "$1" = restore ]; then
 fi
 [ -r "$ADMISSION" ] || fail admission_library_missing
 . "$ADMISSION"
-vward_admission_enter dns-pilot || fail updater_busy
-vward_lock_take "$LOCK" || fail route_change_busy
+if ! vward_admission_enter dns-pilot; then
+    [ "$RECOVERY" != "$MEDIA_OWNED" ] || media_mark_deferred updater_busy || :
+    fail updater_busy
+fi
+if ! vward_lock_take "$LOCK"; then
+    [ "$RECOVERY" != "$MEDIA_OWNED" ] || media_mark_deferred route_change_busy || :
+    fail route_change_busy
+fi
 LOCKED=1
 if [ "$RECOVERY" = "$MEDIA_OWNED" ]; then
     private_dir "$MEDIA_RUN" || fail runtime_directory_unverified
+    if owned_file "$MEDIA_RUN/reconcile-deferred"; then rm -f "$MEDIA_RUN/reconcile-deferred"; fi
     ! present "$TRIAL_PENDING" || fail prior_trial_requires_restore
     if present "$RECOVERY"; then private_dir "$STATE" || fail unsafe_state_directory; fi
     MEDIA_EXE=$(readlink -f "$BIN") || MEDIA_EXE=$BIN

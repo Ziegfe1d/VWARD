@@ -303,22 +303,36 @@ func (u *tunnelUpstream) Exchange(request *dns.Msg) (*dns.Msg, error) {
 		return nil, errors.New("tunnel DNS upstream busy")
 	}
 
+	return u.exchangeOrdinary(request)
+}
+
+func retryOrdinaryUDP(response *dns.Msg, err error) bool {
+	return retryableDNSIO(err) ||
+		(err == nil && response != nil && !response.Truncated && response.Rcode == dns.RcodeServerFailure)
+}
+
+// Keep the original total upstream deadline, including both UDP attempts
+// and TCP. Reserve a share for TCP even if both UDP requests are silently
+// dropped. Every attempt uses this upstream's same interface-bound dialer.
+func (u *tunnelUpstream) exchangeOrdinary(request *dns.Msg) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), upstreamTimeout)
 	defer cancel()
 
 	query := request.Copy()
 	query.Id = dns.Id()
-	// Give a lost UDP request one more chance without extending the time
-	// available to this resolver or changing the TCP truncation fallback.
-	first, finishFirst := context.WithTimeout(ctx, upstreamTimeout/2)
+	first, finishFirst := context.WithTimeout(ctx, upstreamTimeout/3)
 	response, err := u.exchange(first, "udp", query)
 	finishFirst()
-	if (retryableDNSIO(err) || (err == nil && !response.Truncated && response.Rcode == dns.RcodeServerFailure)) &&
-		waitRetry(ctx, 100*time.Millisecond) {
+	if retryOrdinaryUDP(response, err) && waitRetry(ctx, 100*time.Millisecond) {
 		query.Id = dns.Id()
-		response, err = u.exchange(ctx, "udp", query)
+		second, finishSecond := context.WithTimeout(ctx, upstreamTimeout/3)
+		response, err = u.exchange(second, "udp", query)
+		finishSecond()
 	}
-	if err == nil && response.Truncated {
+	// A genuine DNS SERVFAIL is still the existing two-UDP retry policy.
+	// Use TCP only for transport loss or truncation, not an explicit reply.
+	if (retryableDNSIO(err) || (err == nil && response.Truncated)) && ctx.Err() == nil {
+		query.Id = dns.Id()
 		response, err = u.exchange(ctx, "tcp", query)
 	}
 	if err != nil {
@@ -383,29 +397,13 @@ func interfaceDialer(device string) dialContext {
 	return dialer.DialContext
 }
 
-// checkDNSPath proves a remote DNS response without the system resolver.
-// Some VPNs filter UDP/53. Report an outage only if TCP also fails.
+// checkDNSPath uses the same bounded ordinary transport as the scoped
+// resolver. It proves an example.com answer, not arbitrary services or HTTPS.
 func checkDNSPath(u *tunnelUpstream) int {
-	udp := probeDNSPath(u, "udp")
-	if udp == 0 {
-		return 0
-	}
-	tcp := probeDNSPath(u, "tcp")
-	if tcp == 0 || (udp == 1 && tcp == 1) {
-		return tcp
-	}
-	return 2
-}
-
-func probeDNSPath(u *tunnelUpstream, transport string) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
 	query := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
-	response, err := u.exchange(ctx, transport, query)
+	response, err := u.exchangeOrdinary(query)
 	if err != nil {
-		var netErr net.Error
-		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, syscall.ENETUNREACH) ||
-			errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ECONNREFUSED) {
+		if retryableDNSIO(err) {
 			return 1
 		}
 		return 2

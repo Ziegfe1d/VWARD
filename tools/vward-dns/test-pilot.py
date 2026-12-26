@@ -91,7 +91,8 @@ if sys.argv[1:] == ["--proof-only"]:
     raise SystemExit(0)
 
 if sys.argv[1:] != ["--legacy-write-suite"]:
-    subprocess.run([sys.executable, str(HERE / "test-pilot-handover.py")], check=True, timeout=600)
+    # The expanded migration matrix runs in sh and ash; individual case deadlines remain bounded.
+    subprocess.run([sys.executable, str(HERE / "test-pilot-handover.py")], check=True, timeout=900)
 
 with tempfile.TemporaryDirectory() as temp:
     fake = Path(temp)

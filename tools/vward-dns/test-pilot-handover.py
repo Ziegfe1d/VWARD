@@ -8,6 +8,8 @@ a test-local copy of the exact pilot admits the old stand-in hash. Production
 code has no executable-authority switch or test escape hatch.
 """
 import hashlib
+import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -46,6 +48,9 @@ C = r'''
 #ifndef OLD
 #define OLD 0
 #endif
+#ifndef MODERN
+#define MODERN 0
+#endif
 static char* arg(int n,char **v,char *s){for(int i=1;i<n-1;i++)if(!strcmp(v[i],s))return v[i+1];return "";}
 static int flag(int n,char **v,char*s){for(int i=1;i<n;i++)if(!strcmp(v[i],s))return 1;return 0;}
 static int knob(const char *n){char p[2048];snprintf(p,sizeof(p),"%s/%s",getenv("FIXTURE"),n);return access(p,F_OK)==0;}
@@ -77,9 +82,12 @@ int main(int argc,char **v){
  int port=atoi(arg(argc,v,"-port"));
  if(!strcmp(v[1],"doh-pilot-selection")){if(OLD)return 1; puts(knob("selection-b")?"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");return 0;}
  if(!strcmp(v[1],"filter-pilot-selection")){if(OLD)return 1;puts(knob("filter-on")?"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":"off");return 0;}
+ if(!strcmp(v[1],"doh-fallback-status")){
+  puts(MODERN&&knob("healthy-fallback-observation")?"{\"observed\":true,\"scope\":\"existing_bound_vpn_dns_only\",\"native_route_changed\":false,\"states\":{\"example\":\"doh\"},\"services\":null}":"{\"observed\":false}");return 0;
+ }
  if(!strcmp(v[1],"filter-report")){
-  char b[256];if(OLD||ask(receipt_port(arg(argc,v,"-stats-dir")),'B',b,sizeof(b)))return 1;
-  printf("{\"scope\":\"scoped_listener\",\"enabled\":true,\"blocked\":%d}\n",atoi(b));return 0;
+  char b[256],g[256];if(OLD||ask(receipt_port(arg(argc,v,"-stats-dir")),'B',b,sizeof(b))||ask(receipt_port(arg(argc,v,"-stats-dir")),'G',g,sizeof(g)))return 1;
+  printf("{\"scope\":\"scoped_listener\",\"enabled\":true,\"blocked\":%d,\"generation\":\"%s\"}\n",atoi(b),g);return 0;
  }
  if(!strcmp(v[1],"scope-health")){
   char b[256];if(ask(receipt_port(arg(argc,v,"-stats-dir")),'S',b,sizeof(b)))return 1;
@@ -115,14 +123,16 @@ int main(int argc,char **v){
    if(select(udp+1,&r,NULL,NULL,&tv)<=0)continue;
    struct sockaddr_in peer;socklen_t len=sizeof(peer);char buf[256];
    if(recvfrom(udp,buf,sizeof(buf)-1,0,(void*)&peer,&len)<=0)continue;
+   if(buf[0]=='Q' && final && knob("live-final-loss"))continue;
    char res[256];
    if(buf[0]=='F'){if(OLD)continue;snprintf(res,sizeof(res),"%u %u 0",count,count);}
    else if(buf[0]=='H')snprintf(res,sizeof(res),"%u %u",count,count);
    else if(buf[0]=='B')snprintf(res,sizeof(res),"%u",blocked);
+   else if(buf[0]=='G')strcpy(res,filtered?arg(argc,v,"-filter-generation"):"off");
    else if(buf[0]=='S')strcpy(res,filtered&&knob("filter-blocked")?"policy_blocked_qname":held?"policy_wait":"allowed");
    else if(filtered&&knob("filter-blocked")){blocked++;strcpy(res,"blocked");}
    else if(held)strcpy(res,"hold");
-   else {count++;snprintf(res,sizeof(res),"%s:%s:%s",OLD?"old":"new",selected?"selected":"ordinary",filtered?"filtered":"unfiltered");}
+   else {count++;snprintf(res,sizeof(res),"%s:%s:%s",OLD?"old":MODERN?"prior":"new",selected?"selected":"ordinary",filtered?"filtered":"unfiltered");}
    sendto(udp,res,strlen(res),0,(void*)&peer,len);
   }
  }
@@ -154,25 +164,79 @@ def query(port, q=b"Q"):
 
 with tempfile.TemporaryDirectory() as W:
     base=Path(W); source=base/"fixture.c";source.write_text(C)
-    old=base/"old";new=base/"new"
-    for path,tag in ((old,1),(new,0)):
-        subprocess.run(["cc","-include","sys/stat.h",f"-DOLD={tag}",str(source),"-o",str(path)],check=True)
+    old=base/"old";new=base/"new";modern=base/"modern"
+    for path,tag,modern_tag in ((old,1,0),(new,0,0),(modern,0,1)):
+        subprocess.run(["cc","-include","sys/stat.h",f"-DOLD={tag}",f"-DMODERN={modern_tag}",str(source),"-o",str(path)],check=True)
     old_digest=hashlib.sha256(old.read_bytes()).hexdigest()
     new_digest=hashlib.sha256(new.read_bytes()).hexdigest()
     # The only fixture substitution: admit one stand-in hash in the old binary allowlist.
     original=(HERE/"pilot.sh").read_text()
     pilot_text=original.replace(OLD_HASH+")",OLD_HASH+"|"+old_digest+")",1)
     assert original!=pilot_text
+    modern_digest=hashlib.sha256(modern.read_bytes()).hexdigest()
+    published401="261ebfb8ae75efe4ce32fd19e76a41f77c308f42f75a06c8480668a5df76ef30"
+    # The archived signed fix.40 inventory has exactly the same four DNS
+    # payloads as fix.40.1. Ensure migration cannot admit arbitrary previous
+    # binary hashes; the test-local substitution is the sole extra identity.
+    pin_manifest=json.loads((ROOT/"tests/updater/fixtures/40/v2.json").read_text())
+    pinned={f["sha256"] for f in pin_manifest["signed"]["files"] if "/vward-dns-linux-" in f["target"]}
+    function=original.split("media_digest_401() {",1)[1].split("\n}",1)[0]
+    assert set(re.findall(r"[0-9a-f]{64}",function))==pinned and len(pinned)==4
+    pilot_text=pilot_text.replace(published401+")",published401+"|"+modern_digest+")",1)
     bb=shutil.which("busybox")
     shells=[["sh"]]+([[bb,"ash"]] if bb else [])
+    if os.environ.get("DNS_HANDOVER_SHELL")=="ash":
+        assert bb,"BusyBox requested but absent"
+        shells=[[bb,"ash"]]
     checks=[
         ("ordinary",False,[],0,"new:ordinary:unfiltered"),
+        ("modern_ordinary",False,[],0,"new:ordinary:unfiltered"),
+        ("modern_auto_ordinary",True,[],0,"new:selected:unfiltered"),
+        ("modern_auto_off_ack",True,[],0,"new:selected:unfiltered"),
+        ("modern_auto_unknown_ack",True,[],1,"prior:selected:unfiltered"),
+        ("modern_auto_malformed_ack",True,[],1,"prior:selected:unfiltered"),
+        ("modern_auto_missing_capable",True,[],1,"prior:selected:unfiltered"),
+        ("modern_auto_bad_lease",True,[],1,"prior:selected:unfiltered"),
+        ("modern_auto_stale_wait",True,[],1,"prior:selected:unfiltered"),
+        ("modern_filter_selected",False,["filter-on"],0,"new:ordinary:filtered"),
+        ("modern_doh_selected",True,["selected"],0,"new:selected:unfiltered"),
+        ("modern_both_selected",True,["selected","filter-on"],0,"new:selected:filtered"),
+        ("modern_selected_unavailable",True,["selected","doh-unavailable"],1,"prior:selected:unfiltered"),
+        ("modern_selected_stale_ack",True,["selected"],1,"prior:selected:unfiltered"),
+        ("modern_selected_filter_stale",False,["filter-on"],1,"prior:ordinary:filtered"),
+        ("modern_selected_lost_ack",True,["selected","lost-final-ack"],1,"new:selected:unfiltered"),
+        ("modern_selected_repin",True,["selected","doh-unavailable"],1,"prior:selected:unfiltered"),
+        ("modern_selected_reboot",True,["selected","lost-final-ack"],1,"new:selected:unfiltered"),
+        ("modern_selected_corrupt",True,["selected","doh-unavailable"],1,"prior:selected:unfiltered"),
+        ("modern_selected_missing_ack",True,["selected"],1,"prior:selected:unfiltered"),
+        ("modern_selected_foreign_pid",True,["selected","foreign-pid"],1,"prior:selected:unfiltered"),
+        ("modern_selected_healthy_fallback",True,["selected","healthy-fallback-observation"],0,"new:selected:unfiltered"),
+        ("modern_selected_active_fallback",True,["selected","active-fallback-observation"],1,"prior:selected:unfiltered"),
+        ("modern_selected_unknown_fallback",True,["selected"],1,"prior:selected:unfiltered"),
+        ("modern_selected_historical_wait",True,["selected"],0,"new:selected:unfiltered"),
+        ("modern_selected_no_spare_ack",True,["selected","no-approval"],1,"prior:selected:unfiltered"),
+        ("modern_selected_filter_receipt_lost",True,["selected","filter-on","lost-final-ack"],1,"new:selected:filtered"),
+        ("modern_preflight_failure",False,["preflight-fail"],1,"prior:ordinary:unfiltered"),
+        ("modern_lost_ack",False,["lost-final-ack"],1,"prior:ordinary:unfiltered"),
+        ("modern_auto_off_ack_lost",True,["lost-final-ack"],1,"prior:ordinary:unfiltered"),
+        ("modern_unknown_argv",False,[],1,"prior:ordinary:unfiltered"),
         ("selected",True,["filter-on","selected"],0,"new:selected:filtered"),
         ("selected_wait",True,["selected","doh-unavailable"],0,"hold"),
         ("filter_blocked",False,["filter-on","filter-blocked"],0,"blocked"),
         ("preflight_failure",False,["preflight-fail"],1,"old:ordinary:unfiltered"),
         ("launch_failure",False,["launch-fail"],1,"old:ordinary:unfiltered"),
         ("lost_ack",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("live_final_loss",False,[],1,None),
+        ("journal_next",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_twice",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_wrong_scope",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_unknown_policy",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_foreign_pid",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_repin_interrupt",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_previous_preflight",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("journal_pending_exec_new",False,["lost-final-ack"],1,"old:ordinary:unfiltered"),
+        ("stale_ready",False,[],0,"new:ordinary:unfiltered"),
+        ("lock_busy",False,[],0,"new:ordinary:unfiltered"),
         ("selected_launch_failure",True,["launch-fail","selected"],1,None),
         ("foreign_pid",False,["foreign-pid"],1,"old:ordinary:unfiltered"),
         ("foreign_socket",False,["foreign-socket"],1,"old:ordinary:unfiltered"),
@@ -206,8 +270,10 @@ with tempfile.TemporaryDirectory() as W:
             if "foreign-preflight-binding" in knobs:rule+="\nip name-server 127.0.0.1:65157 other.example"
             ndmc.write_text(f'#!/bin/sh\n[ "$2" = "show running-config" ] || {{ echo MUTATION >> "$FIXTURE/mutations"; exit 1; }}\necho read >> "$FIXTURE/reads"\nprintf "%s\\n" "interface OpkgTun0" "!" "{rule}"\n');ndmc.chmod(0o700)
             live=t/"live";live.write_text("dns_server = 192.0.2.53:53 .\n"+(f"dns_server = 192.168.1.1:{port} auto.example.edu\n" if rule else "")+("dns_server = 127.0.0.1:65157 other.example\n" if "foreign-preflight-binding" in knobs else ""))
-            exe=t/"dns";shutil.copy2(old,exe); script=t/"pilot.sh";script.write_text(pilot_text);script.chmod(0o700)
-            scopefile=t/"scope";scopefile.write_text(scope)
+            modern_case=name.startswith("modern_")
+            initial=modern if modern_case else old
+            exe=t/"dns";shutil.copy2(initial,exe); script=t/"pilot.sh";script.write_text(pilot_text);script.chmod(0o700)
+            scopefile=t/"tmp/vward-dns-pilot.fixture/canonical-scope";scopefile.parent.mkdir();scopefile.write_text(scope)
             etc=t/"opt/etc/vward";etc.mkdir(parents=True)
             if "selected" in knobs:
                 intent=etc/"doh-service-intents.private";intent.write_text("VWARD_DOH_INTENT_V1\t1\nexample\ts1\twait\n");intent.chmod(0o600)
@@ -221,17 +287,78 @@ with tempfile.TemporaryDirectory() as W:
             now=int(time.time());proof=f"tunnel=opkgtun0\nowner={os.getpid()} {proc_start(os.getpid())}\nobserved={now}\nauto.example.edu\n"
             for f in (t/"proof",t/"targets"):f.write_text(proof);f.chmod(0o600)
             env=os.environ|dict(FIXTURE=str(t),FIX_PORT=str(port),VWARD_ROOT_PREFIX=str(t),VWARD_PROFILE_LIB=str(profile),VWARD_DNS_BIN=str(exe),VWARD_NDMC=str(ndmc),VWARD_NDNPROXY_CONF=str(live),VWARD_ADMISSION_LIB=str(ROOT/"components/runtime/lib/vward-runtime-admission.sh"),VWARD_DNS_AUTO_ROLE="1" if auto else "0",VWARD_DNS_PILOT_STATE=str(state),VWARD_CORE_BIN=str(core),VWARD_DNS_AUTO_PROOF=str(t/"proof"),VWARD_DNS_AUTO_STATE=str(t/"targets"))
-            proc=subprocess.Popen([str(exe),"serve","-tunnel","opkgtun0","-port",str(port),"-address","192.168.1.1","-scope",str(scopefile)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            argv=[str(exe),"serve","-tunnel","opkgtun0","-port",str(port),"-address","192.168.1.1","-scope",str(scopefile)]
+            if modern_case and auto:
+                argv += ["-service-intents",str(etc/"doh-service-intents.private"),
+                         "-service-catalog",str(etc/"doh-catalog.private"),
+                         "-service-inventory",str(t/"opt/share/vward/console/services-catalog.json"),
+                         "-service-approval-dir",str(run)]
+            if modern_case and "filter-on" in knobs:
+                metrics=run/"filter-metrics";metrics.mkdir(mode=0o700)
+                argv += ["-filter-store",str(store),"-filter-generation","b"*64,"-filter-pilot-consent","-filter-stats-dir",str(metrics)]
+            if name=="modern_unknown_argv":
+                argv += ["-service-plan",str(t/"unknown-private-plan")]
+            proc=subprocess.Popen(argv,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             old_start=proc_start(proc.pid)
             (run/"pid").write_text(f"{proc.pid} {old_start}\n")
-            foreign=None;extra=[]
+            if modern_case and auto and name!="modern_auto_missing_capable":
+                (run/"doh-capable").write_text(f"{proc.pid} {old_start} {t/'opt/share/vward/console/services-catalog.json'}\n")
+            if name=="modern_auto_bad_lease":
+                (run/"doh-vpn-approved").write_text(f"{proc.pid} {old_start} {int(time.time())} {'f'*64} opkgtun0 13 {scope_hash}\n")
+            if name=="modern_auto_stale_wait":
+                (run/"doh-wait-proof").write_text("unverified old waiting plan\n")
+            if name in ("modern_auto_off_ack","modern_auto_off_ack_lost","modern_auto_unknown_ack","modern_auto_malformed_ack"):
+                (run/"doh-hold").write_text("hold\n")
+                digest="f"*64 if name=="modern_auto_unknown_ack" else "a"*64
+                malformed="\nextra" if name=="modern_auto_malformed_ack" else ""
+                (run/"doh-applied").write_text(f"{proc.pid} {old_start} {digest}\n"+malformed)
+                (run/"doh-approved").write_text(f"{proc.pid} {old_start} {int(time.time())} {digest}\n")
+            if modern_case and "selected" in knobs:
+                (run/"doh-hold").write_text("hold\n")
+                digest="f"*64 if name=="modern_selected_stale_ack" else "a"*64
+                if name!="modern_selected_missing_ack":
+                    (run/"doh-applied").write_text(f"{proc.pid} {old_start} {digest}\n")
+            if name in ("modern_selected_healthy_fallback","modern_selected_active_fallback","modern_selected_unknown_fallback"):
+                now=int(time.time())
+                (run/"doh-vpn-approved").write_text(f"{proc.pid} {old_start} {now} {'a'*64} opkgtun0 13 {scope_hash}\n")
+                data=dict(pid=proc.pid,start=old_start,selection="a"*64,scope_digest=scope_hash,until=now+60,scope="existing_bound_vpn_dns_only",native_route_changed=False,states={"example":"vpn_dns" if "active-fallback-observation" in knobs else "doh"},services=["example"] if "active-fallback-observation" in knobs else None)
+                (run/"doh-dns-fallback").write_text(json.dumps(data))
+            if name=="modern_selected_historical_wait":
+                (run/"doh-wait-proof").write_text(f"{proc.pid} {old_start} 13 {int(time.time())-300} {scope_hash} {'a'*64}\n")
+            persisted_before={p:p.read_bytes() for p in (etc/"doh-service-intents.private",etc/"doh-catalog.private",t/"opt/var/lib/vward/ads-privacy-guard/filter-generations/SCOPED-INTENT") if p.exists()}
+            foreign=None;extra=[];previous_preflight=None
             try:
+                initial_want=("prior:"+("selected" if auto else "ordinary")+":"+("filtered" if "filter-on" in knobs else "unfiltered")) if modern_case else "old:ordinary:unfiltered"
                 for _ in range(10):
-                    try: assert query(port)=="old:ordinary:unfiltered";break
+                    try: assert query(port)==initial_want;break
                     except OSError:time.sleep(.1)
                 else:raise AssertionError("old fixture failed to bind")
+                if name=="modern_selected_filter_stale":
+                    receipt=metrics/"filter-receipt"
+                    doc=json.loads(receipt.read_text());doc["Start"]="0";receipt.write_text(json.dumps(doc))
                 tmp=t/"replacement";shutil.copy2(new,tmp);tmp.replace(exe)
                 assert os.readlink(f"/proc/{proc.pid}/exe").endswith(" (deleted)")
+                if name=="live_final_loss":
+                    (t/"live-final-loss").touch()
+                if name=="stale_ready":
+                    (run/"status").write_text("ready\n")
+                    (run/"interface").write_text(f"13 {proc.pid} {old_start} 0 opkgtun0\n")
+                    (run/"answer-checked").write_text(str(int(time.time()))+"\n")
+                    status=subprocess.check_output(shell+[str(script),"media-status"],env=env,text=True).strip()
+                    assert status=="state=recovering",status
+                if name=="lock_busy":
+                    holder=subprocess.Popen(["sh","-c",'. "$VWARD_ADMISSION_LIB"; vward_lock_take "$FIXTURE/tmp/vward-route-change.lock" || exit 1; touch "$FIXTURE/lock-ready"; sleep 3; vward_lock_release "$FIXTURE/tmp/vward-route-change.lock"'],env=env)
+                    try:
+                        deadline=time.monotonic()+2
+                        while not (t/"lock-ready").exists() and time.monotonic()<deadline:time.sleep(.02)
+                        assert (t/"lock-ready").exists()
+                        busy=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=10)
+                        assert busy.returncode!=0 and "route_change_busy" in busy.stderr,(busy.stdout,busy.stderr)
+                        assert alive(proc.pid,old_start) and not (state/"handover").exists()
+                        gen=dict(x.split("=",1) for x in subprocess.check_output(shell+[str(script),"media-generation"],env=env,text=True).splitlines())
+                        assert gen["activation"]=="degraded" and gen["deferred"]=="route_change_busy",gen
+                    finally:
+                        holder.wait(timeout=10)
                 if "foreign-pid" in knobs:
                     foreign=subprocess.Popen(["sleep","60"]);(run/"pid").write_text(f"{foreign.pid} {proc_start(foreign.pid)}\n")
                     # An unrelated live PID must not be killed or overwritten;
@@ -304,16 +431,217 @@ with tempfile.TemporaryDirectory() as W:
 
                 else:
                     assert (run/"status").read_text().strip()!="preserved",(name,r.stdout,r.stderr)
-                    if name in ("launch_failure","lost_ack"):
+                    if name=="live_final_loss":
+                        assert "error=legacy_dns_handover_pending" in r.stderr,(r.stdout,r.stderr)
+                        assert "rolled_back" not in r.stdout,(r.stdout,r.stderr)
+                        assert not alive(proc.pid,old_start)
+                        old_pid=int((run/"pid").read_text().split()[0])
+                        reserve=state/"handover-legacy"
+                        assert Path(os.readlink(f"/proc/{old_pid}/exe"))==reserve
+                        assert hashlib.sha256(reserve.read_bytes()).hexdigest()==old_digest
+                        assert hashlib.sha256(exe.read_bytes()).hexdigest()==new_digest
+                        assert (state/"handover").read_text().splitlines()[-1]=="off off"
+                        assert (run/"handover-backoff").exists()
+                        assert subprocess.check_output(shell+[str(script),"media-status"],env=env,text=True).strip()=="state=resolver_unavailable"
+                        gen=dict(x.split("=",1) for x in subprocess.check_output(shell+[str(script),"media-generation"],env=env,text=True).splitlines())
+                        assert gen["installed"]=="1" and gen["generation"]=="legacy" and gen["activation"]=="degraded",gen
+                        assert not subprocess.run([str(exe),"health","-port",str(port)],env=env,capture_output=True).returncode
+                        assert subprocess.run([str(exe),"health","-port",str(port),"-forwarding"],env=env,capture_output=True).returncode!=0
+                        (t/"live-final-loss").unlink()
+                        retry=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                        assert retry.returncode!=0 and int((run/"pid").read_text().split()[0])==old_pid
+                        assert query(port)=="old:ordinary:unfiltered"
+                        (run/"handover-backoff").write_text(str(int(time.time())-301)+"\n")
+                        retry=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                        assert retry.returncode==0 and "handover_completed" in retry.stdout,(retry.stdout,retry.stderr)
+                        new_pid=int((run/"pid").read_text().split()[0])
+                        assert new_pid!=old_pid and Path(os.readlink(f"/proc/{new_pid}/exe"))==exe
+                        assert query(port)=="new:ordinary:unfiltered"
+                        assert not (state/"handover").exists() and not reserve.exists()
+                        gen=dict(x.split("=",1) for x in subprocess.check_output(shell+[str(script),"media-generation"],env=env,text=True).splitlines())
+                        assert gen["installed"]=="1" and gen["generation"]=="current" and gen["activation"]=="active",gen
+                    if name.startswith("journal_"):
+                        journal=state/"handover"
+                        reserve=state/"handover-legacy"
+                        assert "rolled_back" in r.stdout and journal.exists() and reserve.exists(),(r.stdout,r.stderr)
+                        old_pid=int((run/"pid").read_text().split()[0])
+                        old_pid_record=(run/"pid").read_text()
+                        reserve_hash=hashlib.sha256(reserve.read_bytes()).hexdigest()
+                        assert reserve_hash==old_digest
+                        (t/"lost-final-ack").unlink()
+                        if name=="journal_previous_preflight":
+                            # Persist an interrupted spare listener from the
+                            # previous signed candidate. Its PID/inode continue
+                            # to point at that version after the next update.
+                            previous_preflight=subprocess.Popen([str(exe),"serve","-tunnel","opkgtun0","-port","65157","-address","127.0.0.1","-scope",str(scopefile)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                            previous_start=proc_start(previous_preflight.pid)
+                            (run/"preflight.pid").write_text(f"{previous_preflight.pid} {previous_start}\n")
+                            for _ in range(10):
+                                try: assert query(65157)=="new:ordinary:unfiltered";break
+                                except OSError:time.sleep(.1)
+                            else:raise AssertionError("previous preflight failed to bind")
+                        (t/"preflight-fail").touch()
+                        if name=="journal_wrong_scope":
+                            records=journal.read_text().splitlines()
+                            records[1]="f"*64
+                            journal.write_text("\n".join(records)+"\n")
+                        if name=="journal_unknown_policy":
+                            records=journal.read_text().splitlines()
+                            records[4]="off "+"f"*64
+                            journal.write_text("\n".join(records)+"\n")
+                        if name=="journal_foreign_pid":
+                            foreign=subprocess.Popen(["sleep","60"])
+                            (run/"pid").write_text(f"{foreign.pid} {proc_start(foreign.pid)}\n")
+                        if name in ("journal_wrong_scope","journal_unknown_policy","journal_foreign_pid"):
+                            before=journal.read_bytes()
+                        for generation in range(2 if name=="journal_twice" else 1):
+                            next_file=t/"next-candidate"
+                            shutil.copy2(new,next_file)
+                            with next_file.open("ab") as f:f.write(bytes([10+generation]))
+                            next_hash=hashlib.sha256(next_file.read_bytes()).hexdigest()
+                            next_file.replace(exe)
+                            assert next_hash!=new_digest
+                            if name=="journal_pending_exec_new":
+                                # A recorded gate from the old transaction
+                                # actually executed the new path after replace.
+                                (t/"preflight-fail").unlink()
+                                previous_preflight=subprocess.Popen([str(exe),"serve","-tunnel","opkgtun0","-port","65157","-address","127.0.0.1","-scope",str(scopefile)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                previous_start=proc_start(previous_preflight.pid)
+                                (run/"preflight.pid").write_text(f"{previous_preflight.pid} {previous_start}\n")
+                                for _ in range(10):
+                                    try: assert query(65157)=="new:ordinary:unfiltered";break
+                                    except OSError:time.sleep(.1)
+                                else:raise AssertionError("pending exec failed to bind")
+                                (t/"preflight-fail").touch()
+                            (run/"handover-backoff").write_text(str(int(time.time())-301)+"\n")
+                            if name=="journal_repin_interrupt":
+                                # Allow spare listener startup; wait until the newly
+                                # pinned journal and its preflight PID exist. Kill
+                                # only the isolated reconcile parent, not the old
+                                # listener. The next invocation must recover.
+                                (t/"preflight-fail").unlink()
+                                interrupted=subprocess.Popen(shell+[str(script),"media-reconcile"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                try:
+                                    deadline=time.monotonic()+10
+                                    while time.monotonic()<deadline and interrupted.poll() is None:
+                                        if journal.read_text().splitlines()[2]==next_hash and (run/"preflight.pid").exists():break
+                                        time.sleep(.025)
+                                    assert interrupted.poll() is None and (run/"preflight.pid").exists()
+                                    interrupted.kill();interrupted.wait(timeout=5)
+                                finally:
+                                    if interrupted.poll() is None:interrupted.kill();interrupted.wait(timeout=5)
+                                # Reap any previous lock owner via the real lock
+                                # election during the next attempt.
+                                (t/"preflight-fail").touch()
+                            rr=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                            assert rr.returncode!=0 and query(port)=="old:ordinary:unfiltered",(name,rr.stdout,rr.stderr)
+                            assert hashlib.sha256(reserve.read_bytes()).hexdigest()==reserve_hash
+                            if name in ("journal_wrong_scope","journal_unknown_policy","journal_foreign_pid"):
+                                assert journal.read_bytes()==before
+                            else:
+                                assert journal.read_text().splitlines()[2]==next_hash,(name,rr.stdout,rr.stderr,journal.read_text())
+                                assert (run/"pid").read_text()==old_pid_record
+                                if name in ("journal_previous_preflight","journal_pending_exec_new"):
+                                    previous_preflight.wait(timeout=5)
+                                    assert not alive(previous_preflight.pid,previous_start)
+                        if name not in ("journal_wrong_scope","journal_unknown_policy","journal_foreign_pid"):
+                            (t/"preflight-fail").unlink()
+                            (run/"handover-backoff").write_text(str(int(time.time())-301)+"\n")
+                            rr=subprocess.run(shell+(["-x"] if os.environ.get("VWARD_DNS_FIXTURE_TRACE")=="1" else [])+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                            assert rr.returncode==0 and "handover_completed" in rr.stdout and query(port)=="new:ordinary:unfiltered",(name,rr.stdout,rr.stderr)
+                            assert not journal.exists() and not reserve.exists()
+                        elif name=="journal_foreign_pid":
+                            # Restore our fixture PID record to allow cleanup of
+                            # the legitimate reserve, never touch foreign PID.
+                            assert foreign.poll() is None
+                            (run/"pid").write_text(old_pid_record)
+                    if name in ("launch_failure","lost_ack","modern_lost_ack","modern_auto_off_ack_lost"):
                         assert "rolled_back" in r.stdout and (state/"handover-legacy").exists(),(name,r.stdout,r.stderr)
+                    if modern_case and name not in ("modern_lost_ack","modern_auto_off_ack_lost","modern_selected_lost_ack","modern_selected_reboot","modern_selected_filter_receipt_lost"):
+                        assert alive(proc.pid,old_start),name
+                        if name not in ("modern_preflight_failure","modern_selected_unavailable","modern_selected_repin","modern_selected_corrupt","modern_selected_no_spare_ack"):
+                            assert not (state/"handover").exists(),name
+                    if name in ("modern_selected_unavailable","modern_selected_repin","modern_selected_corrupt"):
+                        journal=state/"handover";reserve=state/"handover-legacy"
+                        original=journal.read_bytes()
+                        assert original.splitlines()[-1]==b"off "+b"a"*64
+                        assert hashlib.sha256(reserve.read_bytes()).hexdigest()==modern_digest
+                        assert "rolled_back" not in r.stdout and query(port)=="prior:selected:unfiltered"
+                        if name=="modern_selected_corrupt":
+                            journal.write_bytes(original+b"corrupt\n")
+                        if name in ("modern_selected_repin","modern_selected_corrupt"):
+                            next_file=t/"next-selected-candidate";shutil.copy2(new,next_file)
+                            with next_file.open("ab") as f:f.write(b"next signed generation fixture")
+                            next_file.replace(exe)
+                            (t/"doh-unavailable").unlink()
+                            (run/"handover-backoff").write_text(str(int(time.time())-301)+"\n")
+                            rr=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                            if name=="modern_selected_corrupt":
+                                assert rr.returncode!=0 and alive(proc.pid,old_start) and query(port)=="prior:selected:unfiltered",(rr.stdout,rr.stderr)
+                            else:
+                                assert rr.returncode==0 and "handover_completed" in rr.stdout and query(port)=="new:selected:unfiltered",(rr.stdout,rr.stderr)
+                                assert not journal.exists()
+                    if name in ("modern_selected_lost_ack","modern_selected_reboot","modern_selected_filter_receipt_lost"):
+                        assert not alive(proc.pid,old_start) and (state/"handover").exists()
+                        pid_record=(run/"pid").read_text();pid=int(pid_record.split()[0])
+                        selected_response="new:selected:filtered" if "filter-on" in knobs else "new:selected:unfiltered"
+                        assert query(port)==selected_response and "rolled_back" not in r.stdout
+                        (t/"lost-final-ack").unlink()
+                        if name=="modern_selected_filter_receipt_lost":
+                            (run/"filter-metrics/filter-receipt").unlink()
+                            rr=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                            assert rr.returncode!=0 and (run/"pid").read_text()==pid_record and query(port)==selected_response,(rr.stdout,rr.stderr)
+                            os.kill(pid,signal.SIGTERM)
+                            for _ in range(60):
+                                if not Path(f"/proc/{pid}/exe").exists():break
+                                time.sleep(.025)
+                            shutil.rmtree(run);run.mkdir(mode=0o700)
+                        if name=="modern_selected_reboot":
+                            # New signed file while prior candidate is live but
+                            # unpinned: preserve it. Power loss removes volatile
+                            # process and receipt; exact journal permits resume.
+                            next_file=t/"next-selected-candidate";shutil.copy2(new,next_file)
+                            with next_file.open("ab") as f:f.write(b"next signed generation fixture")
+                            next_file.replace(exe)
+                            rr=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                            assert rr.returncode!=0 and (run/"pid").read_text()==pid_record and query(port)=="new:selected:unfiltered",(rr.stdout,rr.stderr)
+                            os.kill(pid,signal.SIGTERM)
+                            for _ in range(60):
+                                if not Path(f"/proc/{pid}/exe").exists():break
+                                time.sleep(.025)
+                            shutil.rmtree(run);run.mkdir(mode=0o700)
+                        rr=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                        assert rr.returncode==0 and "handover_completed" in rr.stdout and query(port)==selected_response,(rr.stdout,rr.stderr)
+                        assert not (state/"handover").exists()
+                    if name in ("modern_lost_ack","modern_auto_off_ack_lost"):
+                        reserve=state/"handover-legacy"
+                        assert hashlib.sha256(reserve.read_bytes()).hexdigest()==modern_digest
+                        assert hashlib.sha256(exe.read_bytes()).hexdigest()==new_digest
+                        (t/"lost-final-ack").unlink()
+                        if name=="modern_auto_off_ack_lost":
+                            # A third installed generation may arrive while
+                            # the modern ordinary reserve is still active.
+                            next_file=t/"next-modern-candidate"
+                            shutil.copy2(new,next_file)
+                            with next_file.open("ab") as f:f.write(b"next signed generation fixture")
+                            next_file.replace(exe)
+                            assert hashlib.sha256(exe.read_bytes()).hexdigest()!=new_digest
+                        (run/"handover-backoff").write_text(str(int(time.time())-301)+"\n")
+                        rr=subprocess.run(shell+[str(script),"media-reconcile"],env=env,capture_output=True,text=True,timeout=85)
+                        assert rr.returncode==0 and "handover_completed" in rr.stdout,(name,rr.stdout,rr.stderr)
+                        assert query(port)==("new:selected:unfiltered" if auto else "new:ordinary:unfiltered")
+                        assert not (state/"handover").exists() and not reserve.exists()
                     if name in ("foreign_pid","foreign_socket","foreign_preflight_binding","term_refused","preflight_failure","partial_scope","changed_owner"):
                         assert alive(proc.pid,old_start),name
                 assert not (t/"mutations").exists(),name
+                if name!="selected_wait":
+                    assert all(p.read_bytes()==v for p,v in persisted_before.items()),"persisted policy changed"
                 if foreign:assert foreign.poll() is None
                 print(shell[-1],name,"PASS",flush=True)
             finally:
                 for s in extra:s.close()
                 if foreign:foreign.terminate();foreign.wait(timeout=3)
+                if previous_preflight and previous_preflight.poll() is None:previous_preflight.terminate();previous_preflight.wait(timeout=3)
                 for f in (run/"preflight.pid",run/"pid"):
                     if f.exists():
                         try:
