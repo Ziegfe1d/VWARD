@@ -29,6 +29,35 @@ check_path()
     esac
 }
 
+# The updater holds runtime admission while committing a signed file set;
+# starting a DNS handover or forcing a rollback here would be unsafe. Record
+# the *actual* scoped generation and the existing forwarding receipt separately
+# from installed-file health. An already-broken upstream must not roll back an
+# otherwise valid installation. The regular DNS supervisor later reconciles it.
+dns_generation_report()
+{
+    dns_role=$1
+    dns_helper=$VU_ROOT_PREFIX/opt/bin/vward-dns-media.sh
+    [ -x "$dns_helper" ] || return 1
+    dns_output=$(VWARD_ROOT_PREFIX="$VU_ROOT_PREFIX" "$dns_helper" "$dns_role-generation" 2>/dev/null) || return 1
+    # Permit only the exact machine-readable fields, never echo arbitrary
+    # helper output into logs or certify a contradictory active state.
+    printf '%s\n' "$dns_output" | awk -F= '
+        NR==1 && NF==2 && $1=="installed" && ($2=="0" || $2=="1") {i=$2;next}
+        NR==2 && NF==2 && $1=="generation" && $2~/^(current|legacy|previous|not_required|unverified)$/ {g=$2;next}
+        NR==3 && NF==2 && $1=="activation" && $2~/^(active|degraded|not_required)$/ {a=$2;next}
+        NR==4 && NF==2 && $1=="state" && $2~/^(off|preserved|recovering|waiting_vpn|waiting_doh|policy_blocked|migration_required|recovery_required|route_unverified|snapshot_changed|resolver_unavailable)$/ {s=$2;next}
+        NR==5 && NF==2 && $1=="deferred" && $2~/^(none|route_change_busy|updater_busy|auto_sync_busy)$/ {d=$2;next}
+        {bad=1}
+        END{
+            if(bad||NR!=5||i==""||g==""||a==""||s==""||d=="")exit 1
+            if(a=="active"&&(i!="1"||g!="current"||s!="preserved"))exit 1
+            if(a=="not_required"&&(g!="not_required"||s!="off"))exit 1
+            if((g=="not_required"||s=="off")&&a!="not_required")exit 1
+            printf "%s (installed=%s generation=%s state=%s deferred=%s)",a,i,g,s,d
+        }'
+}
+
 case "$profile" in
     default)
         required="$VU_ROOT_PREFIX/opt/bin/vward-route.sh $VU_ROOT_PREFIX/opt/bin/vward-wan-guard.sh $VU_ROOT_PREFIX/opt/share/vward/console/www/index.html"
@@ -87,6 +116,12 @@ if [ "$profile" = full ]; then
         checked=$((checked + 1))
     done < "$package_map"
     [ "$checked" -gt 0 ] || vu_die "$VU_HEALTH_ERROR" "Health check failed: empty package map"
+    dns_media=$(dns_generation_report media) || dns_media=unverified
+    dns_auto=$(dns_generation_report auto) || dns_auto=unverified
+    dns_level=INFO
+    case "$dns_media" in active\ *|not_required\ *) ;; *) dns_level=WARN ;; esac
+    case "$dns_auto" in active\ *|not_required\ *) ;; *) dns_level=WARN ;; esac
+    vu_log "$dns_level" "Scoped DNS activation: media=$dns_media; auto=$dns_auto"
 fi
 
 if [ -z "$VU_ROOT_PREFIX" ]; then

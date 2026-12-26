@@ -30,7 +30,7 @@ def func(name: str) -> str:
 
 
 FUNCS = "".join(func(n) for n in ("prefix_mask", "route_line", "lists_conf", "smartdns_split", "run_partial",
-                                "policy_route_change", "policy_save", "reconcile_routes"))
+                                "policy_route_change", "policy_save", "policy_route_index", "policy_route_states", "policy_route_rows", "policy_endpoint_snapshot", "policy_endpoint_hold", "restore_config_usable", "restore_route_state", "confirmed_routes_unchanged", "reconcile_routes"))
 # The 25.10 picture: 9 categories, 508 routes; 3 of them (66 routes) left.
 CATS = {f"cat{i}": [f"45.{i}.{j}.0/24" for j in range(n)] for i, n in enumerate((22, 22, 22, 100, 100, 100, 50, 50, 42))}
 ALL = [c for nets in CATS.values() for c in nets]
@@ -57,7 +57,18 @@ with tempfile.TemporaryDirectory() as tmp:
         (t / "ndm.log").write_text("")
         script = FUNCS + f"""
 log() {{ echo "$*" >> "{t}/log"; }}
-ndm() {{ echo "$*" >> "{t}/ndm.log"; }}
+ndm() {{
+    echo "$*" >> "{t}/ndm.log"
+    case "$*" in
+        "system configuration save") cp "{t}/running" "{t}/saved" ;;
+        "no ip route "*) awk -v old="${{*#no }} auto" '$0!=old' "{t}/running" > "{t}/changed" && mv "{t}/changed" "{t}/running" ;;
+        "ip route "*) printf '%s\\n' "$*" >> "{t}/running" ;;
+        *) return 1 ;;
+    esac
+}}
+ndmc() {{ [ "$2" = "more flash:startup-config" ] && cat "{t}/saved"; }}
+vward_running_config() {{ cat "{t}/running"; }}
+VWARD_ROOT_PREFIX="{t}"
 vward_busy() {{ {'return 0' if busy else 'return 1'}; }}
 WORK="{t}/work"; CATALOG="{t}/catalog"; OWNED="{t}/owned"; OWNED_DEVICE="{t}/owned-device"; ACTIVE="{t}/active"
 LISTS_CONF="{t}/lists.conf"; SHRINK_PENDING="{t}/shrink.pending"; LAST_GOOD="{t}/last-good"
@@ -71,6 +82,7 @@ reconcile_routes "{t}/running" "{t}/cats"
 
     def owned(cs: list[str]) -> None:
         (t / "owned").write_text("".join(c + "\n" for c in sorted(cs)))
+        (t / "running").write_text("object-group fqdn domain-list1\n    include example.com\n!\n" + "".join(route(c) + "\n" for c in cs))
 
     # 1. The incident: 442 of 508 at once - nothing removed, all kept, the reason noted.
     owned(ALL)

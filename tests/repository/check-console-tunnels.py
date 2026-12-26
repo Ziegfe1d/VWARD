@@ -150,17 +150,18 @@ q = piece("const tqSpeed =", "const TQ_CRITERIA") + r"""
 const fmtTime = x => 'T' + x;
 let S = { tq: { auto: { speed: 'night' } }, awg: { vless: { tunnels: [{ name: 'OpkgTun1' }] } } };
 const vlessOf = n => S.awg.vless.tunnels.find(x => x.name === n);
-const a = tqText({ name: 'OpkgTun1', avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
-const b = tqText({ name: 'Wireguard0', avg_ms: 40, loss_pct: 0 });
+const a = tqText({ name: 'OpkgTun1', last_loss: 0, avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
+const b = tqText({ name: 'Wireguard0', last_loss: 0, avg_ms: 40, loss_pct: 0 });
 S.tq.auto.speed = 'off';
-const c = tqText({ name: 'OpkgTun1', avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
-console.log(JSON.stringify([a, b, c]));
+const c = tqText({ name: 'OpkgTun1', last_loss: 0, avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
+const unknown = tqText({name:'OpkgTun1', last_loss:null, avg_ms:120, loss_pct:0});
+console.log(JSON.stringify([a, b, c, unknown]));
 """
 r = subprocess.run(["node", "-e", q], text=True, capture_output=True)
 if r.returncode:
     fail(r.stderr[-400:])
 got = json.loads(r.stdout)
-if got != ["ответ страницы 120 мс · потери 0% · скорость 7,9 Мбит/с (T5000)", "пинг 40 мс · потери 0%", "ответ страницы 120 мс · потери 0%"]:
+if got != ["ответ страницы 120 мс · потери 0% · скорость 7,9 Мбит/с (T5000)", "пинг 40 мс · потери 0%", "ответ страницы 120 мс · потери 0%", "Проверка не подтверждена"]:
     fail(f"quality lines: {got}")
 # The API switches a tunnel in the request (no background job): the helper's answer, and the
 # router's own words on a refusal.

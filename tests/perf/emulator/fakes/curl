@@ -37,12 +37,12 @@ JQ=/opt/bin/jq.real; [ -x "$JQ" ] || JQ=jq
 case "$url" in
     *127.0.0.1*|*localhost*|*/rci/*|*/control/*|*/cgi-bin/*) ;;
     *) if [ -e /emu/fault-wan ] || { [ "$iface" = nwg1 ] && [ -e /emu/fault-tunnel ]; }; then
-           [ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/000/g;s/%{[a-z_]*}/0/g'
+           [ -z "$write" ] || printf '%b' "$write" | sed 's/%{http_code}/000/g;s/%{[a-z_]*}/0/g'
            exit 28
        fi ;;
 esac
 if [ "$iface" != nwg1 ] && [ -r /emu/blocked-direct ] && grep -qx "$host" /emu/blocked-direct; then
-    [ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/000/g;s/%{[a-z_]*}/0/g'
+    [ -z "$write" ] || printf '%b' "$write" | sed 's/%{http_code}/000/g;s/%{[a-z_]*}/0/g'
     exit 28
 fi
 # The repository on GitHub, when the emulated router has a copy (install.sh).
@@ -62,17 +62,19 @@ fi
 if [ -d /emu/repo ] && [ "$host" = raw.githubusercontent.com ]; then
     path=${url#*://raw.githubusercontent.com/*/*/*/}
     if [ ! -f "/emu/repo/$path" ]; then
-        [ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/404/g'
+        [ -z "$write" ] || printf '%b' "$write" | sed 's/%{http_code}/404/g'
         [ "$failflag" = 0 ] && [ -n "$write" ] && exit 0
         exit 22
     fi
-    if [ -n "$out" ]; then cat "/emu/repo/$path" > "$out"; else cat "/emu/repo/$path"; fi
-    [ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/200/g'
+    if [ -n "$out" ] && [ "$out" != - ]; then cat "/emu/repo/$path" > "$out"; else cat "/emu/repo/$path"; fi
+    [ -z "$write" ] || printf '%b' "$write" | sed 's/%{http_code}/200/g'
     exit 0
 fi
 body() {
     case "$url" in
         */cgi-bin/api.cgi\?action=ping) echo '{"ok":true,"service":"vward-console"}' ;;
+        http://1.1.1.1/cdn-cgi/trace|http://1.0.0.1/cdn-cgi/trace)
+            printf 'h=%s\nip=192.0.2.1\nloc=DE\ncolo=FRA\nvisit_scheme=http\n' "$host" ;;
         */rci/show/interface) cat /emu/rci-interface.json ;;
         */rci/show/interface/system-name\?name=*) n=${url##*name=}; "$JQ" -n --arg n "$n" '$n' | sed 's/Bridge0/br0/;s/Wireguard1/nwg1/;s/ISP/eth2.2/' ;;
         */rci/show/interface\?name=*) cat /emu/rci-isp.json ;;
@@ -91,6 +93,6 @@ body() {
     esac
 }
 [ -z "$hdr" ] || printf 'HTTP/1.1 200 OK\r\nETag: "emu"\r\n\r\n' > "$hdr"
-if [ -n "$out" ]; then body > "$out"; else body; fi
-[ -z "$write" ] || printf '%s' "$write" | sed 's/%{http_code}/200/g;s/%{[a-z_]*}/0/g'
+if [ -n "$out" ] && [ "$out" != - ]; then body > "$out"; else body; fi
+[ -z "$write" ] || printf '%b' "$write" | sed 's/%{http_code}/200/g;s/%{[a-z_]*}/0/g'
 exit 0

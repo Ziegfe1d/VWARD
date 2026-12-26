@@ -232,13 +232,19 @@ func TestForwardingProofRequiresPublicIPv4Answer(t *testing.T) {
 func TestTunnelDNSFailureFitsForwarderDeadline(t *testing.T) {
 	var servers []upstream.Upstream
 	for range 2 {
-		// Keep the sockets open without sending answers. Each real upstream
-		// exchange waits for its deadline instead of getting an immediate ICMP error.
+		// Keep both UDP and TCP sockets open without answers. Ordinary DNS
+		// now reserves time for TCP, so a UDP-only sink would get an immediate
+		// TCP connection refusal rather than reproduce a full upstream timeout.
 		sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = sink.Close() })
+		tcpSink, err := net.Listen("tcp4", sink.LocalAddr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tcpSink.Close() })
 		dialer := &net.Dialer{}
 		servers = append(servers, newTunnelUpstream(sink.LocalAddr().String(), dialer.DialContext))
 	}
@@ -449,5 +455,100 @@ func TestConfiguredResolverForwardsOnlySelectedZones(t *testing.T) {
 	}
 	if got := query(healthName, dns.TypeTXT); len(got.Answer) != 1 || got.Answer[0].(*dns.TXT).Txt[0] != "1 0" {
 		t.Fatalf("configured probe counter incorrect: %v", got)
+	}
+}
+
+// When UDP is blocked, the path check and actual scoped resolver must use the
+// same bounded retry sequence and the same bound dialer for both protocols.
+func TestScopedExchangeMatchesBasicPathWhenUDPIsSilent(t *testing.T) {
+	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = packet.Close() })
+	listener, err := net.Listen("tcp4", packet.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		reply := new(dns.Msg).SetReply(req)
+		reply.Answer = []dns.RR{ipv4Answer(req)}
+		_ = w.WriteMsg(reply)
+	})}
+	ready := make(chan struct{})
+	server.NotifyStartedFunc = func() { close(ready) }
+	go func() { _ = server.ActivateAndServe() }()
+	<-ready
+	t.Cleanup(func() { _ = server.Shutdown() })
+	// The UDP socket is deliberately left open without a reply, not refused.
+	dialer := &net.Dialer{}
+	var networks []string
+	u := newTunnelUpstream(packet.LocalAddr().String(), func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != packet.LocalAddr().String() {
+			t.Fatalf("unexpected upstream %s", addr)
+		}
+		networks = append(networks, network)
+		return dialer.DialContext(ctx, network, addr)
+	})
+	start := time.Now()
+	if rc := checkDNSPath(u); rc != 0 {
+		t.Fatalf("basic path rc=%d", rc)
+	}
+	pathNetworks := append([]string(nil), networks...)
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("basic check exceeded DNS budget")
+	}
+	networks = nil
+	start = time.Now()
+	request := new(dns.Msg).SetQuestion("www.instagram.com.", dns.TypeA)
+	reply, err := u.Exchange(request)
+	if err != nil || reply == nil || reply.Id != request.Id || !hasPublicIPv4(reply) {
+		t.Fatalf("ordinary DNS did not recover over TCP: reply=%v err=%v (path-check %v ordinary %v)", reply, err, pathNetworks, networks)
+	}
+	if strings.Join(pathNetworks, ",") != "udp4,udp4,tcp4" || strings.Join(networks, ",") != strings.Join(pathNetworks, ",") {
+		t.Fatalf("path and real DNS must agree on transport retries: %v vs %v", pathNetworks, networks)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("ordinary DNS exceeded DNS budget")
+	}
+}
+
+func TestScopedExchangeNeverRetriesExplicitOrMalformedResponseOverTCP(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*dns.Msg)
+		wantNX bool
+	}{
+		{"nxdomain", func(r *dns.Msg) { r.Rcode = dns.RcodeNameError }, true},
+		{"refused", func(r *dns.Msg) { r.Rcode = dns.RcodeRefused }, false},
+		{"wrong-question", func(r *dns.Msg) { r.Question[0].Name = "unrelated.example." }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			address := startUDPResolver(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				reply := new(dns.Msg).SetReply(req)
+				tc.mutate(reply)
+				_ = w.WriteMsg(reply)
+			})
+			dialer := &net.Dialer{}
+			var networks []string
+			u := newTunnelUpstream(address, func(ctx context.Context, n, a string) (net.Conn, error) {
+				networks = append(networks, n)
+				if a != address {
+					t.Fatalf("unexpected upstream: %s", a)
+				}
+				return dialer.DialContext(ctx, n, a)
+			})
+			reply, err := u.Exchange(new(dns.Msg).SetQuestion("www.instagram.com.", dns.TypeA))
+			if tc.wantNX {
+				if err != nil || reply == nil || reply.Rcode != dns.RcodeNameError {
+					t.Fatalf("NXDOMAIN lost: %v %v", reply, err)
+				}
+			} else if err == nil {
+				t.Fatalf("unexpected acceptance: %v", reply)
+			}
+			if strings.Join(networks, ",") != "udp4" {
+				t.Fatalf("explicit denial/malformed response retried: %v", networks)
+			}
+		})
 	}
 }

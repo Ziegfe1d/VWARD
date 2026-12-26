@@ -91,7 +91,7 @@ args = sys.argv[1:]
 device = args[args.index("--interface") + 1]
 if "--proto" not in args:
     assert device == "tun1"
-    print("204:0.1", end="")
+    print("h=1.1.1.1\\nip=192.0.2.1\\nloc=DE\\ncolo=FRA\\nvisit_scheme=http\\n200:0.1", end="")
     sys.exit(0)
 assert device == "if!tun1" and args[0] == "--disable"
 assert args[args.index("--noproxy") + 1] == "*" and "--location" not in args

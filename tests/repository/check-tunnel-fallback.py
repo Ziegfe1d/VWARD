@@ -48,7 +48,7 @@ vward_note() {{ printf '%s|%s|%s\\n' "$1" "$2" "$4" >> "{tmp}/notes"; }}
     (tmp / "admission.sh").write_text(engine.group(0) + "vward_component_gate() { :; }\nvward_admission_enter() { :; }\nvward_admission_leave() { :; }\n"
                                       f'vward_agent_ask() {{ echo "$1" >> "{tmp}/asked"; t=${{1#*:}}; o=${{1%%:*}}; o=${{o#engine-}}; "$VWARD_VLESS_ENGINE_BIN" "$o" "$t" >/dev/null; }}\n')
     # The provider answers; every tunnel device fails curl (the guard's own check of the dead one).
-    (bin_ / "curl").write_text('#!/bin/sh\ncase "$*" in *"--interface eth3"*) exit 0 ;; esac\nexit 7\n')
+    (bin_ / "curl").write_text('#!/bin/sh\nfor url do :; done\nhost=${url#http://}; host=${host%%/*}\nemit() { printf "h=%s\\nip=192.0.2.1\\nloc=DE\\ncolo=FRA\\nvisit_scheme=http\\n200" "$host"; }\ncase "$*" in *"--interface eth3"*) emit; exit 0 ;; esac\nprintf 000; exit 7\n')
     # Keenetic's dns-proxy routes of the lists, from the routes file.
     (tmp / "routes").write_text("")
     (bin_ / "ndmc").write_text(f'#!/bin/sh\necho "$*" >> "{tmp}/ndmc.log"\n'
@@ -96,7 +96,7 @@ echo result=changed
     def run(status, summary, confirm=True):
         if status == "DOWN" and confirm:
             confirmed()
-        health.write_text(f"STATUS={status}\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=up\n")
+        health.write_text(f"STATUS={status}\nHTTP_EVIDENCE_VERSION=2\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=up\n")
         (tmp / "summary").write_text(summary)
         r = subprocess.run(["sh", str(GUARD)], env=env, text=True, capture_output=True, timeout=60)
         if r.returncode != 0:
@@ -128,7 +128,7 @@ echo result=changed
     # off: the guard turns it on before it forgets (it must never stay off for good).
     (gdir / "state").write_text("MODE=AUTO\nDOWN_STREAK=0\nFAILOPEN_ACTIVE=1\nLAST_RECOVERY_TEST=0\nLAST_ACTION=FAILOPEN_DOWN\n")
     (tmp / "ndmc.log").write_text("")
-    health.write_text(f"STATUS=UP\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=down\n")
+    health.write_text(f"STATUS=UP\nHTTP_EVIDENCE_VERSION=2\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=down\n")
     (tmp / "summary").write_text("")
     r = subprocess.run(["sh", str(GUARD)], env=env, text=True, capture_output=True, timeout=60)
     if r.stdout.split("\n", 1)[0] != "ACTION=FAILOPEN_RESTORED" or "interface Wireguard0 up" not in (tmp / "ndmc.log").read_text():
@@ -412,12 +412,12 @@ echo result=changed
     (vetc / "tunnels.tsv").write_text("0\tOpkgTun2\t203.0.113.5:443\tde\n")
     (bin_ / "vless").write_text(f'#!/bin/sh\necho "$*" >> "{tmp}/vless.log"\necho result=changed\n')
     (bin_ / "vless").chmod(0o755)
-    (bin_ / "curl").write_text('#!/bin/sh\ncase "$*" in *"--interface eth3"*|*"--interface opkgtun2"*) exit 0 ;; esac\nexit 7\n')
+    (bin_ / "curl").write_text('#!/bin/sh\nfor url do :; done\nhost=${url#http://}; host=${host%%/*}\nemit() { printf "h=%s\\nip=192.0.2.1\\nloc=DE\\ncolo=FRA\\nvisit_scheme=http\\n200" "$host"; }\ncase "$*" in *"--interface eth3"*|*"--interface opkgtun2"*) emit; exit 0 ;; esac\nprintf 000; exit 7\n')
     (gdir / "state").write_text("MODE=AUTO\nDOWN_STREAK=0\nFAILOPEN_ACTIVE=1\nLAST_RECOVERY_TEST=0\nLAST_ACTION=STAY_DOWN\n")
     (tmp / "ndmc.log").write_text("")
     env |= {"VWARD_VLESS_ETC": str(vetc), "VWARD_VLESS_ENGINE_BIN": str(bin_ / "vless"),
             "VWARD_AWG_ETC": str(tmp / "no-awg"), "VWARD_AWG_ENGINE_BIN": str(bin_ / "no-awg")}
-    health.write_text(f"STATUS=DOWN\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=down\n")
+    health.write_text(f"STATUS=DOWN\nHTTP_EVIDENCE_VERSION=2\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=down\n")
     (tmp / "summary").write_text("")
     r = subprocess.run(["sh", str(GUARD)], env=env, text=True, capture_output=True, timeout=60)
     if r.stdout.split("\n", 1)[0] != "ACTION=FAILOPEN_RECOVERED":
@@ -431,12 +431,12 @@ echo result=changed
     # An engine tunnel that stops carrying: the guard starts its program afresh and checks
     # again before anything goes direct (Viva 2026-10-04: de-vless went direct at 10:50).
     (bin_ / "vless").write_text(f'#!/bin/sh\necho "$*" >> "{tmp}/vless.log"\n: > "{tmp}/kicked"\necho result=changed\n')
-    (bin_ / "curl").write_text(f'#!/bin/sh\ncase "$*" in *"--interface eth3"*) exit 0 ;; *"--interface opkgtun2"*) [ -e "{tmp}/kicked" ] && exit 0 ;; esac\nexit 7\n')
+    (bin_ / "curl").write_text('#!/bin/sh\nfor url do :; done\nhost=${url#http://}; host=${host%%/*}\nemit() { printf "h=%s\\nip=192.0.2.1\\nloc=DE\\ncolo=FRA\\nvisit_scheme=http\\n200" "$host"; }\n' + f'case "$*" in *"--interface eth3"*) emit; exit 0 ;; *"--interface opkgtun2"*) [ -e "{tmp}/kicked" ] && {{ emit; exit 0; }} ;; esac\nprintf 000; exit 7\n')
     (gdir / "state").write_text("MODE=AUTO\nDOWN_STREAK=0\nFAILOPEN_ACTIVE=0\nLAST_RECOVERY_TEST=0\nLAST_ACTION=KEEP_UP\n")
     (tmp / "vless.log").write_text(""); (tmp / "ndmc.log").write_text("")
     env["VWARD_GUARD_KICK_WAIT"] = "0"
     confirmed()
-    health.write_text(f"STATUS=DOWN\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=up\n")
+    health.write_text(f"STATUS=DOWN\nHTTP_EVIDENCE_VERSION=2\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=up\n")
     r = subprocess.run(["sh", str(GUARD)], env=env, text=True, capture_output=True, timeout=60)
     if r.stdout.split("\n", 1)[0] != "ACTION=ENGINE_RESTARTED":
         fail(f"an engine tunnel is restarted before going direct: {r.stdout[:120]} {(tmp / 'guard.log').read_text()[-200:]}")
@@ -460,9 +460,9 @@ echo result=changed
     (gdir / "lists-fallback").write_text("Games\tWireguard9\tWireguard2\t1\n")
     (gdir / "fallback").write_text("FROM=Wireguard8\nAT=1\n")
     (gdir / "state").write_text("MODE=AUTO\nDOWN_STREAK=0\nFAILOPEN_ACTIVE=0\nLAST_RECOVERY_TEST=0\nLAST_ACTION=KEEP_UP\n")
-    (bin_ / "curl").write_text('#!/bin/sh\nexit 0\n')
+    (bin_ / "curl").write_text('#!/bin/sh\nfor url do :; done\nhost=${url#http://}; host=${host%%/*}\nemit() { printf "h=%s\\nip=192.0.2.1\\nloc=DE\\ncolo=FRA\\nvisit_scheme=http\\n200" "$host"; }\nemit\nexit 0\n')
     (tmp / "summary").write_text(q((30, 0), (30, 0), (30, 0)))
-    health.write_text(f"STATUS=UP\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=up\n")
+    health.write_text(f"STATUS=UP\nHTTP_EVIDENCE_VERSION=2\nLAST_CHECK={int(time.time())}\nCONFIG_STATE=up\n")
     subprocess.run(["sh", str(GUARD)], env=env, text=True, capture_output=True, timeout=60)
     log = (tmp / "guard.log").read_text()
     if (gdir / "lists-fallback").exists() or "LIST_FALLBACK_FORGOTTEN|list=Games|on=Wireguard2|gone=Wireguard9" not in log:
@@ -499,10 +499,11 @@ if 'awk -F \'\\t\' -v t="$1" \'$2 != t\' "$td_gd/lists-fallback"' not in _helper
 # through its adapter while Keenetic has it switched off (a Viva, 2026-10-12, every site direct).
 import re
 guard_src = GUARD.read_text()
+probe_pair = re.search(r"^probe_pair\(\)\n\{\n.*?^\}\n", guard_src, re.S | re.M).group(0)
 wg_ok = re.search(r"^wg_ok\(\)\n\{\n.*?^\}\n", guard_src, re.S | re.M).group(0)
 for state, ok in (("up\nup\n", True), ("down\ndown\n", False), ("up\ndown\n", False), ("", True)):
     sh = ("probe_iface() { return 0; }\nVWARD_TUNNEL_INTERFACE=OpkgTun2\n"
-          f"vward_interface_state() {{ printf '{state}'; }}\n" + wg_ok + "wg_ok")
+          f"vward_interface_state() {{ printf '{state}'; }}\n" + probe_pair + wg_ok + "wg_ok")
     if (subprocess.run(["sh", "-c", sh]).returncode == 0) != ok:
         fail(f"wg_ok with Keenetic saying {state!r}: expected {'answers' if ok else 'dead'}")
 health_src = (ROOT / "components/tunnel-guard/scripts/vward-tunnel-health.sh").read_text()
