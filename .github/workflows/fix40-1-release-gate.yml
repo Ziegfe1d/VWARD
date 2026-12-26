@@ -3,7 +3,7 @@ name: Single-use fix.40.1 signed dev release gate
 on:
   push:
     branches: [dev]
-    paths: [VERSION]
+    paths: [.github/workflows/fix40-1-release-gate.yml]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ permissions:
 jobs:
   gate-and-dispatch:
     if: >-
-      github.repository == 'Ziegfe1d/VWARD' && startsWith(github.event.head_commit.message, 'Merge release VWARD fix.40.1: updater recovery')
+      github.repository == 'Ziegfe1d/VWARD' && startsWith(github.event.head_commit.message, 'Merge release VWARD fix.40.1: preserve portable file input')
     runs-on: ubuntu-24.04
     timeout-minutes: 130
     steps:
@@ -26,8 +26,8 @@ jobs:
           PREVIOUS_DEV: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          test "$PREVIOUS_DEV" = '8d25cb74c6bc81b5e64aa526e33068ecf06e149b'
-          test "$(git log -1 --format=%s)" = 'Merge release VWARD fix.40.1: updater recovery'
+          test "$PREVIOUS_DEV" = 'dcf94392bdf2ae70598a927037c5954bd9952e17'
+          test "$(git log -1 --format=%s)" = 'Merge release VWARD fix.40.1: preserve portable file input'
           test "$(cat VERSION)" = '0.2.0-rc.2.fix.40.1'
           test "$(jq -r '.signed.version' updates/dev/update-manifest.json)" = '0.2.0-rc.2.fix.40'
           test "$(jq -r '.signed.version' updates/dev/v2/manifest.json)" = '0.2.0-rc.2.fix.40'
