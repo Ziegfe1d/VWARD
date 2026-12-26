@@ -1,19 +1,19 @@
 {
   "signed": {
     "schema": 2,
-    "update_id": "vward-0.2.0-rc.2.fix.40",
-    "sequence": 2026122501,
-    "version": "0.2.0-rc.2.fix.40",
+    "update_id": "vward-0.2.0-rc.2.fix.40.1",
+    "sequence": 2026122502,
+    "version": "0.2.0-rc.2.fix.40.1",
     "channel": "dev",
-    "priority": "ROUTINE",
-    "published_at": "2026-12-25T15:58:57Z",
+    "priority": "CRITICAL",
+    "published_at": "2026-12-26T04:23:29Z",
     "min_updater_version": "2.0.15",
     "files_base": "https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/v2/files/",
     "files": [
       {
         "target": "/opt/share/vward/VERSION",
-        "sha256": "387394d2add7db963acedd23460603bf3ef7df861a7cc4fdfe7c16a10d22e504",
-        "size": 18,
+        "sha256": "775ef8931692437357e6b2815e0086d8ab8b6b30c0290cb18bfbe939cbb03da3",
+        "size": 20,
         "mode": "0644",
         "component": "platform-core"
       },
@@ -47,8 +47,8 @@
       },
       {
         "target": "/opt/lib/vward/vward-domain-classifier-lib.sh",
-        "sha256": "c81dcce1e8b47c1478ce34da210b249c58770a4124cac108c667c56239f77201",
-        "size": 7118,
+        "sha256": "f0e37b06ef5cfc2512662e16f40e5f5606ae849486a989ed233a0c50b8d6b868",
+        "size": 7120,
         "mode": "0644",
         "component": "route-engine"
       },
@@ -236,8 +236,8 @@
       },
       {
         "target": "/opt/bin/vward-housekeeping.sh",
-        "sha256": "c43b8a7370d1b4d91977af1a1a98974aadcce1ed0df19a17fde812274bed1bc3",
-        "size": 59888,
+        "sha256": "80684a4d142e7ae5c9225127a8e4fc2f2963f2c90ff8eb34fac92f5a28cca27b",
+        "size": 60757,
         "mode": "0755",
         "component": "runtime"
       },
@@ -327,8 +327,8 @@
       },
       {
         "target": "/opt/lib/vward/vward-device-profile.sh",
-        "sha256": "7754dcf23f2530aeaac45d9078ad93f56f31e88ec83ce62cefb88bce2f81909e",
-        "size": 111856,
+        "sha256": "62859aa19e5f6a29e223f25a85684ef6d0cde9fc4115b1c8a4a3901975b5598b",
+        "size": 111938,
         "mode": "0755",
         "component": "runtime"
       },
@@ -418,15 +418,15 @@
       },
       {
         "target": "/opt/share/vward/console/www/assets/vward-console.js",
-        "sha256": "759d73bd7a47e43e1a20df3f3bb4450907094705dac3014868db0ccd86cf8a22",
-        "size": 828627,
+        "sha256": "17bad2b05cd1bf86c159d04a145ba796a7b2fed81b6866d9de39c5fe7c34fbcd",
+        "size": 832575,
         "mode": "0644",
         "component": "console"
       },
       {
         "target": "/opt/share/vward/console/www/cgi-bin/api.cgi",
-        "sha256": "2ce4b8163979a1022c31702f3f32677b86f3b84249e4a6215d551e8a9cd471be",
-        "size": 396446,
+        "sha256": "16e2a23097f5582da1b35311961fdef384e66edf82eba61f8cc62e2c3a0d78f6",
+        "size": 397292,
         "mode": "0755",
         "component": "console"
       },
@@ -565,8 +565,8 @@
       },
       {
         "target": "/opt/share/vward/ads-privacy-guard/vward-ads-privacy-common.sh",
-        "sha256": "0193a4d3851dd2312e379c87b2ff7f93f42036dda0de1ff47d4bdd3b3439c3be",
-        "size": 31320,
+        "sha256": "a60ca1ca431db9b601d85dc596d1bba921de643e8677131de4915f8fbea56d14",
+        "size": 31322,
         "mode": "0644",
         "component": "ads-privacy-guard"
       },
@@ -607,7 +607,7 @@
       }
     ],
     "engine": {
-      "version": "2.0.15",
+      "version": "2.0.16",
       "files": [
         {
           "name": "vward-update-bootstrap.sh",
@@ -617,8 +617,8 @@
         },
         {
           "name": "vward-update-common-base.sh",
-          "sha256": "7046a405262c45d8b778fa964c2ae515a5f6ee1141e1cbf8c86c2eda8b5e0e0f",
-          "size": 76653,
+          "sha256": "365771ac90408960fc49e9c182bdd140ed0b9a48701059600eb9af1dfcaa7127",
+          "size": 77001,
           "mode": "0755"
         },
         {
@@ -629,8 +629,8 @@
         },
         {
           "name": "vward-update-delta.sh",
-          "sha256": "a71d4e9508d63ba76ab07e546844f7289083a1b31c748032951a445a5d96e88c",
-          "size": 27762,
+          "sha256": "bd5afb3ae90d9867110d1d0400a25719ea5ba962c1cdd7706ca03460dabce1c4",
+          "size": 29239,
           "mode": "0755"
         },
         {
@@ -641,8 +641,8 @@
         },
         {
           "name": "vward-update-health.sh",
-          "sha256": "4f021b17033dfdc5eccbf7b71c0059b528170bdf9cf267a736dab8c90616229b",
-          "size": 7414,
+          "sha256": "1037208891d47ae57146862f0583664cd3cdcf53ea697b8aeb3a592afdb8390b",
+          "size": 7874,
           "mode": "0755"
         },
         {
@@ -659,21 +659,21 @@
         },
         {
           "name": "vward-update.sh",
-          "sha256": "b82fce13f44ee1fb89e0b9a03619484379e7a413229d453cee208ffe6a3b6369",
-          "size": 39933,
+          "sha256": "dcfb9cedf512b2a0826d8d7eeeae82faf762b0c8431105ab2ba5f518e495d278",
+          "size": 44787,
           "mode": "0755"
         },
         {
           "name": "component-registry.json",
-          "sha256": "cbc86012350ff10fa6cba9000c63c8bb763afe46c0b777a585e7a145474359cd",
-          "size": 9418,
+          "sha256": "c543234da0630624cea2b241ccc0546f70d888a7e8119efd097add56cfb3d65c",
+          "size": 9420,
           "mode": "0644"
         }
       ]
     },
     "compatibility": {
       "min_vward": "0.1.9-beta",
-      "max_vward": "0.2.0-rc.2.fix.40"
+      "max_vward": "0.2.0-rc.2.fix.40.1"
     },
     "affected_components": [
       "ads-privacy-guard",
@@ -727,5 +727,5 @@
       }
     ]
   },
-  "signature": "ZOVk55br+6yM7B5ho88fwQbh9bEbo/8mPBI6TSQwVcioks/v57El/vw3yeN9EdU1eis9INPiGljg55OhgoObCg=="
+  "signature": "EXxq5r2LDsFXQ6NwrsPlZuMQ05Z0KUu2dcwdZOMDBbQTef8AF+9YD0m3XUNt9w2Xns1IDc30oS4LCWlQa7E/BQ=="
 }
