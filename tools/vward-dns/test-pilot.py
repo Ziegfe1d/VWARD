@@ -91,8 +91,13 @@ if sys.argv[1:] == ["--proof-only"]:
     raise SystemExit(0)
 
 if sys.argv[1:] != ["--legacy-write-suite"]:
-    # The expanded migration matrix runs in sh and ash; individual case deadlines remain bounded.
-    subprocess.run([sys.executable, str(HERE / "test-pilot-handover.py")], check=True, timeout=900)
+    # The expanded migration matrix runs in sh and ash sequentially. Give
+    # each shell its own bounded budget: a shared 900s limit cut off ash
+    # after sh had completed, although every finished scenario passed.
+    for handover_shell in (("sh", "ash") if BUSYBOX else ("sh",)):
+        subprocess.run([sys.executable, str(HERE / "test-pilot-handover.py")],
+                       env=os.environ | {"DNS_HANDOVER_SHELL": handover_shell},
+                       check=True, timeout=900)
 
 with tempfile.TemporaryDirectory() as temp:
     fake = Path(temp)
@@ -323,12 +328,16 @@ int main(int argc, char **argv) {
         assert not (fake / "mutations").exists(), "new release wrote legacy DNS"
         supervisor=(ROOT / "components/runtime/scripts/vward-cron-supervisor.sh").read_text()
         tick_spy=fake / "tick-spy"
-        tick_spy.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\n');tick_spy.chmod(0o700)
+        tick_log=fake / "tick-spy.log"
+        # The scoped helpers now run synchronously inside one serialized pair.
+        # Observe their side effect without altering production redirection.
+        tick_spy.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$TICK_LOG"\n');tick_spy.chmod(0o700)
         off_flag=fake / "router-off"
         def tick(name):
             body=re.search(r"^"+name+r"\(\)\n\{\n.*?^\}",supervisor,re.M|re.S).group()
-            body=body.replace('( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )','"$DNS_MEDIA_BIN" "$DMT_ACTION"').replace('( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )','"$DNS_MEDIA_BIN" auto-sync')
-            return subprocess.run(SHELL+["-c",body+"\n"+name],env=env|{"DNS_MEDIA_STATE":str(pending.parent),"DNS_MEDIA_BIN":str(tick_spy),"OFF_FLAG":str(off_flag)},text=True,capture_output=True,check=True).stdout.strip()
+            tick_log.unlink(missing_ok=True)
+            subprocess.run(SHELL+["-c",body+"\n"+name],env=env|{"DNS_MEDIA_STATE":str(pending.parent),"DNS_MEDIA_BIN":str(tick_spy),"OFF_FLAG":str(off_flag),"TICK_LOG":str(tick_log)},text=True,capture_output=True,check=True)
+            return tick_log.read_text().strip() if tick_log.exists() else ""
         (fake / "tmp/vward-dns-auto.targets").write_text("new discovered targets\n")
         assert tick("dns_media_tick")=="" and tick("dns_auto_tick")==""
         net = fake / "sys/class/net/opkgtun0"

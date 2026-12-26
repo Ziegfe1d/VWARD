@@ -185,9 +185,14 @@ with tempfile.TemporaryDirectory() as W:
     pilot_text=pilot_text.replace(published401+")",published401+"|"+modern_digest+")",1)
     bb=shutil.which("busybox")
     shells=[["sh"]]+([[bb,"ash"]] if bb else [])
-    if os.environ.get("DNS_HANDOVER_SHELL")=="ash":
+    requested_shell=os.environ.get("DNS_HANDOVER_SHELL")
+    if requested_shell=="ash":
         assert bb,"BusyBox requested but absent"
         shells=[[bb,"ash"]]
+    elif requested_shell=="sh":
+        shells=[["sh"]]
+    elif requested_shell:
+        raise ValueError("unknown DNS_HANDOVER_SHELL: "+requested_shell)
     checks=[
         ("ordinary",False,[],0,"new:ordinary:unfiltered"),
         ("modern_ordinary",False,[],0,"new:ordinary:unfiltered"),

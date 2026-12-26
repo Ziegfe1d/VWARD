@@ -84,3 +84,29 @@ case "$code" in timeout) printf '\n000%s' "$suffix"; exit 28;; crash) exit 139;;
         q=summary(); assert q['OpkgTun0'][2]==loss and q['OpkgTun0'][4]==streak and q['Wireguard0'][4]=='2',q
         assert samples.read_text().startswith(historic),samples.read_text()
     print('TUNNEL_HTTP_MIGRATION=PASS cases=7 raw_history_preserved=yes native_ping_preserved=yes')
+
+# Exercise the SAME curl stand-in that the privileged router emulator uses,
+# through the production probe pair. Its -o - and -w escape semantics must
+# match curl: a known trace on stdout, a newline before the HTTP status, and
+# a transport failure with 000 (otherwise the product correctly sees unknown).
+import re
+with tempfile.TemporaryDirectory() as td:
+    t=Path(td)
+    fixture=t/'emu'; fixture.mkdir()
+    original=(ROOT/'tests/perf/emulator/fakes/curl').read_text()
+    fake=t/'curl'; fake.write_text(original.replace('/emu/',str(fixture)+'/')); fake.chmod(0o700)
+    guard=GUARD.read_text()
+    pieces=[]
+    for name in ('trace_reply_ok','probe_iface','probe_pair'):
+        m=re.search(r'^'+name+r'\(\)\n\{\n.*?^\}\n',guard,re.M|re.S)
+        assert m,name
+        pieces.append(m.group(0))
+    code='\n'.join(pieces)+'\nprobe_pair nwg1\n'
+    env=os.environ|{'VWARD_CURL_BIN':str(fake)}
+    healthy=subprocess.run(['sh','-c',code],env=env,cwd=t,text=True,capture_output=True,timeout=8)
+    assert healthy.returncode==0,healthy
+    assert not (t/'-').exists()
+    (fixture/'fault-tunnel').touch()
+    failed=subprocess.run(['sh','-c',code],env=env,cwd=t,text=True,capture_output=True,timeout=8)
+    assert failed.returncode==1,failed
+    print('EMULATOR_REAL_PROBE_EVIDENCE=PASS cases=2')
