@@ -1,6 +1,6 @@
 /* Chromium exercises the real Panel bundle with isolated, explicit API responses.
    Never a substitute for the CGI tests or Keenetic transport verification. */
-const {chromium}=require('playwright');
+const {withPanelBrowser}=require('../repository/test-chromium.cjs');
 const fs=require('node:fs'), path=require('node:path'), assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'../..');
 const read=f=>fs.readFileSync(path.join(root,f));
@@ -16,10 +16,8 @@ const fake={
   'services-data':{ok:true,enabled:[],services:[]}, 'lists-data':{ok:true,lists:[]}, 'update-data':{ok:true,allowed:{check:true},pending:{}},'ext-update-data':{ok:true}, 'backup-data':{ok:true,items:[]},
   'tunnel-quality':{ok:true}, 'notes':{ok:true,items:[]}
 };
-(async()=>{
- const browser=await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
+withPanelBrowser(async browser=>{
  let count=0;
- try{
  for(const width of [320,390,1280]){
   const context=await browser.newContext({viewport:{width,height:900}});
   const page=await context.newPage();const errors=[];
@@ -92,5 +90,4 @@ const fake={
  }
  assert.deepEqual(deny,[]);
  console.log('CONSOLE_ADVANCED_BROWSER=PASS cases='+count+' widths=320,390,1280');
- }finally{await browser.close()}
-})().catch(e=>{console.error(e);process.exitCode=1});
+}).catch(e=>{console.error(e);process.exitCode=1});
