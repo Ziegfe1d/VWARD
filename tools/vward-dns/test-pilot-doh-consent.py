@@ -5,7 +5,15 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parent
 SHELL=[shutil.which("busybox"),"sh"] if shutil.which("busybox") else ["sh"]
 program=(HERE/"pilot.sh").read_text()
-helpers=program[program.index("\nmedia_exact_3931_binary()"):program.index("\nmedia_filter_selection()")]+program[program.index("\nmedia_doh_inventory()"):program.index("\nmedia_prove_forwarded()")]
+helpers=program[program.index("\nmedia_digest_3931()"):program.index("\nmedia_filter_selection()")]+program[program.index("\nmedia_doh_inventory()"):program.index("\nmedia_prove_forwarded()")]
+# Test the real helper bodies, including dependencies defined below the
+# extracted launch/consent block. Missing helper commands are not a rejection proof.
+def function(name):
+    start=program.index("\n"+name+"() {")
+    end=program.index("\n}",start)+2
+    return program[start:end]+"\n"
+helpers+=function("media_sha")+function("media_tx_exact_ack")
+
 with tempfile.TemporaryDirectory() as td:
     t=Path(td);run=t/"run";run.mkdir(mode=0o700);work=t/"work";work.mkdir(mode=0o700)
     owned=t/"owned";enabled=t/"enabled";owned.write_text("same\n");enabled.write_text("same\n")
@@ -39,7 +47,7 @@ media_interface(){ MEDIA_INTERFACE=14; [ "$FIX_IFACE" = 1 ]; }
     base=os.environ|{"WORK":str(work),"MEDIA_RUN":str(run),"MEDIA_SCOPE":str(scope),"RECOVERY":str(owned),"MEDIA_ENABLED":str(enabled),"BIN":str(binary),"DEVICE":"opkgtun0","PORT":"65154","PILOT_ADDRESS":"192.168.1.1","DOH_INTENTS":str(t/"intent"),"DOH_CATALOG":str(t/"catalog"),"DOH_FETCHED":str(t/"absent"),"DOH_BUNDLED":str(t/"inventory"),"FIX_HASH":"a"*64,"FIX_GOOD":"1","FIX_ROUTE":"1","FIX_SNAPSHOT":"1","FIX_IFACE":"1","MEDIA_SCOPE_SHA":"b"*64}
     def call(command,**extra):
         x=subprocess.run(SHELL+["-c",mocks+helpers+"\n"+command],env=base|extra,capture_output=True,text=True,timeout=10)
-        assert x.returncode==0,x
+        assert x.returncode==0 and "not found" not in x.stderr,x
     call("media_listener",VWARD_DNS_AUTO_ROLE="1")
     args=(work/"argv").read_text().splitlines();assert args[args.index("-service-approval-dir")+1]==str(run),args
     for flag,path in (("-service-intents",t/"intent"),("-service-catalog",t/"catalog"),("-service-inventory",t/"inventory")):
@@ -56,6 +64,7 @@ media_interface(){ MEDIA_INTERFACE=14; [ "$FIX_IFACE" = 1 ]; }
     # The compatibility selection is based on the actual archived binary,
     # whose CLI explicitly lacks the new options. No network is used.
     old=HERE.parents[1]/"updates/dev/v2/files/d969faa89062bb00048b77b512e4355fb2a5dbef6c1f7547fe20ae83a367666b"
+    call('! media_exact_3931_binary "$BIN"')
     if old.is_file():
         call('media_exact_3931_binary "$OLD_BINARY"',OLD_BINARY=str(old))
         if os.uname().machine=="x86_64":

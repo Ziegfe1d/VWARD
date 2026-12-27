@@ -555,6 +555,7 @@ dns_rules_tick()
 
 DNS_MEDIA_STATE=${VWARD_DNS_PILOT_STATE:-/opt/var/lib/vward/dns-pilot}
 DNS_MEDIA_BIN=${VWARD_DNS_MEDIA_BIN:-/opt/bin/vward-dns-media.sh}
+DNS_PAIR_LOCK=${VWARD_DNS_PAIR_LOCK:-${VWARD_ROOT_PREFIX:-}/tmp/vward-dns-pair.lock}
 dns_media_tick()
 {
     [ -e "$DNS_MEDIA_STATE/media-owned" ] || [ -L "$DNS_MEDIA_STATE/media-owned" ] ||
@@ -562,8 +563,7 @@ dns_media_tick()
     [ -x "$DNS_MEDIA_BIN" ] || return 0
     # Existing DNS rows can still point here even when VWARD is switched off.
     # Keep the legacy listener until a verified replacement is admitted.
-    DMT_ACTION=media-reconcile
-    ( $UNNICE "$DNS_MEDIA_BIN" "$DMT_ACTION" </dev/null >/dev/null 2>&1 & )
+    $UNNICE "$DNS_MEDIA_BIN" media-reconcile </dev/null >/dev/null 2>&1
 }
 
 dns_auto_tick()
@@ -573,7 +573,58 @@ dns_auto_tick()
     # no-op helper every minute when there is no previous ownership to keep.
     [ -e "$DNS_MEDIA_STATE/auto/media-owned" ] || [ -L "$DNS_MEDIA_STATE/auto/media-owned" ] ||
         [ -e "$DNS_MEDIA_STATE/auto/media-enabled" ] || [ -L "$DNS_MEDIA_STATE/auto/media-enabled" ] || return 0
-    ( $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1 & )
+    $UNNICE "$DNS_MEDIA_BIN" auto-sync </dev/null >/dev/null 2>&1
+}
+
+# Both scopes take the same route-change lock. Run a single asynchronous
+# pair rather than starting two contenders at the same instant each minute.
+# Alternate priority on each completed pair, so an unrelated writer cannot
+# always defer the same scope. Do not start a second pair while one is alive.
+dns_pair_owner_live()
+{
+    vward_pid_start_var "$DNS_PAIR_OWNER" && [ "$VA_PS" = "$DNS_PAIR_OWNER_START" ]
+}
+
+dns_pair_worker()
+{
+    dns_pair_owner_live && vward_lock_take "$DNS_PAIR_LOCK" || return 0
+    # A supervisor restart must not overlap the still-running old pair.
+    # This scheduler-only lock is never a route mutation grant.
+    trap 'vward_lock_release "$DNS_PAIR_LOCK" || :' EXIT
+    case "$1" in
+        auto)
+            dns_auto_tick || :
+            dns_pair_owner_live && dns_media_tick || : ;;
+        *)
+            dns_media_tick || :
+            dns_pair_owner_live && dns_auto_tick || : ;;
+    esac
+}
+
+dns_pair_tick()
+{
+    if [ -n "${DNS_PAIR_PID:-}" ] && kill -0 "$DNS_PAIR_PID" 2>/dev/null; then
+        # A failed immediate /proc read is not permission to start a second
+        # worker. Recover its start time only if still our own child; otherwise
+        # conservatively wait for either verified reuse or process exit.
+        vward_pid_start_var "$DNS_PAIR_PID" || return 0
+        if [ -z "${DNS_PAIR_START:-}" ]; then
+            set -- $va_rest
+            [ "$#" -ge 2 ] || return 0
+            [ "$2" != "$$" ] || { DNS_PAIR_START=$VA_PS; return 0; }
+            # A different parent proves this PID is not our live pair.
+        elif [ "$VA_PS" = "$DNS_PAIR_START" ]; then
+            return 0
+        fi
+    fi
+    DNS_PAIR_OWNER=$$
+    vward_pid_start_var "$DNS_PAIR_OWNER" || return 0
+    DNS_PAIR_OWNER_START=$VA_PS
+    dns_pair_worker "${DNS_PAIR_NEXT:-media}" </dev/null >/dev/null 2>&1 &
+    DNS_PAIR_PID=$!
+    DNS_PAIR_START=
+    ! vward_pid_start_var "$DNS_PAIR_PID" || DNS_PAIR_START=$VA_PS
+    case "${DNS_PAIR_NEXT:-media}" in auto) DNS_PAIR_NEXT=media ;; *) DNS_PAIR_NEXT=auto ;; esac
 }
 
 dns_front_tick()
@@ -1078,8 +1129,7 @@ while :; do
     [ $((TICK % WATCH_EVERY)) -ne 0 ] || watch_services
     [ -e "$OFF_FLAG" ] || [ $((TICK % WATCH_EVERY)) -ne 0 ] || dns_rules_tick
     if [ $((TICK % WATCH_EVERY)) -eq 0 ]; then
-        dns_media_tick
-        dns_auto_tick
+        dns_pair_tick
         dns_front_tick
     fi
 

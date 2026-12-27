@@ -30,7 +30,7 @@ for path, var in (("components/route-engine/lib/vward-domain-classifier-lib.sh",
 if f"## {version}:" not in (ROOT / "CHANGELOG.md").read_text():
     fail("CHANGELOG has no section for this version («Что нового» reads it)")
 
-pairs = [("0.2.0-rc.2.fix.40", "0.2.0-rc.2.fix.40.1"), ("0.2.0-rc.2.fix.32", "0.2.0-rc.2.fix.34.1"), ("0.2.0-rc.2.fix.34.1", "0.2.0-rc.2.fix.35"),
+pairs = [("0.2.0-rc.2.fix.40", "0.2.0-rc.2.fix.40.1"), ("0.2.0-rc.2.fix.40.1", "0.2.0-rc.2.fix.40.2"), ("0.2.0-rc.2.fix.32", "0.2.0-rc.2.fix.34.1"), ("0.2.0-rc.2.fix.34.1", "0.2.0-rc.2.fix.35"),
          ("0.2.0-rc.2.fix.35", "0.2.0-rc.2.fix.35.1"), ("0.2.0-rc.2.fix.35.1", "0.2.0-rc.2.fix.35.2"), ("0.2.0-rc.2.fix.35.2", "0.2.0-rc.2.fix.35.3"), ("0.2.0-rc.2.fix.35.3", "0.2.0-rc.2.fix.35.4"), ("0.2.0-rc.2.fix.35.4", "0.2.0-rc.2.fix.35.5"),
          ("0.2.0-rc.2.fix.35.9", "0.2.0-rc.2.fix.35.10"), ("0.2.0-rc.2.fix.35.10", "0.2.0-rc.2.fix.36"),
          ("0.2.0-rc.2.fix.36", "0.2.0-rc.2.fix.37"), ("0.1.9-beta", "0.2.0-rc.2.fix.35")]

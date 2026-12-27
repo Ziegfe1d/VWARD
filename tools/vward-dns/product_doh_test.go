@@ -403,6 +403,58 @@ func standaloneDoHTLS(t *testing.T, cgi bool) {
 		if first.calls.Load()-f0 != 20 || second.calls.Load() != s0 || ordinary.exchanges.Load() != o0 {
 			t.Fatal("filter or selected route leaked outside selected endpoint")
 		}
+		// A crash or interrupted tmpfs write can lose the applied receipt
+		// while the exact selected generation remains in memory. An ACK
+		// may only be recovered through a current PID-bound approval and
+		// fresh proof of all the selected endpoints, not an ordinary query.
+		ack := filepath.Join(d, "doh-applied")
+		guard := filepath.Join(d, "doh-hold")
+		wantAck := fmt.Sprintf("%s %s %s\n", pidText(), start, old)
+		for _, path := range []string{ack, guard, filepath.Join(d, "doh-approved")} {
+			if e := os.Remove(path); e != nil {
+				t.Fatal(e)
+			}
+		}
+		notAck := func() {
+			t.Helper()
+			if _, e := os.Stat(ack); !os.IsNotExist(e) {
+				t.Fatal("unproved applied ACK", e)
+			}
+			if active.Selection() != old || ordinary.exchanges.Load() != o0 {
+				t.Fatal("receipt recovery changed live selection or ordinary path")
+			}
+		}
+		r.nextTry = time.Time{}
+		r.poll()
+		notAck() // missing fresh approval
+		approve()
+		second.fail.Store(true) // one of two selected endpoints unavailable
+		r.poll()
+		notAck()
+		second.fail.Store(false)
+		rawIntent, e := os.ReadFile(intent)
+		if e != nil {
+			t.Fatal(e)
+		}
+		save(intent, "VWARD_DOH_INTENT_V1\t99\nfirst\ts2\twait\nsecond\ts1\twait\n")
+		r.nextTry = time.Time{}
+		r.poll()
+		notAck() // approved digest no longer matches desired bytes
+		if e := os.WriteFile(intent, rawIntent, 0600); e != nil {
+			t.Fatal(e)
+		}
+		approve()
+		r.nextTry = time.Time{}
+		r.poll()
+		if raw, e := os.ReadFile(ack); e != nil || string(raw) != wantAck {
+			t.Fatalf("valid exact live selection did not restore applied ACK: %q %v", raw, e)
+		}
+		if raw, e := os.ReadFile(guard); e != nil || string(raw) != "hold\n" {
+			t.Fatalf("restart guard not restored: %q %v", raw, e)
+		}
+		if active.Selection() != old || ordinary.exchanges.Load() != o0 {
+			t.Fatal("valid ACK recovery changed live DNS")
+		}
 		save(intent, "VWARD_DOH_INTENT_V1\t3\nfirst\ts2\tauto\nsecond\ts1\twait\n")
 		next := approve()
 		first.fail.Store(true)

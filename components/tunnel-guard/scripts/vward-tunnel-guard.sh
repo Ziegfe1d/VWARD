@@ -111,28 +111,75 @@ trap 'exit 1' HUP INT TERM
 # A page through a tunnel: through VLESS or AmneziaWG's engine a TLS answer from 1.1.1.1 takes
 # seconds on this router; 2 s (as before) called a working tunnel dead and the guard switched it
 # off (a router, 2026-10-07). The engine's own check waits 8 s.
+# Bounded plain HTTP reachability contract, not authenticated TLS or VPN identity.
+# Cloudflare trace has the requested host and structured fields; a captive portal 200 is unknown.
+trace_reply_ok()
+{
+    printf '%s\n' "$1" | LC_ALL=C awk -v host="${2#*://}" -v expected_scheme="${2%%://*}" '
+        BEGIN {sub(/\/.*/, "", host)}
+        function valid_ip(s, a,n,j,compressed,groups) {
+            if (s !~ /:/) {
+                n=split(s,a,"."); if (n!=4) return 0
+                for(j=1;j<=4;j++) if(a[j]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[j]+0>255) return 0
+                return 1
+            }
+            if (s!~/^[0-9A-Fa-f:]+$/ || s~/:::/) return 0
+            compressed=(s~/::/); n=split(s,a,":"); groups=0
+            for(j=1;j<=n;j++) if(a[j]!="") {if(length(a[j])>4) return 0; groups++}
+            if (compressed) {sub(/::/,"X",s); return s!~/::/ && groups<8}
+            return groups==8 && n==8
+        }
+        /^h=/ {h++; if (substr($0,3)==host) host_ok=1}
+        /^ip=/ {ip++; if (valid_ip(substr($0,4))) ip_ok=1}
+        /^loc=/ {loc++; if (substr($0,5)~/^[A-Z][A-Z]$/) loc_ok=1}
+        /^colo=/ {colo++; if (substr($0,6)~/^[A-Z][A-Z][A-Z]$/) colo_ok=1}
+        /^visit_scheme=/ {scheme++; if ($0=="visit_scheme=" expected_scheme) scheme_ok=1}
+        END {exit !(h==1 && host_ok && ip==1 && ip_ok && loc==1 && loc_ok && colo==1 && colo_ok && scheme==1 && scheme_ok)}'
+}
+
 probe_iface()
 {
     IFACE="$1"
     URL="$2"
 
-    "${VWARD_CURL_BIN:-curl}" --http1.1 -4 -k \
+    PI_RC=0
+    PI_HTTP_REPLY=$("${VWARD_CURL_BIN:-curl}" --http1.1 -4 -k \
       --noproxy '*' \
       --interface "$IFACE" \
       --connect-timeout "${VWARD_PROBE_CONNECT:-4}" \
       --max-time "${VWARD_PROBE_MAX:-8}" \
-      -sS -o /dev/null \
-      "$URL" >/dev/null 2>&1
+      -sS --max-filesize 16384 -o - \
+      -w '\n%{http_code}' "$URL" 2>/dev/null) || PI_RC=$?
+    PI_HTTP_NL='
+'
+    PI_HTTP=${PI_HTTP_REPLY##*"$PI_HTTP_NL"}
+    case "$PI_RC:$PI_HTTP" in
+        0:200) trace_reply_ok "${PI_HTTP_REPLY%"$PI_HTTP_NL"*}" "$URL" && return 0 ;;
+        7:000|28:000|52:000|55:000|56:000) return 1 ;;
+    esac
+    # Redirect, unexpected HTTP status or a local curl error proves neither path nor outage.
+    return 2
 }
 
+# Both independently bound numeric probes must confirm failure before an outage action.
+probe_pair()
+{
+    PP1=0 PP2=0
+    probe_iface "$1" "http://1.1.1.1/cdn-cgi/trace" || PP1=$?
+    [ "$PP1" != 0 ] || return 0
+    probe_iface "$1" "http://1.0.0.1/cdn-cgi/trace" || PP2=$?
+    [ "$PP2" != 0 ] || return 0
+    [ "$PP1:$PP2" = 1:1 ] && return 1
+    return 2
+}
 
 # Through HTTP: whether pages pass needs no TLS, and Entware's OpenSSL 3.5.5 crashes on some
 # routers («Illegal instruction», a Viva, 2026-10-11): every check through it said «dead».
 wan_ok()
 {
-    probe_iface "$WAN_IF" "http://1.1.1.1/cdn-cgi/trace" && return 0
-    probe_iface "$WAN_IF" "http://1.0.0.1/cdn-cgi/trace" && return 0
-    return 1
+    WAN_PROBE_RC=0
+    probe_pair "$WAN_IF" || WAN_PROBE_RC=$?
+    return "$WAN_PROBE_RC"
 }
 
 
@@ -141,7 +188,7 @@ wan_ok()
 # nothing into it (VLESS, a Viva 2026-10-12: «working» for VWARD, every site direct).
 wg_ok()
 {
-    probe_iface "$WG_IF" "http://1.1.1.1/cdn-cgi/trace" || probe_iface "$WG_IF" "http://1.0.0.1/cdn-cgi/trace" || return 1
+    probe_pair "$WG_IF" || return $?
     WO_CONF= WO_LINK=
     { read -r WO_CONF; read -r WO_LINK; } <<WO_EOF
 $(vward_interface_state "$VWARD_TUNNEL_INTERFACE" 2>/dev/null)
@@ -157,8 +204,10 @@ wg_wait()
 {
     ww_end=$(( $(date +%s) + ${1:-0} ))
     while :; do
-        wg_ok && return 0
-        [ "$(date +%s)" -lt "$ww_end" ] || return 1
+        ww_rc=0
+        wg_ok || ww_rc=$?
+        [ "$ww_rc" != 0 ] || return 0
+        [ "$(date +%s)" -lt "$ww_end" ] || return "$ww_rc"
         sleep 3
     done
 }
@@ -493,12 +542,14 @@ else
     WG_STATUS=""
     LAST_CHECK=""
     CONFIG_STATE=""
+    HEALTH_EVIDENCE=""
 
     while IFS='=' read -r K V; do
         case "$K" in
             STATUS) WG_STATUS=$V ;;
             LAST_CHECK) LAST_CHECK=$V ;;
             CONFIG_STATE) CONFIG_STATE=$V ;;
+            HTTP_EVIDENCE_VERSION) HEALTH_EVIDENCE=$V ;;
         esac
     done < "$HEALTH"
 
@@ -510,7 +561,12 @@ else
     esac
 
 
-    if [ "$AGE" -gt "$MAX_HEALTH_AGE" ]; then
+    if [ "$HEALTH_EVIDENCE" != 2 ]; then
+        # A previous producer counted HTTP redirects as successful; neither old UP nor DOWN
+        # can authorize a route action until the new health producer takes a fresh sample.
+        ACTION="UNKNOWN_HEALTH"
+        DOWN_STREAK=0
+    elif [ "$AGE" -gt "$MAX_HEALTH_AGE" ]; then
 
         ACTION="HEALTH_STALE"
         DOWN_STREAK=0
@@ -583,6 +639,7 @@ else
 
                         DOWN_STREAK=0
                         ACTION="HOLD_WAN_DOWN"
+                        [ "$WAN_PROBE_RC" != 2 ] || ACTION="HOLD_WAN_UNVERIFIED"
 
                     else
 
@@ -601,18 +658,28 @@ else
                         else
 
                             # Финальная защита от устаревшего health-state.
-                            if wg_ok; then
+                            WG_CURRENT_RC=0 WG_WAIT_RC=1
+                            wg_ok || WG_CURRENT_RC=$?
+                            if [ "$WG_CURRENT_RC" = 0 ]; then
 
                                 DOWN_STREAK=0
                                 ACTION="ABORT_WG_RECOVERED"
 
+                            elif [ "$WG_CURRENT_RC" = 2 ]; then
+                                DOWN_STREAK=0
+                                ACTION="HOLD_WG_UNVERIFIED"
+
                             # A tunnel of VWARD's own engine: its program starts afresh first;
                             # only a tunnel that stays silent after it goes direct.
                             elif [ "$MODE" = "AUTO" ] && engine_of "$VWARD_TUNNEL_INTERFACE" >/dev/null &&
-                                 { engine_kick "$VWARD_TUNNEL_INTERFACE" kick; wg_wait "${VWARD_GUARD_KICK_WAIT:-20}"; }; then
+                                 { engine_kick "$VWARD_TUNNEL_INTERFACE" kick; WG_WAIT_RC=0; wg_wait "${VWARD_GUARD_KICK_WAIT:-20}" || WG_WAIT_RC=$?; [ "$WG_WAIT_RC" = 0 ]; }; then
 
                                 DOWN_STREAK=0
                                 ACTION="ENGINE_RESTARTED"
+
+                            elif [ "$WG_WAIT_RC" = 2 ]; then
+                                DOWN_STREAK=0
+                                ACTION="HOLD_WG_UNVERIFIED"
 
                             elif [ "$MODE" = "AUTO" ] && ALT=$(fallback_pick) && [ -n "$ALT" ] && switch_to "$ALT"; then
                                 # Another tunnel answers: VWARD's routes go there, nothing goes direct.
@@ -683,6 +750,7 @@ else
 
                         LAST_RECOVERY_TEST=$NOW
                         ACTION="RECOVERY_HOLD_WAN_DOWN"
+                        [ "$WAN_PROBE_RC" != 2 ] || ACTION="RECOVERY_HOLD_WAN_UNVERIFIED"
 
                     elif [ "$MODE" = "WATCH" ]; then
 
@@ -700,7 +768,9 @@ else
                             # answer, another server of its subscription (VLESS failover).
                             engine_kick "$VWARD_TUNNEL_INTERFACE" kick
 
-                            if wg_wait "${VWARD_GUARD_KICK_WAIT:-20}"; then
+                            WG_WAIT_RC=0
+                            wg_wait "${VWARD_GUARD_KICK_WAIT:-20}" || WG_WAIT_RC=$?
+                            if [ "$WG_WAIT_RC" = 0 ]; then
 
                                 FAILOPEN_ACTIVE=0
                                 DOWN_STREAK=0
@@ -711,6 +781,9 @@ else
                                 /opt/bin/vward-tunnel-health.sh \
                                     >/dev/null 2>&1 || true
 
+                            elif [ "$WG_WAIT_RC" = 2 ]; then
+                                # A recovery probe without evidence cannot justify switching it off again.
+                                ACTION="RECOVERY_UNVERIFIED"
                             else
 
                                 "${VWARD_NDMC:-ndmc}" -c "interface $VWARD_TUNNEL_INTERFACE down" \

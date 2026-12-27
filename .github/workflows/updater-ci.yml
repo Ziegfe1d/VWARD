@@ -178,6 +178,7 @@ jobs:
             python3 tests/perf/check-panel-toggles-emulated.py
           NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-filter-intent-panel.cjs
           NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/repository/check-portable-live-panel.cjs
+          NODE_PATH="$(npm root -g)" CHROMIUM="$(command -v google-chrome || command -v chromium)" node tests/perf/check-console-advanced-browser.cjs
 
       - name: Resource budget on the router emulator
         run: |

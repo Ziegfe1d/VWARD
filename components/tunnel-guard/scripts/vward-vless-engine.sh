@@ -870,7 +870,9 @@ stop_one() {
 
 # connected NAME: a page opened through the tunnel's adapter (no VLESS handshake to read).
 connected() {
-    http_probe "$(adapter_of "$1")" "$CHECK_URL"
+    # Config selection, add and manual restart need the same actual HTTP
+    # evidence as supervision, not curl rc=0 for a redirect/captive portal.
+    primary_probe "$(adapter_of "$1")"
 }
 
 http_probe() {
@@ -1086,15 +1088,18 @@ op_supervise() {
             # under the tunnel guard (it restarts, changes the server, takes the reserve channel).
             if guard_owns "$name"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
             if [ "$primary_result" = 2 ]; then
-                rm -f "$ENGINE_RUN/v$n.miss"
+                # Redirect/local failure is neither a verified recovery nor a
+                # confirmed outage. Preserve a previous HTTP failure and check
+                # the independent address; an unknown cannot authorize restart.
                 log "probe_primary_unverified $name|primary_rc=$primary_rc|primary_http=$primary_http"
-                continue
             fi
-            # No internet at the provider: restarting would not help.
+            # No independently verified provider HTTP: discard queued recovery
+            # authority, as before. Do not accumulate restart/failover evidence
+            # while the WAN itself cannot be established.
             if ! wan_alive "$adapter"; then rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; continue; fi
             # Confirm a repeated primary failure against the other health-check address
             # on the same adapter before a restart or automatic server switch.
-            if [ ! -e "$ENGINE_RUN/v$n.miss" ]; then
+            if [ "$primary_result" = 1 ] && [ ! -e "$ENGINE_RUN/v$n.miss" ]; then
                 : > "$ENGINE_RUN/v$n.miss"
                 if [ ! -e "$ENGINE_RUN/v$n.fallback-ok" ]; then log "probe_primary_failed $name|primary_rc=$primary_rc"; fi
                 continue
@@ -1112,13 +1117,18 @@ op_supervise() {
                         printf '%s\n' "$fallback_event" > "$ENGINE_RUN/v$n.fallback-ok"
                         log "$fallback_event $name|$secondary_details"
                     fi
-                    if [ -z "$secondary_dns" ]; then supervise_recovered "$n" "$name" secondary
-                    else rm -f "$ENGINE_RUN/v$n.miss" "$ENGINE_RUN/v$n.fails"; fi
+                    # A numeric DNS reply proves only its own path. It must not
+                    # erase the HTTP failure/restart evidence, or trigger a restart.
+                    [ -n "$secondary_dns" ] || supervise_recovered "$n" "$name" secondary
                     continue ;;
                 2)  log "probe_unverified $name|$secondary_details"
                     continue ;;
             esac
             rm -f "$ENGINE_RUN/v$n.fallback-ok"
+            if [ "$primary_result" != 1 ]; then
+                log "probe_unverified $name|$secondary_details|reason=primary_unverified"
+                continue
+            fi
             log "probe_failed $name|$secondary_details"
             # Tests of an already running tunnel are part of VPN recovery,
             # even when the components agent executes the restart itself.
@@ -1177,7 +1187,9 @@ wan_alive() (
     [ "${PROFILE_VERIFIED:-0}" = 1 ] || return 2
     vward_valid_ifname "${VWARD_WAN_DEVICE:-}" 2>/dev/null &&
         [ "$VWARD_WAN_DEVICE" != "${1:-}" ] || return 2
-    primary_probe "$VWARD_WAN_DEVICE" || secondary_probe "$VWARD_WAN_DEVICE"
+    primary_probe "$VWARD_WAN_DEVICE" || {
+        secondary_probe "$VWARD_WAN_DEVICE" && [ -z "$secondary_dns" ]
+    }
 )
 
 # kick NAME: a restart unless the program has just been (re)started (the guard's own

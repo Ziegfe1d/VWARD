@@ -279,7 +279,7 @@ with tempfile.TemporaryDirectory() as tmp:
     harness = tmp / "fn.sh"
     src = POLICY_SYNC.read_text()
     fns = subprocess.run(["sed", "-n", "/^prefix_mask()/,/^}/p; /^ndm()/,/^}/p; /^log()/,/^}/p; /^route_line()/,/^}/p; "
-                          "/^policy_route_change()/,/^}/p; /^policy_save()/,/^}/p; /^reconcile_routes()/,/^}/p", str(POLICY_SYNC)],
+                          "/^policy_route_change()/,/^}/p; /^policy_save()/,/^}/p; /^policy_route_index()/,/^}/p; /^policy_route_states()/,/^}/p; /^policy_route_rows()/,/^}/p; /^policy_endpoint_snapshot()/,/^}/p; /^policy_endpoint_hold()/,/^}/p; /^restore_config_usable()/,/^}/p; /^lists_conf()/,/^}/p; /^smartdns_split()/,/^}/p; /^confirmed_routes_unchanged()/,/^}/p; /^restore_route_state()/,/^}/p; /^reconcile_routes()/,/^}/p", str(POLICY_SYNC)],
                          text=True, capture_output=True).stdout
     for name in ("prefix_mask()", "ndm()", "reconcile_routes()"):
         if name not in fns:
@@ -287,9 +287,18 @@ with tempfile.TemporaryDirectory() as tmp:
     harness.write_text(fns)
     tools = tmp / "tools"; tools.mkdir()
     (tools / "ndmc").write_text(f"""#!/bin/sh
+case "$2" in
+    "show running-config") cat "{tmp}/native"; exit 0 ;;
+    "more flash:startup-config") cat "{tmp}/saved"; exit 0 ;;
+esac
 echo "$2" >> "{tmp}/calls"
-case "$2" in *" Wireguard3"|*" Wireguard3 "*) [ -e "{tmp}/stuck" ] && echo "error[5]: no such entry" ;; esac
-exit 0
+case "$2" in *" Wireguard3"|*" Wireguard3 "*) if [ -e "{tmp}/stuck" ]; then echo "error[5]: no such entry"; exit 0; fi ;; esac
+case "$2" in
+    "system configuration save") cp "{tmp}/native" "{tmp}/saved" ;;
+    "no ip route "*) awk -v old="${{2#no }} auto" '$0!=old' "{tmp}/native" > "{tmp}/changed" && mv "{tmp}/changed" "{tmp}/native" ;;
+    "ip route "*) printf '%s\\n' "$2" >> "{tmp}/native" ;;
+    *) exit 1 ;;
+esac
 """)
     (tools / "ndmc").chmod(0o755)
     state = tmp / "state"; (state / "catalog").mkdir(parents=True)
@@ -297,10 +306,14 @@ exit 0
     (state / "owned.dynamic.routes").write_text("203.0.113.0/24\n")
     (state / "owned.interface").write_text("Wireguard3\n")
     (tmp / "cats").write_text("video\n")
-    (tmp / "run").write_text("ip route 203.0.113.0 255.255.255.0 Wireguard3 auto\n")
+    (tmp / "native").write_text("object-group fqdn fixture\n    include example.org\n!\nip route 203.0.113.0 255.255.255.0 Wireguard3 auto\n")
     work = tmp / "work"; work.mkdir()
     script = f'''. "{harness}"; STATE="{state}"; WORK="{work}"; OWNED="{state}/owned.dynamic.routes"
 OWNED_DEVICE="{state}/owned.interface"; ACTIVE="{state}/active.categories"; CATALOG="{state}/catalog"; LOG="{tmp}/log"; WG=nwg8; RT=Wireguard8
+VWARD_ROOT_PREFIX="{tmp}"; SHRINK_PENDING="{state}/shrink.pending"; LAST_GOOD="{state}/owned.last-good"; LISTS_CONF="{tmp}/lists.conf"
+: > "$LISTS_CONF"
+vward_running_config() {{ ndmc -c 'show running-config'; }}
+vward_running_config > "{tmp}/run" || exit 1
 reconcile_routes "{tmp}/run" "{tmp}/cats"'''
     penv = os.environ | {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
 

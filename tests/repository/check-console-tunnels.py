@@ -144,23 +144,29 @@ for need in ('"$ROUTE_AWK"\' $1 == "ip" && $2 == "route" && rdev() == i {print $
 # «Резерв и выбор туннеля»: settings only, the tunnels are in «Туннели» (owner 2026-10-12); a
 # VLESS tunnel's quality is a page's answer, not ping; the speed carries its date and is not
 # shown while measuring is off.
-if "panel('Несколько туннелей'" in JS or "panel('Резервный туннель'" not in JS or "раз в минуту пинг через каждый туннель" in JS:
+if "panel('Несколько туннелей'" in JS or "panel('Резервный туннель'" not in JS or "panel('Расширенные · Резервный туннель'" not in JS or "раз в минуту пинг через каждый туннель" in JS:
     fail("the reserve panel lists no tunnels and says nothing of ping")
+# The approved reserve settings are collapsed by default, without hiding primary tunnel status.
+fold = next(line for line in JS.splitlines() if line.startswith("const foldDefault"))
+subprocess.run(["node", "-e", fold + """
+if (!foldDefault('vpn|Расширенные · Резервный туннель') || foldDefault('vpn|Туннели') || foldDefault('vpn|Резервный туннель')) process.exit(1);
+"""], check=True)
 q = piece("const tqSpeed =", "const TQ_CRITERIA") + r"""
 const fmtTime = x => 'T' + x;
 let S = { tq: { auto: { speed: 'night' } }, awg: { vless: { tunnels: [{ name: 'OpkgTun1' }] } } };
 const vlessOf = n => S.awg.vless.tunnels.find(x => x.name === n);
-const a = tqText({ name: 'OpkgTun1', avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
-const b = tqText({ name: 'Wireguard0', avg_ms: 40, loss_pct: 0 });
+const a = tqText({ name: 'OpkgTun1', last_loss: 0, avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
+const b = tqText({ name: 'Wireguard0', last_loss: 0, avg_ms: 40, loss_pct: 0 });
 S.tq.auto.speed = 'off';
-const c = tqText({ name: 'OpkgTun1', avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
-console.log(JSON.stringify([a, b, c]));
+const c = tqText({ name: 'OpkgTun1', last_loss: 0, avg_ms: 120, loss_pct: 0, speed_mbps: 7.9, speed_at: 5 });
+const unknown = tqText({name:'OpkgTun1', last_loss:null, avg_ms:120, loss_pct:0});
+console.log(JSON.stringify([a, b, c, unknown]));
 """
 r = subprocess.run(["node", "-e", q], text=True, capture_output=True)
 if r.returncode:
     fail(r.stderr[-400:])
 got = json.loads(r.stdout)
-if got != ["ответ страницы 120 мс · потери 0% · скорость 7,9 Мбит/с (T5000)", "пинг 40 мс · потери 0%", "ответ страницы 120 мс · потери 0%"]:
+if got != ["ответ страницы 120 мс · потери 0% · скорость 7,9 Мбит/с (T5000)", "пинг 40 мс · потери 0%", "ответ страницы 120 мс · потери 0%", "Проверка не подтверждена"]:
     fail(f"quality lines: {got}")
 # The API switches a tunnel in the request (no background job): the helper's answer, and the
 # router's own words on a refusal.

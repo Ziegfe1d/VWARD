@@ -93,3 +93,23 @@ console.log('ROUTE_PROBE_UI_EVIDENCE=PASS');
 r=subprocess.run([node,'-e',script],capture_output=True,text=True)
 assert r.returncode == 0,r.stderr
 print(r.stdout.strip())
+# The new explicit unverified HTTP state cannot look like the last historical success.
+quality=js[js.index('const tqShort ='):js.index('const TQ_CRITERIA =')]
+events=js[js.index('const TUNNEL_EV ='):js.index('const WAN_CLASS =')]
+quality_script="""const assert=require('node:assert/strict');
+const S={}; const TUNBUSY={}; const tunOff=()=>false;
+const tq=()=>({last_loss:null,avg_ms:22,loss_pct:0});
+const vlessOf=()=>true; const tqSpeed=()=>''; const fmtTime=String;
+"""+quality+events+"""
+assert.equal(tqShort({name:'OpkgTun0'}), 'Проверка не подтверждена');
+assert.equal(tqText({name:'OpkgTun0',last_loss:null,avg_ms:22,loss_pct:0}), 'Проверка не подтверждена');
+assert(tqText({name:'OpkgTun0',last_loss:100,up_pct:50}).startsWith('не отвечает'));
+assert(tqText({name:'OpkgTun0',last_loss:0,avg_ms:22,loss_pct:0}).includes('22 мс'));
+for(const k of ['HOLD_WG_UNVERIFIED','HOLD_WAN_UNVERIFIED','RECOVERY_UNVERIFIED','RECOVERY_HOLD_WAN_UNVERIFIED','UNKNOWN_HEALTH']) {
+  assert(TUNNEL_EV[k] && TUNNEL_EV[k][0]==='warn',k);
+}
+console.log('TUNNEL_UNKNOWN_UI=PASS');
+"""
+r=subprocess.run([node,'-e',quality_script],capture_output=True,text=True)
+assert r.returncode==0,r.stderr
+print(r.stdout.strip())

@@ -182,8 +182,9 @@ export VWARD_NOW
 DIR="${VWARD_TUNNEL_HEALTH_DIR:-/tmp/vward-tunnel-health}"
 STATE="$DIR/state"
 RCI_CACHE="$DIR/interface-rci-cache"
-LOG="/opt/var/log/vward-tunnel-health.log"
-LOCK="/tmp/vward-tunnel-health-watch.lock"
+LOG="${VWARD_TUNNEL_HEALTH_LOG:-/opt/var/log/vward-tunnel-health.log}"
+LOCK="${VWARD_TUNNEL_HEALTH_LOCK:-/tmp/vward-tunnel-health-watch.lock}"
+SYSFS_NET="${VWARD_SYSFS_NET:-/sys/class/net}"
 
 WG_IF="$VWARD_TUNNEL_DEVICE"
 
@@ -217,6 +218,7 @@ trap 'exit 1' HUP INT TERM
 
 
 OLD_STATUS="UNKNOWN"
+OLD_EVIDENCE=""
 FAIL_COUNT=0
 OK_COUNT=0
 
@@ -224,10 +226,19 @@ if [ -f "$STATE" ]; then
     while IFS='=' read -r K V; do
         case "$K" in
             STATUS) OLD_STATUS=$V ;;
+            HTTP_EVIDENCE_VERSION) OLD_EVIDENCE=$V ;;
             FAIL_COUNT) FAIL_COUNT=$V ;;
             OK_COUNT) OK_COUNT=$V ;;
         esac
     done < "$STATE"
+fi
+
+# Previous producer counted any HTTP reply as success. Keep the prior file until the
+# atomic next snapshot, but do not grant its old counts authority.
+if [ "$OLD_EVIDENCE" != 2 ]; then
+    OLD_STATUS="UNKNOWN"
+    FAIL_COUNT=0
+    OK_COUNT=0
 fi
 
 case "$FAIL_COUNT" in
@@ -239,17 +250,52 @@ case "$OK_COUNT" in
 esac
 
 
+# Bounded plain HTTP reachability contract, not authenticated TLS or VPN identity.
+# Cloudflare trace has the requested host and structured fields; a captive portal 200 is unknown.
+trace_reply_ok()
+{
+    printf '%s\n' "$1" | LC_ALL=C awk -v host="${2#*://}" -v expected_scheme="${2%%://*}" '
+        BEGIN {sub(/\/.*/, "", host)}
+        function valid_ip(s, a,n,j,compressed,groups) {
+            if (s !~ /:/) {
+                n=split(s,a,"."); if (n!=4) return 0
+                for(j=1;j<=4;j++) if(a[j]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[j]+0>255) return 0
+                return 1
+            }
+            if (s!~/^[0-9A-Fa-f:]+$/ || s~/:::/) return 0
+            compressed=(s~/::/); n=split(s,a,":"); groups=0
+            for(j=1;j<=n;j++) if(a[j]!="") {if(length(a[j])>4) return 0; groups++}
+            if (compressed) {sub(/::/,"X",s); return s!~/::/ && groups<8}
+            return groups==8 && n==8
+        }
+        /^h=/ {h++; if (substr($0,3)==host) host_ok=1}
+        /^ip=/ {ip++; if (valid_ip(substr($0,4))) ip_ok=1}
+        /^loc=/ {loc++; if (substr($0,5)~/^[A-Z][A-Z]$/) loc_ok=1}
+        /^colo=/ {colo++; if (substr($0,6)~/^[A-Z][A-Z][A-Z]$/) colo_ok=1}
+        /^visit_scheme=/ {scheme++; if ($0=="visit_scheme=" expected_scheme) scheme_ok=1}
+        END {exit !(h==1 && host_ok && ip==1 && ip_ok && loc==1 && loc_ok && colo==1 && colo_ok && scheme==1 && scheme_ok)}'
+}
+
 probe()
 {
     URL="$1"
 
-    curl --http1.1 -4 -k \
+    PROBE_RC=0
+    PROBE_HTTP_REPLY=$("${VWARD_CURL_BIN:-curl}" --http1.1 -4 -k \
       --noproxy '*' \
       --interface "$WG_IF" \
       --connect-timeout "${VWARD_PROBE_CONNECT:-4}" \
       --max-time "${VWARD_PROBE_MAX:-8}" \
-      -sS -o /dev/null \
-      "$URL" >/dev/null 2>&1
+      -sS --max-filesize 16384 -o - \
+      -w '\n%{http_code}' "$URL" 2>/dev/null) || PROBE_RC=$?
+    PROBE_HTTP_NL='
+'
+    PROBE_HTTP=${PROBE_HTTP_REPLY##*"$PROBE_HTTP_NL"}
+    case "$PROBE_RC:$PROBE_HTTP" in
+        0:200) trace_reply_ok "${PROBE_HTTP_REPLY%"$PROBE_HTTP_NL"*}" "$URL" && return 0 ;;
+        7:000|28:000|52:000|55:000|56:000) return 1 ;;
+    esac
+    return 2
 }
 
 
@@ -265,10 +311,10 @@ ADDR=""
 FLAGS=""
 LOCAL_IF_OK=0
 
-if [ -d "/sys/class/net/$WG_IF" ]; then
+if [ -d "$SYSFS_NET/$WG_IF" ]; then
     IF_EXISTS=1
     CARRIER=unknown
-    [ ! -r "/sys/class/net/$WG_IF/carrier" ] || read -r CARRIER 2>/dev/null < "/sys/class/net/$WG_IF/carrier" || CARRIER=unknown
+    [ ! -r "$SYSFS_NET/$WG_IF/carrier" ] || read -r CARRIER 2>/dev/null < "$SYSFS_NET/$WG_IF/carrier" || CARRIER=unknown
 
     # One process a minute instead of five: the address taken apart by the shell, the UP
     # flag read from sysfs (IFF_UP = 1), `ip link` only where sysfs has no flags.
@@ -279,7 +325,7 @@ if [ -d "/sys/class/net/$WG_IF" ]; then
     esac
 
     UP_FLAG=0
-    if [ -r "/sys/class/net/$WG_IF/flags" ] && read -r FLAGS 2>/dev/null < "/sys/class/net/$WG_IF/flags"; then
+    if [ -r "$SYSFS_NET/$WG_IF/flags" ] && read -r FLAGS 2>/dev/null < "$SYSFS_NET/$WG_IF/flags"; then
         case "$FLAGS" in 0x*) [ $((FLAGS & 1)) -eq 0 ] || UP_FLAG=1 ;; esac
     else
         case "$(ip link show "$WG_IF" 2>/dev/null)" in *UP*) UP_FLAG=1 ;; esac
@@ -300,13 +346,19 @@ P2=0
 
 # Through HTTP: whether pages pass needs no TLS, and Entware's OpenSSL 3.5.5 crashes on some
 # routers («Illegal instruction», a Viva, 2026-10-11): every check through it said «dead».
-probe "http://1.1.1.1/cdn-cgi/trace" && P1=1
-probe "http://1.0.0.1/cdn-cgi/trace" && P2=1
+PR1=0 PR2=0
+probe "http://1.1.1.1/cdn-cgi/trace" || PR1=$?
+probe "http://1.0.0.1/cdn-cgi/trace" || PR2=$?
+[ "$PR1" != 0 ] || P1=1
+[ "$PR2" != 0 ] || P2=1
 
 NET_OK=0
+NET_UNVERIFIED=0
 
 if [ "$P1" -eq 1 ] || [ "$P2" -eq 1 ]; then
     NET_OK=1
+elif [ "$PR1:$PR2" != 1:1 ]; then
+    NET_UNVERIFIED=1
 fi
 
 
@@ -452,6 +504,12 @@ if [ "$GOOD" -eq 1 ]; then
         STATUS="UP"
     fi
 
+elif [ "$NET_UNVERIFIED" = 1 ] && [ "$IF_OK" = 1 ] &&
+     [ "$CONFIG_STATE" != down ] && [ "$LINK_STATE" != down ]; then
+    # Neither a working HTTP path nor two transport failures were proven.
+    # Do not advance failure count or erase a prior confirmed failure.
+    OK_COUNT=0
+    STATUS="UNKNOWN"
 else
 
     OK_COUNT=0
@@ -469,6 +527,7 @@ TMP_STATE="$STATE.tmp.$$"
 
 {
     echo "STATUS=$STATUS"
+    echo "HTTP_EVIDENCE_VERSION=2"
     echo "LAST_CHECK=$NOW_EPOCH"
     echo "FAIL_COUNT=$FAIL_COUNT"
     echo "OK_COUNT=$OK_COUNT"
