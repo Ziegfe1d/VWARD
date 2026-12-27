@@ -165,6 +165,7 @@ for need in ("function partRow(p) {", "'data-extra=\"' + p.id + '\"'", "cfgSet({
 # production go() dispatch instead of freezing an extensible alias map to a
 # one-entry string; the DNS redesign adds a second alias, not a component.
 route = JSX[JSX.index("const MOVED = "):JSX.index("/* ---------- Загрузка страницы")]
+search_folds = JSX[JSX.index("const SEARCH_FOLDS = {"):JSX.index("const SEARCH_INDEX = [")]
 probe = r'''
 const assert = require('node:assert/strict');
 let current = 'overview', editing, confirm, actionResult, FERR;
@@ -172,12 +173,29 @@ let panelLocked = false;
 const history = { state: { d: 0 }, pushState(s, _, url) { this.state = s; this.url = url; },
   replaceState(s, _, url) { this.state = s; this.url = url; } };
 const histDepth = () => history.state.d;
-const page = id => ['utils', 'ai', 'overview'].includes(id);
-const pathOf = id => ({utils:'/utilities', ai:'/ai', overview:'/'})[id];
+const page = id => ['utils', 'ai', 'overview', 'routes'].includes(id);
+const pathOf = id => ({utils:'/utilities', ai:'/ai', overview:'/', routes:'/domains'})[id];
 const closeLayer = () => {}, render = () => {}, window = {scrollTo() {}};
-let refreshed;
-const refreshPage = () => { refreshed = current; };
-''' + route + r'''
+let refreshed, deferred, rows = [];
+const refreshCalls = [], scrolls = [];
+// The actual refreshPage is async: go() waits for it before revealing a row
+// which only appears after the new page data has loaded.
+const refreshPage = async busy => {
+  assert.equal(busy, true); refreshed = current; refreshCalls.push(current);
+  if (deferred) await deferred;
+};
+const foldKey = title => current + '|' + title;
+const folded = new Set(['routes|Расширенные']);
+const isFolded = key => folded.has(key);
+const foldToggle = key => folded.delete(key);
+const document = {querySelectorAll(selector) {
+  assert.equal(selector, '[data-key]'); return rows;
+}};
+const row = key => ({dataset: {key}, closest: () => null,
+  scrollIntoView(opts) { assert.deepEqual(opts, {block:'center'}); scrolls.push(key); },
+  classList: {add(name) {assert.equal(name, 'flash');}}});
+''' + search_folds + route + r'''
+(async () => {
 go('d-components', null, 'replace');
 assert.equal(current, 'utils'); assert.equal(history.url, '/utilities');
 assert.equal(history.state.p, 'utils'); assert.equal(refreshed, 'utils');
@@ -188,6 +206,28 @@ go('d-components', null, 'pop');
 assert.equal(current, 'utils'); assert.equal(refreshed, 'utils');
 go('missing');
 assert.equal(current, 'overview'); assert.equal(history.url, '/');
+assert.deepEqual(refreshCalls, ['utils', 'ai', 'utils', 'overview']);
+await new Promise(setImmediate);
+let resolveRefresh;
+deferred = new Promise(resolve => {resolveRefresh = resolve;});
+go('routes', 'IP-категории');
+assert.equal(current, 'routes'); assert.equal(history.url, '/domains');
+assert.equal(folded.has('routes|Расширенные'), false, 'search opens the Advanced block');
+assert.deepEqual(scrolls, [], 'wait when the row has not been loaded');
+rows = [row('IP-категории')];
+resolveRefresh(); deferred = null;
+await new Promise(setImmediate);
+assert.deepEqual(scrolls, ['IP-категории'], 'row revealed after async refresh');
+rows = [];
+deferred = new Promise(resolve => {resolveRefresh = resolve;});
+go('routes', 'IP-категории');
+go('ai');
+rows = [row('IP-категории')];
+resolveRefresh(); deferred = null;
+await new Promise(setImmediate);
+assert.equal(current, 'ai');
+assert.deepEqual(scrolls, ['IP-категории'], 'stale refresh must not scroll another page');
+})().catch(e => {console.error(e); process.exitCode = 1;});
 '''
 r = subprocess.run(["node", "-e", probe], capture_output=True, text=True, timeout=30)
 if r.returncode:
