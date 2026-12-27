@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -29,6 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # The provider gets no answer, Wireguard0 a 451 page, Wireguard1 the site.
     (tools / "curl").write_text(f"""#!/bin/sh
 echo "$*" >> "{tmp}/curl.args"
+[ -z "$TEST_CURL_FAULT" ] || {{ printf '200 0.020 '; exit "$TEST_CURL_FAULT"; }}
 case "$*" in *denied.example*) printf '403 0.100 '; exit 0 ;; *missing.example*) printf '404 0.100 '; exit 0 ;; *broken.example*) printf '502 0.100 '; exit 0 ;; esac
 dev=
 while [ $# -gt 0 ]; do [ "$1" = --interface ] && dev=$2; shift; done
@@ -36,12 +38,12 @@ case "$dev" in eth3) printf '000 6.001 '; exit 28 ;; nwg0) printf '451 0.210 ' ;
 """)
     for f in ("resolve4", "curl", "ndmc"):
         (tools / f).chmod(0o755)
-    (tmp / "profile.sh").write_text(
+    (tmp / "profile.sh").write_text(curl_turn_fixture() +
         "vward_profile_load(){ VWARD_WAN_DEVICE=eth3; return 0; }\nvward_valid_ifname(){ case \"$1\" in ''|*[!A-Za-z0-9_.:-]*) return 1;; esac; }\n"
         "vward_valid_ipv4(){ printf '%s\\n' \"$1\" | grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$'; }\n"
         "vward_device_map(){ printf 'I\\tWireguard0\\twireguard\\tnwg0\\nI\\tWireguard1\\twireguard\\tnwg1\\nI\\tISP\\tethernet\\teth3\\n'; }\n"
         "vward_map_vpns(){ printf '%s\\n' \"$1\" | awk -F '\\t' '$1==\"I\" && tolower($3)==\"wireguard\" {print $2 \" \" $4}'; }\n")
-    env = os.environ | {"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(tools / "curl"),
+    env = os.environ | {"VWARD_TLS_BROKEN_FLAG": str(tmp/"tls.broken"),"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(tools / "curl"),
                         "VWARD_RESOLVE4_BIN": str(tools / "resolve4"), "VWARD_SYSFS_NET": str(tmp / "sys"),
                         "VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_ROOT_PREFIX": str(tmp / "root"),
                         "VWARD_NDMC": str(tools / "ndmc"), "VWARD_CONSOLE_CACHE_TTL": "0"}
@@ -76,6 +78,16 @@ case "$dev" in eth3) printf '000 6.001 '; exit 28 ;; nwg0) printf '451 0.210 ' ;
         if site(bad).get("error") != "invalid_domain":
             fail(f"{bad!r} must be refused")
 
+    for rc in (138, 139):
+        marker=tmp/"tls.broken";marker.unlink(missing_ok=True)
+        env["TEST_CURL_FAULT"]=str(rc)
+        n=len((tmp/"curl.args").read_text().splitlines())
+        for _ in range(2):
+            rows=site("example.com")["results"]
+            assert len(rows)==3 and all(y["verdict"]=="unknown" and not y["code"] and y["ms"] is None for y in rows),rows
+            assert len((tmp/"curl.args").read_text().splitlines())==n+1
+        del env["TEST_CURL_FAULT"]
+    marker.unlink()
     # Fresh no-VPN or deliberately paused mode uses the real provider-only
     # CGI branch, never tries a second tunnel, and refuses an unknown path
     # before making a TCP request. The provider proof itself is separately

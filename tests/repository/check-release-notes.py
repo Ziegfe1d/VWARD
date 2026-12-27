@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,7 +51,8 @@ with tempfile.TemporaryDirectory() as tmp:
     curl = tmp / "curl"
     curl.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\nout=""; while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; esac; shift; done\ncp "{remote}" "$out"\n')
     curl.chmod(0o755)
-    env = os.environ | {"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(curl), "VWARD_PROFILE_LIB": "/nonexistent",
+    (tmp / "profile.sh").write_text(curl_turn_fixture() + "vward_profile_load(){ return 1; }\n")
+    env = os.environ | {"VWARD_TLS_BROKEN_FLAG": str(tmp/"tls.broken"),"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(curl), "VWARD_PROFILE_LIB": str(tmp/"profile.sh"),
                         "VWARD_ROOT_PREFIX": str(root), "VWARD_CONSOLE_CACHE_DIR": str(tmp / "cache")}
 
     def notes(v):

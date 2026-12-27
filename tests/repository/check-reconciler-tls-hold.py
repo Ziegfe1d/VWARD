@@ -115,10 +115,11 @@ for shell in SHELLS:
         check(f"{n} old crash note: still one take", lines("takes") == ["t"] and lines("curl.log") == ["owned"] * 2,
               r.stdout + r.stderr + str(lines("takes")))
         # A borrowing child that crashes: its sibling runs no curl, the owner gives back without «works».
-        r = run(f'probe h eth3 192.0.2.1; rm -f "{t}/tls.ok"; echo 139 > "{t}/curl.rc"; CR=$(classify_isp_vs_vpn h 192.0.2.1); echo "cr=$CR"\n'
-                f'rc_turn_give; [ -d "{t}/tls.probe" ] || echo free; [ -e "{t}/tls.ok" ] || echo no-ok')
-        check(f"{n} borrowed crash: no second curl", lines("curl.log") == ["owned", "owned"] and "cr=UNKNOWN|139|200|2|000" in r.stdout
-              and "free" in r.stdout and "no-ok" in r.stdout, r.stdout + r.stderr + str(lines("curl.log")))
+        for crash in (138,139):
+            r = run(f'probe h eth3 192.0.2.1; rm -f "{t}/tls.ok"; echo {crash} > "{t}/curl.rc"; CR=$(classify_isp_vs_vpn h 192.0.2.1); echo "cr=$CR"\n'
+                    f'rc_turn_give; [ -d "{t}/tls.probe" ] || echo free; [ -e "{t}/tls.ok" ] || echo no-ok')
+            check(f"{n} borrowed crash: no second curl", lines("curl.log") == ["owned", "owned"] and f"cr=UNKNOWN|{crash}|200|2|000" in r.stdout
+                  and "free" in r.stdout and "no-ok" in r.stdout, r.stdout + r.stderr + str(lines("curl.log")))
         r = run(f'probe h eth3 192.0.2.1; echo "106.99 0" > "{t}/uptime"; probe h eth3 192.0.2.1; rc_turn_give')
         check(f"{n} within the limit kept", lines("takes") == ["t"] and lines("sleeps") == [], str(lines("takes")))
 

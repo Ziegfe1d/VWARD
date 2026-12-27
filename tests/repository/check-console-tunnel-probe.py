@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -53,9 +54,12 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "vless").mkdir()
     (tmp / "http.out").write_text("200:0.021")
     (tools / "curl").write_text(f"""#!/bin/sh
-echo "$*" >> "{tmp}/curl.args"
+printf '%s\\n' "$*" >> "{tmp}/curl.args"
 case " $* " in
-  *" -w "*) cat "{tmp}/http.out"; [ ! -e "{tmp}/curl.failed" ] ;;
+  *" --parallel "*) rc=0; [ ! -e "{tmp}/curl.failed" ] || rc=28
+    for i in 2 0 1; do printf '%s %s ' "$i" "$rc"; tr : ' ' < "{tmp}/http.out"; echo; done
+    [ -z "$TEST_GET_FAULT" ] || exit "$TEST_GET_FAULT"
+    exit "$rc" ;;
   *) cat "{tmp}/curl.out" 2>/dev/null ;;
 esac
 """)
@@ -63,13 +67,13 @@ esac
     for f in ("ndmc", "ping", "curl"):
         (tools / f).chmod(0o755)
     # The device map as vward-device-profile.sh returns it: logical name -> kernel device.
-    (tmp / "profile.sh").write_text(
+    (tmp / "profile.sh").write_text(curl_turn_fixture() +
         "vward_profile_load(){ return 0; }\nvward_valid_ifname(){ case \"$1\" in ''|*[!A-Za-z0-9_.:-]*) return 1;; esac; }\n"
         "vward_device_map(){ printf 'I\\tWireguard0\\twireguard\\tnwg0\\nI\\tWireguard1\\twireguard\\tnwg1\\nI\\tWireguard2\\twireguard\\tnwg2\\nI\\tISP\\tethernet\\teth3\\n'; }\n"
         "vward_map_vpns(){ printf '%s\\n' \"$1\" | awk -F '\\t' '$1==\"I\" && tolower($3)==\"wireguard\" {print $2 \" \" $4}'; }\n")
     (tmp / "curl.out").write_text('{"ip":"198.51.100.7","city":"Frankfurt am Main","region":"Hesse","country":"DE","org":"AS3320 Example"}')
 
-    env = os.environ | {"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(tools / "curl"),
+    env = os.environ | {"VWARD_TLS_BROKEN_FLAG": str(tmp/"tls.broken"),"REQUEST_METHOD": "GET", "JQ": shutil.which("jq"), "CURL": str(tools / "curl"),
                         "VWARD_NDMC": str(tools / "ndmc"), "VWARD_PING": str(tools / "ping"), "VWARD_SYSFS_NET": str(tmp / "sys"),
                         "VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_VLESS_ETC": str(tmp / "vless"), "VWARD_ROOT_PREFIX": str(tmp / "root")}
 
@@ -97,7 +101,7 @@ esac
     assert chosen["ping"]["timeout_s"] == 5 and chosen["ping"]["avg_ms"] == 21
     args = (tmp / "curl.args").read_text().splitlines()
     gets = [l for l in args if " -w " in l]
-    assert len(gets) == 3 and all("--interface if!nwg0" in l and "--noproxy *" in l and "--max-time 5" in l for l in gets)
+    assert len(gets) == 1 and gets[0].count("http://1.1.1.1/cdn-cgi/trace") == 3 and all("--interface if!nwg0" in l and "--noproxy *" in l and "--max-time 5" in l for l in gets)
     assert (tmp / "ping.args").read_text() == old_ping
     chosen = probe("Wireguard0&method=icmp&timeout=15")
     assert chosen["ping"]["method"] == "icmp" and chosen["ping"]["timeout_s"] == 15
@@ -120,6 +124,16 @@ esac
     chosen = probe("Wireguard0&method=get&timeout=5")
     assert chosen["ping"]["loss"] == 100 and chosen["ping"]["avg_ms"] is None
 
+    # An unexecuted or crashed local test is unknown, not 100% remote packet loss.
+    for rc in (138, 139):
+        flag=tmp/"tls.broken.http-probe.broken"; flag.unlink(missing_ok=True)
+        env["TEST_GET_FAULT"]=str(rc)
+        a=(tmp/"curl.args").read_text().count("--parallel ")
+        for n in (1, 2):
+            failget=probe("Wireguard0&method=get&timeout=5")
+            assert failget["ping"]["loss"] is None and failget["ping"]["avg_ms"] is None,failget
+            assert (tmp/"curl.args").read_text().count("--parallel ") == a+1
+        del env["TEST_GET_FAULT"]
     # A second tunnel: plain WireGuard, no keepalive; the exit service is down; ping lost.
     (tmp / "curl.out").unlink(); (tmp / "ping.out").write_text("4 packets transmitted, 0 packets received, 100% packet loss\n")
     got = probe("Wireguard1")

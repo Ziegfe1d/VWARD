@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -251,3 +252,90 @@ with tempfile.TemporaryDirectory() as td:
         fail('an interruption after the confirmed scan must not mark the audit as aborted')
 
 print("POLICY_SYNC_SAFETY=PASS")
+
+# Execute the actual reconcile entrypoint. Redirect only its fixed filesystem
+# roots; native DNS/HTTP/config commands below are local fixtures, never sockets.
+def reconcile_native_dns_gate(shell, mode, native, expected):
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        opt = t / "opt"
+        tmp = t / "run"
+        tmp.mkdir()
+        bindir = opt / "bin"
+        bindir.mkdir(parents=True)
+        def executable(name, body):
+            p = bindir / name
+            p.write_text("#!/bin/sh\n" + body)
+            p.chmod(0o755)
+        script = t / "reconcile"
+        script.write_text(reconcile_source.replace("/tmp/", "@T@/").replace("/opt/", str(opt)+"/").replace("@T@", str(tmp)))
+        state = opt / "var/lib/vward/policy-audit"
+        state.mkdir(parents=True)
+        live = opt / "var/lib/vward/route-engine"
+        live.mkdir()
+        (opt / "var/log").mkdir()
+        host = "sample.example"
+        (state / "candidates.txt").write_text(f"{host}|user-list|3|200|0.02\n")
+        now = int(time.time())
+        (state / (host+".state")).write_text(f"LAST_RESULT=DIRECT_OK\nLAST_CHECK={now}\nOK_STREAK=3\n")
+        old = live / (host+".state")
+        old.write_text("STATUS=KEEP_PREVIOUS\n")
+        cfg = t / "cfg"
+        before = ("dns-proxy\n    route object-group user-list OpkgTun0 auto\n!\n"
+                  f"object-group fqdn user-list\n    include {host}\n    include keep.example\n!\n"
+                  "ip name-server 192.0.2.1:65154 other.example\nip name-server 1.0.0.1 cloud.example on ISP\n")
+        cfg.write_text(before)
+        (bindir / "vward-policy-audit.sh").write_text("SUCCESS_THRESHOLD=2\n")
+        profile = t / "profile"
+        profile.write_text("vward_profile_load() { VWARD_WAN_DEVICE=eth3; VWARD_TUNNEL_DEVICE=OpkgTun0; VWARD_DNS_SERVER=192.0.2.1; }\nvward_running_config() { cat \"$T/cfg\"; }\nnslookup() { \"$T/opt/bin/nslookup\" \"$@\"; }\n")
+        admission = t / "admission"
+        admission.write_text("vward_component_gate() { :; }; vward_admission_enter() { :; }; vward_admission_leave() { :; }\n")
+        executable("nslookup", "echo local >> \"$T/calls\"\n" + native)
+        executable("vward-route-resolve4.sh", 'echo external >> "$T/calls"; printf "Name: sample.example\\nAddress 1: 192.0.2.8\\n"')
+        executable("curl", 'echo http >> "$T/calls"; echo "200|0.02"')
+        executable("ndmc", '''echo "$2" >> "$T/mutations"
+case "$2" in
+    "no object-group fqdn user-list include sample.example")
+        grep -v '^    include sample[.]example$' "$T/cfg" > "$T/cfg.new" && mv "$T/cfg.new" "$T/cfg" ;;
+    "system configuration save") : ;;
+    *) exit 99 ;;
+esac
+''')
+        r = subprocess.run([*shell, str(script)], env=dict(os.environ, T=td, VWARD_PROFILE_LIB=str(profile),
+                           VWARD_ADMISSION_LIB=str(admission), DRY_RUN=mode), text=True, capture_output=True, timeout=6)
+        assert r.returncode == 0, (r.returncode, r.stdout[-1000:], r.stderr)
+        writes = (t / "mutations").read_text().splitlines() if (t / "mutations").exists() else []
+        calls = (t / "calls").read_text().splitlines()
+        assert ("CONFIRMED_DIRECT:" in r.stdout) == (expected == "allow"), (shell, expected, writes, calls, r.stdout[-900:])
+        if expected == "allow":
+            assert calls == ["local", "external", "http"], calls
+            if mode == "0":
+                assert writes == ["no object-group fqdn user-list include sample.example", "system configuration save"], writes
+                assert cfg.read_text() == before.replace("    include sample.example\n", "")
+                assert "STATUS=DIRECT_OK" in old.read_text()
+                return
+            assert "WOULD_REMOVE:" in r.stdout
+        else:
+            assert calls == ["local"], (expected, calls)
+            assert ("LOCAL_DNS_UNVERIFIED:" in r.stdout) == (expected == "hold"), r.stdout
+        assert not writes and cfg.read_text() == before and old.read_text() == "STATUS=KEEP_PREVIOUS\n"
+
+native_header = 'printf "Server: 192.0.2.1\\nAddress 1: 192.0.2.1\\n\\n"\n'
+def answer(s):
+    return native_header + "printf '%s\\n' 'Name: sample.example' '" + s + "'\n"
+native_cases = {
+    "eagain": (native_header + 'echo "Resource temporarily unavailable" >&2; exit 1', "hold"),
+    "partial-nonzero": (answer("Address 1: 192.0.2.8") + "exit 1", "hold"),
+    "empty-rc0": (native_header + "exit 0", "hold"),
+    "ipv6-only": (answer("Address 1: 2001:db8::8"), "hold"),
+    "invalid-address": (answer("Address: 999.0.1.1"), "hold"),
+    "sinkhole": (answer("Address 1: 0.0.0.0"), "block"),
+    "mixed-sinkhole": (answer("Address 1: 192.0.2.8") + 'echo "Address 2: :: sample.example"', "block"),
+    "valid": (answer("Address 1: 192.0.2.8"), "allow"),
+    "valid-plain": (answer("Address: 192.0.2.8"), "allow"),
+}
+for sh in [["sh"]] + ([[shutil.which("busybox"), "ash"]] if shutil.which("busybox") else []):
+    for case, (native, verdict) in native_cases.items():
+        for mode in ("0", "1"):
+            reconcile_native_dns_gate(sh, mode, native, verdict)
+    print(f"LOCAL_DNS_GATE=PASS shell={sh} cases={len(native_cases)*2}")

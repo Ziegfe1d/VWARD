@@ -189,7 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if st != "STATE=broken" or "banner=no" not in out:
         fail(f"no banner on the SSH port: {st} {out!r}")
     st, out = probe(0, "", curl_ok=False)
-    if st != "STATE=ok":
+    if st != "STATE=unknown" or "SSH_LOGIN_OK" in out:
         fail(f"a crashed curl says nothing about SSH: {st} {out!r}")
     st, out = probe(1, "SSH-2.0-x")
     if st != "STATE=ok":

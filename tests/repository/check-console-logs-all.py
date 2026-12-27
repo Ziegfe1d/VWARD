@@ -95,6 +95,25 @@ if o["newest"] != ["[VPN] 2026-11-12 12:00:00+0300|z", "[VPN] 2026-11-12 11:00:0
     fail(f"the newest N of the timeline in either order: {o}")
 if o["pick"] != ["[VPN] 2026-11-12 09:00:00|alpha", "    more"] or o["none"] != "Ничего не найдено":
     fail(f"«Найти в журнале» keeps whole entries: {o}")
+# Structured native source provenance is scoped, must not become a log row,
+# and a malformed/duplicate frame can never claim a fresh timestamp.
+script_meta = split + r"""
+const prefix = '@@VWARD-LOG keenetic\n', title = '2026-12-27T12:00:00Z|KEENETIC|warn|ndm|test';
+const cases = ['@@VWARD-SNAPSHOT fresh 1798372800', '@@VWARD-SNAPSHOT stale 1798372800', '@@VWARD-SNAPSHOT unknown 0',
+               '@@VWARD-SNAPSHOT fresh 0', '@@VWARD-SNAPSHOT', '@@VWARD-SNAPSHOT stale 99999999999',
+               '@@VWARD-SNAPSHOT fresh 1798372800\n@@VWARD-SNAPSHOT fresh 1798372801'];
+const got = cases.map(m => logSplit(prefix + m + '\n' + title));
+if (got.some(x => x.keenetic !== title)) throw Error('metadata leaked into journal');
+if (got[0].snapshots.keenetic.state !== 'fresh' || got[0].snapshots.keenetic.at !== 1798372800000 ||
+    got[1].snapshots.keenetic.state !== 'stale' || got[1].snapshots.keenetic.at !== 1798372800000 ||
+    !got.slice(2).every(x=>x.snapshots.keenetic.state==='unknown'&&x.snapshots.keenetic.at===null)) throw Error(JSON.stringify(got));
+const foreign=logSplit('@@VWARD-LOG wan\n@@VWARD-SNAPSHOT fresh 1798372800\n'+title);
+if (foreign.snapshots || foreign.wan !== title) throw Error('non-native source was given native provenance');
+"""
+r = subprocess.run(["node", "-e", script_meta], text=True, capture_output=True, timeout=30)
+if r.returncode:
+    fail("native snapshot metadata validation: " + r.stderr[-1000:])
+
 import re, shutil, tempfile
 API = (ROOT / "web/cgi-bin/api.cgi").read_text(encoding="utf-8")
 HELPER = (ROOT / "components/console/scripts/vward-console-config.sh").read_text(encoding="utf-8")
@@ -333,6 +352,9 @@ cat "$TEST_NATIVE"
         screen_query = "action=log&name=all&timeline=1&hours=1&count=50"
         history_query = screen_query + "&history=1"
         screen = read(screen_query)
+        native_meta = f"@@VWARD-SNAPSHOT fresh {clock}"
+        if screen.count(native_meta) != 1 or f"@@VWARD-LOG keenetic\n{native_meta}\n" not in screen:
+            fail("native snapshot provenance must travel with the source, not other journal lines")
         if read(screen_query) != screen:
             fail("re-reading the same snapshot changes or duplicates records")
         if ("2026-12-11T21:56:30.123Z|KEENETIC|error|ndm_test|ISO fractional marker" not in screen or
@@ -373,6 +395,8 @@ async function apiText(action, options) { return options.history ? exportText : 
         result = json.loads(r.stdout)
         for key in ("panel", "file"):
             text = result[key]
+            if "@@VWARD-SNAPSHOT" in text:
+                fail(f"{key} exposed metadata as a journal entry")
             if text.count("binding removed.") != 8 or text.count("binding restored.") != 8 or "continuation now" not in text:
                 fail(f"{key} lost Keenetic records or multiline warning: {text}")
             fragments = ["21:54:07", "21:54:08", "21:55:02", "21:56:17", "21:57:05"]

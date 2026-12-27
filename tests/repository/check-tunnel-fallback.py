@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 GUARD = ROOT / "components/tunnel-guard/scripts/vward-tunnel-guard.sh"
@@ -32,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
     health = tmp / "health"
     # The profile: routes through Wireguard0 (nwg0); the provider is eth3.
     (tmp / "iface").write_text("Wireguard0 nwg0")
-    (tmp / "profile.sh").write_text(f"""vward_profile_load() {{ read -r VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE < "{tmp}/iface"; VWARD_WAN_DEVICE=eth3; }}
+    (tmp / "profile.sh").write_text(curl_turn_fixture() + f"""vward_profile_load() {{ read -r VWARD_TUNNEL_INTERFACE VWARD_TUNNEL_DEVICE < "{tmp}/iface"; VWARD_WAN_DEVICE=eth3; }}
 VWARD_POLICY_GROUP=VwardGroup
 vward_valid_ifname() {{ case "$1" in ''|*[!A-Za-z0-9_.:-]*) return 1;; esac; }}
 vward_device_map() {{ printf 'I\\tWireguard0\\twireguard\\tnwg0\\nI\\tWireguard1\\twireguard\\tnwg1\\nI\\tWireguard2\\twireguard\\tnwg2\\n'; }}
@@ -71,7 +72,7 @@ echo result=changed
 """)
     for f in bin_.iterdir():
         f.chmod(0o755)
-    env = os.environ | {"PATH": f"{bin_}:{os.environ['PATH']}", "VWARD_PROFILE_LIB": str(tmp / "profile.sh"),
+    env = os.environ | {"VWARD_TLS_BROKEN_FLAG": str(tmp / "tls.broken"), "PATH": f"{bin_}:{os.environ['PATH']}", "VWARD_PROFILE_LIB": str(tmp / "profile.sh"),
                         "VWARD_ADMISSION_LIB": str(tmp / "admission.sh"), "VWARD_TUNNEL_HEALTH_STATE": str(health),
                         "VWARD_TUNNEL_GUARD_DIR": str(gdir), "VWARD_TUNNEL_GUARD_LOG": str(tmp / "guard.log"),
                         "VWARD_TUNNEL_GUARD_LOCK": str(tmp / "lock"), "VWARD_ETC": str(etc),
@@ -518,7 +519,7 @@ with tempfile.TemporaryDirectory() as t2:
     fc.write_text(f'#!/bin/sh\nn=$(cat {t2}/n 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {t2}/n\n'
                   'case $n in 1) printf 200:0.120 ;; 2) printf 000:0 ; exit 28 ;; 3) printf 200:0.180 ;; esac\n')
     fc.chmod(0o755)
-    out = subprocess.run(["sh", "-c", f'CURL={fc}\nHTTP_TARGET=http://1.1.1.1/\n' + hp + "http_probe opkgtun2"], text=True, capture_output=True).stdout
+    out = subprocess.run(["sh", "-c", curl_turn_fixture() + f'CURL={fc}\nDIR={t2}\nVWARD_TLS_BROKEN_FLAG={t2}/tls.broken\nHTTP_TARGET=http://1.1.1.1/\n' + hp + "http_probe opkgtun2"], text=True, capture_output=True).stdout
     if "3 packets transmitted, 2 received, 33% packet loss" not in out or "= 120.0/150.0/180.0/" not in out:
         fail(f"an Xray tunnel measured by pages, not ping: {out!r}")
 if 'grep -qx "$name"' not in qsrc or "http_probe \"$dev\"" not in qsrc:

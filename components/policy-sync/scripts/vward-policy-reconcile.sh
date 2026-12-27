@@ -398,6 +398,7 @@ REMOVED_HOSTS=0
 REMOVED_MEMBERSHIPS=0
 
 AGH_SKIPPED=0
+DNS_UNVERIFIED=0
 STALE_SKIPPED=0
 THRESHOLD_SKIPPED=0
 NOT_MEMBER_SKIPPED=0
@@ -537,14 +538,33 @@ while IFS='|' read -r HOST CAND_GROUP CAND_STREAK CAND_CODE CAND_TIME; do
     # Не трогаем домен, если AdGuard блокирует его локально.
     # --------------------------------------------------------
 
-    AGH="$(nslookup "$HOST" $VWARD_DNS_SERVER 2>&1)"
-
-    if echo "$AGH" |
-       grep -qE 'Address [0-9]+: (0\.0\.0\.0|::)$'; then
-
-        AGH_SKIPPED=$((AGH_SKIPPED + 1))
-        continue
+    # An external A record plus ISP HTTPS cannot prove the local DNS policy
+    # allowed this host. In particular a failed native lookup is NOT a
+    # non-blocking answer. A server-address header is not an answer either.
+    AGH="$(nslookup "$HOST" "$VWARD_DNS_SERVER" 2>&1)"
+    LOCAL_RC=$?
+    LOCAL_DNS=unverified
+    if [ "$LOCAL_RC" -eq 0 ]; then
+        LOCAL_DNS=$(printf '%s\n' "$AGH" | awk '
+            $1 == "Name:" {answer=1; next}
+            answer {
+                if ($1 == "Address:") a=$2
+                else if ($1 == "Address" && $2 ~ /^[0-9]+:$/) a=$3
+                else next
+                if (a == "0.0.0.0" || a == "::") blocked=1
+                if (split(a, o, /[.]/) != 4) next
+                for (i=1; i<=4; i++)
+                    if (o[i] !~ /^[0-9]+$/ || length(o[i]) > 3 || o[i]+0 > 255) break
+                if (i == 5) found=1
+            }
+            END {print blocked ? "blocked" : found ? "allow" : "unverified"}')
     fi
+    case "$LOCAL_DNS" in
+        allow) ;;
+        blocked) AGH_SKIPPED=$((AGH_SKIPPED + 1)); continue ;;
+        *) echo "LOCAL_DNS_UNVERIFIED: $HOST | rc=$LOCAL_RC"
+           DNS_UNVERIFIED=$((DNS_UNVERIFIED + 1)); continue ;;
+    esac
 
     # --------------------------------------------------------
     # Независимый DNS + DIRECT ISP probe.
@@ -789,6 +809,7 @@ echo "Confirmed DIRECT:    $CONFIRMED"
 echo "Removed hosts:       $REMOVED_HOSTS"
 echo "Removed memberships: $REMOVED_MEMBERSHIPS"
 echo "AGH skipped:         $AGH_SKIPPED"
+echo "Local DNS unverified: $DNS_UNVERIFIED"
 echo "Stale skipped:       $STALE_SKIPPED"
 echo "Threshold skipped:   $THRESHOLD_SKIPPED"
 echo "Not-member skipped:  $NOT_MEMBER_SKIPPED"

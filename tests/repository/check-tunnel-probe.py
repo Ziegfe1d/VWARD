@@ -11,6 +11,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,7 +48,7 @@ def check_delivery():
         (root / "net/tun1/ifindex").write_text("7\n")
         (root / "vless").mkdir()
         (root / "vless/tunnels.tsv").write_text("1\tTunnel1\n")
-        (root / "profile.sh").write_text("""
+        (root / "profile.sh").write_text(curl_turn_fixture() + """
 vward_profile_load() { VWARD_WAN_DEVICE=eth0; }
 vward_valid_ndm_name() { [ "$1" = Tunnel1 ]; }
 vward_valid_ifname() { [ -n "$1" ]; }
@@ -122,7 +123,7 @@ sys.exit(18 if mode == "partial" else 0)
 """)
         curl.chmod(0o700)
         calls = root / "calls"
-        env = os.environ | {
+        env = os.environ | {"VWARD_TLS_BROKEN_FLAG": str(root/"tls.broken"),
             "VWARD_PROFILE_LIB": str(root / "profile.sh"),
             "VWARD_TUNNEL_QUALITY_DIR": str(root / "state"),
             "VWARD_SYSFS_NET": str(root / "net"),

@@ -900,14 +900,22 @@ ssh_login_check()
     SL_BAN=skip
     SL_CURL=${VWARD_SSH_CURL_BIN:-/opt/bin/curl}
     if [ $((SSH_PROBE_N % 30)) -eq 1 ] && [ -x "$SL_CURL" ]; then
-        SL_B=$("$SL_CURL" -s -m 3 "telnet://127.0.0.1:${VWARD_SSH_PORT:-22}" </dev/null 2>/dev/null | head -c 7)
-        # curl that crashed itself (its HTTPS on MIPS, 11.11) says nothing about SSH.
-        "$SL_CURL" --version >/dev/null 2>&1 || SL_B=skip
-        case "$SL_B" in SSH-2.0*|SSH-1.9*) SL_BAN=yes ;; skip) ;; *) SL_BAN=no ;; esac
+        # Keep the actual banner curl status, not head's status or a second
+        # --version. Some Entware builds have HTTP but no telnet (rc=1).
+        SL_BAN=unknown
+        SL_TMP=$(mktemp /tmp/vward-ssh-probe.XXXXXX 2>/dev/null) || SL_TMP=
+        if [ -n "$SL_TMP" ]; then
+            SL_B=$({ "$SL_CURL" -s -m 3 "telnet://127.0.0.1:${VWARD_SSH_PORT:-22}" </dev/null 2>/dev/null; echo "$?" > "$SL_TMP"; } | head -c 7)
+            SL_RC=; read -r SL_RC < "$SL_TMP" || :; rm -f "$SL_TMP"
+            case "$SL_RC:$SL_B" in
+                0:SSH-2.0*|0:SSH-1.9*|28:SSH-2.0*|28:SSH-1.9*) SL_BAN=yes ;;
+                0:*|7:*|28:*|52:*|56:*) SL_BAN=no ;;
+            esac
+        fi
     fi
     SL_NEW=$SSH_LOGIN
-    case "$SL_NSS" in skip) ;; 0|1|2) SL_NEW=ok ;; *) [ "$SL_NSS" -lt 128 ] && SL_NEW=ok || SL_NEW=broken ;; esac
-    [ "$SL_BAN" != no ] || SL_NEW=broken
+    case "$SL_BAN" in yes) SL_NEW=ok ;; no) SL_NEW=broken ;; unknown) SL_NEW=unknown ;; esac
+    case "$SL_NSS" in skip|0|1|2) ;; *) [ "$SL_NSS" -lt 128 ] || SL_NEW=broken ;; esac
     [ "$SL_NEW" != "$SSH_LOGIN" ] || return 0
     SSH_LOGIN=$SL_NEW
     if [ "$SL_NEW" = broken ]; then
@@ -918,8 +926,10 @@ ssh_login_check()
             { [ ! -r "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}" ] || . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"; } 2>/dev/null
         ! command -v vward_note >/dev/null 2>&1 || vward_note err "Вход по SSH не проходит" \
             "Сервер SSH работает, но проверка входа не прошла (код $SL_NSS, баннер: $SL_BAN). Код 132 или 139 - программа Entware падает при поиске пользователя: вероятно, повреждена библиотека на накопителе. VWARD ничего не переустанавливает сам; подробности: Система → Журналы." utils
-    else
+    elif [ "$SL_NEW" = ok ]; then
         log_event "SSH_LOGIN_OK|user_lookup_rc=$SL_NSS|banner=$SL_BAN"
+    else
+        log_event "SSH_LOGIN_UNKNOWN|user_lookup_rc=$SL_NSS|banner=$SL_BAN"
     fi
 }
 

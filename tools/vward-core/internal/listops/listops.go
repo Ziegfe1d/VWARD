@@ -25,7 +25,7 @@ var Reserved = map[string]bool{"AdaptiveAuto": true}
 const Limit = 300
 
 type Op struct {
-	Kind    string // add | remove | exclude | unexclude | clear | delete | merge | route | pin | unadapt | retarget
+	Kind    string // add | remove | exclude | unexclude | clear | delete | merge | route | pin | unadapt | retarget | retarget-auto
 	Group   string // the list (merge: the one that stays)
 	Domain  string // add, remove
 	Src     string // merge: the list that goes into Group
@@ -85,6 +85,37 @@ func route(cur *ndm.Model, g string) (string, string, error) {
 	return "", "", fmt.Errorf("%s has %d routes: changed by hand only", g, len(rs))
 }
 
+// guardAutoRoute validates a single, exactly named ordinary AUTO route in
+// the authoritative image. Neither case aliases nor a later owner option
+// change are safe inputs to the automatic failover operation.
+func guardAutoRoute(m *ndm.Model, op Op) error {
+	if len(op.Groups) != 1 || strings.EqualFold(op.Groups[0], Adaptive) ||
+		m == nil || !m.Read["groups"] || !m.Read["routes"] {
+		return fmt.Errorf("guard requires one verified non-reserved AUTO group")
+	}
+	group := op.Groups[0]
+	groups := 0
+	for name := range m.Groups {
+		if strings.EqualFold(name, group) {
+			groups++
+		}
+	}
+	routes := 0
+	for _, r := range m.Routes {
+		if !strings.EqualFold(r.Group, group) {
+			continue
+		}
+		routes++
+		if r.Group != group || r.Options != "auto" || (r.Target != op.From && r.Target != op.Target) {
+			return fmt.Errorf("guard AUTO route changed or unverified")
+		}
+	}
+	if groups != 1 || m.Groups[group] == nil || routes != 1 {
+		return fmt.Errorf("guard requires one exact group and route")
+	}
+	return nil
+}
+
 // Desired: the image the operation wants, from what the router holds now.
 func Desired(cur *ndm.Model, op Op) (plan.Desired, error) {
 	want := plan.Desired{OwnedGroups: map[string]bool{}, OwnerCommand: true}
@@ -107,9 +138,14 @@ func Desired(cur *ndm.Model, op Op) (plan.Desired, error) {
 			w.OwnedGroups[Adaptive] = true
 		}
 		return w, nil
-	case "retarget":
+	case "retarget", "retarget-auto":
 		if !validName(op.From) || !validName(op.Target) || op.From == op.Target {
 			return want, fmt.Errorf("invalid tunnels %q -> %q", op.From, op.Target)
+		}
+		if op.Kind == "retarget-auto" {
+			if err := guardAutoRoute(cur, op); err != nil {
+				return want, err
+			}
 		}
 		for _, g := range op.Groups {
 			if !validName(g) || cur.Groups[g] == nil {
@@ -278,6 +314,19 @@ func runList(r exec.Router, j *journal.Journal, op Op, now time.Time, mustRoute 
 		return res, nil
 	}
 	opt := exec.Options{}
+	if op.Kind == "retarget-auto" {
+		// The normal route CAS checks options and target; also recheck the
+		// complete group identity and case aliases before the first send.
+		opt.BeforeWriteRead = []string{"groups", "routes"}
+		group := op.Groups[0]
+		beforeGroup := cur.Fingerprint("group:" + group)
+		opt.BeforeWrite = func(m *ndm.Model) error {
+			if guardAutoRoute(m, op) != nil || m.Fingerprint("group:"+group) != beforeGroup {
+				return exec.ErrChanged
+			}
+			return nil
+		}
+	}
 	if mustRoute {
 		opt.BeforeWriteRead = []string{"routes"}
 		opt.BeforeWrite = requireRoute

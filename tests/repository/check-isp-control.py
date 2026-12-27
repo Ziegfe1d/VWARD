@@ -37,7 +37,7 @@ for shell in shells:
         (t / "bin").mkdir()
         # curl stand-in: «up» answers 200 for the hosts listed, else a timeout (rc 28, 000).
         (t / "bin/curl").write_text('#!/bin/sh\necho "$*" >> "$T/calls"\nfor a; do u=$a; done\n'
-                                    'h=${u#*://}; h=${h%%/*}\n[ ! -e "$T/crash" ] || kill -ILL $$\n'
+                                    '[ -z "$TEST_RC" ] || exit "$TEST_RC"; h=${u#*://}; h=${h%%/*}\n[ ! -e "$T/crash" ] || kill -ILL $$\n'
                                     'if grep -qx "$h" "$T/up" 2>/dev/null; then printf 200; exit 0; fi\n'
                                     'if [ -n "${BAD_CERT:-}" ] && [ "$h" = "$BAD_CERT" ]; then printf 000; exit 60; fi\n'
                                     'printf 000; exit 28\n')
@@ -88,6 +88,10 @@ for shell in shells:
         if out != "rc=2" or len(calls) != 1 or (t / "state").exists():
             fail(f"a crashing curl: one try, «cannot tell», nothing kept: {out} {calls}")
         (t / "crash").unlink()
+        for signal in (138,139):
+            out,calls=run([],{'TEST_RC':str(signal)})
+            if out!="rc=2" or len(calls)!=1 or (t/'state').exists():
+                fail(f"{shell}: rc {signal} must stop after one call, not cache provider failure: {out} {calls}")
         (t / "tls.broken").write_text("")
         out, calls = run(["ya.ru"])
         if out != "rc=2" or calls:

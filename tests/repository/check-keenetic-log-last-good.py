@@ -15,16 +15,29 @@ with tempfile.TemporaryDirectory() as d:
     env=os.environ|{'NDM_CACHE_DIR':str(d/'cache'),'CURL':str(curl),'JQ':shutil.which('jq') or 'jq','LOG_NOW':str(now),'LOG_TZ':'+0000','VWARD_RCI_BASE':'http://127.0.0.1/rci','CALLS':str(d/'calls'),'ROWS':str(rows)}
     def run(mode,t):
         return subprocess.run(['sh','-c',func+'\nkeenetic_snapshot'],env=env|{'MODE':mode,'LOG_NOW':str(t)},text=True,capture_output=True,check=True).stdout
-    assert 'last-good-marker' in run('good',now)
-    cache=d/'cache/keenetic-log/current'; first=cache.read_bytes(); old=now-60
+    old=now-60
+    fresh=run('good',old)
+    assert 'last-good-marker' in fresh and f'@@VWARD-SNAPSHOT fresh {old}' in fresh,repr(fresh)
+    cache=d/'cache/keenetic-log/current'; first=cache.read_bytes()
     os.utime(cache,(old,old))
+    assert run('fail',old+10)==fresh  # fresh cache hit retains its source timestamp, not request time
+    assert (d/'calls').read_text().count('request')==1
     failed=run('fail',now)
-    assert 'last-good-marker' in failed and 'Снимок Keenetic не обновлён' in failed,repr(failed)
+    assert 'last-good-marker' in failed and 'Снимок Keenetic не обновлён' in failed and f'@@VWARD-SNAPSHOT stale {old}' in failed,repr(failed)
     assert cache.read_bytes()==first and int(cache.stat().st_mtime)==old
+    # Keep the fixture clock deterministic across an actual wall-clock second boundary.
+    os.utime(d/'cache/keenetic-log/failure',(now,now))
     assert 'last-good-marker' in run('fail',now)
     assert (d/'calls').read_text().count('request')==2
     os.utime(d/'cache/keenetic-log/failure',(old,old))
     rows.write_text(json.dumps({'log':[]}))
     clean=run('good',now)
-    assert 'last-good-marker' not in clean and 'Журнал пуст' in clean
+    assert 'last-good-marker' not in clean and 'Журнал пуст' in clean and f'@@VWARD-SNAPSHOT fresh {now}' in clean
+    # Old cache migration: retain the original text, never claim a new provenance.
+    cache.write_text('2026-12-12T00:01:01Z|KEENETIC|info|ndm|legacy-marker\n');os.utime(cache,(now,now))
+    legacy=run('fail',now)
+    assert '@@VWARD-SNAPSHOT unknown 0' in legacy and 'legacy-marker' in legacy
+    os.utime(cache,(old,old))
+    legacy=run('fail',now)
+    assert '@@VWARD-SNAPSHOT unknown 0' in legacy and 'legacy-marker' in legacy and 'прежние записи на неизвестно' in legacy
 print('KEENETIC_LOG_LAST_GOOD=PASS')

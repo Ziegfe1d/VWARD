@@ -1459,33 +1459,43 @@ op_list() {
         cur=$(find_applied "$1" "$TMPD/links" "$TMPD/match") || cur=0
     fi
     brief "$TMPD/links" 0 | awk -F '\t' -v cur="$cur" -v count="$TMPD/available" '{n++} $1 <= 50 || $1 == cur {print} END {print n+0 > count}' > "$TMPD/brief"
-    tab=$(printf '\t') last=0 k=0
-    while IFS= read -r srv; do
-        j=${srv%%"$tab"*} srv=${srv#*"$tab"}
-        srv=${srv#*"$tab"} h=${srv%%"$tab"*} pt=${srv#*"$tab"}
-        last=$j k=$((k + 1))
-        # Sixteen at a time: a TCP connection each, at most 2 s. A plain HTTP request: Entware's curl
-        # has no telnet:// (every server was «not answering», Viva 2026-10-11); the connection
-        # time is written also when the server does not speak HTTP (0 = no connection).
-        case "$h" in *:*) hp="[$h]" ;; *) hp=$h ;; esac
-        # Its exit code says why one did not answer: 6 name not found, 7 refused, 28 no answer in time.
-        ( "$CURL" -s -o /dev/null --noproxy '*' --connect-timeout 2 --max-time 2 -w '%{time_connect}' "http://$hp:$pt/" </dev/null > "$TMPD/ms.$j" 2>/dev/null
-          echo "$?" > "$TMPD/rc.$j" ) &
-        [ $((k % 16)) != 0 ] || wait
-    done < "$TMPD/brief"
-    wait
+    # One curl process, not sixteen loaders at once. All URLs came from brief's
+    # host/port whitelist. One transfer per URL, separate sink; no cookies,
+    # credentials, TLS, redirects or connection reuse across probe targets.
+    awk -F '\t' '{host=$3; if(index(host,":")) host="[" host "]";
+        print "url = \"http://" host ":" $4 "/\""; print "output = \"/dev/null\""}' "$TMPD/brief" > "$TMPD/batch"
+    : > "$TMPD/times"
+    if [ -s "$TMPD/batch" ]; then
+        command -v vward_curl_strict >/dev/null 2>&1 ||
+            { [ ! -r "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}" ] || . "${VWARD_PROFILE_LIB:-/opt/lib/vward/vward-device-profile.sh}"; } 2>/dev/null
+        batch_rc=125
+        if command -v vward_curl_strict >/dev/null 2>&1; then
+            batch_rc=0
+            VWARD_TLS_BROKEN_FLAG="${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}.list.broken" vward_curl_strict "$CURL" 0 \
+                --disable --parallel --parallel-max 16 --silent --globoff --noproxy '*' --http1.0 -H 'Connection: close' \
+                --connect-timeout 2 --max-time 2 --write-out '%{urlnum} %{exitcode} %{time_connect}\n' \
+                --config "$TMPD/batch" </dev/null > "$TMPD/times" 2>/dev/null || batch_rc=$?
+        fi
+        # A partial write from a local error is not remote timing evidence.
+        [ "$batch_rc" -lt 125 ] || : > "$TMPD/times"
+    fi
     if [ "$cur" != 0 ] && { [ -d "$ENGINE_RUN/v$n.failover" ] || [ "$(sha256_of "$AP_CONF" 2>/dev/null)" != "$AP_SHA" ]; }; then
         cur=0
     fi
-    while IFS= read -r srv; do
-        j=${srv%%"$tab"*} srv=${srv#*"$tab"}
-        nm=${srv%%"$tab"*} srv=${srv#*"$tab"}
-        h=${srv%%"$tab"*} pt=${srv#*"$tab"}
-        ms=$(awk '{t = $1 * 1000; if (t > 0) printf "%d", t + 0.5}' "$TMPD/ms.$j" 2>/dev/null)
-        why=; [ -n "$ms" ] || case "$(cat "$TMPD/rc.$j" 2>/dev/null)" in 6) why=dns ;; 7) why=refused ;; *) why=timeout ;; esac
-        printf 'info.server.%s=%s|%s|%s|%s|%s|%s\n' "$j" "$nm" "$h" "$pt" "$ms" "$([ "$j" = "$cur" ] && echo 1 || echo 0)" "$why"
-    done < "$TMPD/brief"
-    i=$last
+    # --parallel completes out of order. urlnum indexes the submitted batch,
+    # NOT the possibly sparse server numbers in the original subscription.
+    LC_ALL=C awk -v cur="$cur" 'FILENAME==ARGV[1] {
+        if(NF==3 && $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && $3~/^[0-9]+([.][0-9]+)?$/){
+            j=$1+1; seen[j]++; rc[j]=$2; tm[j]=$3
+        } next
+    } {n++; split($0,s,"\t"); why="unknown"; ms="";
+        if(seen[n]==1) {
+            if(tm[n]>0 && (rc[n]==0 || rc[n]==1 || rc[n]==28 || rc[n]==52 || rc[n]==55 || rc[n]==56 || rc[n]==63)) {ms=sprintf("%.0f",tm[n]*1000); why=""}
+            else if(rc[n]==6)why="dns"; else if(rc[n]==7)why="refused"; else if(rc[n]==28)why="timeout"
+        }
+        printf "info.server.%s=%s|%s|%s|%s|%s|%s\n",s[1],s[2],s[3],s[4],ms,(s[1]==cur?1:0),why
+    }' "$TMPD/times" "$TMPD/brief"
+    i=$(awk -F '\t' 'END {print $1+0}' "$TMPD/brief")
     printf 'info.available=%s\n' "$(cat "$TMPD/available")"
     [ "$tl_refresh_failed" = 0 ] || echo info.subscription_stale=1
     public_subscription "$n"
