@@ -2,7 +2,7 @@
 """«Журналы» as cards (owner 02.11, display only): HH:MM:SS with the date once a day, one time format
 for every journal, a level sign, words instead of internal codes (CONSOLE never shown), numbers
 rounded with units, no «|», the autopick checks folded into one counter in «Важное» (warnings
-and errors kept); copy/save/share still take the raw journal."""
+and errors kept); copy takes the filtered raw entries, download retains full raw scope."""
 import os
 import shutil
 import subprocess
@@ -17,7 +17,7 @@ def fail(m):
     raise SystemExit(f"CONSOLE_LOG_FEED=FAIL: {m}")
 
 
-if "copyText(S.logs[logTab] || '');" not in JS or "logFeed(text)" not in JS or "chips('Важность', 'data-act=\"log-view\"'" not in JS:
+if "copyText(logPick(S.logs[logTab], logQuery));" not in JS or "logFeed(text)" not in JS or "chips('Важность', 'data-act=\"log-view\"'" not in JS:
     fail("the feed, the «Важное/Все» switch and the raw copy")
 if not shutil.which("node"):
     print("CONSOLE_LOG_FEED=PASS (node not found)"); sys.exit(0)

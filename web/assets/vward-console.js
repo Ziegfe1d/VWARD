@@ -820,7 +820,7 @@ const cfgRoute = () => cfg().route || {};
 
 /* ---------- Структура разделов ---------- */
 const PAGES = [
-  { id: 'overview', title: 'Обзор', icon: 'home', group: 'Главное', data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq'] },
+  { id: 'overview', title: 'Обзор', icon: 'home', group: 'Главное', data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq', 'update'] },
   { id: 'wan', title: 'Сеть', icon: 'globe', group: 'Сеть', data: ['status', 'security', 'config'] },
   { id: 'vpn', title: 'VPN', icon: 'shield', group: 'Сеть', data: ['status', 'security', 'config', 'route', 'awg', 'ext', 'tq'] },
   { id: 'routes', title: 'Маршруты', icon: 'list', group: 'Сеть', data: ['route', 'security', 'status', 'config', 'lists', 'services'] },
@@ -828,7 +828,7 @@ const PAGES = [
   // ИИ-сервисы (owner 2026-10-17): each AI service through VPN, Smart DNS or the provider.
   { id: 'ai', title: 'DNS', icon: 'spark', group: 'Сеть', data: ['ai', 'status', 'config'] },
   // Programs VWARD works with (AdGuard Home, later its own tunnel engine): each has its page here.
-  { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'componentVersions', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg'] },
+  { id: 'utils', title: 'Компоненты', icon: 'tools', group: 'VWARD', data: ['status', 'componentVersions', 'config', 'cron', 'ads', 'agh', 'security', 'ext', 'awg', 'route'] },
   { id: 'system', title: 'Система', icon: 'platform', group: 'VWARD', data: ['status', 'diag', 'security', 'config', 'stab', 'cron', 'cleanup', 'backups', 'update', 'ext'] },
   { id: 'settings', title: 'Настройки', icon: 'sliders', group: 'VWARD', data: ['security', 'auth', 'status', 'config'] },
   // The raw journals: diagnostics to save or send; each section shows its own events itself.
@@ -1278,7 +1278,7 @@ const DETAILS = {
   'd-https': { title: 'HTTPS-фильтр', parent: 'ads' },
   'd-agh': { title: 'AdGuard Home', parent: 'utils', data: ['status', 'ads', 'agh', 'security', 'ext', 'adsstats'] },
   'd-dnsex': { title: 'Исключения фильтрации', parent: 'd-agh', data: ['ads'] },
-  'd-vward-dns': { title: 'VWARD DNS', parent: 'utils', data: ['status', 'componentVersions'] },
+  'd-vward-dns': { title: 'VWARD DNS', parent: 'utils', data: ['status', 'componentVersions', 'route'] },
   'd-awg': { title: 'AmneziaWG', parent: 'utils', data: ['awg', 'status', 'ext', 'lists'] },
   'd-vless': { title: 'Модуль VLESS', parent: 'utils', data: ['awg', 'status', 'lists', 'componentVersions'] },
   'd-dnsmasq': { title: 'dnsmasq', parent: 'utils', data: ['status'] },
@@ -1399,7 +1399,7 @@ const FOLDED = store.get('vward-folded', {});
 const foldKey = title => current + '|' + title;
 // «В разработке» starts folded (owner 13.11.2026: a third of the screen for two «скоро»); the owner's own
 // choice is kept: 1 folded, 0 open, none - as by default.
-const foldDefault = key => /\|(?:В разработке|Версии и зависимости|Расширенные(?: · .*)?)$/.test(key);
+const foldDefault = key => /\|(?:В разработке|Версии и зависимости|Подписка|Расширенные(?: · .*)?)$/.test(key);
 const isFolded = key => Object.prototype.hasOwnProperty.call(FOLDED, key) ? !!FOLDED[key] : foldDefault(key);
 function foldToggle(key) {
   const to = !isFolded(key);
@@ -1790,13 +1790,23 @@ const coreCaptures = () => !!(partsList().find(x => x.id === 'routing-core') || 
 function partPill(p) {
   const mode = dnsMode();
   if (p.id === 'agh') return aghState();
-  if (p.id === 'vward-dns') return p.installed === true ? CS.installed : p.installed === false ? CS.none : CS.unknown;
+  if (p.id === 'vward-dns') {
+    if (!S.status || S.cached.status || S.errors.status || p.installed == null) return CS.unknown;
+    if (p.installed === false) return CS.none;
+    if (!S.route || S.cached.route || S.errors.route || !S.loadedAt.route ||
+        Date.now() - S.loadedAt.route >= KEY_TTL.route * 2000) return CS.installed;
+    const roles = [(S.route.media_dns || {}).state, (S.route.auto_dns || {}).state];
+    if (roles.every(x => x === 'off' || x === 'idle')) return CS.installed;
+    if (roles.includes('ready') && roles.every(x => ['ready', 'off', 'idle'].includes(x))) return CS.works;
+    if (roles.some(x => ['resolver_unavailable','recovery_required'].includes(x))) return CS.bad;
+    return ['warn', 'Не подтверждён'];
+  }
   if (p.id === 'vless' && S.awg) return compStatus(vlessFacts());
   if (p.id === 'awg' && S.awg) return compStatus(awgFacts());
   if (p.id === 'dnsmasq') { const f = Object.assign(pkgFacts('dnsmasq-full'), { selected: mode === 'dnsmasq' }); if (f.selected) f.works = f.running ? null : false; return compStatus(f); }
   if (p.id === 'singbox') return compStatus(Object.assign(pkgFacts('sing-box-go'), { selected: false }));
   // Autopick in Go catches the DNS queries itself: vward-dnscap is not needed (one answer here and on its page).
-  if (p.id === 'dnscap' && coreCaptures()) return ['ok', 'Делает автоподбор на Go'];
+  if (p.id === 'dnscap' && coreCaptures()) return S.cached.status || S.errors.status ? CS.unknown : ['off', 'Встроен'];
   if (p.enabled === false) return CS.off;
   // The two agents with a switch of their own besides the component's: off when that one is.
   if ((p.id === 'tunnel-guard' && (cfg().tunnel_guard || {}).enabled === false) || (p.id === 'wan-guard' && (cfg().wan_guard || {}).enabled === false)) return CS.off;
@@ -1921,6 +1931,17 @@ function vpnSummary() {
     viaDefault: on.some(t => t.name === prof().tunnel_interface) };
 }
 // The updater's state: the updates page's own answer when there is one (fresher), else the status's.
+function updateFeedLabel() {
+  const p = plat(), u = S.update, pending = u && u.pending;
+  if (runningId === 'updates' || inflight.update) return 'Проверяем…';
+  if (S.errors.status || S.errors.update || num(p.feed_fail_at) > (num(p.feed_ok_at) || 0)) return 'Ошибка проверки';
+  if (!u || u.ok !== true || S.cached.status || S.cached.update || !S.loadedAt.update || !S.loadedAt.status ||
+      Date.now() - S.loadedAt.update > KEY_TTL.update * 2000 || Date.now() - S.loadedAt.status > REFRESH_SEC * 2000 || !pending || typeof pending.present !== 'boolean') return 'Нет данных';
+  if (pending.present === true) return pending.feed === 'other' ? 'Другой канал' : pending.feed === 'current' ? 'Доступно' : 'Канал не подтверждён';
+  if (u.phase === 'AVAILABLE' || p.phase === 'AVAILABLE') return 'Нет данных';
+  const age = Date.now() / 1000 - num(p.feed_ok_at), interval = num(p.check_interval_seconds) || 3600;
+  return num(p.feed_ok_at) > 0 && age >= 0 && age <= Math.max(900, interval) * 2 ? 'Новых нет' : 'Нет данных';
+}
 function updateSummary() {
   const phase = (S.update && S.update.phase) || plat().phase;
   return { phase, failed: ['FAILED', 'RECOVERY_REQUIRED'].includes(phase), idle: ['IDLE', 'COMMITTED', undefined, null, ''].includes(phase),
@@ -1960,8 +1981,8 @@ function cardData(id) {
     // «0.2.0 RC2» on the card, «#36.1.261111» under it (owner 01.11.2026).
     case 'system': { const hv = verHuman(p.version, p.last_sequence), vm = /^(.*?) (#.*)$/.exec(hv); return { icon: 'platform', title: 'Система', to: 'system', value: vm ? vm[1] : hv || '—',
       // One short line on a phone: the components are on the System page.
-      sub: vm ? vm[2] : comps ? comps + ' ' + plural(comps, 'компонент', 'компонента', 'компонентов') : 'версия VWARD', pill: p.version ? ['ok', 'Работает'] : ['', '—'] }; }
-    case 'updates': { const us = updateSummary(); return { icon: 'refresh', title: 'Обновления', to: 'u-vward', value: us.idle ? 'Новых нет' : phaseText(us.phase), sub: num(p.feed_ok_at) != null ? 'проверено ' + fmtStamp(p.feed_ok_at) : 'канал ' + (p.channel || '—'), pill: us.failed ? ['crit', 'Ошибка'] : ['', ''] }; }
+      sub: vm ? vm[2] : comps ? comps + ' ' + plural(comps, 'компонент', 'компонента', 'компонентов') : 'версия VWARD', pill: ['', ''] }; }
+    case 'updates': { const us = updateSummary(); return { icon: 'refresh', title: 'Обновления', to: 'u-vward', value: us.idle || us.phase === 'AVAILABLE' ? updateFeedLabel() : phaseText(us.phase), sub: num(p.feed_ok_at) != null ? 'проверено ' + fmtStamp(p.feed_ok_at) : 'канал ' + (p.channel || '—'), pill: us.failed ? ['crit', 'Ошибка'] : ['', ''] }; }
     case 'wan': return overviewWan(s.wan);
     // Only switched-on tunnels count: one the owner switched off is not a fault (owner 2026-10-12).
     case 'vpn': {
@@ -3466,7 +3487,7 @@ const RENDER = {
     // The state as in «Компоненты»: the part's one answer (fix.39: «Работает» there, «Не установлен» here).
     const c = p ? partPill(p) : compStatus(dnscapFacts(cp, !!S.status && !S.cached.status));
     return loadError(['status']) + panel('Захват DNS-запросов', kv([['Состояние', c[1], c[0]]].concat(go ?
-      [['Кто ловит запросы', 'автоподбор на Go', '', 'c-route-engine', '', 'отдельная программа vward-dnscap не нужна']] :
+      [['Способ захвата', 'Встроенный', '', 'c-route-engine']] :
       [['Программа', cp.installed ? 'vward-dnscap' : 'не найдена'], ['Процесс', cp.running ? 'запущен' : 'не запущен'],
        ['Подтверждение работы', cp.fresh === true ? 'домены обработаны за последние 15 минут' : 'нет данных за 15 минут']])),
       { desc: 'Узнаёт домены из DNS-запросов устройств для автоподбора. «Работает» - только когда за последние 15 минут обработаны домены.' }) +
@@ -3475,12 +3496,12 @@ const RENDER = {
   'd-doh'() {
     const d = (st().services || {}).doh || {}, c = compStatus(dohFacts(d, !!S.status && !S.cached.status));
     return loadError(['status']) + panel('DoH-клиент', kv([['Состояние', c[1], c[0]], ['Программа', d.installed ? 'https-dns-proxy' : 'не найдена'], ['Процесс', d.running ? 'запущен' : 'не запущен'],
-      ['Подтверждение работы', 'проверки ответов пока нет']]), { desc: 'Отправляет запросы своего DoH через DoH.' });
+      ['Подтверждение работы', 'проверки ответов пока нет']]), { desc: 'Отправляет DNS-запросы по HTTPS.' });
   },
   'd-vward-dns'() {
     const p = partsList().find(x => x.id === 'vward-dns');
     const pill = p ? partPill(p) : CS.unknown;
-    return panel('VWARD DNS', kv([['Состояние', pill[1], pill[0]]]),
+    return loadError(['status', 'route']) + panel('VWARD DNS', kv([['Состояние', pill[1], pill[0]]]),
       { desc: 'Резолвер VWARD для выбранных доменов через VPN.' }) + componentDependencyDetails('vward-dns');
   },
   'd-awg'() {
@@ -3684,7 +3705,7 @@ const RENDER = {
     const interval = uc.check_interval_seconds || p.check_interval_seconds;
     const acts = [];
     if (panelVerNew) acts.push(btn('panel-reload', 'refresh', 'Перезагрузить страницу', 'primary'));
-    if (al.check || runningId === 'updates') acts.push(btn('update-op', 'refresh', runningId === 'updates' ? 'Проверяем…' : 'Проверить', 'primary', ' data-op="check"' + (runningId === 'updates' ? ' disabled' : '')));
+    if (al.check || runningId === 'updates') acts.push(btn('update-op', 'refresh', runningId === 'updates' ? 'Проверяем…' : 'Проверить', 'primary' + (runningId === 'updates' ? ' busy-action' : ''), ' data-op="check"' + (runningId === 'updates' ? ' disabled aria-busy="true"' : '')));
     if (al.apply) acts.push(btn('ask', 'save', 'Установить', 'primary', ' data-confirm="update-apply"'));
     if (al.retry) acts.push(btn('ask', 'refresh', 'Повторить', '', ' data-confirm="update-retry"'));
     if (al.rollback) acts.push(btn('ask', 'undo', 'Откатить', 'danger', ' data-confirm="update-rollback"'));
@@ -3695,19 +3716,18 @@ const RENDER = {
       confirmBox('update-recover', 'Восстановить прерванное обновление?', 'Восстановить', true);
     return loadError(['update', 'status']) +
       panel('Состояние', kv([
-        ['Версия', verHuman(p.version, p.last_sequence) || '—', '', 'd-notes', '', lastApplyNote(u.last_apply, u.last_method)],
+        ['Версия', verHuman(p.version, p.last_sequence) || '—', '', 'd-notes'],
         // Found on the other channel before the switch: the updater will not install it here (owner 2026-11-01).
         pend.present && pend.feed === 'other' ? ['Найдено на другом канале', verHuman(pend.version, pend.sequence) || '—', '', 'd-notes', '', 'не установится, пока выбран текущий канал'] :
         pend.present ? ['Доступно', verHuman(pend.version, pend.sequence) + (pend.priority ? ' · ' + ({ ROUTINE: 'обычное', IMPORTANT: 'важное', CRITICAL: 'критическое' }[String(pend.priority).toUpperCase()] || pend.priority) : ''), 'info', 'd-notes'] : null,
-        feedCheckRow(p),
-        p.last_health_check ? ['Проверка после установки', fmtStamp(p.last_health_check), '', 'a-updater'] : null
+        feedCheckRow(p)
       ]) + (conf || (acts.length ? '<div class="panel-actions even">' + acts.join('') + '</div>' : '')) + resultBox('updates'),
       { right: updateSummary().failed ? headPill('crit', phaseText(updateSummary().phase)) : '' }) +
       panel('Настройки обновлений', '<dl class="kv">' +
-        ctrlRow('Установка обновлений', choiceSlider('upd-mode', [['auto', 'Сама'], ['schedule', 'По времени'], ['manual', 'Вручную']], mode, 'Установка обновлений'), ({ auto: 'сразу после проверки подписи', schedule: 'критические исправления - сразу', manual: 'только проверка и уведомление' })[mode]) +
+        ctrlRow('Установка обновлений', choiceSlider('upd-mode', [['auto', 'Авто'], ['schedule', 'По времени'], ['manual', 'Вручную']], mode, 'Установка обновлений'), ({ auto: 'сразу после проверки подписи', schedule: 'критические исправления - сразу', manual: 'только проверка и уведомление' })[mode]) +
         (mode === 'schedule' ? ctrlRow('Время установки', sel('data-cfg-upd="install_time"', 'Время установки', withCur(HOURS, winStart, ''), winStart), 'обновление ставится при первой проверке после этого времени') : '') +
         '</dl>' + kv([['Канал обновлений', ({ main: 'Стабильная', dev: 'Разработка', custom: 'свой адрес' })[feed] || 'нет данных']])) +
-      panel('Расширенные', '<dl class="kv">' + ctrlRow('Интервал проверки', segSel('data-cfg-upd="check_interval_seconds"', 'Интервал проверки', [[900, '15 мин'], [3600, '1 час'], [21600, '6 часов'], [86400, '24 часа']], interval)) +
+      panel('Расширенные', kv([lastApplyNote(u.last_apply, u.last_method) ? ['Последняя установка', lastApplyNote(u.last_apply, u.last_method).replace(/^последнее обновление: /, '')] : null, p.last_health_check ? ['Проверка после установки', fmtStamp(p.last_health_check), '', 'a-updater'] : null]) + '<dl class="kv">' + ctrlRow('Интервал проверки', segSel('data-cfg-upd="check_interval_seconds"', 'Интервал проверки', [[900, '15 мин'], [3600, '1 час'], [21600, '6 часов'], [86400, '24 часа']], interval)) +
         ctrlRow('Способ обновления', choiceSlider('upd-method', [['full', 'Целиком'], ['files', 'Изменённые файлы']], uc.update_method === 'files' ? 'files' : 'full', 'Способ обновления'),
           uc.update_method === 'files' ? 'скачиваются только изменённые файлы; если не вышло - пакет целиком' : 'скачивается весь пакет; если не вышло - изменённые файлы') +
         (FEED_HINT[feed] ? ctrlRow('Канал', choiceSlider('upd-feed', [['main', 'Стабильная'], ['dev', 'Разработка']], feed, 'Канал обновлений'), FEED_HINT[feed]) : '') +
@@ -4454,7 +4474,7 @@ const ACTIVITY = {
   routing: { title: 'История сверки маршрутов', parent: 'routes', logs: ['adaptive', 'routing'], read: (l, n) => n === 'adaptive' ? routeEvent(l, ROUTE_MAINT) : null, desc: 'Проверка, какие домены можно вернуть напрямую.', data: ['config', 'route'],
     top: () => cfgNote() + (confirmBox('route-reconcile', 'Сверить маршруты роутера с каталогом сейчас?', 'Выполнить') || '<div class="panel-actions">' + btn('ask', 'check', 'Сверить сейчас', '', ' data-confirm="route-reconcile"') + '</div>') + resultBox('routes') },
   policy: { title: 'История IP-категорий', parent: 'd-ipcats', logs: ['policysync', 'policy'], read: policyEvent, desc: 'Обновление подсетей сервисов.', data: ['config', 'route'],
-    top: () => (confirmBox('policy-refresh', 'Скачать IP-категории заново и пересобрать маршруты? Это займёт 1-2 минуты.', 'Выполнить') || '<div class="panel-actions">' + btn('ask', 'refresh', 'Обновить сейчас', '', ' data-confirm="policy-refresh"') + '</div>') + resultBox('routes') },
+    top: () => (confirmBox('policy-refresh', 'Скачать IP-категории заново и пересобрать маршруты? Это займёт 1-2 минуты.', 'Выполнить') || '<div class="panel-actions">' + btn('ask', 'refresh', runningId === 'routes' ? 'Обновляем…' : 'Обновить сейчас', runningId === 'routes' ? 'busy-action' : '', ' data-confirm="policy-refresh"' + (runningId === 'routes' ? ' disabled aria-busy="true"' : '')) + '</div>') + resultBox('routes') },
   tunnel: { title: 'История агента VPN', parent: 'vpn', logs: ['tunnel'], read: l => { const p = l.split('|'), m = TUNNEL_EV[p[0]]; return m ? { tone: m[0], text: m[1] } : null; }, desc: 'Что делала агент VPN.', data: ['status', 'config'] },
   wan: { title: 'История подключения', parent: 'wan', logs: ['wan', 'recovery'], read: wanEvent, desc: 'Когда пропадал интернет и что сделал VWARD.', data: ['status', 'config'] },
   wifi: { title: 'История Wi-Fi', parent: 'wifi', logs: ['wifi'], read: wifiEvent, desc: 'Переходы устройств между 2.4 и 5 ГГц.', data: ['wifi'] },
@@ -5651,7 +5671,8 @@ function vlessServersPanel(name) {
     }).join('');
   }
   const currentNote = all.length && !d.current ? '<p class="result-note">Текущий сервер не удалось сопоставить со списком подписки.</p>' : '';
-  return panel('Серверы', vlessSubscriptionHeader(sub) + (sub && d.subscription_stale ? '<p class="field-warn">Не удалось обновить подписку. Показаны сохранённые данные.</p>' : '') + (sub ? head : '') + view + currentNote + body + (sub ? '' : head),
+  return (sub ? panel('Подписка', vlessSubscriptionHeader(sub) || empty('Нет данных о подписке'), {right: d.subscription_stale ? headPill('warn','Данные сохранены') : ''}) : '') +
+    panel('Серверы', (sub && d.subscription_stale ? '<p class="field-warn">Не удалось обновить подписку. Показаны сохранённые данные.</p>' : '') + (sub ? head : '') + view + currentNote + body + (sub ? '' : head),
     { maturity: 'beta', desc: 'Нажмите на сервер, чтобы подключиться. Выключенную страну VWARD сам не выбирает.' });
 }
 async function vlessCountry(name, code, on) {
@@ -6549,7 +6570,7 @@ async function loadLogOnce(tab) {
       const g = LOGGOOD[key(id)];
       return { label: logSourceLabel(id), text: g ? g.text : 'Журнал недоступен: ' + why, zone: g && g.zone, err: why, at: g && g.at };
     };
-    let parts;
+    let parts, commonError = '';
     try {
       const got = logSplit(await apiText('log', { name: tab, timeline: 1, count: want, hours: hours }));
       parts = ids.map(id => {
@@ -6559,13 +6580,13 @@ async function loadLogOnce(tab) {
         LOGGOOD[key(id)] = { text: x, zone: got.zone, at: Date.now() };
         return { label: logSourceLabel(id), text: x, zone: got.zone, notes: got.notes[id] || [] };
       });
-    } catch (e) { parts = ids.map(id => old(id, e.message)); }
+    } catch (e) { commonError = e.message; parts = ids.map(id => old(id, commonError)); }
     if (hours !== LOG_HOURS) return S.logs[tab];
     LOGPARTS[tab] = parts;
     const info = [], merged = mergeLogs(parts, logNewest, info, want);
     LOGMORE[tab] = want < LOG_MAX && merged.split('\n').filter(l => l && !l.startsWith('    ')).length >= want;
     parts.forEach((p, i) => {
-      if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err });
+      if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err, common: !!commonError });
       info[i].notes = p.notes || [];
     });
     if (logTab === tab) { LOGINFO.length = 0; info.forEach(i => LOGINFO.push(i)); }
@@ -6578,11 +6599,12 @@ async function loadLogOnce(tab) {
     } else {
       const limited = parts.filter(p => p.notes && p.notes.length);
       S.logs[tab] = merged || (bad.length || limited.length ? 'За период нет подтверждённых записей в доступной части журнала.' : 'За период записей нет.');
-      S.loadedAt['log:' + tab] = Date.now();
-      if (merged) LOGGOOD[snapshot] = { text: merged, at: Date.now() };
+      if (bad.length < parts.length) S.loadedAt['log:' + tab] = Date.now();
+      if (merged && bad.length < parts.length) LOGGOOD[snapshot] = { text: merged, at: Date.now() };
       const relevant = bad.find(p => p.label === 'Keenetic') || bad[0];
       const native = limited.find(p => p.label === 'Keenetic');
       LOGWARN[tab] = [
+        commonError ? 'Не получен общий ответ журнала: ' + commonError :
         relevant ? 'Не обновились ' + bad.length + ' из ' + parts.length + ' источников. ' + relevant.label + ': ' + relevant.err +
           (relevant.at ? ' Показаны прежние записи.' : '') : '',
         native ? native.label + ': ' + native.notes.join(' ') : '',
@@ -6592,12 +6614,14 @@ async function loadLogOnce(tab) {
   } else {
     try {
       const x = await apiText('log', { name: tab, count: want, hours: hours });
+      if (logFailed(x)) throw new Error(x.trim());
       if (hours !== LOG_HOURS) return S.logs[tab];
       S.logs[tab] = x; S.loadedAt['log:' + tab] = Date.now(); LOGWARN[tab] = ''; LOGBACK[tab] = 0;
       LOGMORE[tab] = want < LOG_MAX && x.split('\n').filter(Boolean).length >= want;
-      if (!logFailed(x)) LOGGOOD[tab] = { text: x, at: Date.now() };
+      LOGGOOD[tab + ':' + hours] = { text: x, at: Date.now() };
     } catch (e) {
-      const g = LOGGOOD[tab]; LOGBACK[tab] = Date.now() + 60000;
+      if (hours !== LOG_HOURS) return S.logs[tab];
+      const g = LOGGOOD[tab + ':' + hours]; LOGBACK[tab] = Date.now() + 60000;
       if (g) { S.logs[tab] = g.text; LOGWARN[tab] = 'Журнал не обновился (' + e.message + '): показаны записи на ' + hhmm(g.at); }
       else { S.logs[tab] = 'Журнал недоступен: ' + e.message; LOGWARN[tab] = ''; }
     }
@@ -6622,20 +6646,19 @@ const LOGPARTS = {};
 function logPick(text, q) {
   q = String(q || '').trim().toLowerCase();
   if (!q || text == null) return text;
-  const out = []; let keep = false;
+  const entries = [];
   String(text).split('\n').forEach(l => {
-    if (logTime(l.replace(/^\[[^\]]+\] /, '')) != null || !out.length && !keep) keep = l.toLowerCase().includes(q);
-    else if (!keep && l.toLowerCase().includes(q)) keep = true;
-    if (keep) out.push(l);
+    if (!entries.length || logTime(l.replace(/^\[[^\]]+\] /, '')) != null) entries.push([]);
+    entries[entries.length - 1].push(l);
   });
-  return out.length ? out.join('\n') : 'Ничего не найдено';
-}
-// The last event of each source, apart from the moment the journals were loaded; a source that did
+  const matched = entries.filter(e => e.join('\n').toLowerCase().includes(q) && e.some(l => l.trim()));
+  return matched.length ? matched.map(e => e.join('\n')).join('\n') : 'Ничего не найдено';
+}// The last event of each source, apart from the moment the journals were loaded; a source that did
 // not answer this time says so, with the time of the entries still shown for it.
 function logSources() {
   if (!LOGINFO.length) return '';
   const st1 = { empty: 'записей нет', missing: 'ещё не создан', error: 'не читается', quiet: 'за выбранный период записей нет' };
-  const val = i => i.state === 'stale' ? 'не обновился, записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : i.state === 'error' && i.err ? 'не прочитан: ' + i.err :
+  const val = i => i.common ? (i.at ? 'прежние записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : 'не проверен') : i.state === 'stale' ? 'не обновился, записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : i.state === 'error' && i.err ? 'не прочитан: ' + i.err :
     i.last != null ? fmtTime(new Date(i.last).toISOString()) : st1[i.state];
   return '<details class="log-sources"><summary>' + ico('clock', 'log-sign') + '<span>Последняя запись по источникам</span>' + ico('chevron', 'chev') + '</summary><dl class="kv">' +
     LOGINFO.map(i => '<div class="kv-row"><dt>' + esc(i.label) + '</dt><dd' + (i.state === 'error' || i.state === 'stale' ? ' class="warn"' : '') + '>' +
@@ -6647,19 +6670,29 @@ function logStamp(tab) {
 }
 
 /* ---------- Всплывающие панели ---------- */
-function closeLayer(fromHistory) {
+let sheetReturnFocus = null;
+function closeLayer(fromHistory, replace) {
   const open = !!$('layer').innerHTML;
   $('layer').innerHTML = '';
+  if (open && !replace) {
+    $('panelApp').inert = false;
+    if (sheetReturnFocus && sheetReturnFocus.isConnected) sheetReturnFocus.focus({preventScroll:true});
+    sheetReturnFocus = null;
+  }
   if (open && !fromHistory && history.state && history.state.sheet) history.back();
   ['searchBtn', 'bellBtn'].forEach(b => $(b).setAttribute('aria-expanded', 'false'));
 }
 // An open sheet is a history entry too: «back» closes it instead of leaving the section.
 function openSheet(title, body, cls, btnId) {
-  closeLayer(true);
+  if (!$('layer').innerHTML) sheetReturnFocus = btnId ? $(btnId) : document.activeElement;
+  closeLayer(true, true);
   if (!(history.state && history.state.sheet)) history.pushState({ p: current, d: histDepth() + 1, sheet: 1 }, '', pathOf(current));
-  $('layer').innerHTML = '<div class="scrim" data-act="close"></div><div class="sheet ' + (cls || '') + '" role="dialog" aria-label="' + esc(title || 'Поиск') + '">' + (title ? '<div class="sheet-head"><h2>' + esc(title) + '</h2><button class="icon-btn" type="button" data-act="close" aria-label="Закрыть">' + ico('close') + '</button></div>' : '') + body + '</div>';
+  $('layer').innerHTML = '<div class="scrim" data-act="close"></div><div class="sheet ' + (cls || '') + '" role="dialog" aria-modal="true" tabindex="-1" aria-label="' + esc(title || 'Поиск') + '">' + (title ? '<div class="sheet-head"><h2>' + esc(title) + '</h2><button class="icon-btn" type="button" data-act="close" aria-label="Закрыть">' + ico('close') + '</button></div>' : '') + body + '</div>';
   ddEnhance($('layer'));
   if (btnId) $(btnId).setAttribute('aria-expanded', 'true');
+  $('panelApp').inert = true;
+  const sheet = $('layer').querySelector('.sheet');
+  (sheet.querySelector('#searchInput, .sheet-head button') || sheet).focus({preventScroll:true});
 }
 // Only registered devices may open VWARD, and this one is not.
 function showDeviceBlocked() {
@@ -6776,8 +6809,13 @@ function popup(n) {
   el.className = 'toast ' + n.sev; el.setAttribute('role', stay ? 'alert' : 'status');
   el.innerHTML = '<span class="sev ' + n.sev + '">' + ico(n.icon || NOTE_ICON[n.sev] || 'bell') + '</span><span class="toast-text"' + (n.to ? ' role="button" tabindex="0" data-go="' + esc(n.to) + '"' : '') + ' title="' + esc(n.title + (n.text ? '. ' + n.text : '')) + '"><b>' + esc(n.title) + '</b>' + (n.text ? '<small>' + esc(n.text) + '</small>' : '') + '</span>' +
     (n.btn ? '<button class="btn small toast-btn" type="button">' + esc(n.btn[0]) + '</button>' : '') + '<time>' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '</time><button class="toast-x" type="button" aria-label="Закрыть">' + ico('close') + '</button>';
-  box.prepend(el);
-  while (box.children.length > 3) box.lastChild.remove();
+  const critical = child => child.classList.contains('crit') || child.classList.contains('err');
+  if (critical(el)) box.prepend(el);
+  else box.insertBefore(el, [...box.children].find(child => !critical(child)) || null);
+  while (box.children.length > 3) {
+    const drop = [...box.children].reverse().find(child => !critical(child));
+    (drop || box.lastChild).remove();
+  }
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('in')));
   const gone = () => { if (el.classList.contains('out')) return; el.classList.remove('in'); el.classList.add('out'); el.style.transform = ''; setTimeout(() => el.remove(), 260); };
   if (!stay) setTimeout(gone, 5000);
@@ -6921,8 +6959,9 @@ const CONFIRMED = {
   // «Очистить» in «Журналы» (owner 12.11.2026): the live journal(s) emptied on the router, archives kept.
   'log-clear': c => cfgSet({ op: 'journal', target: 'clear', value: c.what, confirm: 'LOG_CLEAR' }, c.what === 'all' ? 'Журналы очищены' : 'Журнал очищен', ['journal']).then(x => {
     if (!x || !x.ok) return;
-    Object.keys(LOGGOOD).forEach(k => { if (c.what === 'all' || k === c.what || k === 'all') delete LOGGOOD[k]; });
-    if (logShown[c.what]) loadLog(c.what, true);
+    Object.keys(LOGGOOD).forEach(k => { if (k.startsWith('timeline:') || (c.what === 'all' && !k.startsWith('keenetic:')) || k.startsWith(c.what + ':')) delete LOGGOOD[k]; });
+    ['all', 'vward', ...LOG_TABS.map(t => t.id)].filter(id => id === 'all' || id === 'vward' || c.what === 'all' || id === c.what).forEach(id => { delete S.logs[id]; delete LOGPARTS[id]; delete LOGWARN[id]; delete LOGMORE[id]; delete S.loadedAt['log:' + id]; });
+    if (logShown[logTab]) loadLog(logTab, true);
   }),
   'reset': () => cfgSet({ op: 'reset', target: 'settings', confirm: 'RESET_SETTINGS' }, 'Настройки VWARD сброшены', ['status', 'config', 'backups']),
   'vward-off': () => vwardPower('off'),
@@ -7270,6 +7309,7 @@ async function updRecheck() {
 // The id of the block whose long action is running: its button shows the progress.
 let runningId = null;
 async function runLong(resultId, action, fields, dataAction, okMsg) {
+  if (runningId) { toast('Не начато: другая проверка выполняется'); return; }
   const show = text => { actionResult = { id: resultId, text: text }; render(); };
   runningId = resultId; actionResult = null;
   try { return await runLongBody(resultId, action, fields, dataAction, okMsg, show); } finally { runningId = null; render(); }
@@ -7282,9 +7322,9 @@ async function runLongBody(resultId, action, fields, dataAction, okMsg, show) {
   try { x = await apiPost(action, fields); }
   catch (e) {
     if (installing) { updOverlayShow({waiting:true,done:false,runId:null}); return; }
-    toast('Ошибка: ' + e.message); return;
+    const msg = 'Ошибка: ' + e.message; toast(msg); if (['updates','routes'].includes(resultId)) show(msg); return;
   }
-  if (!x.ok) { if (installing) updOverlayClose(); toast('Не выполнено: ' + errText(x)); return; }
+  if (!x.ok) { if (installing) updOverlayClose(); const msg = 'Не выполнено: ' + errText(x); toast(msg); if (['updates','routes'].includes(resultId)) show(msg); return; }
   if (installing) updOverlayShow({runId:x.run_id || null,waiting:false});
   let run = {};
   const deadline = Date.now() + 15 * 60 * 1000;
@@ -7312,8 +7352,8 @@ async function runLongBody(resultId, action, fields, dataAction, okMsg, show) {
   }
   // An empty okMsg: the caller reports the outcome itself.
   if (okMsg || !answered) toast(done);
-  // The outcome is a toast only: no leftover line under the buttons.
-  actionResult = null;
+  // Keep the latest check outcome visible below its own action until the next action/navigation.
+  if (['updates','routes'].includes(resultId) && (done || !answered)) show(done); else actionResult = null;
   render();
   return run;
 }
@@ -7323,7 +7363,11 @@ function updateOp(op, token) {
     .then(run => Promise.all([load('update', true), load('status', true)]).then(() => {
       // After a check that finished, say what it found. A check that failed or never started
       // has already said so: no «Новых обновлений нет» from the last answer (Viva 2026-10-13).
-      if (op === 'check' && run && run.finished && (run.rc === 0 || UPDATE_RC_OK[run.rc])) { const pd = S.update && S.update.pending; toast(pd && pd.present ? 'Найдено обновление ' + (pd.version || '') : 'Новых обновлений нет'); }
+      if (op === 'check' && run && run.finished && (run.rc === 0 || UPDATE_RC_OK[run.rc])) {
+        const label = updateFeedLabel(), pd = S.update && S.update.pending;
+        const msg = label === 'Доступно' ? 'Найдено обновление ' + (pd.version || '') : label === 'Новых нет' ? 'Новых обновлений нет' : label === 'Другой канал' ? 'Найдено обновление на другом канале' : 'Результат проверки не подтверждён';
+        actionResult = { id: 'updates', text: msg }; toast(msg);
+      }
       render();
     }));
 }
@@ -7452,16 +7496,24 @@ function download(name, text, type = 'text/plain;charset=utf-8') {
 }
 const today = () => new Date().toISOString().slice(0, 10);
 function copyText(text) {
+  if (!text || !String(text).trim() || /^(?:Ничего не найдено|Журнал (?:недоступен|пуст|ещё не создан)|За период (?:записей нет|нет подтверждённых)|За последние \d+ ч записей нет)/.test(String(text).trim())) {
+    toast('Нет записей для копирования', 'info'); return;
+  }
   const fallback = () => {
-    const box = $('logBox'); if (!box) return;
-    const r = document.createRange(); r.selectNodeContents(box); const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-    let ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-    toast(ok ? 'Журнал скопирован' : 'Текст выделен - скопируйте его вручную');
+    const focus = document.activeElement, field = document.createElement('textarea');
+    field.value = text;
+    field.readOnly = true;
+    field.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0.01;pointer-events:none;';
+    document.body.appendChild(field);
+    let ok = false;
+    try { field.focus({preventScroll:true}); field.select(); field.setSelectionRange(0, field.value.length); ok = document.execCommand('copy'); }
+    catch (e) { ok = false; }
+    finally { field.remove(); if (focus && focus.isConnected && focus.focus) focus.focus({preventScroll:true}); }
+    toast(ok ? 'Журнал скопирован' : 'Не удалось скопировать журнал. Используйте скачивание.', ok ? 'info' : 'err');
   };
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => toast('Журнал скопирован'), fallback);
   else fallback();
 }
-
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-vserver],[data-go],[data-act],[data-tab],[data-card-toggle],[data-log],[data-move],[data-card-move],[data-view],[data-ads-remove],[data-wifi-bind],[data-agent-mode],[data-ai-via],[data-theme-set],[data-seg],[data-cfg-op],[data-my-pin],[data-my-rm],[data-ads-rule],[data-qfilter],[data-ads-srcdel],[data-agh-filter-rm],[data-backup-restore],[data-backup-delete],[data-files-root],[data-files-dir],[data-files-open],[data-files-up]');
   if (!t || t.disabled) return;
@@ -7666,7 +7718,7 @@ document.addEventListener('click', e => {
   else if (a === 'https-op') runAction('https', 'ads-https-control', { op: t.dataset.op }, 'Готово').then(() => load('https', true)).then(render);
   else if (a === 'act-more') activityMore(t.dataset.k);
   else if (a === 'act-reload') { loadActivity(t.dataset.k); render(); }
-  else if (a === 'log-show') { logShown[logTab] = logN; loadLog(logTab, true); render(); }
+  else if (a === 'log-show') { logShown[logTab] = logShown[logTab] || logN; loadLog(logTab, true); render(); }
   else if (a === 'log-more') { logShown[logTab] = Math.min(LOG_MAX, (logShown[logTab] || logN) + logN); loadLog(logTab, true); render(); }
   else if (a === 'log-filters') { logFilters = !logFilters; render(); }
   else if (a === 'log-n') { logN = +t.dataset.v; store.set('vward-log-n', String(logN)); if (logShown[logTab]) { logShown[logTab] = logN; loadLog(logTab, true); } render(); }
@@ -7676,7 +7728,7 @@ document.addEventListener('click', e => {
     LOG_HOURS = +t.dataset.v;
     Object.keys(logShown).forEach(id => { if (id !== logTab) delete logShown[id]; });
     LOGINFO.length = 0;
-    delete LOGPARTS[logTab]; delete S.logs[logTab]; delete LOGWARN[logTab]; delete LOGMORE[logTab];
+    delete LOGPARTS[logTab]; delete S.logs[logTab]; delete LOGWARN[logTab]; delete LOGMORE[logTab]; delete S.loadedAt['log:' + logTab];
     if (logShown[logTab]) { logShown[logTab] = logN; loadLog(logTab, true); } render();
   }
   else if (a === 'log-wrap') { logWrap = t.dataset.v !== '0'; render(); }
@@ -7685,7 +7737,7 @@ document.addEventListener('click', e => {
   // the entries shown, at once (the clipboard takes text only right after the tap).
   else if (a === 'log-copy') {
     if (!logShown[logTab]) { toast('Сначала нажмите «Показать журнал»'); return; }
-    copyText(S.logs[logTab] || '');
+    copyText(logPick(S.logs[logTab], logQuery));
   }
   // «Скачать» saves the whole live journal of the source (owner 13.11.2026: it saved only the entries
   // shown, «Показать ещё» is for the eyes): one quiet request, the page is not redrawn (owner 12.11.2026).
@@ -7699,7 +7751,17 @@ document.addEventListener('click', e => {
   }
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeLayer();
+  if (e.key === 'Escape' && !e.defaultPrevented) closeLayer();
+  if (e.key === 'Tab') {
+    const sheet = $('layer').querySelector('.sheet');
+    if (sheet && !e.defaultPrevented && !ddOpen) {
+      const nodes = [...sheet.querySelectorAll('button,input,select,textarea,a[href],[tabindex]')].filter(n => !n.disabled && n.tabIndex >= 0 && n.getClientRects().length);
+      const at = nodes.indexOf(document.activeElement);
+      if (!nodes.length || at < 0 || (!e.shiftKey && at === nodes.length - 1) || (e.shiftKey && at === 0)) {
+        e.preventDefault(); (nodes[e.shiftKey ? nodes.length - 1 : 0] || sheet).focus();
+      }
+    }
+  }
   if ((e.key === 'Enter' || e.key === ' ') && e.target.getAttribute && e.target.getAttribute('role') === 'button') { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener('input', e => {

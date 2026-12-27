@@ -9,6 +9,7 @@ list of names anywhere lets one page show a new name and another the old one.
 import json
 import re
 import sys
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,11 +75,37 @@ if errors:
     sys.exit(1)
 # One state of a part in «Компоненты» and on its page (owner 13.11.2026: «Захват DNS-запросов» said
 # «Работает» there and «Не установлен» here while autopick in Go caught the queries itself).
-if "if (p.id === 'dnscap' && coreCaptures()) return ['ok', 'Делает автоподбор на Go'];" not in JS:
+if "if (p.id === 'dnscap' && coreCaptures()) return S.cached.status || S.errors.status ? CS.unknown : ['off', 'Встроен'];" not in JS:
     fail("RED: «Захват DNS-запросов» must say who catches the queries")
 _dc = JS[JS.index("  'd-dnscap'() {"):JS.index("  },", JS.index("  'd-dnscap'() {"))]
-if "c = p ? partPill(p)" not in _dc or "['Кто ловит запросы', 'автоподбор на Go'" not in _dc:
+if "c = p ? partPill(p)" not in _dc or "['Способ захвата', 'Встроенный'" not in _dc:
     fail("RED: the page «Захват DNS-запросов» must show the part's own state")
 if "function mgmtNote(text) { return '<section class=\"block\"><p class=\"block-desc\">'" not in JS:
     fail("a note of what a page cannot do is no section «Управление»")
-print("PARTS_NAMES=PASS")
+
+# Installed binary is not proof of DNS work; only fresh route role receipts can
+# establish ready. An unknown or failing companion role suppresses green.
+src = re.search(r"function partPill\(p\) \{.*?\n\}", JS, re.S).group(0)
+const = re.search(r"const CS = \{.*?\};", JS, re.S).group(0)
+prog = const + src + """
+const KEY_TTL={route:55}, dnsMode=()=> 'native';
+let S; const p={id:'vward-dns',installed:true}; const cases=[];
+function t(media,auto,want,mod=()=>{}) {
+ S={status:{ok:true},route:{media_dns:{state:media},auto_dns:{state:auto}},cached:{},errors:{},loadedAt:{route:Date.now()}};
+ mod();cases.push([partPill(p).join('|'),want]);
+}
+t('ready','ready','ok|Работает');t('ready','off','ok|Работает');
+t('off','idle','off|Установлен');t('ready',null,'warn|Не подтверждён');
+t('ready','resolver_unavailable','crit|Не работает');t('off','recovering','warn|Не подтверждён');
+t('ready','ready','off|Установлен',()=>S.cached.route=1);
+t('ready','ready','off|Установлен',()=>S.errors.route='timeout');
+t('ready','ready','off|Установлен',()=>S.loadedAt.route=1);
+t('ready','ready','|Нет данных',()=>S.cached.status=1);
+t('ready','ready','off|Не установлен',()=>p.installed=false);
+console.log(JSON.stringify(cases));
+"""
+rows=json.loads(subprocess.run(["node","-e",prog],capture_output=True,check=True,text=True).stdout)
+if any(actual != wanted for actual,wanted in rows):
+    raise SystemExit(f"DNS status evidence: {rows}")
+print("PARTS_NAMES=PASS (11 DNS status states)")
+

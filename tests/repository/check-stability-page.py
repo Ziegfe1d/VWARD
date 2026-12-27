@@ -148,7 +148,7 @@ for need in ("'d-stability': { title: 'Стабильность', parent: 'syste
     if need not in js:
         fail(f"the Panel lacks {need!r}")
 js = (ROOT / "web/assets/vward-console.js").read_text(encoding="utf-8")
-for need in ("feedCheckRow(p),", "['Проверка после установки', fmtStamp(p.last_health_check)", "const ok = num(p.feed_ok_at), bad = num(p.feed_fail_at);"):
+for need in ("feedCheckRow(p)", "['Проверка после установки', fmtStamp(p.last_health_check)", "const ok = num(p.feed_ok_at), bad = num(p.feed_fail_at);"):
     if need not in js:
         fail(f"«Обновления» lacks {need!r}")
 if not re.search(r"\|stability(\|[a-z-]+)*\) ;;", (ROOT / "web/cgi-bin/api.cgi").read_text()):

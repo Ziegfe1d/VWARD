@@ -28,8 +28,8 @@ if "const CARD_IDS = ['system', 'updates', 'wan', 'vpn', 'lists', 'routes', 'ads
 if "{ id: 'routes', title: 'Маршруты'" not in JS or "routes: 'Маршруты'" not in JS:
     fail("the routing section is «Маршруты» on the card, the page and the bottom bar")
 # No Wi-Fi card: «Контроль Wi-Fi клиентов» is frozen (fix.39).
-if "data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq']" not in JS:
-    fail("the Overview loads AdGuard Home's statistics and the lightweight summaries")
+if "data: ['status', 'route', 'adsOverview', 'adsstats', 'listsOverview', 'awgOverview', 'tq', 'update']" not in JS:
+    fail("the Overview loads the lightweight summaries, statistics and verified update feed evidence")
 API = (ROOT / "web/cgi-bin/api.cgi").read_text()
 if '(if $inet | has("internet") then $inet.internet else null end)' not in API:
     fail("an unanswered internet status must be unknown (null), not «no internet»")
@@ -55,13 +55,13 @@ code = "".join([line("const isTrue = "), grab("const tunPill = ", "];\n"), line(
                 line("const defaultTunnelUnavailable = "), line("const lowDisk = "), line("const adsOff = "), grab("function wifiWarnText("),
                 line("const tunnelModuleState = "), line("const vlessOf = "), line("const awgOf = "), grab("const tunLost = ", "\n};\n"),
                 grab("function visibleLists() {"), grab("function adsStatusKey() {"),
-                grab("function routeSummary() {"), grab("function vpnSummary() {"), grab("function updateSummary() {"),
+                grab("function routeSummary() {"), grab("function vpnSummary() {"), grab("function updateFeedLabel() {"), grab("function updateSummary() {"),
                 grab("function overviewWan("), grab("function legacyAdsDNS("), grab("function cardData(id) {")])
 harness = """
 let STATUS = {}; const current = 'overview'; const S = { lists: null, loadedAt: {}, cached: {}, errors: {}, route: null, wifi: null, ads: null, adsstats: null };
-const inflight = {}; let lastWan = null;
+const inflight = {}; let lastWan = null, runningId = null; const KEY_TTL={update:110}, REFRESH_SEC=15;
 const wanAt = at => '12:34';
-const st = () => STATUS; const prof = () => ({ tunnel_interface: 'OpkgTun2' }); const plat = () => ({});
+const st = () => STATUS; const prof = () => ({ tunnel_interface: 'OpkgTun2' }); let platform={}; const plat = () => platform;
 const TUNBUSY = {}, TUNUP = {}, TUN_BUSY = {};
 const tunLabel = n => n; const fmtTime = t => 'T' + t; const num = v => v == null ? null : Number(v); const fmtKB = v => (v / 1048576).toFixed(1) + ' ГБ';
 const fmtStamp = t => 'T' + t;
@@ -76,8 +76,19 @@ STATUS = { services:{adguard:true, adguard_installed:true, components:[{id:'dns-
 S.lists = { lists: [{ name: 'a', via: 'vpn', count: 300 }, { name: 'b', via: 'vpn', count: 100 }, { name: 'c', via: 'bypass', count: 18 }], subnet_counts: { OpkgTun2: 431 } };
 S.route = { ip: { managed_routes: 431, active_count: 8 } };
 S.wifi = { enabled: true, count: 6, clients: [{ mac: 'aa', health: 'WARNING', recommendation: 'bind_2g' }, { mac: 'bb', health: 'OK' }] };
-S.status = STATUS; S.ads = { counts: { blocked: 1 } }; S.adsstats = { ok: true, blocked: 12430 };
-const out = {};
+S.status = STATUS;
+const updateCard = () => cardData('updates').value;
+const coldUpdate = updateCard();
+platform={feed_ok_at:Math.floor(Date.now()/1000)-5,check_interval_seconds:900};
+S.loadedAt.update=S.loadedAt.status=Date.now(); S.update={ok:true,pending:{present:false}};
+const readyUpdate=updateCard();
+S.update={ok:true,pending:{present:true,feed:'current'}};
+const availableUpdate=updateCard();
+S.update={ok:true,pending:{present:false}};
+S.errors.update='timeout'; const failedUpdate=updateCard();
+S.errors.update=null; delete S.update; delete S.loadedAt.update; delete S.loadedAt.status;platform={};
+S.ads = { counts: { blocked: 1 } }; S.adsstats = { ok: true, blocked: 12430 };
+const out = {}; out.updateStates=[coldUpdate,readyUpdate,availableUpdate,failedUpdate];
 for (const id of ['wan', 'vpn', 'lists', 'routes', 'wifi', 'ads', 'storage']) { const c = cardData(id); out[id] = [c.title, c.value, c.sub]; }
 S.listsOverview = { ok: true, stale_at: 1791770000, ...S.lists }; S.lists = null;
 out.stale = ['lists', 'routes'].map(id => cardData(id).pill);
@@ -120,6 +131,8 @@ r = subprocess.run(["node", "-e", harness], capture_output=True, text=True, time
 if r.returncode:
     fail(r.stderr[-1000:])
 o = json.loads(r.stdout)
+if o.pop('updateStates') != ['Нет данных','Новых нет','Доступно','Ошибка проверки']:
+    fail('Overview update card must reflect verified feed evidence')
 for name, expected in {
     "cold": ["Проверяем…", "", ""],
     "partial": ["Проверяем…", "порт 1 Гбит/с", ""],

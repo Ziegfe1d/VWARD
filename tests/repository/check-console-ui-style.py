@@ -36,8 +36,10 @@ for m in re.finditer(r"\bsel\(([^;]*?)\)", JS):
 for gone in ("counts(10)", "counts(6)", "counts(24)", "[2, 'раз в 2 минуты']", "[10800, '3 часа']"):
     if gone in JS:
         fail(f"a long list of fixed values was cut to four: {gone!r} is back")
-if len(re.findall(r"(?m)^\.switch\{", CSS)) != 1 or re.search(r"\.switch\{[^}]*width:(?!42px)", CSS.replace(".switch{position:relative;display:inline-block;width:42px;height:24px;flex:none}", "")):
+if len(re.findall(r"(?m)^\.switch\{", CSS)) != 1 or re.search(r"\.switch\{[^}]*width:(?!44px)", CSS.replace(".switch{position:relative;display:inline-block;width:44px;height:44px;flex:none}", "")):
     fail("one switch size for the whole Panel")
+if ".switch i{position:absolute;inset:10px 1px;pointer-events:none;" not in CSS:
+    fail("keep the compact 42x24 track inside a 44x44 switch target")
 if "[['off', 'Выкл'], ['check', 'Песочница'], ['active', 'Вкл']]" not in JS:
     fail("an ads source's modes are «Выкл · Песочница · Вкл»")
 # The slider's select is never seen: no dropdown button of its own, hidden by the style too.

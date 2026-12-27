@@ -5437,12 +5437,25 @@ if [ "$ACTION" = "log" ]; then
             umask 077
             dir="$NDM_CACHE_DIR/keenetic-log"; cache="$dir/current"
             mkdir -p "$dir" || exit 1
-            if [ -f "$cache" ]; then
-                at=$(date -r "$cache" +%s 2>/dev/null) || at=0
-                [ "$LOG_NOW" -lt "$at" ] || [ "$((LOG_NOW-at))" -ge 30 ] || { cat "$cache"; exit; }
-            fi
+            cache_good() { [ -f "$cache" ] && ! grep -q '^Журнал недоступен' "$cache"; }
+            recent() {
+                [ -f "$1" ] || return 1
+                at=$(date -r "$1" +%s 2>/dev/null) || return 1
+                [ "$LOG_NOW" -ge "$at" ] && [ "$((LOG_NOW-at))" -lt 30 ]
+            }
+            stale_snapshot() {
+                if cache_good; then
+                    stamp=$(date -r "$cache" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || stamp='неизвестно'
+                    printf '@@VWARD-NOTE Снимок Keenetic не обновлён; прежние записи на %s.\n' "$stamp"
+                    cat "$cache"
+                else
+                    echo 'Журнал недоступен: нет полного ответа системного журнала Keenetic.'
+                fi
+            }
+            if cache_good && recent "$cache"; then cat "$cache"; exit; fi
+            if recent "$dir/failure"; then stale_snapshot; exit; fi
             [ -z "$(find "$dir/lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] || rmdir "$dir/lock" 2>/dev/null
-            mkdir "$dir/lock" 2>/dev/null || exit 1
+            mkdir "$dir/lock" 2>/dev/null || { stale_snapshot; exit; }
             trap 'rm -f "$dir/lock/raw" "$dir/lock/next"; rmdir "$dir/lock"' EXIT
             if (ulimit -f 1024 && "$CURL" --disable --noproxy '*' --fail --silent --connect-timeout 1 --max-time 2 \
                 --max-filesize 524288 --header 'Content-Type: application/json' --data '{"once":true,"max-lines":500}' \
@@ -5508,11 +5521,14 @@ if [ "$ACTION" = "log" ]; then
                         (if ($events|length)<([$rows|length,500]|min) then "@@VWARD-NOTE Часть записей Keenetic имеет неподдерживаемый формат." else empty end),
                         (if ($events|length)==0 then "Журнал пуст: записей пока нет." else $events[] end)
                     end
-                ' "$dir/lock/raw" > "$dir/lock/next" 2>/dev/null; then :
+                ' "$dir/lock/raw" > "$dir/lock/next" 2>/dev/null && [ -s "$dir/lock/next" ]; then
+                mv -f "$dir/lock/next" "$cache" || { stale_snapshot; exit; }
+                rm -f "$dir/failure"
+                cat "$cache"
             else
-                echo 'Журнал недоступен: нет полного ответа системного журнала Keenetic.' > "$dir/lock/next"
+                : > "$dir/failure"
+                stale_snapshot
             fi
-            mv -f "$dir/lock/next" "$cache" && cat "$cache"
         )
 
         log_timeline_source() {

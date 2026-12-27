@@ -48,11 +48,37 @@ src = re.search(r"function updateOp\(op, token\) \{.*?\n\}", JS, re.S)
 if not src:
     fail("updateOp not found")
 prog = ("const out = []; const toast = m => out.push(m); const render = () => {}; const load = () => Promise.resolve();"
-        "const S = {update: {pending: {present: false}}}; const UPDATE_OK = {}; const UPDATE_RC_OK = {10: 1, 20: 1};"
+        "let actionResult; const updateFeedLabel = () => 'Новых нет'; const S = {update: {pending: {present: false}}}; const UPDATE_OK = {}; const UPDATE_RC_OK = {10: 1, 20: 1};"
         "let next; const runLong = () => Promise.resolve(next);" + src.group(0) +
         "(async () => { for (const r of [undefined, {finished: false}, {finished: true, rc: 31}, {finished: true, rc: 10}, {finished: true, rc: 0}]) {"
         " next = r; await updateOp('check'); out.push('|'); } console.log(JSON.stringify(out)); })();")
 out = json.loads(subprocess.run(["node", "-e", prog], capture_output=True, text=True, check=True).stdout)
 if out != ["|", "|", "|", "Новых обновлений нет", "|", "Новых обновлений нет", "|"]:
     fail(f"a check result after a failed check: {out}")
-print("CONSOLE_UPDATE_METHOD=PASS")
+
+feed_src = re.search(r"function updateFeedLabel\(\) \{.*?\n\}", JS, re.S)
+if not feed_src:
+    fail("no explicit feed evidence model")
+prog = ("""const now=Date.now(); const num=v=>v==null||v===''||isNaN(Number(v))?null:Number(v);
+const KEY_TTL={update:110}; const REFRESH_SEC=15; const inflight={}; let runningId=null;
+let S,p; const plat=()=>p;
+""" + feed_src.group(0) + """
+function setup(pd, age=30) { S={update:{ok:true,pending:pd},errors:{},cached:{},loadedAt:{update:now,status:now}};p={feed_ok_at:Math.floor(now/1000)-age,check_interval_seconds:900}; }
+const cases=[];
+function test(pd,expected,mutate=()=>{}) {setup(pd); mutate(); cases.push([updateFeedLabel(),expected]);}
+test({},'Нет данных');test({present:false},'Новых нет');test({present:false},'Нет данных',()=>p.feed_ok_at=1);
+test({present:false},'Ошибка проверки',()=>p.feed_fail_at=p.feed_ok_at+1);
+test({present:false},'Нет данных',()=>S.cached.update=1);
+test({present:false},'Нет данных',()=>S.loadedAt.update=1);
+test({present:false},'Нет данных',()=>uPhase());
+function uPhase(){S.update.phase='AVAILABLE';}
+test({present:true,feed:'current'},'Доступно');test({present:true,feed:'other'},'Другой канал');
+test({present:true,feed:'unbound'},'Канал не подтверждён');
+test({present:false},'Проверяем…',()=>inflight.update=true);
+console.log(JSON.stringify(cases));
+""")
+rows=json.loads(subprocess.run(["node","-e",prog],capture_output=True,text=True,check=True).stdout)
+if any(actual != expected for actual,expected in rows):
+    fail(f"feed evidence model: {rows}")
+print("CONSOLE_UPDATE_METHOD=PASS (11 feed states)")
+
