@@ -290,7 +290,7 @@ probe_run()
     # A crash (a signal of curl's own fault) is noted for an hour, as vward_fetch does, and the
     # turn is given back at once (vward_tls_done notes it).
     case "$PRC" in
-        132|134|135|136|139)
+        132|134|135|136|138|139)
             if [ "$RC_TURN" = 1 ] && [ "$RC_BORROW" != 1 ]; then RC_TURN=0; vward_tls_done "$PRC"
             else : > "${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}" 2>/dev/null; fi ;;
     esac

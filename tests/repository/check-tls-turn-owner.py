@@ -185,6 +185,7 @@ expected_owners = Counter({
     ("components/route-reconciler/scripts/vward-route-reconciler.sh", "probe_run"): 1,
     ("components/runtime/lib/vward-runtime-admission.sh", "vward_isp_control"): 1,
     ("components/runtime/lib/vward-device-profile.sh", "vward_fetch"): 1,
+    ("components/runtime/lib/vward-device-profile.sh", "vward_curl_strict"): 1,
 })
 check("exact static owners", sites == sum(expected_owners.values()) and owners == expected_owners,
       f"missing={expected_owners - owners}; unexpected={owners - expected_owners}")

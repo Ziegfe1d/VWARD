@@ -93,7 +93,11 @@ http_probe() {
 '
     for hp_i in 1 2 3; do
         hp_rc=0
-        hp_reply=$("$CURL" --http1.1 -4 -s --max-filesize 16384 -o - --noproxy '*' --interface "$1" --connect-timeout 2 --max-time 4 \
+        # Per-device HTTP samples stay parallel, independent from TLS-only faults.
+        # HTTPS explicitly selected by the owner uses the shared HTTPS gate.
+        hp_gate=${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}
+        case "$HTTP_TARGET" in http://*) hp_gate="$DIR/curl-$1.broken" ;; esac
+        hp_reply=$(VWARD_TLS_BROKEN_FLAG="$hp_gate" vward_curl_strict "$CURL" 0 --http1.1 -4 -s --max-filesize 16384 -o - --noproxy '*' --interface "$1" --connect-timeout 2 --max-time 4 \
             -w '\n%{http_code}:%{time_starttransfer}' "$HTTP_TARGET" 2>/dev/null) || hp_rc=$?
         hp_frame=${hp_reply##*"$hp_nl"}
         case "$hp_rc:$hp_frame" in
@@ -163,8 +167,11 @@ speed() {
     while read -r name dev; do
         vward_valid_ifname "$dev" 2>/dev/null && [ -e "$SYSFS/$dev" ] || continue
         # bytes and bytes a second; 30 s at most, what came by then counts (from 1 MB).
-        out=$("$CURL" --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$dev" --connect-timeout 5 --max-time 30 \
-            -w '%{size_download} %{speed_download}' "$SPEED_URL" </dev/null 2>/dev/null)
+        speed_rc=0
+        out=$(vward_curl_strict "$CURL" 1 --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "$dev" --connect-timeout 5 --max-time 30 \
+            -w '%{size_download} %{speed_download}' "$SPEED_URL" </dev/null 2>/dev/null) || speed_rc=$?
+        # Keep the previous complete measurement when the local probe did not run.
+        case "$speed_rc" in 0|7|18|28|52|55|56) ;; *) return 1 ;; esac
         mbps=$(printf '%s\n' "$out" | awk '$1 >= 1000000 {printf "%.1f", $2 * 8 / 1000000}')
         [ -n "$mbps" ] || mbps=0
         printf '%s\t%s\t%s\t%s\n' "$name" "$dev" "$now" "$mbps" >> "$SPEED_LOCK/new"
@@ -242,7 +249,7 @@ delivery() {
         # name and normal trust/hostname checks. No redirects, proxies or retries.
         delivery_rc=0
         (ulimit -f 128 &&
-            "$CURL" --disable --http1.1 -4 --silent --noproxy '*' --proto '=https' \
+            vward_curl_strict "$CURL" 1 --disable --http1.1 -4 --silent --noproxy '*' --proto '=https' \
                 --interface "if!$delivery_dev" --resolve "$DELIVERY_HOST:443:$delivery_peer" \
                 --connect-timeout 4 --max-time 12 \
                 --max-filesize "$DELIVERY_BYTES" --header 'Cache-Control: no-cache, no-store' \
@@ -254,6 +261,7 @@ delivery() {
         fi
         read -r delivery_http delivery_seconds delivery_local delivery_remote < "$delivery_tmp/transfer" || :
         case "$delivery_rc" in
+            125|126|127|13[0-9]|14[0-9]) delivery_status=unknown_path ;;
             5|6) delivery_status=bootstrap_error ;;
             35|51|58|59|60|77|82|83|90|91) delivery_status=tls_error ;;
             *)
@@ -291,8 +299,10 @@ delivery() {
 # svc_open DOMAIN IP DEV: "verdict ms" of https://DOMAIN/ at IP through DEV, the Panel's
 # «Проверить сайт»: no answer, blocked (451 or a redirect to an «unavailable» page) or open.
 svc_open() {
-    r=$("$CURL" --http1.1 -4 --noproxy '*' --interface "$3" --resolve "$1:443:$2" --connect-timeout 3 --max-time 6 \
-        -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code} %{time_total} %{redirect_url}' "https://$1/" </dev/null 2>/dev/null)
+    svc_rc=0
+    r=$(vward_curl_strict "$CURL" 6 --http1.1 -4 --noproxy '*' --interface "$3" --resolve "$1:443:$2" --connect-timeout 3 --max-time 6 \
+        -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code} %{time_total} %{redirect_url}' "https://$1/" </dev/null 2>/dev/null) || svc_rc=$?
+    case "$svc_rc" in 0) ;; 6|7|28|52|55|56) echo 'none 0'; return ;; *) echo 'unknown 0'; return ;; esac
     read -r code secs loc <<EOF_R
 $r
 EOF_R
@@ -366,14 +376,14 @@ EOF_ROW
         res="" best="" bms=0 curv=""
         i=0
         while [ "$i" -lt "$k" ]; do
-            i=$((i + 1)); tn=$(cat "$L/n.$i"); read -r v ms < "$L/r.$i" || v=none
+            i=$((i + 1)); tn=$(cat "$L/n.$i"); read -r v ms < "$L/r.$i" || v=unknown
             res="$res${res:+,}$tn:$v:${ms:-0}"
             [ "$tn" != "$cur" ] || curv=$v
             if [ "$v" = open ] && { [ -z "$best" ] || [ "${ms:-0}" -lt "$bms" ]; }; then best=$tn bms=${ms:-0}; fi
         done
         act=kept
         # Its tunnel opens it (or is not among the answering ones: the guard moves it): kept.
-        if [ -n "$curv" ] && [ "$curv" != open ]; then
+        if [ -n "$curv" ] && [ "$curv" != open ] && [ "$curv" != unknown ]; then
             if [ -z "$best" ]; then act=none
             elif VWARD_SERVICE_ID="$id" "$HELPER" domain-list "$g" "$best" </dev/null 2>/dev/null | tail -n 1 | grep -q '^result='; then act=moved cur=$best
             else act=failed; fi

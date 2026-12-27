@@ -65,10 +65,10 @@ esac
 
 
 api = (ROOT / "web/cgi-bin/api.cgi").read_text()
-if '"$CURL" --version' not in api or "STARTUP DISABLED" not in api or 'id:"boot"' not in api:
+if '126:*|127:*) CURL_STATUS=FAIL' not in api or "STARTUP DISABLED" not in api or 'id:"boot"' not in api:
     fail("the diagnostics do not show a curl that cannot start or Entware startup switched off")
 # curl --version runs even with a broken OpenSSL; only a real HTTPS request shows the crash.
-if "https://1.1.1.1/cdn-cgi/trace" not in api or "126|127|13[0-9])" not in api or "status:$curl,detail:$curl_detail" not in api:
+if "https://1.1.1.1/cdn-cgi/trace" not in api or '138:*|139:*)' not in api or 'CURL_HTTP=$(vward_curl_strict "$CURL"' not in api or '0:200) CURL_STATUS=PASS' not in api or "status:$curl,detail:$curl_detail" not in api:
     fail("the diagnostics trust curl --version and miss curl crashing on HTTPS")
 # A curl that runs and hears an error from Keenetic is not replaced: wget is not even asked.
 with tempfile.TemporaryDirectory() as tmp:

@@ -2160,9 +2160,9 @@ if [ "$ACTION" = release-notes ]; then
     if [ ! -s "$RN_FILE" ] || [ -n "$(find "$RN_FILE" -mmin +60 2>/dev/null)" ]; then
       (umask 077; mkdir -p "$NDM_CACHE_DIR") 2>/dev/null
       # A dead VPN tunnel the feed host is routed through: once more straight through the provider.
-      if "$CURL" --http1.1 -fsS --connect-timeout 5 --max-time 12 --max-filesize 400000 "$RN_URL" -o "$RN_FILE.$$" 2>/dev/null ||
+      if vward_curl_strict "$CURL" 1 --http1.1 -fsS --connect-timeout 5 --max-time 12 --max-filesize 400000 "$RN_URL" -o "$RN_FILE.$$" 2>/dev/null ||
          { RN_DEV="$("${VWARD_IP:-ip}" -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')"
-           [ -n "$RN_DEV" ] && "$CURL" --http1.1 -fsS --interface "$RN_DEV" --connect-timeout 5 --max-time 12 --max-filesize 400000 "$RN_URL" -o "$RN_FILE.$$" 2>/dev/null; }; then
+           [ -n "$RN_DEV" ] && vward_curl_strict "$CURL" 1 --http1.1 -fsS --interface "$RN_DEV" --connect-timeout 5 --max-time 12 --max-filesize 400000 "$RN_URL" -o "$RN_FILE.$$" 2>/dev/null; }; then
         mv -f "$RN_FILE.$$" "$RN_FILE"
       else
         rm -f "$RN_FILE.$$"
@@ -2811,25 +2811,17 @@ if [ "$ACTION" = "diagnostics" ]; then
     JQ_STATUS="$(diag_status command -v "$JQ")"
     # A real HTTPS request, not only a start: Entware's OpenSSL 3.5.5 lets curl start and then
     # crashes on the first TLS handshake on some routers («Illegal instruction», a Viva).
-    CURL_STATUS=FAIL CURL_DETAIL="curl не запускается"
-    if "$CURL" --version >/dev/null 2>&1; then
-        "$CURL" --http1.1 -s -o /dev/null --connect-timeout 4 --max-time 8 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1
-        CURL_RC=$?
-        case "$CURL_RC" in
-            0) CURL_STATUS=PASS CURL_DETAIL="HTTPS работает: проверки сайтов, обновления, подписки" ;;
-            126|127|13[0-9])
-                # Noted for vward_fetch: it goes straight to its fallback.
-                case "$CURL_RC" in 132|134|135|136|139) : > /tmp/vward-curl-tls.broken 2>/dev/null ;; esac
-                if command -v uclient-fetch >/dev/null 2>&1; then
-                    CURL_STATUS=WARN CURL_DETAIL="curl падает на HTTPS (код $CURL_RC): сломан OpenSSL из Entware. Загрузки идут через uclient-fetch"
-                elif [ -x /opt/share/vward/vless-engine/xray ]; then
-                    CURL_STATUS=WARN CURL_DETAIL="curl падает на HTTPS (код $CURL_RC): сломан OpenSSL из Entware. Загрузки идут через TLS модуля VLESS (Xray)"
-                else
-                    CURL_DETAIL="curl падает на HTTPS (код $CURL_RC): сломан OpenSSL из Entware. Обновления и подписки не скачиваются"
-                fi ;;
-            *) CURL_STATUS=WARN CURL_DETAIL="HTTPS не ответил (код $CURL_RC)" ;;
-        esac
-    fi
+    CURL_RC=0
+    CURL_HTTP=$(vward_curl_strict "$CURL" 1 --http1.1 -s -o /dev/null --connect-timeout 4 --max-time 8 \
+        -w '%{http_code}' https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || CURL_RC=$?
+    CURL_STATUS=WARN
+    case "$CURL_RC:$CURL_HTTP" in
+        0:200) CURL_STATUS=PASS CURL_DETAIL="HTTPS-запрос выполнен" ;;
+        125:*) CURL_DETAIL="Проверка HTTPS отложена: действует защита curl или другая проверка ещё идёт" ;;
+        126:*|127:*) CURL_STATUS=FAIL CURL_DETAIL="Не удалось запустить проверку curl" ;;
+        132:*|134:*|135:*|136:*|138:*|139:*) CURL_DETAIL="curl аварийно завершился (код $CURL_RC); новые HTTPS-пробы временно приостановлены" ;;
+        *) CURL_DETAIL="HTTPS не подтверждён: код curl $CURL_RC, HTTP ${CURL_HTTP:-000}" ;;
+    esac
     # Entware starts at boot only through rc.unslung: a stub there leaves the router after the
     # next reboot without VWARD, SSH and AdGuard Home (seen on a router).
     BOOT_STATUS=FAIL
@@ -3245,30 +3237,35 @@ if [ "$ACTION" = tunnel-probe ]; then
         PING_TARGET="http://1.1.1.1/cdn-cgi/trace"
         # Independent samples share the chosen deadline instead of adding it three times.
         (
-            for PI in 1 2 3; do
-                (
-                    "$CURL" -q --http1.1 -4 -s -o /dev/null --noproxy '*' --interface "if!$DEV" \
-                        --max-time "$PROBE_TIMEOUT" -w '%{http_code}:%{time_starttransfer}' "$PING_TARGET" \
-                        > "$PROBE_DIR/http.$PI" 2>/dev/null || : > "$PROBE_DIR/http.$PI"
-                ) &
-            done
-            wait
-            awk -F: '$1 ~ /^2[0-9][0-9]$/ && $2 ~ /^[0-9]+([.][0-9]+)?$/ {n++; s += $2 * 1000}
+            # Three transfers, one local curl startup. Use an HTTP-only turn;
+            # a TLS failure does not invalidate this explicitly bound interface.
+            grc=0
+            VWARD_TLS_BROKEN_FLAG="${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}.http-probe.broken" \
+                vward_curl_strict "$CURL" 0 -q --parallel --parallel-max 3 --http1.1 -4 -s \
+                -H 'Connection: close' --noproxy '*' --interface "if!$DEV" --max-time "$PROBE_TIMEOUT" \
+                -w '%{urlnum} %{exitcode} %{http_code} %{time_starttransfer}\n' \
+                -o /dev/null "$PING_TARGET" -o /dev/null "$PING_TARGET" -o /dev/null "$PING_TARGET" \
+                > "$PROBE_DIR/http" 2>/dev/null || grc=$?
+            [ "$grc" -lt 125 ] || exit 0
+            awk 'NF != 4 || $1 !~ /^[012]$/ || seen[$1]++ { unknown=1; next }
+                { count++; if($2 == 0 && $3 ~ /^2[0-9][0-9]$/ && $4 ~ /^[0-9]+([.][0-9]+)?$/) {n++; s += $4 * 1000}
+                  else if($2 !~ /^(0|6|7|28|52|55|56)$/) unknown=1 }
                 END {
+                    if(count != 3 || unknown) exit
                     printf "3 checks, %d received, %d%% packet loss\n", n, int((3 - n) * 100 / 3 + 0.5)
                     if (n) printf "rtt min/avg/max/mdev = 0/%.1f/0/0 ms\n", s / n
-                }' "$PROBE_DIR/http.1" "$PROBE_DIR/http.2" "$PROBE_DIR/http.3"
+                }' "$PROBE_DIR/http"
         ) > "$PROBE_DIR/ping" 2>&1 &
     else
         "${VWARD_PING:-ping}" -I "$DEV" -c 4 -W 2 -w "$PROBE_TIMEOUT" "$PING_TARGET" > "$PROBE_DIR/ping" 2>&1 &
     fi
     PING_PID=$!
-    "$CURL" -q --http1.1 --noproxy '*' --interface "if!$DEV" --silent --max-time 5 https://ipinfo.io/json > "$PROBE_DIR/exit" 2>/dev/null &
+    vward_curl_strict "$CURL" 1 -q --http1.1 --noproxy '*' --interface "if!$DEV" --silent --max-time 5 https://ipinfo.io/json > "$PROBE_DIR/exit" 2>/dev/null &
     EXIT_PID=$!
     PEER="$(ndm_cached running "$CONFIG_TTL" "show running-config" |
         awk -v n="interface $NAME" '$0 == n {on = 1; next} on && /^!/ {exit} on {sub(/^ +/, ""); print}')"
     wait "$PING_PID" 2>/dev/null || :
-    wait "$EXIT_PID" 2>/dev/null || :
+    wait "$EXIT_PID" 2>/dev/null || : > "$PROBE_DIR/exit"
     ENDPOINT="$(printf '%s\n' "$PEER" | awk '$1 == "endpoint" {print $2; exit}')"
     KEEPALIVE="$(printf '%s\n' "$PEER" | awk '$1 == "keepalive-interval" {print $2; exit}')"
     AWG=false; printf '%s\n' "$PEER" | grep -q '^wireguard asc ' && AWG=true
@@ -3380,8 +3377,10 @@ if [ "$ACTION" = site-test ]; then
         vward_valid_ifname "$sdev" 2>/dev/null && [ -e "${VWARD_SYSFS_NET:-/sys/class/net}/$sdev" ] || continue
         sn=$((sn + 1))
         printf '%s\t%s\n' "$sname" "$sdev" > "$ST_DIR/t.$sn"
-        "$CURL" --http1.1 -4 --noproxy '*' --interface "$sdev" --resolve "$SD:443:$SIP" --connect-timeout 3 --max-time 6 \
-            -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code} %{time_total} %{redirect_url}' "https://$SD/" > "$ST_DIR/r.$sn" 2>/dev/null &
+        ( sr=0
+          vward_curl_strict "$CURL" 6 --http1.1 -4 --noproxy '*' --interface "$sdev" --resolve "$SD:443:$SIP" --connect-timeout 3 --max-time 6 \
+            -A "Mozilla/5.0" -s -o /dev/null -w '%{http_code} %{time_total} %{redirect_url}' "https://$SD/" > "$ST_DIR/r.$sn" 2>/dev/null || sr=$?
+          printf '%s\n' "$sr" > "$ST_DIR/rc.$sn" ) &
     done < "$ST_DIR/targets"
     wait
     k=0
@@ -3399,7 +3398,13 @@ if [ "$ACTION" = site-test ]; then
             5[0-9][0-9]:*) sv=error ;;
             *) sv=answer ;;
         esac
-        printf '%s\t%s\t%s\t%s\t%s\n' "$sname" "$sdev" "${scode:-000}" "$(awk -v t="${stime:-0}" 'BEGIN {printf "%d", t * 1000}')" "$sv"
+        sr=; read -r sr < "$ST_DIR/rc.$k" || :
+        case "$sr" in
+            0) : ;;
+            6|7|28|52|55|56) sv=none scode=000 ;;
+            *) sv=unknown scode=000 stime=unknown ;;
+        esac
+        printf '%s\t%s\t%s\t%s\t%s\n' "$sname" "$sdev" "${scode:-000}" "$(awk -v t="${stime:-0}" 'BEGIN {if(t=="unknown") printf "-"; else printf "%d", t * 1000}')" "$sv"
     done | "$JQ" -Rn --arg domain "$SD" --arg ip "$SIP" --arg dns "$SDNS" --argjson smartdns "$SSMART" \
         '{ok: true, domain: $domain, ip: $ip, dns: $dns, smartdns: $smartdns, results: [inputs | split("\t") | {via: .[0], device: .[1], code: (.[2] | tonumber? // 0), ms: (.[3] | tonumber? // null), verdict: .[4]}]}'
     exit 0
@@ -5443,16 +5448,38 @@ if [ "$ACTION" = "log" ]; then
                 at=$(date -r "$1" +%s 2>/dev/null) || return 1
                 [ "$LOG_NOW" -ge "$at" ] && [ "$((LOG_NOW-at))" -lt 30 ]
             }
+            # Snapshot metadata is committed in the same file as the native rows.
+            # Read that file once: a concurrent refresh cannot substitute a new
+            # file between a timestamp lookup and reading its corresponding rows.
+            emit_snapshot() {
+                mode="$1"; at=0; stamp='неизвестно'; legacy=1
+                IFS= read -r first || return 1
+                case "$first" in
+                    '@@VWARD-SNAPSHOT fresh '*)
+                        legacy=0; value=${first#'@@VWARD-SNAPSHOT fresh '}
+                        case "$value" in ''|0*|*[!0-9]*) :;; *) [ "${#value}" -le 10 ] && at=$value;; esac
+                        ;;
+                esac
+                if [ "$at" = 0 ]; then
+                    printf '@@VWARD-SNAPSHOT unknown 0\n'
+                else
+                    printf '@@VWARD-SNAPSHOT %s %s\n' "$mode" "$at"
+                    stamp=$(date -d "@$at" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || stamp='неизвестно'
+                fi
+                if [ "$mode" = stale ]; then
+                    printf '@@VWARD-NOTE Снимок Keenetic не обновлён; прежние записи на %s.\n' "$stamp"
+                fi
+                [ "$legacy" = 0 ] || printf '%s\n' "$first"
+                cat
+            }
             stale_snapshot() {
                 if cache_good; then
-                    stamp=$(date -r "$cache" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || stamp='неизвестно'
-                    printf '@@VWARD-NOTE Снимок Keenetic не обновлён; прежние записи на %s.\n' "$stamp"
-                    cat "$cache"
+                    emit_snapshot stale < "$cache"
                 else
                     echo 'Журнал недоступен: нет полного ответа системного журнала Keenetic.'
                 fi
             }
-            if cache_good && recent "$cache"; then cat "$cache"; exit; fi
+            if cache_good && recent "$cache"; then emit_snapshot fresh < "$cache"; exit; fi
             if recent "$dir/failure"; then stale_snapshot; exit; fi
             [ -z "$(find "$dir/lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] || rmdir "$dir/lock" 2>/dev/null
             mkdir "$dir/lock" 2>/dev/null || { stale_snapshot; exit; }
@@ -5460,6 +5487,7 @@ if [ "$ACTION" = "log" ]; then
             if (ulimit -f 1024 && "$CURL" --disable --noproxy '*' --fail --silent --connect-timeout 1 --max-time 2 \
                 --max-filesize 524288 --header 'Content-Type: application/json' --data '{"once":true,"max-lines":500}' \
                 "$VWARD_RCI_BASE/show/log") > "$dir/lock/raw" 2>/dev/null &&
+                { printf '@@VWARD-SNAPSHOT fresh %s\n' "$LOG_NOW";
                 "$JQ" -er --arg today "$(date '+%Y-%m-%d %H:%M:%S')" --arg zone "$LOG_TZ" '
                     def digits($len):
                         length == $len and all(explode[]; . >= 48 and . <= 57);
@@ -5521,10 +5549,10 @@ if [ "$ACTION" = "log" ]; then
                         (if ($events|length)<([$rows|length,500]|min) then "@@VWARD-NOTE Часть записей Keenetic имеет неподдерживаемый формат." else empty end),
                         (if ($events|length)==0 then "Журнал пуст: записей пока нет." else $events[] end)
                     end
-                ' "$dir/lock/raw" > "$dir/lock/next" 2>/dev/null && [ -s "$dir/lock/next" ]; then
+                ' "$dir/lock/raw"; } > "$dir/lock/next" 2>/dev/null && [ -s "$dir/lock/next" ]; then
                 mv -f "$dir/lock/next" "$cache" || { stale_snapshot; exit; }
                 rm -f "$dir/failure"
-                cat "$cache"
+                emit_snapshot fresh < "$cache"
             else
                 : > "$dir/failure"
                 stale_snapshot
@@ -5535,9 +5563,9 @@ if [ "$ACTION" = "log" ]; then
             local source="$1" file size archive name n cap
             if [ "$source" = keenetic ]; then
                 keenetic_snapshot > "$LOG_WORK/native" || echo 'Журнал недоступен: снимок Keenetic ещё не получен.' > "$LOG_WORK/native"
-                sed -n '/^@@VWARD-NOTE /p; /^Журнал /p' "$LOG_WORK/native"
+                sed -n '/^@@VWARD-SNAPSHOT /p; /^@@VWARD-NOTE /p; /^Журнал /p' "$LOG_WORK/native"
                 if grep -q '^Журнал недоступен' "$LOG_WORK/native"; then return; fi
-                sed '/^@@VWARD-NOTE /d; /^Журнал /d' "$LOG_WORK/native" | log_filter_entries "$([ "$HISTORY" = 1 ] && echo 0 || echo "$COUNT")" 1
+                sed '/^@@VWARD-SNAPSHOT /d; /^@@VWARD-NOTE /d; /^Журнал /d' "$LOG_WORK/native" | log_filter_entries "$([ "$HISTORY" = 1 ] && echo 0 || echo "$COUNT")" 1
                 return
             fi
             file="${VWARD_ROOT_PREFIX:-}$(log_file "$source")"

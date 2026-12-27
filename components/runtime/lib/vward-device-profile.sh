@@ -271,6 +271,21 @@ vward_tls_done()
     return 0
 }
 
+# Strict probe: keep the exact binary/argv, no fallback (in particular never
+# drop a bound interface, TLS verification, request body or --resolve).
+# RC 125 means no shared turn, not a peer timeout. Use a separate flag for
+# an explicitly plain-HTTP batch: a TLS-only fault says nothing about it.
+vward_curl_strict()
+(
+    _vf_curl=$1 _vf_wait=$2
+    shift 2
+    vward_tls_take "$_vf_wait" || return 125
+    _vf_rc=0
+    "$_vf_curl" "$@" || _vf_rc=$?
+    vward_tls_done "$_vf_rc"
+    return "$_vf_rc"
+)
+
 # vward_fetch CURL-ARGUMENTS: a download (HTTPS) that does not need Entware's OpenSSL. curl
 # first; when curl crashes (126 and up: Entware's OpenSSL 3.5.5 dies on the TLS handshake on
 # some MIPS routers, «Illegal instruction», a Viva 2026-10-11), the same request goes through
@@ -1698,9 +1713,10 @@ vward_doh_alive()
     _vda_b=$(umask 077; mktemp /tmp/vward-doh-alive.XXXXXX 2>/dev/null) || return 2
     case "$1" in *\?*) _vda_q="$1&" ;; *) _vda_q="$1?" ;; esac
     _vda_c=$(printf 'url = "%sdns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"\n' "$_vda_q" |
-        "$_vda_curl" -K - -s -o "$_vda_b" -m "${VWARD_DOH_ALIVE_MT:-6}" -H 'accept: application/dns-message' -w '%{http_code}' 2>/dev/null)
+        vward_curl_strict "$_vda_curl" 1 -K - -s -o "$_vda_b" -m "${VWARD_DOH_ALIVE_MT:-6}" -H 'accept: application/dns-message' -w '%{http_code}' 2>/dev/null)
     _vda_rc=$?
-    case "$_vda_rc" in 132|134|135|136|139) rm -f "$_vda_b"; return 2 ;; esac
+    # A missing/busy/crashed local client is not a DNS outage. Never cache it as dead.
+    if [ "$_vda_rc" -ge 125 ]; then rm -f "$_vda_b"; return 2; fi
     # «Answers» is a whole DNS answer to the query sent (fix.35.4: HTTP 200 alone read «отвечает»,
     # even with an empty or cut body, or a curl that ran out of time): curl ended well, HTTP 200,
     # our id 0, the answer bit, RCODE 0 and at least one record. It says the server resolves; it does

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Finite status evidence, using real guard entrypoint and health decision block."""
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 import os, subprocess, tempfile, time
 ROOT=Path(__file__).resolve().parents[2]
 QUALITY=ROOT/'components/tunnel-guard/scripts/vward-tunnel-quality.sh'
@@ -8,18 +9,19 @@ GUARD=ROOT/'components/tunnel-guard/scripts/vward-tunnel-guard.sh'
 HEALTH=ROOT/'components/tunnel-guard/scripts/vward-tunnel-health.sh'
 with tempfile.TemporaryDirectory() as td:
     t=Path(td); (t/'etc').mkdir(); (t/'state').mkdir(); (t/'events').mkdir()
-    (t/'profile').write_text('vward_profile_load(){ VWARD_TUNNEL_INTERFACE=OpkgTun0; VWARD_TUNNEL_DEVICE=opkgtun0; VWARD_WAN_DEVICE=eth3; }; vward_interface_state(){ printf "up\\nup\\nup\\n0\\n"; }; vward_keenetic_config(){ echo "interface OpkgTun0"; echo "!"; }; vward_valid_ifname(){ return 0; }\n')
+    (t/'profile').write_text(curl_turn_fixture() + 'vward_profile_load(){ VWARD_TUNNEL_INTERFACE=OpkgTun0; VWARD_TUNNEL_DEVICE=opkgtun0; VWARD_WAN_DEVICE=eth3; }; vward_interface_state(){ printf "up\\nup\\nup\\n0\\n"; }; vward_keenetic_config(){ echo "interface OpkgTun0"; echo "!"; }; vward_valid_ifname(){ return 0; }\n')
     (t/'admission').write_text('vward_component_gate(){ :; }; vward_admission_enter(){ :; }; vward_admission_leave(){ :; }; vward_agent_engine(){ return 1; }; vward_note(){ :; }\n')
     (t/'curl').write_text('''#!/bin/sh
+[ -z "$TEST_CALLS" ] || echo 1 >> "$TEST_CALLS"
 case "$*" in *"--interface eth3"*) code=$WAN ;; *) code=$VPN ;; esac
 for arg do url=$arg; done
 case "$*" in *time_starttransfer*) suffix=:0.1;; *) suffix=;; esac
 scheme=${url%%://*}; host=${url#*://}; host=${host%%/*}
 case "$code" in mixed) case "$host" in 1.1.1.1) code=timeout;; *) code=301;; esac;; retryok) case "$host" in 1.1.1.1) code=301;; *) code=200;; esac;; postkick) if [ -f "$KICKED" ]; then code=301; else code=timeout; fi;; esac
-case "$code" in timeout) printf '\n000%s' "$suffix"; exit 28;; crash) exit 139;; portal) printf 'login\n200'; exit 0;; wronghost) printf 'h=wrong.invalid\nip=192.0.2.1\nloc=DE\ncolo=FRA\nvisit_scheme=http\n200'; exit 0;; 200) printf 'h=%s\nip=192.0.2.1\nloc=DE\ncolo=FRA\nvisit_scheme=%s\n200%s' "$host" "$scheme" "$suffix"; exit 0;; *) printf '\n%s%s' "$code" "$suffix"; exit 0;; esac
+case "$code" in timeout) printf '\n000%s' "$suffix"; exit 28;; crash) exit 139;; bus) exit 138;; portal) printf 'login\n200'; exit 0;; wronghost) printf 'h=wrong.invalid\nip=192.0.2.1\nloc=DE\ncolo=FRA\nvisit_scheme=http\n200'; exit 0;; 200) printf 'h=%s\nip=192.0.2.1\nloc=DE\ncolo=FRA\nvisit_scheme=%s\n200%s' "$host" "$scheme" "$suffix"; exit 0;; *) printf '\n%s%s' "$code" "$suffix"; exit 0;; esac
 '''); (t/'curl').chmod(0o700)
     (t/'ndmc').write_text(f'#!/bin/sh\necho "$*" >> "{t}/ndmc.log"\n'); (t/'ndmc').chmod(0o700)
-    env=os.environ|{'VWARD_PROFILE_LIB':str(t/'profile'),'VWARD_ADMISSION_LIB':str(t/'admission'),'VWARD_TUNNEL_GUARD_DIR':str(t/'state'),'VWARD_TUNNEL_HEALTH_STATE':str(t/'health'),'VWARD_TUNNEL_GUARD_LOG':str(t/'log'),'VWARD_TUNNEL_GUARD_LOCK':str(t/'lock'),'VWARD_SENTINEL_EVENTS':str(t/'events'),'VWARD_ETC':str(t/'etc'),'VWARD_CURL_BIN':str(t/'curl'),'VWARD_NDMC':str(t/'ndmc'),'VWARD_TUNNEL_QUALITY_BIN':str(t/'missing'),'VWARD_CONSOLE_CONFIG_BIN':str(t/'missing'),'VWARD_TUNNEL_BAD':str(t/'bad'),'VWARD_TUNNEL_WOULD':str(t/'would')}
+    env=os.environ|{'VWARD_TLS_BROKEN_FLAG':str(t/'tls.broken'),'VWARD_PROFILE_LIB':str(t/'profile'),'VWARD_ADMISSION_LIB':str(t/'admission'),'VWARD_TUNNEL_GUARD_DIR':str(t/'state'),'VWARD_TUNNEL_HEALTH_STATE':str(t/'health'),'VWARD_TUNNEL_GUARD_LOG':str(t/'log'),'VWARD_TUNNEL_GUARD_LOCK':str(t/'lock'),'VWARD_SENTINEL_EVENTS':str(t/'events'),'VWARD_ETC':str(t/'etc'),'VWARD_CURL_BIN':str(t/'curl'),'VWARD_NDMC':str(t/'ndmc'),'VWARD_TUNNEL_QUALITY_BIN':str(t/'missing'),'VWARD_CONSOLE_CONFIG_BIN':str(t/'missing'),'VWARD_TUNNEL_BAD':str(t/'bad'),'VWARD_TUNNEL_WOULD':str(t/'would')}
     now=int(time.time()); (t/'health').write_text(f'STATUS=DOWN\nHTTP_EVIDENCE_VERSION=2\nLAST_CHECK={now}\nCONFIG_STATE=up\n'); (t/'events/opkgtun0.down').write_text(str(now-300)+'\n')
     cases=[('200','301','HOLD_WG_UNVERIFIED',False),('200','403','HOLD_WG_UNVERIFIED',False),('200','503','HOLD_WG_UNVERIFIED',False),('200','crash','HOLD_WG_UNVERIFIED',False),('200','portal','HOLD_WG_UNVERIFIED',False),('200','wronghost','HOLD_WG_UNVERIFIED',False),('portal','timeout','HOLD_WAN_UNVERIFIED',False),('301','timeout','HOLD_WAN_UNVERIFIED',False),('mixed','timeout','HOLD_WAN_UNVERIFIED',False),('200','mixed','HOLD_WG_UNVERIFIED',False),('retryok','retryok','ABORT_WG_RECOVERED',False),('timeout','timeout','HOLD_WAN_DOWN',False),('200','200','ABORT_WG_RECOVERED',False),('200','timeout','FAILOPEN_DOWN',True)]
     for wan,vpn,expected,write in cases:
@@ -53,11 +55,24 @@ case "$code" in timeout) printf '\n000%s' "$suffix"; exit 28;; crash) exit 139;;
         assert r.returncode==0 and facts['STATUS']==status and int(facts['FAIL_COUNT'])==count,(code,status,count,facts,r)
     print(f'TUNNEL_HEALTH_HTTP_EVIDENCE=PASS cases={len(health_cases)}')
     quality_cases=[('200','0','1','0'),('200','0','2','0'),('301','-','0','0'),('200','0','1','0'),('portal','-','0','0'),('timeout','100','0','1'),('crash','-','0','0'),('timeout','100','0','1')]
+    # Simulate the documented recovery when the crash TTL expires before the next sample.
     for code,loss,ok,bad in quality_cases:
+        marker=t/'quality/curl-opkgtun0.broken'
+        if marker.exists(): os.utime(marker,(now-3700,now-3700))
         r=subprocess.run(['sh',str(QUALITY)],env=env|{'VPN':code,'WAN':'200'},text=True,capture_output=True,timeout=8)
         q=subprocess.run(['sh',str(QUALITY),'summary'],env=env,text=True,capture_output=True,timeout=8)
         data=q.stdout.strip().split('\t'); assert r.returncode==q.returncode==0 and len(data)==13,(code,r,q)
         assert (data[2],data[4],data[10])==(loss,ok,bad),(code,data,loss,ok,bad)
+    calls=t/'calls'
+    for mode in ('crash','bus'):
+        marker=t/'quality/curl-opkgtun0.broken';marker.unlink(missing_ok=True);calls.unlink(missing_ok=True)
+        (t/'tls.broken').touch()
+        for _ in range(2):
+            subprocess.run(['sh',str(QUALITY)],env=env|{'VPN':mode,'WAN':'200','TEST_CALLS':str(calls)},check=True,timeout=8)
+            assert calls.read_text().splitlines()==['1'],calls.read_text()
+            q=subprocess.run(['sh',str(QUALITY),'summary'],env=env,capture_output=True,text=True,check=True)
+            assert q.stdout.split('\t')[2]=='-',q
+        marker.unlink();(t/'tls.broken').unlink()
     for url,code,loss in [('https://1.1.1.1/cdn-cgi/trace','200','0'),('http://1.0.0.1/cdn-cgi/trace','200','0'),('http://custom.example/generate_204','204','0'),('http://custom.example/generate_204','301','-')]:
         r=subprocess.run(['sh',str(QUALITY)],env=env|{'VPN':code,'WAN':'200','VWARD_QUALITY_HTTP_TARGET':url},text=True,capture_output=True,timeout=8)
         q=subprocess.run(['sh',str(QUALITY),'summary'],env=env,text=True,capture_output=True,timeout=8)

@@ -16,7 +16,7 @@ import (
 )
 
 // vward-core list create LIST [DOMAIN] | add|remove|exclude|unexclude|pin LIST DOMAIN | unadapt DOMAIN | clear|delete LIST |
-// move SRC DST DOMAIN | merge SRC DST | route LIST IFACE|none | retarget FROM TO GROUP...
+// move SRC DST DOMAIN | merge SRC DST | route LIST IFACE|none | retarget FROM TO GROUP... | retarget-auto FROM TO GROUP
 // The Panel's list operations through the core: one batch, proven, compensated.
 // Output: RESULT=changed|unchanged|refused|failed|unknown|blocked, WHY=..., OP=..., MS=...
 func listCmd(args []string) {
@@ -29,7 +29,7 @@ func listCmd(args []string) {
 	a := fs.Args()
 	usage := func() {
 		fmt.Fprintln(os.Stderr, "usage: vward-core list create LIST [DOMAIN] | add|remove|exclude|unexclude|pin LIST DOMAIN | unadapt DOMAIN | clear|delete LIST |\n"+
-			"       move SRC DST DOMAIN | merge SRC DST | route LIST IFACE|none | retarget FROM TO GROUP...")
+			"       move SRC DST DOMAIN | merge SRC DST | route LIST IFACE|none | retarget FROM TO GROUP... | retarget-auto FROM TO GROUP")
 		os.Exit(2)
 	}
 	if len(a) < 2 {
@@ -51,6 +51,8 @@ func listCmd(args []string) {
 	case a[0] == "unadapt" && len(a) == 2:
 		op.Domain = a[1]
 	case a[0] == "retarget" && len(a) >= 4:
+		op.From, op.Target, op.Groups = a[1], a[2], a[3:]
+	case a[0] == "retarget-auto" && len(a) == 4 && !*detached:
 		op.From, op.Target, op.Groups = a[1], a[2], a[3:]
 	case (a[0] == "clear" || a[0] == "delete") && len(a) == 2:
 		op.Group = a[1]

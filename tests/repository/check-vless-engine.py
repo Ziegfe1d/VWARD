@@ -16,6 +16,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "components/tunnel-guard/scripts/vward-vless-engine.sh"
@@ -161,6 +162,13 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "$*" >> "{tmp}/curl.log"
 out=; dev=; url=; format=
 hdr=
+case " $* " in *" --parallel "*) while [ $# != 0 ]; do [ "$1" != --config ] || break; shift; done
+    i=0
+    sed -n 's/^url = "http:\\/\\/\\(.*\\):[0-9]*\\/"$/\\1/p' "$2" | while read -r host; do
+       if [ -e "{tmp}/reach.$host" ]; then echo "$i 52 0.042"; else echo "$i 28 0.000000"; fi
+       i=$((i+1))
+    done; exit 0 ;;
+esac
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -D) hdr=$2; shift ;; --config) url=$(sed -n 's/^url = "\\(.*\\)"$/\\1/p' "$2"); shift ;; -w) format=$2; shift ;; --interface) dev=$2; shift ;; http*|telnet://*) url=$1 ;; esac; shift; done
 [ "$url" != http://1.1.1.1/cdn-cgi/trace ] || [ ! -e "{tmp}/primary-unverified.$dev" ] || exit 132
 case "$url" in
@@ -206,7 +214,7 @@ exit 2
     env["VWARD_VLESS_DNS_PROBE_BIN"] = str(bin_ / "dns-path")
     # Up-front ownership and WAN evidence for the positive auto-restart scenarios.
     initial_profile = tmp / "initial-profile"
-    initial_profile.write_text("vward_profile_load() { VWARD_TUNNEL_INTERFACE=OpkgTun9; VWARD_WAN_DEVICE=eth3; }\n"
+    initial_profile.write_text(curl_turn_fixture() + "vward_profile_load() { VWARD_TUNNEL_INTERFACE=OpkgTun9; VWARD_WAN_DEVICE=eth3; }\n"
                                "vward_valid_ifname() { [ -n \"$1\" ]; }\n")
     env["VWARD_PROFILE_LIB"] = str(initial_profile)
     (tmp / "up.eth3").touch()
@@ -416,7 +424,7 @@ exit 2
     # at the provider - the module does not restart Xray on its own, however long it is silent.
     prof = tmp / "profile.sh"
     def profile(tunnel: str) -> None:
-        prof.write_text(f'vward_profile_load() {{ VWARD_TUNNEL_INTERFACE={tunnel}; VWARD_WAN_DEVICE=eth3; }}\n'
+        prof.write_text(curl_turn_fixture() + f'vward_profile_load() {{ VWARD_TUNNEL_INTERFACE={tunnel}; VWARD_WAN_DEVICE=eth3; }}\n'
                         "vward_valid_ifname() { case \"$1\" in ''|*[!A-Za-z0-9_.:-]*) return 1 ;; esac; }\n")
     env["VWARD_PROFILE_LIB"] = str(prof); env["VWARD_ETC"] = str(tmp / "vetc"); (tmp / "vetc").mkdir(exist_ok=True)
     (tmp / "up.eth3").write_text("")
@@ -450,7 +458,9 @@ exit 2
     if engine("supervise") != ["result=changed"] or (run_ / "v0.pid").read_text() == pidg:
         fail("an independent HTTP response on WAN distinguishes a dead tunnel from a primary endpoint failure")
     (tmp / "secondary.eth3").unlink()
-    del env["VWARD_PROFILE_LIB"], env["VWARD_ETC"]
+    del env["VWARD_ETC"]
+    gate_only = tmp / "gate-only.sh"; gate_only.write_text(curl_turn_fixture())
+    env["VWARD_PROFILE_LIB"] = str(gate_only)
     # Just restarted (the guard, the Panel): the minute check leaves it alone for 2 minutes.
     pid2 = (run_ / "v0.pid").read_text()
     cool = env | {"VWARD_ENGINE_COOLDOWN": "120"}

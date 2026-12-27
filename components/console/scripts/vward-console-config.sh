@@ -1903,6 +1903,8 @@ doh_drop_dead() {
 
 op_domain_list() {
     if [ "$2" = dns ] || [ -f "$LISTS_STATE.dns/$1" ]; then
+        # The automatic guard does not change a selected DNS policy.
+        [ "${VWARD_TUNNEL_BY_GUARD:-}" != 1 ] || die tunnel_route_policy_unverified 75
         list_dns_dispatch "$1" "$2"
     fi
     # domain-list GROUP vpn|bypass|TUNNEL: vpn is the VWARD tunnel.
@@ -1931,15 +1933,45 @@ op_domain_list() {
     [ -n "$cur" ] || cur_o=-
     saved="$LISTS_STATE/$G"
 
+    # A guard's cached discovery can race an owner edit or a second writer.
+    # Only an unambiguous ordinary AUTO route is eligible for this operation.
+    # The full image is fresh under CHANGE. No fallback to a different DNS
+    # policy, creation of a missing route or rewrite of Exclusive (auto reject).
+    if [ "${VWARD_TUNNEL_BY_GUARD:-}" = 1 ]; then
+        [ "$2" != bypass ] && [ -n "$cur_t" ] && is_tunnel "$cur_t" &&
+            [ ! -L "$LISTS_STATE.dns" ] && [ ! -e "$LISTS_STATE.dns/$G" ] && [ ! -L "$LISTS_STATE.dns/$G" ] &&
+            [ "$(list_domain_route_mode "$G")" = routed ] &&
+            [ "$(group_routes "$G")" = "$cur_t${tab}auto" ] || die tunnel_route_policy_unverified 75
+        [ "$cur_t" != "$TUN" ] || done_ok "domain-list $G $2 guard already routed" unchanged
+        [ -n "${VWARD_GUARD_EXPECTED_FROM:-}" ] && [ "$cur_t" = "$VWARD_GUARD_EXPECTED_FROM" ] ||
+            die tunnel_route_policy_unverified 75
+    fi
+
     if [ "$2" != bypass ] && [ "$cur_t" != "$TUN" ] && [ -n "$cur_t" ] && is_tunnel "$cur_t"; then
         # From one tunnel to another: only the route moves, Smart DNS lines are already out.
         TXN=0
-        core_list route "$G" "$TUN"
+        # Guard-only retarget-auto requires the exact source and single AUTO
+        # option in the Go writer's authoritative read and before-send CAS.
+        # An older installed core refuses the unfamiliar operation; no fallback.
+        if [ "${VWARD_TUNNEL_BY_GUARD:-}" = 1 ]; then
+            core_list retarget-auto "$cur_t" "$TUN" "$G"
+        else
+            core_list route "$G" "$TUN"
+        fi
         case $? in
-            0|1) [ -z "${VWARD_SERVICE_ID:-}" ] || service_claim "$G"
-                 done_ok "domain-list $G $2 route=$cur_t->$TUN by=core" changed ;;
+            1) [ "${VWARD_TUNNEL_BY_GUARD:-}" != 1 ] || done_ok "domain-list $G $2 guard already routed by=core" unchanged
+               [ -z "${VWARD_SERVICE_ID:-}" ] || service_claim "$G"
+               done_ok "domain-list $G $2 route=$cur_t->$TUN by=core" changed ;;
+            0) [ -z "${VWARD_SERVICE_ID:-}" ] || service_claim "$G"
+               done_ok "domain-list $G $2 route=$cur_t->$TUN by=core" changed ;;
         esac
         TXN=1
+        if [ "${VWARD_TUNNEL_BY_GUARD:-}" = 1 ]; then
+            snapshot
+            [ ! -L "$LISTS_STATE.dns" ] && [ ! -e "$LISTS_STATE.dns/$G" ] && [ ! -L "$LISTS_STATE.dns/$G" ] &&
+                [ "$(list_domain_route_mode "$G")" = routed ] &&
+                [ "$(group_routes "$G")" = "$cur_t${tab}auto" ] || die tunnel_route_policy_unverified 75
+        fi
         ndm "dns-proxy route object-group $G $TUN auto" || die router_rejected
         echo "dns-proxy no route object-group $G $TUN" >> "$JOURNAL"
         ndm "dns-proxy no route object-group $G $cur_t" || die router_rejected

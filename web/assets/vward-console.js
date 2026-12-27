@@ -529,7 +529,7 @@ async function siteDo(how, d) {
 const DIRECT = 'direct';
 const siteVia = v => v === DIRECT ? 'Провайдер (без VPN)' : 'VPN «' + tunLabel(v) + '»';
 // fix.35.3: an answer is not «доступен» unless it is a page or a redirect (403/404/5xx named as they are).
-const siteVal = y => y.verdict === 'open' ? 'доступен · ' + fmtInt(y.ms) + ' мс' : y.verdict === 'blocked' ? 'ограничен (HTTP ' + y.code + ')' :
+const siteVal = y => y.verdict === 'unknown' ? 'проверка не выполнена' : y.verdict === 'open' ? 'доступен · ' + fmtInt(y.ms) + ' мс' : y.verdict === 'blocked' ? 'ограничен (HTTP ' + y.code + ')' :
   y.verdict === 'denied' ? 'отказ (HTTP 403)' : y.verdict === 'error' ? 'ошибка сервера (HTTP ' + y.code + ')' : y.verdict === 'answer' ? 'ответ HTTP ' + y.code + ': работа сайта не подтверждена' : 'нет ответа, таймаут 6 с';
 // Where the tested address came from: a Smart DNS domain may get the Smart DNS proxy's address, then a
 // «direct» answer is that proxy's, not the provider's path to the site.
@@ -537,7 +537,7 @@ const siteSrc = x => 'Адрес ' + x.ip + (x.dns ? ' от DNS ' + x.dns : '') 
 function siteTestText(r) {
   if (!r || r.busy || !r.t) return '';
   const x = r.t;
-  const rows = x.ok ? kv(x.results.map(y => [siteVia(y.via), siteVal(y), y.verdict === 'open' ? (x.smartdns && y.via === DIRECT ? 'warn' : 'ok') : y.verdict === 'answer' ? 'warn' : 'crit'])) + (x.smartdns ? '<p class="panel-desc">' + esc(siteSrc(x)) + '</p>' : '') +
+  const rows = x.ok ? kv(x.results.map(y => [siteVia(y.via), siteVal(y), y.verdict === 'open' ? (x.smartdns && y.via === DIRECT ? 'warn' : 'ok') : ['answer', 'unknown'].includes(y.verdict) ? 'warn' : 'crit'])) + (x.smartdns ? '<p class="panel-desc">' + esc(siteSrc(x)) + '</p>' : '') +
       (x.results.some(y => y.via !== DIRECT && y.verdict === 'denied') ? '<p class="panel-desc">Отказ 403 через VPN часто означает защиту сайта от программ: проверка с роутера её не проходит, а в браузере сайт может открыться.</p>' : '') :
     '<p class="field-warn">' + esc(x.error === 'domain_not_resolved' ? 'Домен не разрешается в DNS: проверьте написание.' : errText(x)) + '</p>';
   const mv = r.move && !r.fixing ? '<div class="panel-actions">' + btn('site-move', 'route', 'Перевести список на «' + tunLabel(r.move.to) + '»', 'primary', ' data-list="' + esc(r.move.list) + '" data-to="' + esc(r.move.to) + '"') + '</div>' : '';
@@ -571,6 +571,7 @@ async function siteFix(d) {
     const routes = (r.x && r.x.routes) || [], tun = routes.length ? routes[0].interface : '', listName = routes.length ? routes[0].group : '';
     let t = r.t && r.t.ok ? r.t : await apiGet('site-test', { domain: d });
     const res = v => ((t && t.results) || []).find(y => y.via === v);
+    if (!t || !t.ok || (t.results || []).some(y => y.verdict === 'unknown')) { step('Проверка не завершена. Туннели и маршруты не изменены.', false); return; }
     if (tun && res(tun) && res(tun).verdict !== 'open') {
       step('Туннель «' + tunLabel(tun) + '»: домен недоступен, выполняется перезапуск туннеля', null);
       const j = await tunnelState('restart', tun), on = j && j.ok && isTrue((tunNow(tun) || {}).connected);
@@ -580,6 +581,7 @@ async function siteFix(d) {
       r.t = t;
     }
     const open = ((t && t.results) || []).filter(y => y.verdict === 'open'), direct = res(DIRECT);
+    if (t && (t.results || []).some(y => y.verdict === 'unknown')) { step('Повторная проверка не завершена. Маршрут не изменён.', false); return; }
     if (!t || !t.ok) { step('Повторная проверка не выполнена: ' + errText(t || {}), false); return; }
     if (tun && res(tun) && res(tun).verdict === 'open') { step('Домен доступен через «' + tunLabel(tun) + '». Обновите страницу в браузере.', true); return; }
     if (!tun && direct && direct.verdict === 'open') { step('Домен доступен с роутера через провайдера. Если устройство не открывает его, проверьте кэш браузера и VPN или прокси на самом устройстве.', true); return; }
@@ -5141,7 +5143,7 @@ const SVC = { cat: 'on', busy: false };
 const svcOf = group => ((S.services && S.services.enabled) || []).find(e => e.group === group);
 const svcCatTunnel = cat => (((S.services && S.services.category_tunnels) || []).find(c => c.category === cat) || {}).tunnel || '';
 const svcProbe = id => ((S.services && S.services.probe) || []).find(p => p.id === id);
-const SVC_VERDICT = { open: 'открывается', blocked: 'заблокирован', none: 'нет ответа', denied: 'отказ (HTTP 403)', error: 'ошибка сервера', answer: 'ответ без подтверждения работы' };
+const SVC_VERDICT = { unknown: 'не проверено', open: 'открывается', blocked: 'заблокирован', none: 'нет ответа', denied: 'отказ (HTTP 403)', error: 'ошибка сервера', answer: 'ответ без подтверждения работы' };
 function svcVia(e, indexOnly) {
   // The catalog needs a group and its configured exit, never its individual domains.
   // A missing or old summary is not proof that the owner deleted a group.
@@ -5562,8 +5564,8 @@ function tunnelManagePanel(name, managed) {
 // moves the tunnel to that server; it stays on its own when the new one does not answer.
 const VSRV = {};
 // Why a server did not answer the connection test (curl's exit code from the engine).
-const VSRV_SHORT = { dns: 'Имя не найдено', refused: 'Отказ', timeout: 'Нет ответа' };
-const VSRV_WHY = { dns: 'имя сервера не находится в DNS', refused: 'сервер отказал в соединении: порт закрыт', timeout: 'сервер не ответил за 2 секунды' };
+const VSRV_SHORT = { unknown: 'Не проверен', dns: 'Имя не найдено', refused: 'Отказ', timeout: 'Нет ответа' };
+const VSRV_WHY = { unknown: 'проверка соединения на роутере не выполнена', dns: 'имя сервера не находится в DNS', refused: 'сервер отказал в соединении: порт закрыт', timeout: 'сервер не ответил за 2 секунды' };
 // Countries (fix.28.2): from the flag at the start of a server's name, as the engine reads it.
 const VFLAG = /^\s*([\u{1F1E6}-\u{1F1FF}])([\u{1F1E6}-\u{1F1FF}])\s*/u;
 const vCode = n => { const m = VFLAG.exec(n || ''); return m ? String.fromCharCode(m[1].codePointAt(0) - 0x1F1E6 + 65, m[2].codePointAt(0) - 0x1F1E6 + 65) : '--'; };
@@ -5589,7 +5591,7 @@ function vSort(list) {
 function vRow(name, s, off) {
   const pick = !s.current && !off;
   return '<li class="row' + (pick ? ' link' : '') + (off ? ' muted' : '') + '"' + (pick ? ' role="button" tabindex="0" data-vserver="' + s.n + '" data-name="' + esc(name) + '"' : '') + '><div class="row-main"><b>' + esc(s.name || s.host) + '</b><small>' + esc(s.host) + '</small></div>' +
-    '<span class="pill ' + (s.current ? 'info' : off ? '' : s.ms != null ? 'ok' : 'crit') + '"' + (s.current || s.ms != null || off ? '' : ' title="' + esc(VSRV_WHY[s.why] || VSRV_WHY.timeout) + '"') + '>' +
+    '<span class="pill ' + (s.current ? 'info' : off ? '' : s.ms != null ? 'ok' : s.why === 'unknown' ? '' : 'crit') + '"' + (s.current || s.ms != null || off ? '' : ' title="' + esc(VSRV_WHY[s.why] || VSRV_WHY.timeout) + '"') + '>' +
     (s.current ? 'Подключён' : off ? 'Страна выключена' : s.ms != null ? s.ms + ' мс' : VSRV_SHORT[s.why] || 'Нет ответа') + '</span></li>';
 }
 function vlessSubscriptionHeader(m, now = Date.now()) {
@@ -6568,7 +6570,8 @@ async function loadLogOnce(tab) {
     const key = id => id + ':' + hours;
     const old = (id, why) => {
       const g = LOGGOOD[key(id)];
-      return { label: logSourceLabel(id), text: g ? g.text : 'Журнал недоступен: ' + why, zone: g && g.zone, err: why, at: g && g.at };
+      return { label: logSourceLabel(id), text: g ? g.text : 'Журнал недоступен: ' + why, zone: g && g.zone,
+        err: why, at: g && g.at, notes: g && g.notes || [], retained: !!g };
     };
     let parts, commonError = '';
     try {
@@ -6577,8 +6580,15 @@ async function loadLogOnce(tab) {
         const x = got[id];
         if (x == null) return old(id, 'нет в ответе роутера');
         if (logFailed(x)) return old(id, x.trim().split('\n')[0].replace(/^Журнал недоступен: */, ''));
-        LOGGOOD[key(id)] = { text: x, zone: got.zone, at: Date.now() };
-        return { label: logSourceLabel(id), text: x, zone: got.zone, notes: got.notes[id] || [] };
+        const snap = got.snapshots && got.snapshots[id], notes = got.notes[id] || [];
+        // A successful HTTP answer may contain an old native snapshot. Do not
+        // replace its source timestamp with the browser's receipt time. Legacy
+        // native responses without provenance have an unknown capture time.
+        const at = id === 'keenetic' ? snap && snap.at : Date.now();
+        LOGGOOD[key(id)] = { text: x, zone: got.zone, at, notes };
+        const stale = snap && snap.state !== 'fresh';
+        return { label: logSourceLabel(id), text: x, zone: got.zone, notes, at,
+          ...(stale ? { err: snap.state === 'stale' ? 'снимок не обновлён' : 'время снимка не подтверждено', retained: true } : {}) };
       });
     } catch (e) { commonError = e.message; parts = ids.map(id => old(id, commonError)); }
     if (hours !== LOG_HOURS) return S.logs[tab];
@@ -6586,29 +6596,34 @@ async function loadLogOnce(tab) {
     const info = [], merged = mergeLogs(parts, logNewest, info, want);
     LOGMORE[tab] = want < LOG_MAX && merged.split('\n').filter(l => l && !l.startsWith('    ')).length >= want;
     parts.forEach((p, i) => {
-      if (p.err) Object.assign(info[i], p.at ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err, common: !!commonError });
+      if (p.err) Object.assign(info[i], p.retained ? { state: 'stale', at: p.at } : { state: 'error' }, { err: p.err, common: !!commonError });
       info[i].notes = p.notes || [];
     });
     if (logTab === tab) { LOGINFO.length = 0; info.forEach(i => LOGINFO.push(i)); }
     const bad = parts.filter(p => p.err), why = bad.length ? bad[0].err : '';
     LOGBACK[tab] = bad.length ? Date.now() + 60000 : 0;
     const snapshot = 'timeline:' + key(tab), g = LOGGOOD[snapshot];
+    const limited = parts.filter(p => p.notes && p.notes.length);
+    const native = limited.find(p => p.label === 'Keenetic');
+    const provenanceWarnings = [native ? native.label + ': ' + native.notes.join(' ') : '',
+      limited.some(p => p !== native) ? 'Часть записей VWARD ограничена. Подробности в списке источников.' : ''].filter(Boolean);
     if (bad.length === parts.length && g) {
       S.logs[tab] = g.text;
-      LOGWARN[tab] = 'Журналы не обновились (' + why + '): показаны записи на ' + hhmm(g.at);
+      // A combined timeline can contain sources captured at different times.
+      // Only a single retained source has one defensible capture timestamp.
+      LOGWARN[tab] = ['Журналы не обновились (' + why + '): показаны прежние записи' +
+        (parts.length === 1 && parts[0].at ? ' на ' + hhmm(parts[0].at) + '.' : '. Время по источникам указано в списке.'),
+        ...provenanceWarnings].join(' ');
     } else {
-      const limited = parts.filter(p => p.notes && p.notes.length);
       S.logs[tab] = merged || (bad.length || limited.length ? 'За период нет подтверждённых записей в доступной части журнала.' : 'За период записей нет.');
       if (bad.length < parts.length) S.loadedAt['log:' + tab] = Date.now();
-      if (merged && bad.length < parts.length) LOGGOOD[snapshot] = { text: merged, at: Date.now() };
+      if (merged && bad.length < parts.length) LOGGOOD[snapshot] = { text: merged };
       const relevant = bad.find(p => p.label === 'Keenetic') || bad[0];
-      const native = limited.find(p => p.label === 'Keenetic');
       LOGWARN[tab] = [
         commonError ? 'Не получен общий ответ журнала: ' + commonError :
         relevant ? 'Не обновились ' + bad.length + ' из ' + parts.length + ' источников. ' + relevant.label + ': ' + relevant.err +
-          (relevant.at ? ' Показаны прежние записи.' : '') : '',
-        native ? native.label + ': ' + native.notes.join(' ') : '',
-        limited.some(p => p !== native) ? 'Часть записей VWARD ограничена. Подробности в списке источников.' : ''
+          (relevant.retained ? ' Показаны прежние записи.' : '') : '',
+        ...provenanceWarnings
       ].filter(Boolean).join(' ');
     }
   } else {
@@ -6635,6 +6650,13 @@ function logSplit(text) {
     const m = /^@@VWARD-LOG ([a-z]+)$/.exec(l);
     if (m) { cur = m[1]; out[cur] = ''; }
     else if (/^@@VWARD-TZ [+-]\d{4}$/.test(l)) out.zone = l.slice(11);
+    else if (cur != null && l.startsWith('@@VWARD-SNAPSHOT')) {
+      if (cur === 'keenetic') {
+        const m = /^@@VWARD-SNAPSHOT (fresh|stale) ([1-9]\d{0,9})$/.exec(l);
+        const snapshots = out.snapshots ||= Object.create(null);
+        snapshots[cur] = !snapshots[cur] && m ? { state: m[1], at: Number(m[2]) * 1000 } : { state: 'unknown', at: null };
+      }
+    }
     else if (cur != null && l.startsWith('@@VWARD-NOTE ')) (out.notes[cur] ||= []).push(l.slice(13));
     else if (cur != null && l.startsWith('@@VWARD-UNTIMED ')) (out.untimed[cur] ||= []).push(l.slice(16));
     else if (cur != null) out[cur] += (out[cur] ? '\n' : '') + l;
@@ -6658,7 +6680,8 @@ function logPick(text, q) {
 function logSources() {
   if (!LOGINFO.length) return '';
   const st1 = { empty: 'записей нет', missing: 'ещё не создан', error: 'не читается', quiet: 'за выбранный период записей нет' };
-  const val = i => i.common ? (i.at ? 'прежние записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : 'не проверен') : i.state === 'stale' ? 'не обновился, записи на ' + new Date(i.at).toLocaleTimeString('ru-RU') : i.state === 'error' && i.err ? 'не прочитан: ' + i.err :
+  const retainedAt = i => i.at ? 'на ' + new Date(i.at).toLocaleTimeString('ru-RU') : '(время снимка неизвестно)';
+  const val = i => i.state === 'stale' ? (i.common ? 'прежние записи ' : 'не обновился, записи ') + retainedAt(i) : i.common ? 'не проверен' : i.state === 'error' && i.err ? 'не прочитан: ' + i.err :
     i.last != null ? fmtTime(new Date(i.last).toISOString()) : st1[i.state];
   return '<details class="log-sources"><summary>' + ico('clock', 'log-sign') + '<span>Последняя запись по источникам</span>' + ico('chevron', 'chev') + '</summary><dl class="kv">' +
     LOGINFO.map(i => '<div class="kv-row"><dt>' + esc(i.label) + '</dt><dd' + (i.state === 'error' || i.state === 'stale' ? ' class="warn"' : '') + '>' +

@@ -226,6 +226,23 @@ func TestRetarget(t *testing.T) {
 	}
 }
 
+// Retarget is used by the guard only after a fresh ordinary-AUTO check.
+// If a native owner adds reject before the Go writer takes its own image,
+// the exact options must stay protected, not degrade to the route command's default.
+func TestRetargetPreservesReject(t *testing.T) {
+	r := &router{m: ndm.ParseRunning(strings.Replace(cfg, "route object-group domain-list0 OpkgTun4 auto", "route object-group domain-list0 OpkgTun4 auto reject", 1))}
+	before := r.m.Clone()
+	res, err := Run(r, &journal.Journal{Dir: t.TempDir()}, Op{Kind: "retarget", From: "OpkgTun4", Target: "Wireguard1", Groups: []string{"domain-list0"}}, time.Unix(1000, 0))
+	if err != nil || res.State != "refused" || len(r.batches) != 0 {
+		t.Fatalf("unowned protected retarget must be refused: %+v %v; commands=%q", res, err, cmds(r))
+	}
+	rs := r.m.RoutesOf("domain-list0")
+	if len(rs) != 1 || rs[0].Target != "OpkgTun4" || rs[0].Options != "auto reject" {
+		t.Fatalf("lost reject: %+v; commands=%q", rs, cmds(r))
+	}
+	same(t, r, before, append(untouched, "route:domain-list0")...)
+}
+
 type routeVanishing struct {
 	*router
 	reads int
@@ -249,5 +266,115 @@ func TestRoutedWriterNeverMutatesDetachedList(t *testing.T) {
 		if len(r.batches) != 0 || err == nil && (res == nil || res.State == "changed") {
 			t.Fatalf("vanish=%v res=%+v err=%v batches=%v", vanish, res, err, r.batches)
 		}
+	}
+}
+
+// Guard-only retarget uses the writer's fresh route image. The ordinary
+// retarget command's old no-option behavior is intentionally retained.
+func TestGuardRetargetAutoAuthoritative(t *testing.T) {
+	op := Op{Kind: "retarget-auto", From: "OpkgTun4", Target: "Wireguard1", Groups: []string{"domain-list0"}}
+	const original = "route object-group domain-list0 OpkgTun4 auto"
+	for _, tc := range []struct{ name, replacement, state string }{
+		{"auto", original, "changed"},
+		{"already target auto", "route object-group domain-list0 Wireguard1 auto", "unchanged"},
+		{"late no option", "route object-group domain-list0 OpkgTun4", "refused"},
+		{"reject", "route object-group domain-list0 OpkgTun4 reject", "refused"},
+		{"auto reject", "route object-group domain-list0 OpkgTun4 auto reject", "refused"},
+		{"reject auto", "route object-group domain-list0 OpkgTun4 reject auto", "refused"},
+		{"unknown option", "route object-group domain-list0 OpkgTun4 future", "refused"},
+		{"multiple routes", original + "\n route object-group domain-list0 Wireguard1 auto", "refused"},
+		{"case alias route", original + "\n route object-group DOMAIN-LIST0 Wireguard1 auto reject", "refused"},
+		{"owner moved", "route object-group domain-list0 OpkgTun9 auto", "refused"},
+		{"detached", "", "refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &router{m: ndm.ParseRunning(strings.Replace(cfg, original, tc.replacement, 1))}
+			before := r.m.Clone()
+			res, e := Run(r, &journal.Journal{Dir: t.TempDir()}, op, time.Unix(1000, 0))
+			if e != nil || res.State != tc.state {
+				t.Fatalf("expected %s: result=%+v err=%v cmds=%q", tc.state, res, e, cmds(r))
+			}
+			if tc.state == "changed" {
+				rs := r.m.RoutesOf("domain-list0")
+				if len(rs) != 1 || rs[0].Target != "Wireguard1" || rs[0].Options != "auto" {
+					t.Fatalf("wrong result route: %+v", rs)
+				}
+			} else {
+				if len(r.batches) != 0 {
+					t.Fatal("HOLD/unchanged issued native command", cmds(r))
+				}
+				same(t, r, before, "route:domain-list0")
+			}
+			same(t, r, before, append(untouched, "group:domain-list0", "route:domain-list5")...)
+		})
+	}
+	t.Run("case alias group", func(t *testing.T) {
+		r := &router{m: ndm.ParseRunning(cfg + "\nobject-group fqdn DOMAIN-LIST0\n include other.test\n!\n")}
+		res, e := Run(r, &journal.Journal{Dir: t.TempDir()}, op, time.Unix(1000, 0))
+		if e != nil || res.State != "refused" || len(r.batches) != 0 {
+			t.Fatalf("alias accepted %+v %v", res, e)
+		}
+	})
+	for _, groups := range [][]string{{"AdaptiveAuto"}, {"domain-list0", "domain-list5"}} {
+		r := &router{m: ndm.ParseRunning(cfg)}
+		q := op
+		q.Groups = groups
+		res, e := Run(r, &journal.Journal{Dir: t.TempDir()}, q, time.Unix(1000, 0))
+		if e != nil || res.State != "refused" || len(r.batches) != 0 {
+			t.Fatalf("guard scope broadened: %+v %v", res, e)
+		}
+	}
+	t.Run("unread routes or groups", func(t *testing.T) {
+		for _, area := range []string{"routes", "groups"} {
+			r := &router{m: ndm.ParseRunning(cfg)}
+			r.m.Read[area] = false
+			res, e := Run(r, &journal.Journal{Dir: t.TempDir()}, op, time.Unix(1000, 0))
+			if e != nil || res.State != "refused" || len(r.batches) != 0 {
+				t.Fatalf("incomplete %s accepted: %+v %v", area, res, e)
+			}
+		}
+	})
+	t.Run("old retarget no option unchanged behavior", func(t *testing.T) {
+		r := &router{m: ndm.ParseRunning(strings.Replace(cfg, original, "route object-group domain-list0 OpkgTun4", 1))}
+		old := op
+		old.Kind = "retarget"
+		res, e := Run(r, &journal.Journal{Dir: t.TempDir()}, old, time.Unix(1000, 0))
+		rs := r.m.RoutesOf("domain-list0")
+		if e != nil || res.State != "changed" || len(rs) != 1 || rs[0].Target != "Wireguard1" || rs[0].Options != "" {
+			t.Fatalf("legacy retarget behavior changed: %+v %v route=%v", res, e, rs)
+		}
+	})
+}
+
+type guardLateImage struct {
+	*router
+	reads int
+	next  *ndm.Model
+}
+
+func (r *guardLateImage) Read(_ []string) (*ndm.Model, error) {
+	r.reads++
+	if r.reads == 2 {
+		r.m = r.next.Clone()
+	}
+	return r.m.Clone(), nil
+}
+func TestGuardRetargetAutoBeforeSend(t *testing.T) {
+	const row = "route object-group domain-list0 OpkgTun4 auto"
+	for _, tc := range []struct{ name, late string }{
+		{"removed auto", strings.Replace(cfg, row, "route object-group domain-list0 OpkgTun4", 1)},
+		{"added reject", strings.Replace(cfg, row, row+" reject", 1)},
+		{"owner moved", strings.Replace(cfg, row, "route object-group domain-list0 OpkgTun9 auto", 1)},
+		{"case alias route", strings.Replace(cfg, row, row+"\n route object-group DOMAIN-LIST0 Wireguard1 auto reject", 1)},
+		{"case alias group", cfg + "\nobject-group fqdn DOMAIN-LIST0\n include protected.test\n!\n"},
+		{"owner membership edit", strings.Replace(cfg, "include t.me", "include owner-new.example", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &guardLateImage{router: &router{m: ndm.ParseRunning(cfg)}, next: ndm.ParseRunning(tc.late)}
+			res, e := Run(r, &journal.Journal{Dir: t.TempDir()}, Op{Kind: "retarget-auto", From: "OpkgTun4", Target: "Wireguard1", Groups: []string{"domain-list0"}}, time.Unix(1000, 0))
+			if e != nil || res.State != "failed" || r.reads != 2 || len(r.batches) != 0 {
+				t.Fatalf("late owner change not refused before send: %+v %v reads=%d cmds=%q", res, e, r.reads, cmds(r.router))
+			}
+		})
 	}
 }

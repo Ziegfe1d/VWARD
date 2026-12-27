@@ -100,6 +100,7 @@ for shell in SHELLS:
         "direct-killed-143": dict(curl={"eth3": [(143, "")]}),
         "direct-pipe-141": dict(curl={"eth3": [(141, "")]}),
         "vpn-killed-137": dict(curl={"eth3": [(7, "000|-")] * 2, "nwg0": [(137, "")]}),
+        "vpn-crash-138": dict(curl={"eth3": [(28, "000|1.0")] * 2, "nwg0": [(138, "")]}),
         "vpn-crash-139": dict(curl={"eth3": [(28, "000|1.0")] * 2, "nwg0": [(139, "")]}),
         "vpn-crash-132": dict(curl={"eth3": [(35, "000|0.1")] * 2, "nwg0": [(132, "")]}),
         "vpn-retry-143": dict(curl={"eth3": [(7, "000|-")] * 2, "nwg0": [(0, "200|0.1"), (143, "")]}),

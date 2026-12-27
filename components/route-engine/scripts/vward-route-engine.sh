@@ -93,6 +93,7 @@ ADAPTIVE_RECHECK=60
 TCP_PID=""
 AWK_PID=""
 AGH_JOBS=""
+ABJ_DEFERRED=0
 
 # Where the DNS queries are caught.  The queries to the router come in on the LAN bridge;
 # «-i any» made tcpdump die with SIGSEGV in libpcap on the router (seen twice after
@@ -604,7 +605,7 @@ tls_broken()
 
 tls_crash()
 {
-    case "$1" in 132|134|135|136|139) ;; *) return 1 ;; esac
+    case "$1" in 132|134|135|136|138|139) ;; *) return 1 ;; esac
     printf '' > "${VWARD_TLS_BROKEN_FLAG:-/tmp/vward-curl-tls.broken}" 2>/dev/null
     return 0
 }
@@ -2290,14 +2291,43 @@ agh_bind_prune()
 # of shared_config/ndmc/nslookup (sometimes more than its 2-second recheck).
 agh_bind_start()
 {
-    ABJ_KEEP=
+    ABJ_KEEP= ABJ_COUNT=0
     for ABJ_PID in $AGH_JOBS; do
         if kill -0 "$ABJ_PID" 2>/dev/null; then
+            # A completed child's PID can be reused before the next DNS event.
+            # Do not let an unrelated process or a zombie occupy a slot.
+            if IFS= read -r ABJ_STAT 2>/dev/null < "/proc/$ABJ_PID/stat"; then
+                ABJ_STAT=${ABJ_STAT##*) }
+                ABJ_PARENT=${ABJ_STAT#* }; ABJ_PARENT=${ABJ_PARENT%% *}
+                case "$ABJ_STAT" in "Z "*) ABJ_PARENT= ;; esac
+                if [ "$ABJ_PARENT" != "$$" ]; then
+                    wait "$ABJ_PID" 2>/dev/null || :
+                    continue
+                fi
+            fi
             ABJ_KEEP="$ABJ_KEEP $ABJ_PID"
+            ABJ_COUNT=$((ABJ_COUNT + 1))
         else
-            wait "$ABJ_PID" 2>/dev/null
+            wait "$ABJ_PID" 2>/dev/null || :
         fi
     done
+    AGH_JOBS=$ABJ_KEEP
+    # One legacy writer plus four waiters is the existing useful concurrency.
+    # Bound the WHOLE worker, including supplemental DNS resolution after
+    # binding, before forking. These are observations, not the client's lookup.
+    # Under pressure defer to a subsequent observation; no synthetic replay,
+    # no native writes from refused work, and no wait on the capture path.
+    if [ "$ABJ_COUNT" -ge 5 ]; then
+        if [ "${ABJ_DEFERRED:-0}" -eq 0 ]; then
+            printf '%s|DNS_WARM_BUSY|limit=5\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$EVENT_LOG"
+        fi
+        ABJ_DEFERRED=$((${ABJ_DEFERRED:-0} + 1))
+        return 0
+    fi
+    if [ "${ABJ_DEFERRED:-0}" -gt 0 ]; then
+        printf '%s|DNS_WARM_RESUMED|deferred=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$ABJ_DEFERRED" >> "$EVENT_LOG"
+        ABJ_DEFERRED=0
+    fi
     (
         trap - EXIT
         trap - HUP INT TERM

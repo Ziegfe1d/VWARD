@@ -239,7 +239,7 @@ lists_best()
 lists_move()
 {
     [ "$MODE" = AUTO ] || { vward_agent_acts network "list-move:$1" "Перевести список «$1» на туннель $2"; return 1; }
-    VWARD_TUNNEL_BY_GUARD=1 VWARD_SAVE_LATER=1 "$HELPER" domain-list "$1" "$2" </dev/null 2>/dev/null | tail -n 1 | grep -q '^result=changed'
+    VWARD_TUNNEL_BY_GUARD=1 VWARD_GUARD_EXPECTED_FROM="$3" VWARD_SAVE_LATER=1 "$HELPER" domain-list "$1" "$2" </dev/null 2>/dev/null | tail -n 1 | grep -q '^result=changed'
 }
 
 # lists_save: the lists moved in this run kept in Keenetic's saved configuration, once for all
@@ -278,8 +278,17 @@ lists_fallback()
     # Only dns-proxy is needed: its RCI subtree when proven (owner 08.11), else the whole config.
     { if command -v vward_keenetic_parts >/dev/null 2>&1; then vward_keenetic_parts dnsproxy; else vward_keenetic_config; fi; } > "$LW/rc"
     grep -q '^dns-proxy' "$LW/rc" || return 0
+    # Only ordinary single-row AUTO routes participate in automatic list
+    # fallback. Reject (Exclusive) and ambiguous/unrecognized options must
+    # not be stripped by the ordinary domain-list route helper. The helper
+    # checks again under CHANGE because this discovery snapshot can be old.
     awk '/^[^ \t!]/ {ctx = ($1 == "dns-proxy" && NF == 1)} /^!/ {ctx = 0}
-        ctx && $1 == "route" && $2 == "object-group" {print $3 "\t" $4}' "$LW/rc" > "$LW/routes"
+        ctx && $1 == "route" && $2 == "object-group" {
+            k=tolower($3)
+            if (++n[k]==1) {order[++total]=k; g[k]=$3; t[k]=$4}
+            if (NF!=5 || $5!="auto") bad[k]=1
+        }
+        END {for(i=1;i<=total;i++) {k=order[i];if(n[k]==1 && !bad[k]) print g[k] "\t" t[k]}}' "$LW/rc" > "$LW/routes"
     lf_tab=$(printf '\t')
     : > "$LW/keep"
     # 1. Lists moved before: back to their tunnel when it answers; forgotten when someone
@@ -295,7 +304,7 @@ lists_fallback()
                 continue
             fi
             ok=$(awk -F '\t' -v n="$from" '$1 == n {print $5}' "$LW/q")
-            if [ ! -e "$RETURN_OFF" ] && [ "${ok:-0}" -ge "$RETURN_STREAK" ] 2>/dev/null && lists_move "$g" "$from"; then
+            if [ ! -e "$RETURN_OFF" ] && [ "${ok:-0}" -ge "$RETURN_STREAK" ] 2>/dev/null && lists_move "$g" "$from" "$to"; then
                 LISTS_BACK=$((LISTS_BACK + 1))
                 echo "$NOW_TEXT|LIST_RETURN|list=$g|to=$from|from=$to" >> "$LOG"
                 continue
@@ -311,7 +320,7 @@ lists_fallback()
             fails=$(awk -F '\t' -v n="$t" '$1 == n {print $11}' "$LW/q")
             [ "${fails:-0}" -ge 2 ] 2>/dev/null || continue
             alt=$(lists_best "$t")
-            [ -n "$alt" ] && lists_move "$g" "$alt" || continue
+            [ -n "$alt" ] && lists_move "$g" "$alt" "$t" || continue
             LISTS_MOVED=$((LISTS_MOVED + 1))
             echo "$NOW_TEXT|LIST_FALLBACK|list=$g|to=$alt|from=$t" >> "$LOG"
             # A list moved on again keeps its first tunnel; one back on it is forgotten.

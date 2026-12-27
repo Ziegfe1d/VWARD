@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from curl_turn_fixture import curl_turn_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 QUALITY = ROOT / "components/tunnel-guard/scripts/vward-tunnel-quality.sh"
@@ -34,7 +35,7 @@ with tempfile.TemporaryDirectory() as tmp:
     qdir = tmp / "q"; qdir.mkdir()
     sdir = tmp / "s"
     (tmp / "catalog.json").write_text(json.dumps(CATALOG))
-    (tmp / "profile.sh").write_text(
+    (tmp / "profile.sh").write_text(curl_turn_fixture() +
         "vward_profile_load(){ VWARD_WAN_DEVICE=eth3; }\n"
         "vward_valid_ipv4(){ printf '%s\\n' \"$1\" | grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$'; }\n")
     (bin_ / "resolve4").write_text("#!/bin/sh\nprintf 'Name: %s\\nAddress 1: 203.0.113.7\\n' \"$1\"\n")
@@ -44,6 +45,7 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "$*" >> "{tmp}/curl.log"
 dev=; url=
 while [ $# -gt 0 ]; do [ "$1" = --interface ] && dev=$2; url=$1; shift; done
+[ -z "$TEST_SVC_FAULT" ] || {{ printf '200 0.020 '; exit "$TEST_SVC_FAULT"; }}
 case "$url:$dev" in
     https://tube.example/:nwg0) printf '451 0.100 ' ;;
     https://tube.example/:nwg1) printf '200 0.300 ' ;;
@@ -69,7 +71,7 @@ echo result=changed
     now = int(time.time())
     # Three tunnels answering for a while.
     (qdir / "samples.tsv").write_text("".join(f"{now - 60 * i}\tWireguard{n}\tnwg{n}\t0\t40\n" for i in range(3, 0, -1) for n in range(3)))
-    env = os.environ | {"VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_TUNNEL_QUALITY_DIR": str(qdir), "VWARD_ETC": str(etc),
+    env = os.environ | {"VWARD_TLS_BROKEN_FLAG": str(tmp/"tls.broken"),"VWARD_PROFILE_LIB": str(tmp / "profile.sh"), "VWARD_TUNNEL_QUALITY_DIR": str(qdir), "VWARD_ETC": str(etc),
                         "VWARD_SERVICES_FETCHED": str(tmp / "none.json"), "VWARD_SERVICES_BUNDLED": str(tmp / "catalog.json"),
                         "VWARD_TUNNEL_SERVICES_DIR": str(sdir), "VWARD_CONSOLE_CONFIG_BIN": str(bin_ / "helper"),
                         "VWARD_RESOLVE4_BIN": str(bin_ / "resolve4"), "VWARD_NDMC": str(bin_ / "ndmc"),
@@ -103,6 +105,17 @@ echo result=changed
     st = services()
     if (tmp / "helper.log").read_text() != helper_log or st["tube.example"][5] != "kept" or st["play.example"][5] != "category":
         fail("the second check moves nothing")
+    for rc in (138, 139):
+        marker=tmp/"tls.broken"; marker.unlink(missing_ok=True); env["TEST_SVC_FAULT"]=str(rc)
+        n=len((tmp/"curl.log").read_text().splitlines())
+        for _ in range(2):
+            st=services()
+            assert route("domain-list1")=="Wireguard2" and st["tube.example"][5]=="kept"
+            assert all(":unknown:" in metric for metric in st["tube.example"][3].split(",")),st
+            assert len((tmp/"curl.log").read_text().splitlines())==n+1
+            assert (tmp/"helper.log").read_text()==helper_log
+        del env["TEST_SVC_FAULT"]
+    marker.unlink()
     # A list the tunnel guard holds (moved off a dead tunnel, to be returned): its decision
     # alone - the check does not move it, however it opens (no tug of war, 2026-10-11).
     gdir = tmp / "guard"; gdir.mkdir()

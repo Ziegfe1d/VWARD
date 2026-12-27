@@ -166,7 +166,7 @@ vward_isp_control() {
         [ "$vic_rc" = 0 ] && [ "${vic_c:-000}" != 000 ] && { vic_r=0; break; }
         case "$vic_rc" in
             51|60) vic_tls_unknown=1 ;;
-            132|134|135|136|139) vic_r=2; break ;;
+            132|134|135|136|138|139) vic_r=2; break ;;
         esac
     done
     [ "$vic_r" != 1 ] || [ "$vic_tls_unknown" = 0 ] || vic_r=2

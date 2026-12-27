@@ -9,6 +9,7 @@ answer was written over the cache folder; now another checksum, or no cache. No 
 """
 import os
 import subprocess
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -38,7 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     curl = tmp / "curl"
     # The fake writes the case's body to -o and prints the code; the address comes on stdin only.
-    curl.write_text("#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do [ \"$1\" != -o ] || out=$2; shift; done\n"
+    curl.write_text("#!/bin/sh\necho call >> " + str(tmp/"calls") + "\nout=\nwhile [ $# -gt 0 ]; do [ \"$1\" != -o ] || out=$2; shift; done\n"
                     "cat > " + str(tmp / "stdin") + "\n"
                     "cat " + str(tmp / "body.bin") + " > \"$out\"\n"
                     "printf '%s' \"$(cat " + str(tmp / "code") + ")\"\nexit \"$(cat " + str(tmp / "rc") + ")\"\n")
@@ -47,12 +48,12 @@ with tempfile.TemporaryDirectory() as tmp:
     def setbody(h):
         (tmp / "body.bin").write_bytes(bytes.fromhex(h))
 
-    def probe(path=None, fresh="1"):
+    def probe(path=None, fresh="1", shell=None):
         env = os.environ | {"VWARD_SMARTDNS_SWITCH": str(ROOT / "tests/repository/fixtures/smartdns-on"), "VWARD_CURL_BIN": str(curl), "VWARD_DOH_ALIVE_DIR": str(tmp / "cache"),
                             "VWARD_DOH_ALIVE_FRESH": fresh, "VWARD_TLS_BROKEN_FLAG": str(tmp / "none")}
         if path:
             env["PATH"] = path
-        r = subprocess.run(["sh", "-c", '. "$1"; vward_doh_alive "$2"; echo "rc=$? why=$VWARD_DOH_ALIVE_WHY"', "sh", str(LIB), URL],
+        r = subprocess.run([*(shell or ["sh"]), "-c", '. "$1"; vward_doh_alive "$2"; echo "rc=$? why=$VWARD_DOH_ALIVE_WHY"', "sh", str(LIB), URL],
                            env=env, text=True, capture_output=True, timeout=30)
         return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr
 
@@ -71,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
         fail("the kept answer and its reason within 5 minutes")
     # A build without cksum: another checksum names the file; the folder itself is never written.
     bindir = tmp / "bin"; bindir.mkdir()
-    for tool in ("sh", "cat", "cut", "find", "mkdir", "mktemp", "od", "tr", "awk", "rm", "sha256sum", "md5sum", "printf"):
+    for tool in ("sh", "cat", "cut", "find", "mkdir", "mktemp", "od", "tr", "awk", "rm", "rmdir", "sha256sum", "md5sum", "printf"):
         src = subprocess.run(["sh", "-c", f"command -v {tool}"], capture_output=True, text=True).stdout.strip()
         if src.startswith("/"):
             (bindir / tool).symlink_to(src)
@@ -83,6 +84,18 @@ with tempfile.TemporaryDirectory() as tmp:
     kept = list((tmp / "cache").iterdir())
     if len(kept) != 1 or not kept[0].is_file() or len(kept[0].name) != 64:
         fail("without cksum the answer goes under another checksum: " + str(kept))
+    for shell in [["sh"], *([[shutil.which("busybox"),"ash"]] if shutil.which("busybox") else [])]:
+        for signal in (138,139):
+            (tmp/"none").unlink(missing_ok=True)
+            for cache in (tmp/"cache").iterdir(): cache.unlink()
+            (tmp/"rc").write_text(str(signal)); (tmp/"code").write_text("200"); setbody(GOOD)
+            before=(tmp/"calls").read_text().count("call")
+            for _ in range(2):
+                result=probe(shell=shell)
+                assert result.startswith("rc=2 "), (shell,signal,result)
+                assert len(list((tmp/"cache").iterdir()))==0, (shell,signal,"stored dead DoH")
+                assert (tmp/"calls").read_text().count("call")==before+1, (shell,signal,"repeated crash")
+            assert (tmp/"none").is_file(),(shell,signal,"not quarantined")
 # Callers: the Panel's word for it says DNS, not «works».
 js = (ROOT / "web/assets/vward-console.js").read_text()
 if "отвечает на DNS" not in js:
