@@ -1,9 +1,9 @@
 /* Панель VWARD: единый набор правил. Правим существующие правила, а не дописываем поверх. */
 :root{
   --bg:#f2f4f8;--surface:#ffffff;--surface-2:#f7f9fc;--line:#dde3eb;--line-strong:#c9d2de;
-  --text:#16202c;--muted:#5a6778;--faint:#8793a3;
+  --text:#16202c;--muted:#5a6778;--faint:#606e80;
   --accent:#0b6bcb;--accent-soft:#e6f0fb;--accent-text:#ffffff;
-  --ok:#1b8454;--ok-soft:#e3f4ea;--warn:#a86a0c;--warn-soft:#fbf0dc;--crit:#c2372c;--crit-soft:#fbe6e4;
+  --ok:#1b8454;--ok-soft:#e3f4ea;--warn:#875307;--warn-soft:#fbf0dc;--crit:#c2372c;--crit-soft:#fbe6e4;
   --shadow:0 1px 2px rgba(22,32,44,.06),0 4px 14px rgba(22,32,44,.06);
   --overlay:rgba(12,18,26,.38);
   --r-sm:8px;--r-md:12px;--r-lg:16px;
@@ -15,7 +15,7 @@
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
   color-scheme:dark;
   --bg:#0e131a;--surface:#161d27;--surface-2:#1b2430;--line:#263241;--line-strong:#344355;
-  --text:#e6ebf2;--muted:#9aa7b8;--faint:#6f7d8f;
+  --text:#e6ebf2;--muted:#9aa7b8;--faint:#93a0b0;
   --accent:#4f9cf0;--accent-soft:#16304c;--accent-text:#0b1320;
   --ok:#4cc38a;--ok-soft:#133226;--warn:#e0a54a;--warn-soft:#3a2c14;--crit:#f07267;--crit-soft:#3d1a18;
   --shadow:0 1px 2px rgba(0,0,0,.4);--overlay:rgba(0,0,0,.55);
@@ -23,7 +23,7 @@
 :root[data-theme="dark"]{
   color-scheme:dark;
   --bg:#0e131a;--surface:#161d27;--surface-2:#1b2430;--line:#263241;--line-strong:#344355;
-  --text:#e6ebf2;--muted:#9aa7b8;--faint:#6f7d8f;
+  --text:#e6ebf2;--muted:#9aa7b8;--faint:#93a0b0;
   --accent:#4f9cf0;--accent-soft:#16304c;--accent-text:#0b1320;
   --ok:#4cc38a;--ok-soft:#133226;--warn:#e0a54a;--warn-soft:#3a2c14;--crit:#f07267;--crit-soft:#3d1a18;
   --shadow:0 1px 2px rgba(0,0,0,.4);--overlay:rgba(0,0,0,.55);
@@ -47,7 +47,7 @@ input,select,textarea{font:inherit;color:inherit;-webkit-user-select:text;user-s
 .topbar-title h1{margin:0;font-size:var(--fs-lg);font-weight:650;line-height:1.2;display:flex;align-items:center;gap:2px;min-width:0}
 .topbar-title .page-title-text{overflow:hidden;display:block;white-space:nowrap;text-overflow:ellipsis;min-width:0}
 .topbar-title h1 .q-btn{margin:-6px 0}
-.icon-btn{position:relative;display:inline-grid;place-items:center;width:40px;height:40px;border:0;border-radius:var(--r-md);background:transparent;color:var(--muted)}
+.icon-btn{position:relative;display:inline-grid;place-items:center;width:44px;height:44px;border:0;border-radius:var(--r-md);background:transparent;color:var(--muted)}
 .icon-btn:active{background:var(--surface-2)}
 @media (hover:hover){.icon-btn:hover{background:var(--surface-2);color:var(--text)}}
 .icon-btn[aria-expanded="true"]{background:var(--accent-soft);color:var(--accent)}
@@ -122,9 +122,10 @@ body::after{content:"";position:fixed;z-index:19;left:0;right:0;bottom:0;height:
 @keyframes flash{0%,40%{background:var(--accent-soft)}100%{background:transparent}}
 .tabbar.flash{animation:flash 1.6s ease}
 .panel-actions{display:flex;flex-wrap:wrap;gap:8px;padding:8px 16px 16px}
+.panel-actions>.btn{min-height:44px;max-width:100%}
 .panel-actions:empty{display:none}
 /* fix.38.1: a button as wide as its words at least; two that do not fit go one under another (a long label spilled its icon out of the button). */
-.panel-actions.even>.btn{flex:1 1 0;min-width:max-content;padding-inline:10px}
+.panel-actions.even>.btn{flex:1 1 auto;min-width:0;max-width:100%;min-height:44px;padding-inline:10px;white-space:normal;overflow-wrap:anywhere}
 /* Checks stay in the tunnel card; the controls fit a single-column mobile panel. */
 @media (max-width:359px){.panel-actions.even.tunnel-actions>.btn{padding-inline:8px;gap:4px}}
 .tprobe-controls{display:grid;gap:8px;margin:0 0 10px}
@@ -135,7 +136,7 @@ body::after{content:"";position:fixed;z-index:19;left:0;right:0;bottom:0;height:
 @media (max-width:600px){.panel-actions>.btn:only-child{flex:1 1 auto}}
 .block-head .switch{margin-left:4px}
 .input.compact{width:auto;min-height:36px;padding:6px 10px}
-@media (max-width:359px){.topbar{gap:2px;padding-inline:8px}.icon-btn{width:36px;height:36px}}
+@media (max-width:359px){.topbar{gap:2px;padding-inline:8px}.icon-btn{width:44px;height:44px}}
 /* A long page title stays on one line on a phone where it fits at a smaller size (owner 12.11). */
 @media (max-width:420px){.topbar-title h1{font-size:calc(var(--fs-lg) - 2px)}}
 /* A phone bar: five labels of up to nine letters fit whole. */
@@ -330,9 +331,9 @@ small.st .icon{width:14px;height:14px}
 .input-bar-btn.busy .icon{animation:upd-spin 1.2s linear infinite}
 @media (min-width:600px){.input-bar-btn span{display:inline}.input-bar-btn{padding:0 14px}}
 @media (prefers-reduced-motion:reduce){.input-bar-btn.busy .icon{animation:none}}
-.switch{position:relative;display:inline-block;width:42px;height:24px;flex:none}
+.switch{position:relative;display:inline-block;width:44px;height:44px;flex:none}
 .switch input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
-.switch i{position:absolute;inset:0;border-radius:12px;background:var(--line-strong);transition:background .15s}
+.switch i{position:absolute;inset:10px 1px;pointer-events:none;border-radius:12px;background:var(--line-strong);transition:background .15s}
 .switch i::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s}
 .switch input:checked+i{background:var(--accent)}
 .switch input:checked+i::after{transform:translateX(18px)}
@@ -341,7 +342,7 @@ small.st .icon{width:14px;height:14px}
 .panel>.segmented:first-child{margin-top:12px}
 .segmented button{flex:0 0 auto;padding:6px 12px;border:0;border-radius:var(--r-sm);background:transparent;color:var(--muted);font-size:var(--fs-sm);font-weight:600;white-space:nowrap}
 .segmented button[aria-pressed="true"]{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
-.tabbar.preview{position:static;margin:4px 16px 12px;box-shadow:none}
+.tabbar.preview{position:static;left:auto;right:auto;transform:none;margin:4px 16px 12px;box-shadow:none}
 @media (min-width:900px){.tabbar.preview{display:grid;max-width:420px}}
 .order-btns{display:flex;gap:2px}
 .order-btns .icon-btn{width:32px;height:32px}
@@ -405,11 +406,11 @@ small.st .icon{width:14px;height:14px}
 .toast .sev .icon{width:16px;height:16px}
 .toast-text{flex:1;min-width:0;padding-top:4px}
 .toast-text[data-go]{cursor:pointer}
-.toast-text b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.toast-text small{display:block;margin-top:2px;color:var(--muted);font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.toast-text b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;font-weight:600;overflow-wrap:anywhere;overflow:hidden}
+.toast-text small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;margin-top:2px;color:var(--muted);font-size:var(--fs-xs);overflow-wrap:anywhere;overflow:hidden}
 .toast time{flex:none;padding-top:5px;color:var(--faint);font-size:var(--fs-xs);font-variant-numeric:tabular-nums}
 .toast-btn{flex:none;align-self:center}
-.toast-x{flex:none;display:grid;place-items:center;width:28px;height:28px;margin:-2px -4px 0 0;border:0;border-radius:50%;background:none;color:var(--muted)}
+.toast-x{flex:none;display:grid;place-items:center;width:44px;height:44px;margin:-2px -4px 0 0;border:0;border-radius:50%;background:none;color:var(--muted)}
 .toast-x .icon{width:16px;height:16px}
 @media (hover:hover){.toast-x:hover{background:var(--surface-2)}}
 @media (prefers-reduced-motion:reduce){.toast{transition:none}}
@@ -516,11 +517,11 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 @keyframes page-enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .content.page-enter{animation:page-enter .18s ease-out}
 @media (prefers-reduced-motion:reduce){.content.page-enter{animation:none}}
-@media (prefers-reduced-motion:reduce){.icon-btn.spinning .icon,.sk,.card.fade-in,body.loading .topbar::after{animation:none}}
+@media (prefers-reduced-motion:reduce){.icon-btn.spinning .icon,.sk,.card.fade-in,body.loading .topbar::after{animation:none}.topbar::before{background-image:none;padding-left:12px}}
 
 /* Three-way slider (Wi-Fi band): the thumb glides under the chosen option. */
 .seg-slider{position:relative;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:12px 16px;padding:4px;background:var(--surface-2);border-radius:999px}
-.seg-slider button{position:relative;z-index:1;min-width:0;padding:9px 4px;border:0;border-radius:999px;background:transparent;color:var(--muted);font-size:var(--fs-sm);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .25s}
+.seg-slider button{position:relative;z-index:1;min-width:0;min-height:44px;padding:9px 4px;border:0;border-radius:999px;background:transparent;color:var(--muted);font-size:var(--fs-sm);font-weight:600;white-space:normal;overflow-wrap:normal;transition:color .25s}
 .seg-slider button[aria-checked="true"]{color:var(--accent-text)}
 .seg-slider button:disabled{cursor:default;opacity:1;color:var(--muted)}
 .seg-thumb{position:absolute;top:4px;bottom:4px;left:4px;width:calc((100% - 8px) / 3);border-radius:999px;background:var(--accent);box-shadow:var(--shadow);transition:transform .28s cubic-bezier(.3,.7,.2,1)}
@@ -633,7 +634,7 @@ body.slow .topbar::before{opacity:1;transform:translate(-50%,0)}
 /* Compact cards; the segments that cannot be chosen stay readable. */
 .seg-slider.off button{color:var(--muted)}
 /* «Управление»: buttons of one height, labels on one line. */
-.panel-actions.even .btn{white-space:nowrap;min-height:40px}
+.panel-actions.even .btn{white-space:normal;min-height:44px}
 /* State rows: a coloured dot and the text, not bold. */
 .field-warn.retry{display:flex;align-items:center;gap:8px;height:32px;padding:0 12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 details.missing-comps>summary{list-style:none;cursor:pointer}
@@ -720,3 +721,7 @@ details.missing-comps>summary::-webkit-details-marker{display:none}
 .login-card form{display:grid;grid-template-columns:1fr;gap:12px}
 .login-card label{display:grid;gap:6px}
 .login-card .btn{width:100%}
+
+/* Action state: existing icon, no invented percentage. */
+.btn.busy-action .icon{animation:upd-spin 1.2s linear infinite}
+@media(prefers-reduced-motion:reduce){.btn.busy-action .icon{animation:none}}

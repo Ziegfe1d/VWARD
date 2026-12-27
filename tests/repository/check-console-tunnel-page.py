@@ -204,7 +204,25 @@ if "panel('Управление', tprobeControls + body +" not in _pp or "tunnel
     fail("RED: the tunnel's delete must be in «Управление»")
 if "panel('Удаление', del" in JS or "+ mv + (managed ? '' : del))" in JS:
     fail("RED: the delete has one place only")
-for need in ("' · <span class=\"st warn\">нет ответа</span>'", "'Обновить серверы'", "const foldDefault = key => /\\|В разработке$/.test(key);"):
+for need in ("' · <span class=\"st warn\">нет ответа</span>'", "'Обновить серверы'"):
     if need not in JS:
         fail(f"RED: the tunnel's page lacks {need!r}")
+# Execute the actual fold policy; the historical one-pattern literal no longer
+# describes the agreed Advanced, subscription and version/dependency sections.
+import re
+fold = re.search(r"^const foldDefault = .*;$", JS, re.M)
+if not fold:
+    fail("the default fold policy is absent")
+cases = [
+    ["t-OpkgTun0|В разработке", True],
+    ["t-OpkgTun0|Управление", False],
+    ["settings|Расширенные", True],
+    ["settings|Расширенные · Опции", True],
+    ["utils|Версии и зависимости", True],
+    ["vpn|Подписка", True],
+    ["vpn|Подключения", False],
+]
+r = subprocess.run(["node", "-e", fold.group(0) + "\nconsole.log(JSON.stringify(" + json.dumps(cases, ensure_ascii=False) + ".map(x => foldDefault(x[0]))));"], text=True, capture_output=True)
+if r.returncode or json.loads(r.stdout) != [c[1] for c in cases]:
+    fail(f"the actual default fold policy differs: {r.stdout!r} {r.stderr!r}")
 print("CONSOLE_TUNNEL_PAGE=PASS")

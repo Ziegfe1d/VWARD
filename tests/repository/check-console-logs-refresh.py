@@ -65,7 +65,7 @@ async function apiText(action, p) {
   out.afterFailure = S.logs.all; out.timeKept = S.loadedAt['log:all'] === at1; out.warn2 = LOGWARN.all;
   // After a failed refresh the automatic one waits (no request); the owner's own goes at once.
   calls = 0; await loadLog('all', true, true); out.backoffCalls = calls;
-  out.states2 = LOGINFO.map(i => i.state);
+  out.states2 = LOGINFO.map(i => i.state); out.common2 = LOGINFO.map(i => i.common === true);
   // One source fails: the other's new entries and the failed one's previous entries, with a warning.
   mode = { wan: '2026-11-02 21:50:00+0300 class=DOWN', tunnel: 'fail', keenetic: 'Журнал недоступен: ошибка RCI.' };
   await loadLog('all', true);
@@ -92,6 +92,9 @@ async function apiText(action, p) {
   mode = { wan: '2026-11-02 22:10:00+0300 x' }; await loadLog('wan', true);
   mode = { wan: 'fail' }; await loadLog('wan', true);
   out.tab = S.logs.wan; out.tabWarn = LOGWARN.wan;
+  mode = { wan: 'Журнал недоступен: сбой чтения' }; await loadLog('wan', true);
+  out.tabResponseFailure = S.logs.wan; out.tabResponseWarning = LOGWARN.wan;
+  out.continuation = logPick('[VPN] 2026-11-12 09:00:00|alpha\n    деталь\n[VPN] 2026-11-12 10:00:00|beta', 'деталь');
   console.log(JSON.stringify(out));
 })();
 """
@@ -107,6 +110,12 @@ if "не обновились" not in o["warn2"] or o["states2"] != ["stale", "s
     fail("the failure must be said, the sources «не обновился»: " + json.dumps(o))
 if "21:50:00" not in o["partial"] or "21:41:47" not in o["partial"] or "ошибка RCI" not in o["warn3"] or o["states3"] != ["ok", "stale", "stale"]:
     fail("a partial failure: new entries plus the failed source's previous ones, with a warning: " + json.dumps(o))
+if o["common2"] != [True, True, True]:
+    fail("common request failure labelled as individual source failures")
+if "22:10:00" not in o["tabResponseFailure"] or "сбой чтения" not in o["tabResponseWarning"]:
+    fail("single source failed response replaced last good text")
+if o["continuation"] != "[VPN] 2026-11-12 09:00:00|alpha\n    деталь":
+    fail("continuation search dropped full entry")
 if o["backoffCalls"] != 0:
     fail("the automatic refresh right after a failed one must wait: " + json.dumps(o))
 if o["empty"] != "За период записей нет." or o["warn4"]:
@@ -152,7 +161,7 @@ if not (got[0].startswith("err:") and "502" in got[0] and got[1] == "err:код 
         and got[4] == "json:роутер не передал ответ за 20 секунд" and got[5] == "timer:1"):
     fail("apiText must fail on HTTP errors, JSON errors and a stalled body: " + json.dumps(got))
 # owner 12.11.2026: nothing loads by itself; «Показать журнал» asks for N entries, «Показать ещё» for N more.
-for need in ("apiText('log', { name: tab, timeline: 1, count: want, hours: hours })", "else if (a === 'log-show') { logShown[logTab] = logN;",
+for need in ("apiText('log', { name: tab, timeline: 1, count: want, hours: hours })", "else if (a === 'log-show') { logShown[logTab] = logShown[logTab] || logN;",
              "Math.min(LOG_MAX, (logShown[logTab] || logN) + logN)", 'id="logSrc"', 'id="logWarn"', "Показать журнал", "Обновить журнал"):
     if need not in JS:
         fail("the Panel lacks " + need)
