@@ -54,8 +54,10 @@ const assert=require("node:assert/strict");let routes=0;let confirm=null;let S={
 const st=()=>({wg:{interfaces:[{name:"OpkgTun0",type:"opkgtun"}]}}), cfg=()=>({}),cfgOk=()=>true,
  routeSummary=()=>({listsOf:()=>routes?["protected"]:[],netsOf:()=>0}),vlessOf=()=>true,confirmBox=()=>"",
  btn=(a,b,c,d,e)=>a+":"+c+":"+e,esc=x=>x,tunLabel=x=>x,prof=()=>({tunnel_interface:"OpkgTun0"});
-'''+JS[a:b]+r'''
+'''+JS[JS.index('let VLESS_PREVIEW ='):JS.index('\n',JS.index('let VLESS_PREVIEW ='))]+JS[a:b]+r'''
 let html=tunnelDeleteHtml("OpkgTun0",true);assert(html.includes("Проверить VPN")&&!html.includes("Приостановить VPN"));
+VLESS_PREVIEW="OpkgTun0";html=tunnelDeleteHtml("OpkgTun0",true);assert(html.includes("Проверка…")&&html.includes("disabled")&&!html.includes("Приостановить VPN"));
+VLESS_PREVIEW=null;
 S.vlessLast={ok:true,name:"OpkgTun0",groups:0,other_dependencies:0,revision:"a".repeat(64)};
 html=tunnelDeleteHtml("OpkgTun0",true);assert(html.includes("Приостановить VPN"));
 routes=1;html=tunnelDeleteHtml("OpkgTun0",true);assert(!html.includes("Приостановить VPN"));
