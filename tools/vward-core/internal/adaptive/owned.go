@@ -24,11 +24,13 @@ type Owned struct {
 const RefuseFor = 30 * 24 * time.Hour
 
 type Name struct {
-	DNSVia  string    `json:"dns_via,omitempty"` // independently confirmed DNS through the tunnel, identifies the tunnel
-	Added   time.Time `json:"added"`
-	Streak  int       `json:"streak"`            // direct checks in a row that opened
-	LastOK  time.Time `json:"last_ok,omitempty"` // the last of them
-	Checked time.Time `json:"checked,omitempty"` // the last check of any result
+	LocalDNSHold    bool      `json:"local_dns_hold,omitempty"`    // outage invalidates eligibility without erasing last-known evidence
+	LocalProofEpoch int64     `json:"local_proof_epoch,omitempty"` // process-local eligibility generation
+	DNSVia          string    `json:"dns_via,omitempty"`           // independently confirmed DNS through the tunnel, identifies the tunnel
+	Added           time.Time `json:"added"`
+	Streak          int       `json:"streak"`            // direct checks in a row that opened
+	LastOK          time.Time `json:"last_ok,omitempty"` // the last of them
+	Checked         time.Time `json:"checked,omitempty"` // the last check of any result
 	// Why the name did not open directly, the last time it was seen («connect: timeout»,
 	// «tls: reset», «http 451»): kept for the Panel and for the VPN's failover (ROADMAP 0a).
 	Why string `json:"why,omitempty"`

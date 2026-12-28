@@ -47,8 +47,12 @@ check 'manifest names this VERSION and sequence' manifest_ok
 check 'manifest package digest matches the candidate' \
     test "$(jq -r '.signed.package.sha256' "$MANIFEST")" = "$(sha256sum "$PACKAGE" | awk '{print $1}')"
 V2_MANIFEST=$WORK/release/v2/manifest.json
-floor=$(sed -n 's/^VU_DNS_MIGRATION_ENGINE_FLOOR=//p' "$UPDATER/vward-update-common-base.sh")
-check 'v1 and v2 require the DNS-preserving updater floor' sh -c '[ "$(jq -r .signed.min_updater_version "$1")" = "$3" ] && [ "$(jq -r .signed.min_updater_version "$2")" = "$3" ]' sh "$MANIFEST" "$V2_MANIFEST" "$floor"
+check 'signed native core assets and v1 cap verified' python3 "$REPO/tests/updater/check-routing-core-delivery.py" --release "$WORK/release" --public-key "$WORK/public.pem"
+CORE_EMULATOR=$(command -v qemu-mipsel-static) || { echo 'missing qemu-mipsel-static for native delivery rehearsal'; exit 1; }
+CORE_TARGET=/opt/share/vward/core/vward-core.release-candidate
+CORE_DIGEST=$(jq -er '.signed.routing_core[] | select(.arch=="mipsle") | .raw_sha256' "$V2_MANIFEST")
+floor=$(sed -n 's/^VU_CORE_DELIVERY_ENGINE_FLOOR=//p' "$UPDATER/vward-update-common-base.sh")
+check 'v1 and v2 require the signed core-delivery updater floor' sh -c '[ "$(jq -r .signed.min_updater_version "$1")" = "$3" ] && [ "$(jq -r .signed.min_updater_version "$2")" = "$3" ]' sh "$MANIFEST" "$V2_MANIFEST" "$floor"
 
 ROOT=$WORK/root
 mkdir -p "$ROOT/opt/etc/vward" "$ROOT/opt/share/vward" "$ROOT/opt/var/lib/vward/updater"
@@ -98,12 +102,23 @@ done
 check 'signed updater adopts before v1 package apply' env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" VWARD_UPDATER_ROOT="$SLOTS" "$WORK/adopt-engine/vward-update.sh" --engine-adopt "$WORK/adopt-engine" "$V2_MANIFEST"
 check 'the active updater has the exact signed v2 receipt' cmp -s "$SLOTS/current/engine-release-manifest.json" "$V2_MANIFEST"
 
+# The owner had an actual pre-update core different from the old S91 pin;
+# preserve those exact bytes even when no historical pinned build is available.
+OLD_CORE=$ROOT/opt/share/vward/core/vward-core
+mkdir -p "$(dirname "$OLD_CORE")"
+if [ ! -e "$OLD_CORE" ]; then
+    printf '#!/bin/sh\n: previous actual core fixture\n' > "$OLD_CORE"
+    chmod 0755 "$OLD_CORE"
+fi
+OLD_CORE_DIGEST=$(sha256sum "$OLD_CORE" | awk '{print $1}')
+[ "$OLD_CORE_DIGEST" != "$CORE_DIGEST" ] || exit 1
+
 # Snapshot of the beta root: every file with its digest.
 snapshot() { (cd "$ROOT/opt" && find . -type f ! -path './var/*' ! -path './etc/vward/update.conf' -exec sha256sum {} + | LC_ALL=C sort -k2); }
 snapshot > "$WORK/before.sums"
 
 run_update() {
-    VWARD_ROOT_PREFIX=$ROOT VWARD_UPDATE_CONFIG=$CONFIG VWARD_TEST_MANIFEST=$MANIFEST VWARD_TEST_PACKAGE=$PACKAGE \
+    VWARD_ROOT_PREFIX=$ROOT VWARD_UPDATE_CONFIG=$CONFIG VWARD_TEST_MANIFEST=$MANIFEST VWARD_TEST_PACKAGE=$PACKAGE VWARD_TEST_FILES_DIR=$WORK/release/v2/files VWARD_TEST_CORE_ARCH=mipsle VWARD_TEST_CORE_EMULATOR=$CORE_EMULATOR \
         "$SLOTS/current/vward-update.sh" "$@"
 }
 
@@ -113,6 +128,7 @@ code=$?
 set -e
 [ "$code" -eq 0 ] || sed 's/^/  # /' "$WORK/apply.out"
 check "beta $BETA_VERSION upgrades to $VERSION" test "$code" -eq 0
+check 'native core staged without touching the active executable' test "$(sha256sum "$ROOT$CORE_TARGET" | awk '{print $1}')" = "$CORE_DIGEST" -a "$(sha256sum "$OLD_CORE" | awk '{print $1}')" = "$OLD_CORE_DIGEST"
 check 'installed VERSION is the candidate' test "$(cat "$ROOT/opt/share/vward/VERSION")" = "$VERSION"
 
 mismatch=0
@@ -128,7 +144,7 @@ check 'full health profile passes on the upgraded root' health_ok
 
 # Files the candidate does not own stay as they were on the beta router.
 untouched=0
-cut -f1 "$WORK/targets.tsv" | sed 's|^/opt|.|' | LC_ALL=C sort > "$WORK/owned"
+{ cut -f1 "$WORK/targets.tsv"; printf '%s\n' "$CORE_TARGET"; } | sed 's|^/opt|.|' | LC_ALL=C sort > "$WORK/owned"
 awk 'NR==FNR {owned[$1]=1; next} !($2 in owned)' "$WORK/owned" "$WORK/before.sums" > "$WORK/foreign.before"
 snapshot | awk 'NR==FNR {owned[$1]=1; next} !($2 in owned)' "$WORK/owned" - > "$WORK/foreign.after"
 cmp -s "$WORK/foreign.before" "$WORK/foreign.after" || untouched=1
@@ -140,6 +156,9 @@ code=$?
 set -e
 check 'the same manifest is not applied twice' test "$code" -ne 0 -a "$code" -ne 40 -a "$code" -ne 41
 
+# The rollback fixture models the post-commit activation's atomic disk change;
+# the independent S91 fixture actually installs offline via its control path.
+cp -p "$ROOT$CORE_TARGET" "$OLD_CORE"
 set +e
 env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" "$SLOTS/current/vward-update-rollback.sh" > "$WORK/rollback.out" 2>&1
 code=$?
@@ -154,6 +173,23 @@ else
     fail 'rollback restores every beta file and removes new ones'
 fi
 check 'VERSION after rollback is beta' test "$(cat "$ROOT/opt/share/vward/VERSION")" = "$BETA_VERSION"
+check 'rollback removes newly staged core' test ! -e "$ROOT$CORE_TARGET"
+check 'rollback restores actual prior core digest' test "$(sha256sum "$OLD_CORE" | awk '{print $1}')" = "$OLD_CORE_DIGEST"
+# Same release's per-file path is also authenticated and must stage the native
+# candidate independently of later curl; automatic rollback remains separate.
+printf '\nupdate_method=files\n' >> "$CONFIG"
+set +e
+VWARD_ROOT_PREFIX=$ROOT VWARD_UPDATE_CONFIG=$CONFIG VWARD_TEST_MANIFEST=$V2_MANIFEST VWARD_TEST_FILES_DIR=$WORK/release/v2/files \
+    VWARD_TEST_CORE_ARCH=mipsle VWARD_TEST_CORE_EMULATOR=$CORE_EMULATOR "$SLOTS/current/vward-update.sh" --apply > "$WORK/files.out" 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] || sed 's/^/  # /' "$WORK/files.out"
+check 'per-file release stages the same native core' test "$code" -eq 0 -a "$(sha256sum "$ROOT$CORE_TARGET" | awk '{print $1}')" = "$CORE_DIGEST" -a "$(sha256sum "$OLD_CORE" | awk '{print $1}')" = "$OLD_CORE_DIGEST"
+check 'per-file update method recorded' grep -qx 'last_method=files' "$ROOT/opt/var/lib/vward/updater/method.state"
+check 'per-file rollback returns to beta' env VWARD_ROOT_PREFIX="$ROOT" VWARD_UPDATE_CONFIG="$CONFIG" "$SLOTS/current/vward-update-rollback.sh"
+check 'per-file rollback removes stage' test ! -e "$ROOT$CORE_TARGET"
+snapshot > "$WORK/after-files.sums"
+check 'per-file rollback restores beta byte-for-byte' cmp -s "$WORK/before.sums" "$WORK/after-files.sums"
 
 printf '1..%s\n' "$((passed + failed))"
 [ "$failed" -eq 0 ]

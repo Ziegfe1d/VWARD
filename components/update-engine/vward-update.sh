@@ -268,6 +268,7 @@ create_backup() {
             vu_die "$VU_INSTALL_ERROR" "Cannot record DNS rollback baseline"
         sync
     fi
+    vu_core_backup_active "$backup" || vu_die "$VU_INSTALL_ERROR" "Routing core pre-activation backup failed"
     vu_journal_set active_backup "$backup" || vu_die "$VU_INSTALL_ERROR" "Cannot record backup"
     VU_BACKUP=$backup
 }
@@ -367,6 +368,8 @@ apply_update() {
     # made during the download is seen here and nothing after it can slip in.
     [ "${VU_FIRST_INSTALL:-0}" = 1 ] || vu_feed_bound || feed_blocked
 
+    vu_core_stage_prewrite "$package_dir" || vu_die "$VU_SAFETY_ERROR" "Routing core candidate changed or target authority unverified"
+
     # Establish a safe rollback baseline before regular backup/install.
     # This migration is monotonic and separate from the program transaction.
     vu_dns_baseline_migrate || vu_die "$VU_SAFETY_ERROR" "Legacy DNS compatibility baseline requires recovery or retry"
@@ -385,7 +388,7 @@ apply_update() {
     create_backup "$package_dir"
     backup=$VU_BACKUP
     vu_transition INSTALLING
-    if ! install_package "$package_dir"; then
+    if ! install_package "$package_dir" || ! vu_core_stage_readback; then
         rollback_policy=$(jq -r '.signed.rollback_policy' "$manifest")
         if [ "$rollback_policy" = automatic ]; then
             if VWARD_INTERNAL_ROLLBACK=1 VWARD_INTERNAL_ROLLBACK_TOKEN="$VU_LOCK_TOKEN" "$SELF_DIR/vward-update-rollback.sh" "$backup"; then
@@ -438,7 +441,7 @@ apply_update() {
     if [ -n "${VU_FULL_DIR:-}" ]; then
         vu_last_apply_write "$version" 2 "$VU_CHANGED_FILES" "$VU_FETCHED_BYTES" || :
     else
-        vu_last_apply_write "$version" 1 "$(jq '.files | length' "$package_dir/package-manifest.json")" "$(jq -r '.signed.package.size' "$manifest")" || :
+        vu_last_apply_write "$version" 1 "$(jq '.files | length' "$package_dir/package-manifest.json")" "$(($(jq -r '.signed.package.size' "$manifest")+${VU_CORE_STAGE_FETCHED_BYTES:-0}))" || :
     fi
     vu_log INFO "Update $version committed"
     # The Panel's web server takes the settings the update brought (new page
@@ -779,6 +782,7 @@ else
     package_dir=$VU_PACKAGE_DIR
     method_used=full
 fi
+vu_core_stage "$manifest" "$package_dir" || vu_die "$VU_VERIFY_ERROR" "Routing core native delivery unavailable or unverified; runtime unchanged"
 print_plan "$manifest" "$package_dir"
 
 case "$command" in

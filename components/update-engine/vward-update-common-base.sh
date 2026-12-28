@@ -55,7 +55,9 @@ routine_max_delay_seconds=86400
 update_method=full
 # This engine's own version: a manifest may ask for a newer one (min_updater_version),
 # and a signed manifest carrying a newer engine makes it update itself.
-VU_ENGINE_VERSION=2.0.16
+VU_ENGINE_VERSION=2.0.17
+VU_CORE_DELIVERY_ENGINE_FLOOR=2.0.17
+VU_CORE_STAGE_TARGET=/opt/share/vward/core/vward-core.release-candidate
 # Signed releases with the legacy-DNS migration require this engine floor.
 VU_DNS_MIGRATION_ENGINE_FLOOR=2.0.15
 minimum_updater_version=$VU_ENGINE_VERSION
@@ -992,6 +994,7 @@ vu_safe_target() {
     target=$1
     case "$target" in *../*|*/..|*/./*|*//* ) return 1 ;; esac
     case "$target" in
+        /opt/share/vward/core/vward-core.release-candidate) return 0 ;;
         /opt/bin/vward-dns-media.sh|/opt/share/vward/dns-media/domains.txt) return 0 ;;
         /opt/share/vward/dns-media/vward-dns-linux-mipsle|/opt/share/vward/dns-media/vward-dns-linux-mips|/opt/share/vward/dns-media/vward-dns-linux-arm64|/opt/share/vward/dns-media/vward-dns-linux-amd64) return 0 ;;
         /opt/bin/vward-route-test.sh|/opt/bin/vward-route-reconciler.sh|/opt/bin/vward-route-hints-update.sh|/opt/bin/vward-housekeeping.sh|/opt/bin/vward-route-resolve4.sh|/opt/bin/vward-route.sh|/opt/bin/vward-route-engine.sh|/opt/bin/vward-route-discovery.sh|/opt/bin/vward-busybox-recover.sh|/opt/bin/vward-cron-supervisor.sh|/opt/bin/vward-sentinel.sh|/opt/bin/vward-sentinel-act.sh|/opt/bin/vward-off.sh|/opt/bin/vward-policy-chain.sh|/opt/bin/vward-policy-audit.sh|/opt/bin/vward-policy-reconcile.sh|/opt/bin/vward-policy-sync.sh|/opt/bin/vward-wan-guard.sh|/opt/bin/vward-wan-recovery.sh|/opt/bin/vward-tunnel-guard.sh|/opt/bin/vward-tunnel-health.sh|/opt/bin/vward-awg-engine.sh|/opt/bin/vward-vless-engine.sh|/opt/bin/vward-tunnel-quality.sh|/opt/lib/vward/vward-device-profile.sh|/opt/lib/vward/vward-runtime-admission.sh|/opt/lib/vward/vward-entware-pkg.sh|/opt/lib/vward/vward-dns-mode.sh|/opt/lib/vward/vward-vpn-engines.sh|/opt/lib/vward/vward-components-status.sh|/opt/etc/init.d/S89vward-update-recovery|/opt/etc/init.d/S90crond|/opt/etc/init.d/S91vward-route-engine|/opt/etc/init.d/S92vward-runtime|/opt/etc/init.d/S93vward-console|/opt/share/vward/console/lighttpd.conf|/opt/share/vward/console/www/index.html|/opt/share/vward/console/www/assets/vward-console.css|/opt/share/vward/console/www/assets/vward-console.js|/opt/share/vward/console/www/cgi-bin/api.cgi|/opt/bin/vward-console-config.sh|/opt/share/vward/settings-registry.json|/opt/share/vward/console/services-catalog.json|/opt/share/vward/package-map.tsv|/opt/share/vward/VERSION) return 0 ;;

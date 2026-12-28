@@ -2,6 +2,7 @@ package adaptive
 
 import (
 	"context"
+	"net"
 	"strings"
 	"time"
 )
@@ -18,12 +19,14 @@ import (
 // site). «Could not check» through the VPN counts nothing either.
 
 type ReconcileConfig struct {
-	Every      time.Duration // a name is checked again after this
-	Batch      int           // names checked per round
-	Threshold  int           // checks in a row before removal (direct opened; or neither path)
-	MinGap     time.Duration // between two counted checks
-	TunnelDev  string        // the VPN's device ("": the VPN is not checked, as before fix.39)
-	VPNControl []string      // sites that must open through the VPN for a VPN failure to count
+	RequireLocalDNS bool
+	LocalProofEpoch int64
+	Every           time.Duration // a name is checked again after this
+	Batch           int           // names checked per round
+	Threshold       int           // checks in a row before removal (direct opened; or neither path)
+	MinGap          time.Duration // between two counted checks
+	TunnelDev       string        // the VPN's device ("": the VPN is not checked, as before fix.39)
+	VPNControl      []string      // sites that must open through the VPN for a VPN failure to count
 	// DNSBlock: the sandbox «Обход блокировки по имени» (16.11.2026) also for the names in the group: one
 	// the router's DNS has no address for (whatsapp.com, gw.amnezia.org on the owner's router: in the group,
 	// yet devices get no address) is asked through the tunnel and checked through the VPN - only told
@@ -42,6 +45,33 @@ type ReconcileEvent struct {
 	Event  string // DIRECT_CONFIRM | DIRECT_FAIL | DIRECT_UNKNOWN | REMOVE | VPN_FAIL | DROP | VPN_DOWN | SANDBOX_DNS_BLOCK
 	Streak int    // direct successes in a row; for VPN_FAIL and DROP - failures of both paths
 	Why    string
+}
+
+// LocalDNSProber is deliberately separate from tunnel/public lookup.
+type LocalDNSProber interface {
+	LookupLocal(context.Context, string) ([]net.IP, error)
+}
+
+func localDNSAvailable(ips []net.IP, err error) bool {
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	v4 := false
+	for _, ip := range ips {
+		if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || ip.IsUnspecified() {
+			return false
+		}
+		if v := ip.To4(); v != nil {
+			// RFC6598 CGN and reserved Class-E / zero net are not public destinations.
+			if v[0] == 0 || v[0] >= 240 || (v[0] == 100 && v[1] >= 64 && v[1] <= 127) {
+				return false
+			}
+			v4 = true
+		} else if len(ip) != net.IPv6len || ip[0]&0xe0 != 0x20 {
+			return false
+		}
+	}
+	return v4
 }
 
 // Reconcile checks the due owned names and returns the ones to take out: REMOVE (opens
@@ -74,6 +104,36 @@ func Reconcile(ctx context.Context, o *Owned, p Prober, wanDev string, rc Reconc
 			n.Why = ntpUnchecked
 			ev = append(ev, ReconcileEvent{h, string(ProtocolUnchecked), 0, ntpUnchecked})
 			continue
+		}
+		lp, hasLocal := p.(LocalDNSProber)
+		if rc.RequireLocalDNS || hasLocal {
+			var ips []net.IP
+			var err error
+			if hasLocal {
+				ips, err = lp.LookupLocal(ctx, h)
+			}
+			if !hasLocal || !localDNSAvailable(ips, err) {
+				n.LocalDNSHold = true
+				ev = append(ev, ReconcileEvent{h, "LOCAL_DNS_HOLD", n.Streak, "local resolver unavailable or answer unverified"})
+				continue
+			}
+			// A restarted process or any unverified DNS answer invalidates old eligibility.
+			// Preserve historical counters on failure itself; start a new sequence only
+			// once the local resolver has returned usable evidence.
+			if n.LocalDNSHold || (rc.LocalProofEpoch != 0 && n.LocalProofEpoch != rc.LocalProofEpoch) {
+				n.Streak, n.LastOK, n.VPNFail, n.LastVPNFail = 0, time.Time{}, 0, time.Time{}
+			}
+			n.LocalDNSHold = false
+			n.LocalProofEpoch = rc.LocalProofEpoch
+		}
+		// Stale historical successes cannot make a fresh direct confirmation.
+		if rc.RequireLocalDNS {
+			if n.LastOK.After(now) || now.Sub(n.LastOK) > 2*rc.Every {
+				n.Streak, n.LastOK = 0, time.Time{}
+			}
+			if n.LastVPNFail.After(now) || now.Sub(n.LastVPNFail) > 2*rc.Every {
+				n.VPNFail, n.LastVPNFail = 0, time.Time{}
+			}
 		}
 		var r ProbeResult
 		if n.DNSVia != "" && n.DNSVia == rc.TunnelDev && rc.DNSBlock != nil && rc.DNSBlock() {

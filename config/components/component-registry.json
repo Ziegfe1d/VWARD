@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "platform": "VWARD Platform",
-  "platform_version": "0.2.0-rc.2.fix.40.4",
+  "platform_version": "0.2.0-rc.2.fix.40.5",
   "component_version_policy": "platform-release",
   "components": [
     {
@@ -189,6 +189,7 @@
       "update_method": "signed-package",
       "health_profile": "runtime",
       "core": true,
+      "transaction_targets": ["/opt/share/vward/core/vward-core.release-candidate"],
       "depends_on": [],
       "requires_running": [],
       "uses": [],

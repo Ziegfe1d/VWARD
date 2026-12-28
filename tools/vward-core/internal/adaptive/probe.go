@@ -34,10 +34,11 @@ type ProbeResult struct {
 
 // NetProber checks over the network. Lookup and Port are for the tests.
 type NetProber struct {
-	timeout  time.Duration
-	resolver *net.Resolver
-	Lookup   func(ctx context.Context, host string) ([]net.IP, error)
-	Port     string
+	timeout        time.Duration
+	resolver       *net.Resolver
+	localDNSTarget string
+	Lookup         func(ctx context.Context, host string) ([]net.IP, error)
+	Port           string
 	// Optional cap for maintenance probes, including received TLS framing.
 	// Foreground probes retain their existing behavior.
 	ReceiveLimit int
@@ -146,6 +147,26 @@ func NewProber(timeout time.Duration, dns string) *NetProber {
 		return np.resolver.LookupIP(ctx, "ip4", host)
 	}
 	return np
+}
+
+// ConfigureLocalDNSProof uses only the validated profile's local IPv4 resolver.
+// Invalid or absent identity remains unavailable, with no /etc/resolv.conf fallback.
+func (p *NetProber) ConfigureLocalDNSProof(address string) {
+	p.localDNSTarget = ""
+	ip := net.ParseIP(address)
+	if ip == nil || ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return
+	}
+	p.localDNSTarget = net.JoinHostPort(ip.String(), "53")
+}
+
+func (p *NetProber) LookupLocal(ctx context.Context, host string) ([]net.IP, error) {
+	if p.localDNSTarget == "" {
+		return nil, errors.New("local resolver identity unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	return localDNSLookup(ctx, p.localDNSTarget, host)
 }
 
 // Probe: one IPv4 address of host, a TCP connection to 443 through dev, a TLS handshake

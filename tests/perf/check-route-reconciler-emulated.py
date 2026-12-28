@@ -55,9 +55,16 @@ hyst.mkdir(parents=True, exist_ok=True)
 
 
 def confirmed(batch):
-    # Two direct answers already seen long ago: this run's answer is the third, the last needed.
+    # Two direct answers in this boot/resolver epoch have already been seen.
+    # The chroot mounts the host proc; the fixture profile uses 192.0.2.1.
+    try:
+        boot = (root / "proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot = ""
+    if not boot:
+        boot = next(line.split()[1] for line in (root / "proc/stat").read_text().splitlines() if line.startswith("btime "))
     for n in batch:
-        (hyst / f"{n}.state").write_text(f"HOST={n}\nDIRECT_OK_STREAK=2\nLAST_SUCCESS={int(time.time()) - 3600}\n")
+        (hyst / f"{n}.state").write_text(f"HOST={n}\nDIRECT_OK_STREAK=2\nLAST_SUCCESS={int(time.time()) - 3600}\nLOCAL_DNS_EPOCH={boot}:192.0.2.1\n")
 
 
 subprocess.run(["mount", "-t", "proc", "proc", str(root / "proc")], check=True)

@@ -49,7 +49,7 @@ import (
 	"github.com/Ziegfe1d/VWARD/tools/vward-core/internal/router"
 )
 
-const componentVersion = "0.1.1"
+const componentVersion = "0.1.2"
 
 func main() {
 	if len(os.Args) < 2 {

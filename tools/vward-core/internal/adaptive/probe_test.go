@@ -154,8 +154,35 @@ func TestProbeNoApplicationProtocol(t *testing.T) {
 	}
 	// With two earlier positive direct checks, a third alert still must not
 	// retire the existing route.
+	// Without the explicit local DNS prerequisite, the old streak must be held.
+	blocked := &Owned{Names: map[string]*Name{host: {Streak: 2}}}
+	remove, events := Reconcile(ctx, blocked, p, "lo", DefaultReconcile(), time.Now())
+	if len(remove) != 0 || len(events) != 1 || events[0].Event != "LOCAL_DNS_HOLD" || blocked.Names[host].Streak != 2 || !blocked.Names[host].LocalDNSHold {
+		t.Fatalf("unverified local DNS changed route eligibility: remove=%v events=%v", remove, events)
+	}
+	// A separate healthy, explicit local resolver provides deterministic A/AAAA
+	// proof; the HTTPS probe still uses the original loopback lookup fixture.
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if err := pc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 4096)
+		for i := 0; i < 2; i++ {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			pc.WriteTo(localAnswer(buf[:n], "healthy"), addr)
+		}
+	}()
+	p.localDNSTarget = pc.LocalAddr().String()
 	owned := &Owned{Names: map[string]*Name{host: {Streak: 2}}}
-	remove, events := Reconcile(ctx, owned, p, "lo", DefaultReconcile(), time.Now())
+	remove, events = Reconcile(ctx, owned, p, "lo", DefaultReconcile(), time.Now())
 	if len(remove) != 0 || len(events) != 1 || events[0].Event != "DIRECT_UNKNOWN" || owned.Names[host].Streak != 0 {
 		t.Errorf("TLS alert removed or confirmed an existing route: remove=%v events=%v", remove, events)
 	}

@@ -21,12 +21,14 @@ if [ "$(uname -m)" = x86_64 ]; then
         '.signed.files = [{target:$target,sha256:$digest,size:1,mode:"0755",component:"runtime"}]
          | .signed.component_candidates = $candidates' updates/dev/v2/manifest.json > "$d/valid.json"
 
+    . ./components/update-engine/vward-update-common-base.sh
     . ./components/update-engine/vward-update-delta.sh
-    vu_semver_valid() { [ -n "$1" ]; }
     max_unpacked_size=20000000
     vu_manifest_validate_v2 "$d/valid.json"
     jq 'del(.signed.component_candidates)' "$d/valid.json" > "$d/legacy.json"
     vu_manifest_validate_v2 "$d/legacy.json"
+    jq --arg floor "$VU_CORE_DELIVERY_ENGINE_FLOOR" ' .signed.min_updater_version = $floor ' "$d/valid.json" > "$d/core-missing.json"
+    if vu_manifest_validate_v2 "$d/core-missing.json"; then echo "Accepted missing routing_core at required engine floor" >&2; exit 1; fi
     # Pending state is written only after native signature/policy validation.
     pending="$d/valid.json"
     vu_pending_get() { printf '%s\n' "$expected"; }

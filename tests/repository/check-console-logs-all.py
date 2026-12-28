@@ -46,7 +46,7 @@ if got != want:
 for need in ("const LOG_VIEW = [{ id: 'all', label: 'Все' }", "{ id: 'vward', label: 'VWARD' }",
              "{ id: 'keenetic', label: 'Keenetic' }", "logTab = 'all'",
              "LOG_VIEW.map(t => '<button type=\"button\" data-log=\"'", "const info = [], merged = mergeLogs(parts, logNewest, info, want);",
-             "btn('log-copy', 'copy', 'Копировать')", "copyText(logPick(S.logs[logTab], logQuery));", "LOG_TABS.filter(t => t.id !== 'cron')", "name = 'vward-' + tab + '-' + today() + '.txt'", "logFull(tab).then(text => download(name, text || '')"):
+             "btn('log-copy', 'copy', 'Копировать')", "copyText(logPick(S.logs[logTab], logQuery));", "LOG_TABS.filter(t => t.id !== 'cron')", "name = 'vward-' + tab + '-' + today() + '.txt'", "saveLog(tab, name)"):
     if need not in JS:
         fail(f"the Panel lacks {need}")
 # Owner 2026-11-01: newest first by default (the choice kept in the browser); an entry keeps its
@@ -131,7 +131,7 @@ if all_api != [t for t in tabs if t != "cron"] or all_helper != all_api:
 for need in ("loadLog(logTab, true, true)", "else if (current === 'logs') loadLog"):
     if need in JS:
         fail(f"RED: «Журналы» still load by themselves: {need}")
-if "if (id === 'logs') { busyEnd(b); load('journal')" not in JS or "'log-clear': c => cfgSet({ op: 'journal', target: 'clear', value: c.what, confirm: 'LOG_CLEAR' }" not in JS:
+if "if (id === 'logs') { busyEnd(b); pageLoad('journal', id)" not in JS or "'log-clear': c => cfgSet({ op: 'journal', target: 'clear', value: c.what, confirm: 'LOG_CLEAR' }" not in JS:
     fail("«Журналы» open without a request; «Очистить» goes through the confirmed journal op")
 if '[ "$OP:$TARGET" != journal:clear ] || REQUIRED=LOG_CLEAR' not in API:
     fail("the API asks the confirmation for «Очистить»")
@@ -287,10 +287,10 @@ with tempfile.TemporaryDirectory() as tmp:
 _a = JS.index("else if (a === 'log-save')"); _b = JS.index("else if", _a + 10)
 if "render()" in JS[_a:_b] or "loadLog(" in JS[_a:_b]:
     raise SystemExit("CONSOLE_LOGS_ALL=FAIL: «Скачать» reloads or redraws the journal")
-if "logFull(tab)" not in JS[_a:_b] or "apiText('log', { name: tab, full: 1 })" not in JS:
+if "saveLog(tab, name)" not in JS[_a:_b] or "apiText('log', { name: tab, full: 1 })" not in JS:
     fail("«Скачать» must save the whole live journal for a legacy component tab")
-if "logFull('all').then(text => download(" not in JS or "timeline: 1, history: 1, hours: hours" not in JS:
-    fail("«Скачать оба» must download one combined file for the selected period")
+if "saveLog('all', 'keenetic-vward-'" not in JS or "timeline: 1, history: 1, hours: hours" not in JS:
+    fail("«Скачать» must download one combined file for the selected period")
 
 
 def check_keenetic_timeline():

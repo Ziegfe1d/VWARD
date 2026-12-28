@@ -290,7 +290,12 @@ with tempfile.TemporaryDirectory(prefix='vward-fix40-migration-') as td:
     # Future installed fixed engine -> a higher signed floor, via ordinary apply
     # (not explicit --engine-adopt). Exercise both original configured methods.
     # This is deliberately separate from the unchanged, exact shipped 39.31 cases.
-    nf=NEXT_ENGINE; mnew['min_updater_version']=nf
+    # This route-only historic fixture models the pre-core-delivery floor raise.
+    # The candidate is the real prospective engine (NEXT_ENGINE above), but the
+    # incumbent advertises the historical 2.0.15 floor for this test only.
+    # Signed floor >=2.0.17 requires routing_core, covered independently by
+    # check-routing-core-delivery.py and the signed release rehearsal.
+    nf='2.0.16'; mnew['min_updater_version']=nf
     (fdir/sha(common.read_bytes())).write_bytes(common.read_bytes())
     nv2=make_signed(mnew,base/'future-v2.json',key,base)
     wnew=json.loads(m1.read_text())['signed'];wnew.update(sequence=mnew['sequence'],min_updater_version=nf)
@@ -300,6 +305,9 @@ with tempfile.TemporaryDirectory(prefix='vward-fix40-migration-') as td:
         ar,ass,ac=generate_root(base,'auto-floor-'+method,old,public)
         for row in json.loads(m2.read_text())['signed']['engine']['files']:
             shutil.copy2(stage/row['name'],ass/'slots/A'/row['name'])
+        incumbent=ass/'slots/A/vward-update-common-base.sh'
+        incumbent.write_text(incumbent.read_text().replace('VU_ENGINE_VERSION='+ENGINE_VERSION,'VU_ENGINE_VERSION='+FLOOR))
+        assert 'VU_ENGINE_VERSION='+FLOOR+'\n' in incumbent.read_text()
         arst=ar/'opt/var/lib/vward/dns-pilot/auto'
         for name in ('media-owned','media-enabled'): (arst/name).unlink()
         for target in next(x for x in reg['components'] if x['id']=='runtime')['runtime_targets']:
@@ -321,7 +329,7 @@ with tempfile.TemporaryDirectory(prefix='vward-fix40-migration-') as td:
         else:
             assert result.returncode==0 and (ar/'opt/bin/vward-route.sh').read_text()=='route-fix40\n',result.stdout.decode(errors='replace')
             last=(ar/'opt/var/lib/vward/updater/last-apply.state').read_text().splitlines()
-            assert 'engine_version='+nf in last and ('schema='+('1' if method=='full' else '2')) in last and 'version='+NEW in last,last
+            assert 'engine_version='+NEXT_ENGINE in last and ('schema='+('1' if method=='full' else '2')) in last and 'version='+NEW in last,last
             assert 'installed_version='+NEW in (ar/'opt/var/lib/vward/updater/committed.state').read_text().splitlines()
             assert not (ar/'suspend-calls').exists()
             print('automatic signed floor: normal --apply completes under verified new engine, method='+method+' PASS')

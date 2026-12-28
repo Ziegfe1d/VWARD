@@ -183,7 +183,7 @@ refresh = JS[JS.index("let pendingPageDraw = null,"):JS.index("// The open journ
 startup = JS[JS.index("const initialPage = current;"):JS.rindex("restartTimer();")]
 program = r"""
 const assert = require('node:assert/strict');
-let current = 'overview', editing = false, pageBusy = null, paints = 0;
+let current = 'overview', editing = false, pageBusy = null, paints = 0, panelLocked = false;
 const S = {}, inflight = {}, ACTAT = {}, calls = [], frames = [], resolve = {};
 const DATA_FOR = () => ['route', 'listsOverview'];
 const freshResource = key => ['off', 'notes'].includes(key);
@@ -203,10 +203,12 @@ function load(key) {
 }
 """ + refresh + startup + r"""
 (async () => {
-  assert.deepEqual(calls, ['route', 'listsOverview', 'status', 'security', 'update']);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['route', 'listsOverview', 'status']);
   resolve.route();
   resolve.listsOverview();
-  await Promise.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['route', 'listsOverview', 'status', 'security', 'update']);
   assert.equal(frames.length, 1);
   frames.shift()();
   assert.equal(paints, 0);
@@ -218,7 +220,7 @@ function load(key) {
   frames.shift()();
   assert.equal(paints, 1);
   resolve.status();
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.equal(frames.length, 1);
   current = 'routes';
   frames.shift()();
@@ -237,7 +239,7 @@ overview = grab("  overview() {", "\n  },\n").replace("  overview() {", "functio
 loading = JS[JS.index("let pageBusy = null;"):JS.index("// The open journal follows")]
 program = r"""
 const assert = require('node:assert/strict');
-let current = 'overview', editing = false, cardView = 'grid', lastWan = null;
+let current = 'overview', editing = false, cardView = 'grid', lastWan = null, panelLocked = false;
 const S = {status: null, route: null, loadedAt: {}, cached: {}, errors: {}}, inflight = {}, KEY_TTL = {};
 const DATA_FOR = () => ['status', 'route'], CARD_KEY = {wan: 'status'};
 const cardOrder = ['wan'], hiddenCards = [];
@@ -260,11 +262,14 @@ const LOADERS = Object.fromEntries(['status', 'route', 'off', 'notes'].map(key =
 (async () => {
   assert.match(overview(), /card skel/);
   const first = refreshPage(true);
-  assert.deepEqual(calls, ['status', 'route', 'off', 'notes']);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['status', 'route', 'off']);
   const concurrent = load('status', true);
   assert.equal(calls.filter(k => k === 'status').length, 1);
   replies.status.done({wan: {internet: true, speed: 1000}});
   await concurrent;
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['status', 'route', 'off', 'notes']);
   assert.match(overview(), /В сети.*порт 1 Гбит\/с/);
   timers.shift()();
   assert.match(overview(), /Проверка занимает больше времени.*В сети/);

@@ -59,6 +59,7 @@ with tempfile.TemporaryDirectory(prefix='vward-floor-bridge-') as td:
     data=json.loads((repo/'tests/updater/fixtures/39.31/v2.json').read_text())['signed']
     data.update(version=new,sequence=seq,update_id='future-engine-bridge',min_updater_version=future,files_base='https://example.invalid/files/',compatibility={'min_vward':old,'max_vward':new})
     data['files']=data['files'][:1]
+    data['routing_core']=[dict(arch=a, version='0.1.2', gz_sha256='1'*64, gz_size=1, raw_sha256='2'*64, raw_size=1) for a in ('arm64','mips','mipsle')]
     data['engine']['version']=future
     for row in data['engine']['files']:
         name=row['name'];stage(root,name);raw=(root/name).read_bytes()

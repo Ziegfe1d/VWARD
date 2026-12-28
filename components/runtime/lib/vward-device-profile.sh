@@ -870,16 +870,46 @@ _vward_kpart_strict_jq()
         dnsproxy) printf '%s' '
             def alnum: (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
             def token: type=="string" and length>0 and length<=64 and all(explode[];alnum or .==46 or .==95 or .==58 or .==45);
-            type=="object" and has("route") and (has("error")|not) and (has("message")|not) and (has("status")|not) and
+            type=="object" and has("route") and (has("error")|not) and (has("message")|not) and (has("status")|not) and (has("code")|not) and
             (.["route"] | (if type=="array" then . elif type=="object" then [.] else error("shape") end)
               | length<=256 and all(.[]; type=="object" and
-                (keys|all(.[];IN("object-group","group","name","interface","target","gateway","auto","reject"))) and
+                (keys|all(.[];IN("object-group","group","name","interface","target","gateway","auto","reject","index","comment"))) and
+                ((has("index")|not) or (.index|type)=="string" and (.index|length==32 and all(explode[]; (.>=48 and .<=57) or (.>=65 and .<=70) or (.>=97 and .<=102)))) and
+                ((has("comment")|not) or (.comment|type)=="string" and .comment=="") and
                 ([. as $x | ["object-group","group","name"][] | select(. as $key | $x|has($key))]|length)==1 and
                 ([. as $x | ["interface","target","gateway"][] | select(. as $key | $x|has($key))]|length)==1 and
                 (.["object-group"] // .group // .name | token) and (.interface // .target // .gateway | token) and
-                ((has("auto")|not) or (.auto|type)=="boolean") and ((has("reject")|not) or (.reject|type)=="boolean")))' ;;
+                ((has("auto")|not) or (.auto|type)=="boolean") and ((has("reject")|not) or (.reject|type)=="boolean"))
+              and ([.[]|select(has("index"))|.index|ascii_downcase] | length== (unique|length))
+              and (group_by( (.["object-group"] // .group // .name)|ascii_downcase ) |
+                all(.[]; length==1 or all(.[]; (has("index") or has("comment"))|not))))' ;;
         *) return 1 ;;
     esac
+}
+
+# Validate uniqueness and one complete root using jq's raw path stream.
+# Bound the work; on malformed, duplicate or oversized responses fail closed.
+_vward_kpart_dnsproxy_unique()
+{
+    "$1" --stream -ne '
+        reduce inputs as $e ({seen:{},active:[],roots:0,n:0};
+            .n+=1 | if .n>8192 or ($e[0]|length)>64 then error("limit") else . end
+            | $e[0] as $p
+            | if ($e|length)==2 then
+                if ($p|length)==0 then .roots+=1 | .active=[]
+                else .active as $a
+                | reduce range(1;($p|length)+1) as $i (.;
+                    ($p[:$i]) as $key
+                    | if $key==$a[:$i] and ($a|length)>=$i then .
+                      elif .seen[($key|tojson)] then error("duplicate")
+                      else .seen[($key|tojson)]=true end)
+                | .active=$p[:-1]
+                end
+              elif ($e|length)==1 then
+                if ($p|length)==1 then .roots+=1 | .active=[]
+                else .active=$p[:-2] end
+              else error("shape") end)
+        | .roots==1' >/dev/null 2>&1
 }
 
 # _vward_kpart_narrow PART: the part through its RCI subtree (lines as running-config), or 1.
@@ -891,6 +921,9 @@ _vward_kpart_narrow()
     # The answer first: a failed or empty read is no part (never an empty part with success).
     _vkn_raw=$(vward_rci_get "$_vkn_p" 15) && [ -n "$_vkn_raw" ] || { _vkn_raw=; return 1; }
     if [ "${2:-}" = strict ]; then
+        if [ "$1" = dnsproxy ]; then
+            printf '%s\n' "$_vkn_raw" | _vward_kpart_dnsproxy_unique "$_vkn_jq" || { _vkn_raw=; return 1; }
+        fi
         printf '%s\n' "$_vkn_raw" | "$_vkn_jq" -e "$(_vward_kpart_strict_jq "$1")" >/dev/null 2>&1 || { _vkn_raw=; return 1; }
     fi
     _vkn_filter=$(_vward_kpart_jq "$1") || return 1
