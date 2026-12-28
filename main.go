@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -41,7 +41,7 @@ type configuration struct {
 }
 
 func defaults() configuration {
-	return configuration{Country: "FI", WAN: "eth3", LAN: "br0", RouterDNS: "192.168.1.1", Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "AdaptiveAuto", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
+	return configuration{Country: "FI", WAN: "eth3", LAN: "br0", RouterDNS: "192.168.1.1", Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "Auto_Domains", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
 }
 func configPath() string {
 	if x := os.Getenv("VWARD_CONFIG"); x != "" {
@@ -440,7 +440,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD 1.0.0: setup | start | stop | status | countries | country FI | next | version")
+		fmt.Println("VWARD 1.0.1: setup | start | stop | status | countries | country FI | next | version")
 		return
 	}
 	cmd := os.Args[1]

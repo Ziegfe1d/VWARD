@@ -102,12 +102,12 @@ func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 	if n.ID == "" || n.Host == "" || n.Port < 1 || tun == "" || wan == "" {
 		return nil, errors.New("неполный профиль")
 	}
-	user := map[string]any{"id": n.ID, "encryption": "none"}
+	settings := map[string]any{"address": n.Host, "port": n.Port, "id": n.ID, "encryption": "none"}
 	if x := q.Get("encryption"); x != "" {
-		user["encryption"] = x
+		settings["encryption"] = x
 	}
 	if x := q.Get("flow"); x != "" {
-		user["flow"] = x
+		settings["flow"] = x
 	}
 	stream := map[string]any{"network": typ, "security": sec, "sockopt": map[string]any{"interface": wan}}
 	switch sec {
@@ -179,6 +179,6 @@ func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 		return nil, fmt.Errorf("неподдерживаемый тип VLESS %s", typ)
 	}
 	in := []any{map[string]any{"tag": "tun", "port": 0, "protocol": "tun", "settings": map[string]any{"name": tun, "mtu": 1400}}, map[string]any{"tag": "probe", "listen": "127.0.0.1", "port": port, "protocol": "http", "settings": map[string]any{}}}
-	out := map[string]any{"tag": "vpn", "protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{"address": n.Host, "port": n.Port, "users": []any{user}}}}, "streamSettings": stream}
+	out := map[string]any{"tag": "vpn", "protocol": "vless", "settings": settings, "streamSettings": stream}
 	return json.MarshalIndent(map[string]any{"log": map[string]any{"loglevel": "warning"}, "inbounds": in, "outbounds": []any{out}}, "", "  ")
 }

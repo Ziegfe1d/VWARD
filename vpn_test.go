@@ -36,6 +36,10 @@ func TestSubscription(t *testing.T) {
 		if len(outs) != 1 || outs[0].(map[string]any)["protocol"] != "vless" {
 			t.Fatal("unexpected direct fallback")
 		}
+		settings := outs[0].(map[string]any)["settings"].(map[string]any)
+		if settings["address"] != nodes[0].Host || settings["port"] != float64(nodes[0].Port) || settings["id"] != nodes[0].ID || settings["encryption"] != "none" || settings["flow"] != "xtls-rprx-vision" || settings["vnext"] != nil || settings["users"] != nil {
+			t.Fatal("VLESS outbound must use flat Xray settings")
+		}
 		sock := outs[0].(map[string]any)["streamSettings"].(map[string]any)["sockopt"].(map[string]any)
 		if sock["interface"] != "eth3" {
 			t.Fatal("VPN control path not bound")

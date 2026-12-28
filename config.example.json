@@ -6,7 +6,7 @@
   "router_dns": "192.168.1.1",
   "tunnel": "opkgtun0",
   "native_tunnel": "OpkgTun0",
-  "auto_group": "AdaptiveAuto",
+  "auto_group": "Auto_Domains",
   "xray": "/opt/bin/xray",
   "ndmc": "/bin/ndmc",
   "check_seconds": 30,
