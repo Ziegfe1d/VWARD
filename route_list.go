@@ -204,7 +204,29 @@ func removeRouteCommand(g *fqdnList) (string, error) {
 	if g.RouteArgs == "" || !safeGroup(g.ID) {
 		return "", errors.New("маршрут не найден")
 	}
-	return "dns-proxy no route object-group " + g.ID, nil
+	base := "dns-proxy no route object-group " + g.ID
+	var fields []string
+	for _, v := range strings.Fields(g.RouteArgs) {
+		if v != "auto" && v != "reject" {
+			fields = append(fields, v)
+		}
+	}
+	// Viva KN-1913 actually rejects the group-only form for interface routes.
+	// For gateway+interface remove by interface, never pass the gateway to no route.
+	if len(fields) == 1 {
+		if safeGroup(fields[0]) {
+			return base + " " + fields[0], nil
+		}
+		if _, e := netip.ParseAddr(fields[0]); e == nil {
+			return base, nil
+		}
+	}
+	if len(fields) == 2 {
+		if _, e := netip.ParseAddr(fields[0]); e == nil && safeGroup(fields[1]) {
+			return base + " " + fields[1], nil
+		}
+	}
+	return "", errors.New("неизвестная форма маршрута")
 }
 func nativeItemPrefix(s string) (netip.Prefix, bool) {
 	if p, e := netip.ParsePrefix(s); e == nil {

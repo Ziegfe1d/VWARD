@@ -114,7 +114,7 @@ func (f *listFixture) command(_ context.Context, s string) (string, error) {
 		return "OK", nil
 	}
 	if len(a) >= 5 && strings.Join(a[:4], " ") == "dns-proxy no route object-group" {
-		if len(a) > 6 {
+		if len(a) != 6 {
 			return "", fmt.Errorf("invalid detach grammar")
 		}
 		if len(a) == 6 && strings.Contains(a[5], ".") {
@@ -262,13 +262,13 @@ func TestListLockOneWriter(t *testing.T) {
 	}
 	b.Close()
 }
-func TestGatewayRouteDetachUsesGroupOnly(t *testing.T) {
+func TestGatewayRouteDetachUsesInterface(t *testing.T) {
 	f := fixture()
 	g := f.groups["System"]
 	g.Target = "192.0.2.1"
 	g.RouteArgs = "192.0.2.1 ISP auto reject"
 	okList(t, f, "route", "System", "none")
-	if !slices.Contains(f.commands, "dns-proxy no route object-group System") {
+	if !slices.Contains(f.commands, "dns-proxy no route object-group System ISP") {
 		t.Fatal("wrong gateway detach syntax")
 	}
 }
