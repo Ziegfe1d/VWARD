@@ -3,7 +3,7 @@
 import base64, gzip, hashlib, json, os, pathlib, subprocess, tempfile
 P=pathlib.Path; repo=P(__file__).resolve().parents[2]; engine=repo/'components/update-engine'
 def digest(b):return hashlib.sha256(b).hexdigest()
-raw=b'#!/bin/sh\nprintf "vward-core 0.1.2 linux/mipsle\\n"\n'; gz=gzip.compress(raw,mtime=0); pin=digest(raw); stage='/opt/share/vward/core/vward-core.release-candidate'
+raw=b'#!/bin/sh\nprintf "vward-core 0.1.2 linux/mipsle write=selftest,adaptive,list\\n"\n'; gz=gzip.compress(raw,mtime=0); pin=digest(raw); stage='/opt/share/vward/core/vward-core.release-candidate'
 with tempfile.TemporaryDirectory() as td:
  d=P(td);root=d/'root';pkg=d/'transaction/package'; (pkg/'files/opt/etc/init.d').mkdir(parents=True); f=pkg/'files/opt/etc/init.d/S91vward-route-engine'; f.write_text('CORE_PIN_VERSION=0.1.2\n        mipsle) echo '+pin+' ;;\n');f.chmod(0o755)
  old=root/'opt/share/vward/core/vward-core';old.parent.mkdir(parents=True);old.write_bytes(b'old');old.chmod(0o755);(root/'opt/var/cache/vward/updater').mkdir(parents=True)
@@ -45,6 +45,15 @@ rm "$VU_ROOT_PREFIX$VU_CORE_STAGE_TARGET"
  e=dict(os.environ,ENGINE=str(engine),VWARD_ROOT_PREFIX=str(root),VWARD_TEST_CORE_ARCH='mipsle',VWARD_TEST_FILES_DIR=str(d/'assets'),MANIFEST=str(d/'manifest'),PKG=str(pkg))
  pre=script.split('manifest=sentinel',1)[0]+'manifest=sentinel\nvu_core_stage "$MANIFEST" "$PKG"\n'
  asset=d/'assets'/digest(gz); installed=root/stage.lstrip('/')
+ # Version output is the native Go CLI contract (main.go/version_test.go),
+ # not a prefix: reject missing capability, foreign arch/version or surplus.
+ probe=d/'probe'; out=d/'report'
+ version_script=script.split('manifest=sentinel',1)[0]+'vu_core_version_check "$PROBE" mipsle 0.1.2 "$REPORT"\n'
+ for report,valid in [('vward-core 0.1.2 linux/mipsle write=selftest,adaptive,list',True),('vward-core 0.1.2 linux/mipsle',False),('vward-core 0.1.2 linux/mips write=selftest,adaptive,list',False),('vward-core 0.1.3 linux/mipsle write=selftest,adaptive,list',False),('vward-core 0.1.2 linux/mipsle write=selftest,adaptive,list foreign',False)]:
+    probe.write_text('#!/bin/sh\nprintf "%s\\n" '+repr(report)+'\n');probe.chmod(0o755)
+    q=subprocess.run(['sh','-c',version_script],env=dict(e,PROBE=str(probe),REPORT=str(out)),timeout=20)
+    assert (q.returncode==0)==valid,(report,q.returncode)
+ print('CORE_VERSION_CONTRACT=PASS exact native capability, arch, version and surplus refusal')
  for fault in ('missing_asset','wrong_bytes','stage_symlink','stage_hardlink','wrong_s91'):
     if fault=='missing_asset': asset.unlink()
     elif fault=='wrong_bytes': asset.write_bytes(b'wrong')

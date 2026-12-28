@@ -31,7 +31,7 @@ PY
     # Mandatory when the release gate supplies emulators. Local unsigned
     # rehearsal can still verify ELF/pin; router always executes native version.
     if command -v "$emulator" >/dev/null 2>&1; then
-        [ "$(timeout 8 "$emulator" "$work/core" version)" = "vward-core $version linux/$arch" ] || exit 1
+        [ "$(timeout 8 "$emulator" "$work/core" version)" = "vward-core $version linux/$arch write=selftest,adaptive,list" ] || exit 1
     elif [ "${VWARD_RELEASE_REQUIRE_CORE_EMULATORS:-0}" = 1 ]; then exit 1; fi
     cp "$src" "$store/$gz_sha"
     [ "$(sha256sum "$store/$gz_sha" | awk '{print $1}')" = "$gz_sha" ] || exit 1

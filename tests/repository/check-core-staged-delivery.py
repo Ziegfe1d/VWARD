@@ -4,7 +4,7 @@ import hashlib, os, pathlib, subprocess, tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 s=(ROOT/'components/runtime/init.d/S91vward-route-engine').read_text()
 code=s[s.index('core_file_sum()\n'):s.index('core_fetch_marker()\n')]
-old=b'#!/bin/sh\n: old\n'; new=b'#!/bin/sh\nprintf "vward-core 0.1.2 linux/mipsle\\n"\n'
+old=b'#!/bin/sh\n: old\n'; new=b'#!/bin/sh\nprintf "vward-core 0.1.2 linux/mipsle write=selftest,adaptive,list\\n"\n'
 pin=hashlib.sha256(new).hexdigest()
 for mode in ('valid','bad','symlink','foreign-mode','missing'):
     with tempfile.TemporaryDirectory() as td:

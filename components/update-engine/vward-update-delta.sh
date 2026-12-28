@@ -206,7 +206,7 @@ vu_core_version_check() (
         set -- "$cvc_file" version
     fi
     ( ulimit -f 1 && exec timeout -s KILL 5 "$@" ) > "$cvc_out" 2>/dev/null || exit 1
-    [ "$(cat "$cvc_out")" = "vward-core $cvc_version linux/$cvc_arch" ]
+    [ "$(cat "$cvc_out")" = "vward-core $cvc_version linux/$cvc_arch write=selftest,adaptive,list" ]
 )
 
 # Called after normal signed archive/per-file validation, before admission or
