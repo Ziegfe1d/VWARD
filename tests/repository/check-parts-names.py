@@ -96,7 +96,10 @@ function t(media,auto,want,mod=()=>{}) {
 }
 t('ready','ready','ok|Работает');t('ready','off','ok|Работает');
 t('off','idle','off|Установлен');t('ready',null,'warn|Не подтверждён');
-t('ready','resolver_unavailable','crit|Не работает');t('off','recovering','warn|Не подтверждён');
+t('ready','resolver_unavailable','crit|Не отвечает');t('off','recovering','warn|Восстановление');
+t('recovering','ready','warn|Восстановление');t('ready','recovery_required','warn|Восстановление');
+t('resolver_unavailable','recovering','crit|Не отвечает');
+t('resolver_unavailable','ready','off|Установлен',()=>S.cached.route=1);
 t('ready','ready','off|Установлен',()=>S.cached.route=1);
 t('ready','ready','off|Установлен',()=>S.errors.route='timeout');
 t('ready','ready','off|Установлен',()=>S.loadedAt.route=1);
@@ -107,5 +110,5 @@ console.log(JSON.stringify(cases));
 rows=json.loads(subprocess.run(["node","-e",prog],capture_output=True,check=True,text=True).stdout)
 if any(actual != wanted for actual,wanted in rows):
     raise SystemExit(f"DNS status evidence: {rows}")
-print("PARTS_NAMES=PASS (11 DNS status states)")
+print("PARTS_NAMES=PASS (15 DNS status states)")
 
