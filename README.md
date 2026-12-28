@@ -1,131 +1,25 @@
-# VWARD
+# VWARD 1.0.0 — предварительная сборка
 
-**VWARD** - единая локальная платформа для маршрутизации, контроля VPN и WAN,
-автоматического восстановления, диагностики и безопасных обновлений на роутерах
-Keenetic с Entware.
+Три модуля в одном Go-бинарнике: VPN (VLESS-подписка и смена серверов одной страны), Route (штатные FQDN-списки Keenetic), Domains (пассивный DNS и сравнение HTTPS ISP/VPN). Xray — внешний движок, требуется версия с TUN inbound (26.1.23 или новее с совместимым CLI/форматом). Свой DNS и веб-панель отсутствуют.
 
-Версия исходников: **0.2.0-rc.2.fix.40.5** (проверка локального DNS, совместимость автоподбора и достоверная диагностика панели).
-RC1 → RC2 → RP1 → RP2 → RETAIL, см. [`docs/RELEASE_0.2.0.md`](docs/RELEASE_0.2.0.md).
-Это ещё не стабильный релиз.
+## Чистая установка — не устанавливать поверх старого VWARD
 
-В `fix.39.10` VWARD повторно сверяет правила DNS через VPN после изменения
-рабочего DNS-файла Keenetic. Панель VWARD и общая выгрузка отмечают
-прерванную проверку IP-категорий.
+Старая версия и реальные настройки Keenetic не затронуты. Перед первым реальным запуском потребуется однократно согласовать переход: текущий Xray/старые службы должны быть остановлены, существующий OpkgTun0 и списки сохранены. Запуск двух Xray на одном TUN запрещён по смыслу интерфейса. Штатный список AdaptiveAuto должен иметь DNS-маршрут на OpkgTun0; RU-сегмент создаётся отдельно через CLI. Конфигурация `config.example.json` — пример, не содержит настоящей подписки. После форматирования и штатной установки Entware, комплект содержит оба бинарника: `vward` и официальный неизменённый Xray 26.12.22 MIPSLE softfloat. `sh install.sh` устанавливает их и запрашивает подписку/код страны в терминале, сохраняет `/opt/etc/vward-v1/config.json` и ставит init `S95vward1`, но не запускает сетевые изменения. Нативный интерфейс статически задан пользователем и не пересоздаётся.
 
-В `fix.39.9` Панель VWARD показывает в журнале и выгрузке восстановление
-правил DNS через VPN и ход проверки IP-категорий.
+## Использование
 
-В `fix.39.8` автоматический перезапуск Xray по повторному таймауту требует
-проверки второго адреса через тот же туннель. Журнал показывает причину попытки.
+`vward setup`, `vward start`, `vward stop`, `vward status`, `vward countries`, `vward country FI`, `vward next`.
+Действующие серверы выбираются из подписки по региональному флагу и известному префиксу страны. Текущий сервер сохраняется до недоступности; следующий только из той же страны. Переход на другого серверa перезапускает собственный Xray и сохраняет имя TUN; старые TCP-соединения могут оборваться. DNS-автоподбор наблюдает обычные UDP/53 запросы по выбранному LAN-интерфейсу, не перехватывает и не заменяет штатный DNS. Автоподбор не видит частный DoH клиентов и TCP DNS. Внешние проверки HTTPS без куки или пользовательских данных. Ссылку подписки и сгенерированный Xray JSON храним локально. 
 
-В исправлении `fix.39.7` автоподбор больше не считает чужой TLS-сертификат
-подтверждением прямого доступа и не удаляет из-за этого домены из VPN.
+## Что проверено
 
-VWARD работает на самом роутере и объединяет несколько согласованных компонентов.
-Часть компонентов наблюдает за сетью, часть может менять маршрутизацию, WireGuard или
-WAN. Перенос на другой роутер требует проверки локальных имён интерфейсов, адресов и
-политик - копировать файлы в `/opt` вслепую нельзя.
+Go 1.25.1: базовые unit-тесты проходят; Linux amd64 executable `version`/`help`; MIPSLE O32 softfloat static ELF построен. В облачной песочнице полноценный CLI smoke заблокирован запретом AF_UNIX (`operation not permitted`), реальный Xray и Keenetic не подключены. Это **не подтверждённая к установке финальная сборка**, а первый самостоятельный исходник и бинарник. Нужен аккуратный переход с существующего VWARD на роутере, не сегодня.
 
-## Компоненты
-
-| Компонент | Назначение |
-|---|---|
-| VWARD Platform Core | Версия платформы и общая модель компонентов |
-| VWARD Route Engine | Адаптивная маршрутизация по DNS-активности |
-| VWARD Route Reconciler | Периодическая сверка адаптивных маршрутов |
-| VWARD Route Tools | Диагностика и инструменты маршрутизации |
-| VWARD Tunnel Guard | Контроль WireGuard и fail-open защита |
-| VWARD WAN Guard | Диагностика и ступенчатое восстановление WAN |
-| VWARD Wi-Fi Client Guard | Анализ стабильности Wi-Fi клиентов и безопасные рекомендации по диапазону |
-| VWARD Policy Sync | Сверка доменных и сетевых политик VPN |
-| VWARD Runtime | Cron, init-скрипты и фоновые процессы |
-| Панель VWARD | Локальная веб-панель, журналы и безопасные настройки |
-| VWARD Update Engine | Подписанные компонентные обновления и rollback |
-| VWARD Ads & Privacy Guard | Защита от рекламы и трекинга |
-
-Канонические ID, названия, зависимости и runtime-targets заданы в
-[`config/components/component-registry.json`](config/components/component-registry.json).
-Runtime-файлы, init-скрипты и управляемые пути используют каноническое пространство
-имён VWARD без переходных aliases и wrappers. Сводка унификации:
-[`docs/NAMING_MIGRATION.md`](docs/NAMING_MIGRATION.md).
-
-## Поддерживаемая среда
-
-- KeeneticOS с `ndmc` и локальным RCI;
-- Entware на USB-накопителе, смонтированном как `/opt`;
-- POSIX `sh`/BusyBox и [зависимости VWARD](docs/DEPENDENCIES.md);
-- локальный доступ к Панели VWARD через LAN.
-
-Production-профиль проверен на Keenetic автора; установка на чистый роутер проверена
-на эмуляторе.
-
-## Установка
-
-Нужны: Keenetic с KeeneticOS 5.0 или новее (на 3.x и 4.x VWARD не ставится), флешка с Entware и VPN-подключение в Keenetic.
-Подготовка роутера и Entware - в [`docs/INSTALL.md`](docs/INSTALL.md). Затем по SSH:
-
+Команда сборки:
 ```sh
-opkg update && opkg install curl && curl -fsSL https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/install.sh -o /tmp/vward-install.sh && sh /tmp/vward-install.sh
+CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -buildvcs=false -trimpath -ldflags='-s -w' -o vward-linux-mipsle .
 ```
 
-Одна строка; если оборвалась на скачивании - повторите её.
-
-Полный путь, команды проверки, recovery и удаление: [`docs/INSTALL.md`](docs/INSTALL.md).
-Карта source → runtime: [`docs/INSTALLATION_MAP.md`](docs/INSTALLATION_MAP.md).
-
-## Параметры конкретного роутера
-
-Параметры LAN, DNS, WAN, VPN, policy group и порта Панели VWARD сведены в единый
-`/opt/etc/vward/device.conf`. Пустые сетевые значения безопасно обнаруживаются;
-при нескольких кандидатах VWARD останавливается и требует явной настройки. Перед
-установкой проверьте профиль по [`docs/INSTALLATION_MAP.md`](docs/INSTALLATION_MAP.md).
-
-## Обновления
-
-VWARD Update Engine получает подписанный Ed25519 manifest и устанавливает только
-разрешённые цели из компонентного пакета. Используются staging, backup, health-check,
-атомарная активация слота и rollback. Механизм прошёл live-router
-apply/rollback/service-resume acceptance на целевом устройстве.
-
-Не клонируйте Git-репозиторий прямо в `/opt` и не заменяйте им локальную конфигурацию.
-См. [`docs/UPDATER_ARCHITECTURE.md`](docs/UPDATER_ARCHITECTURE.md),
-[`docs/UPDATE_POLICY.md`](docs/UPDATE_POLICY.md) и
-[`docs/UPDATE_RECOVERY.md`](docs/UPDATE_RECOVERY.md).
-
-## Что не публикуется
-
-- приватные и preshared-ключи WireGuard, пароли, токены и signing private key;
-- router/self-test dumps, персональные DNS/query-журналы и локальные политики;
-- `/opt/etc`, `/opt/var/lib`, `/opt/var/log`, PID/lock-файлы и backup-копии;
-- сгенерированный `hints.conf`.
-
-Подробнее: [`docs/SOURCE_CLASSIFICATION.md`](docs/SOURCE_CLASSIFICATION.md) и
-[`SECURITY.md`](SECURITY.md).
-
-## Структура
-
-- `components/` - исходники компонентов;
-- `config/` - схемы, примеры конфигурации и управляемый cron;
-- `web/` - Панель VWARD, CGI API и lighttpd;
-- `updates/` - подписанные каналы обновлений и опубликованные пакеты;
-- `tests/` - симуляции VWARD Update Engine;
-- `docs/` - установка, архитектура, эксплуатация и recovery.
-
-## Документация
-
-- [Установка, проверка, восстановление и удаление](docs/INSTALL.md)
-- [Архитектура](docs/ARCHITECTURE.md)
-- [Модель компонентов](docs/COMPONENT_MODEL.md)
-- [Карта установки](docs/INSTALLATION_MAP.md)
-- [Зависимости](docs/DEPENDENCIES.md)
-- [Миграция названий](docs/NAMING_MIGRATION.md)
-- [Панель VWARD и безопасные настройки](docs/PANEL.md)
-- [Политика обновлений](docs/UPDATE_POLICY.md)
-- [Безопасность обновлений](docs/UPDATE_SECURITY.md)
-- [Идентификация и восстановление ключа подписи](docs/SIGNING_KEY_RECOVERY.md)
-- [Политика веток и версий](docs/BRANCH_POLICY.md)
-- [План: что дальше](docs/ROADMAP.md)
-
-## Лицензия
-
-MIT. См. [`LICENSE`](LICENSE).
+## Xray
+Официальный релиз: https://github.com/XTLS/Xray-core/releases/tag/v26.12.22
+Исходный архив Xray-linux-mips32le.zip SHA256 006762e64a6d99670d2d60b2fd5533d0fb9db5ba8044ba4e738873c42ce64429; из него без изменения извлечён xray_softfloat (SHA256 в SHA256SUMS). GeoIP/GeoSite не включены: конфиг VWARD не обращается к ним. Лицензия Xray прилагается. Новый бинарник VWARD статически пересобран после добавления setup. `install.sh` проверен синтаксически, не запускался ни на реальном роутере, ни в файловой системе Entware.

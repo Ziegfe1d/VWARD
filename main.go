@@ -1,0 +1,511 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const version = "1.0.0"
+
+type configuration struct {
+	Subscription  string `json:"subscription"`
+	Country       string `json:"country"`
+	WAN           string `json:"wan"`
+	LAN           string `json:"lan"`
+	RouterDNS     string `json:"router_dns"`
+	Tunnel        string `json:"tunnel"`
+	NativeTunnel  string `json:"native_tunnel"`
+	AutoGroup     string `json:"auto_group"`
+	Xray          string `json:"xray"`
+	NDMC          string `json:"ndmc"`
+	Runtime       string `json:"runtime"`
+	Log           string `json:"log"`
+	ProbePort     int    `json:"probe_port"`
+	CheckSeconds  int    `json:"check_seconds"`
+	DomainSeconds int    `json:"domain_seconds"`
+	HealthURL     string `json:"health_url"`
+}
+
+func defaults() configuration {
+	return configuration{Country: "FI", WAN: "eth3", LAN: "br0", RouterDNS: "192.168.1.1", Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "AdaptiveAuto", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
+}
+func configPath() string {
+	if x := os.Getenv("VWARD_CONFIG"); x != "" {
+		return x
+	}
+	return "/opt/etc/vward-v1/config.json"
+}
+func loadConfig() (configuration, error) {
+	c := defaults()
+	b, e := os.ReadFile(configPath())
+	if e != nil {
+		return c, e
+	}
+	if e = json.Unmarshal(b, &c); e != nil {
+		return c, e
+	}
+	c.Country = strings.ToUpper(c.Country)
+	if c.Subscription == "" || c.CheckSeconds < 5 || c.DomainSeconds < 1 || c.ProbePort < 1024 || c.ProbePort > 65535 || net.ParseIP(c.RouterDNS) == nil || !safeGroup(c.AutoGroup) {
+		return c, errors.New("неполная конфигурация")
+	}
+	return c, nil
+}
+func saveConfig(c configuration) error {
+	b, e := json.MarshalIndent(c, "", "  ")
+	if e != nil {
+		return e
+	}
+	f, e := os.CreateTemp(filepath.Dir(configPath()), ".vward-config-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if _, e = f.Write(b); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Close(); e != nil {
+		return e
+	}
+	return os.Rename(f.Name(), configPath())
+}
+func socketPath(c configuration) string { return filepath.Join(c.Runtime, "control.sock") }
+func request(c configuration, command string) (string, error) {
+	x, e := net.DialTimeout("unix", socketPath(c), time.Second)
+	if e != nil {
+		return "", e
+	}
+	defer x.Close()
+	x.SetDeadline(time.Now().Add(20 * time.Second))
+	fmt.Fprintln(x, command)
+	s, e := bufio.NewReader(x).ReadString('\n')
+	return strings.TrimSpace(s), e
+}
+func countryList(nodes []node) string {
+	m := map[string]int{}
+	for _, n := range nodes {
+		if n.Country != "" {
+			m[n.Country]++
+		}
+	}
+	var l []string
+	for k, n := range m {
+		l = append(l, fmt.Sprintf("%s:%d", k, n))
+	}
+	sort.Strings(l)
+	return strings.Join(l, " ")
+}
+
+type process struct {
+	cmd  *exec.Cmd
+	done chan error
+}
+
+func (p *process) stop() {
+	if p.cmd == nil {
+		return
+	}
+	select {
+	case <-p.done:
+	default:
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-p.done:
+		case <-time.After(3 * time.Second):
+			_ = p.cmd.Process.Kill()
+			<-p.done
+		}
+	}
+	p.cmd = nil
+}
+func (p *process) launch(c configuration, n node) error {
+	p.stop()
+	b, e := xrayConfig(n, c.Tunnel, c.WAN, c.ProbePort)
+	if e != nil {
+		return e
+	}
+	f := filepath.Join(c.Runtime, "xray.json")
+	if e = os.WriteFile(f, b, 0600); e != nil {
+		return e
+	}
+	p.cmd = exec.Command(c.Xray, "run", "-c", f)
+	p.cmd.Stdout = os.Stdout
+	p.cmd.Stderr = os.Stderr
+	if e = p.cmd.Start(); e != nil {
+		p.cmd = nil
+		return e
+	}
+	p.done = make(chan error, 1)
+	go func(cmd *exec.Cmd, done chan error) { done <- cmd.Wait() }(p.cmd, p.done)
+	return nil
+}
+func (p *process) alive() bool {
+	if p.cmd == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		p.cmd = nil
+		return false
+	default:
+		return true
+	}
+}
+
+type req struct {
+	command string
+	reply   chan string
+	ack     chan struct{}
+}
+
+func control(ctx context.Context, l net.Listener, q chan<- req) {
+	for {
+		c, e := l.Accept()
+		if e != nil {
+			return
+		}
+		c.SetDeadline(time.Now().Add(20 * time.Second))
+		line, e := bufio.NewReader(c).ReadString('\n')
+		if e != nil {
+			c.Close()
+			continue
+		}
+		r := req{strings.TrimSpace(line), make(chan string, 1), make(chan struct{})}
+		select {
+		case q <- r:
+			select {
+			case m := <-r.reply:
+				fmt.Fprintln(c, m)
+				close(r.ack)
+			case <-ctx.Done():
+			case <-time.After(19 * time.Second):
+			}
+		case <-ctx.Done():
+		}
+		c.Close()
+	}
+}
+func run(c configuration) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
+	if e := os.MkdirAll(c.Runtime, 0700); e != nil {
+		return e
+	}
+	lock, e := os.OpenFile(filepath.Join(c.Runtime, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		return errors.New("VWARD уже запущен")
+	}
+	_ = os.Remove(socketPath(c))
+	l, e := net.Listen("unix", socketPath(c))
+	if e != nil {
+		return e
+	}
+	defer l.Close()
+	defer os.Remove(socketPath(c))
+	_ = os.Chmod(socketPath(c), 0600)
+	requests := make(chan req)
+	go control(ctx, l, requests)
+	domains := make(chan string, 128)
+	go func() {
+		if e := captureDNS(ctx, c.LAN, net.ParseIP(c.RouterDNS), domains); e != nil && ctx.Err() == nil {
+			log.Print("Domains: ", e)
+		}
+	}()
+	nodes, e := downloadSubscription(ctx, c.Subscription, c.WAN)
+	if e != nil {
+		log.Print("VPN: ", e)
+	}
+	var selected []node
+	var p process
+	defer p.stop()
+	cur := -1
+	healthy := false
+	current := "нет"
+	proxy := fmt.Sprintf("http://127.0.0.1:%d", c.ProbePort)
+	direct := httpClient(c.WAN, "", 5*time.Second)
+	via := httpClient("", proxy, 5*time.Second)
+	applyCountry := func() {
+		selected = countryNodes(nodes, c.Country)
+		cur = -1
+		current = "нет"
+		healthy = false
+		p.stop()
+	}
+	applyCountry()
+	next := func() {
+		healthy = false
+		if len(selected) == 0 {
+			return
+		}
+		cur = nextIndex(len(selected), cur)
+		n := selected[cur]
+		current = n.Name
+		if current == "" {
+			current = n.Host
+		}
+		if e := p.launch(c, n); e != nil {
+			log.Print("VPN: запуск Xray не удался: ", e)
+			return
+		}
+		log.Printf("VPN: %s, %s", c.Country, current)
+	}
+	next()
+	healthTick := time.NewTicker(time.Duration(c.CheckSeconds) * time.Second)
+	defer healthTick.Stop()
+	domainTick := time.NewTicker(time.Duration(c.DomainSeconds) * time.Second)
+	defer domainTick.Stop()
+	seen := map[string]time.Time{}
+	var snap routeSnapshot
+	var snapTime time.Time
+	healthCheck := func() {
+		if len(selected) == 0 {
+			if n, e := downloadSubscription(ctx, c.Subscription, c.WAN); e == nil {
+				nodes = n
+				selected = countryNodes(nodes, c.Country)
+				cur = -1
+				next()
+			}
+			return
+		}
+		ok := p.alive() && probe(ctx, via, c.HealthURL, true)
+		if ok {
+			if !healthy {
+				log.Printf("VPN: доступен %s", current)
+			}
+			healthy = true
+		} else {
+			log.Printf("VPN: смена сервера %s", current)
+			next()
+		}
+	}
+	domainCheck := func(d string) {
+		if !healthy || covers(d, "ru") || covers(d, "xn--p1ai") || !validHost(d) {
+			return
+		}
+		if t, ok := seen[d]; ok && time.Since(t) < 10*time.Minute {
+			return
+		}
+		if len(seen) >= 1024 {
+			seen = map[string]time.Time{}
+		}
+		seen[d] = time.Now()
+		if time.Since(snapTime) > time.Minute {
+			q, stop := context.WithTimeout(ctx, 5*time.Second)
+			r, e := nativeRoutes(q, c.NDMC)
+			stop()
+			if e != nil {
+				log.Print("Route: не прочитаны списки")
+				return
+			}
+			snap = r
+			snapTime = time.Now()
+		}
+		if !eligible(snap, d, c.AutoGroup, c.NativeTunnel) {
+			return
+		}
+		if probe(ctx, direct, "https://"+d+"/", false) {
+			return
+		}
+		if !probe(ctx, via, "https://"+d+"/", false) {
+			return
+		}
+		q, stop := context.WithTimeout(ctx, 10*time.Second)
+		added, e := appendDomain(q, c.NDMC, c.AutoGroup, c.NativeTunnel, d)
+		stop()
+		if e != nil {
+			log.Print("Route: ", e)
+			return
+		}
+		if !added {
+			return
+		}
+		snapTime = time.Time{}
+		log.Printf("Domains: %s -> %s", d, c.AutoGroup)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-healthTick.C:
+			healthCheck()
+		case <-domainTick.C:
+			select {
+			case d := <-domains:
+				domainCheck(d)
+			default:
+			}
+		case r := <-requests:
+			a := strings.Fields(r.command)
+			if len(a) == 0 {
+				r.reply <- "Неизвестная команда"
+				continue
+			}
+			switch a[0] {
+			case "status":
+				r.reply <- fmt.Sprintf("VWARD %s | страна=%s | сервер=%s | VPN=%t", version, c.Country, current, healthy)
+			case "countries":
+				r.reply <- countryList(nodes)
+			case "next":
+				next()
+				r.reply <- "Сервер: " + current
+			case "country":
+				if len(a) != 2 {
+					r.reply <- "Укажите код страны"
+					continue
+				}
+				country := strings.ToUpper(a[1])
+				if len(countryNodes(nodes, country)) == 0 {
+					r.reply <- "Страна не найдена"
+					continue
+				}
+				if country != c.Country {
+					old := c.Country
+					c.Country = country
+					if e := saveConfig(c); e != nil {
+						c.Country = old
+						r.reply <- "Не удалось сохранить конфигурацию"
+						continue
+					}
+					applyCountry()
+					next()
+				}
+				r.reply <- "Страна: " + c.Country
+			case "stop":
+				r.reply <- "Остановлено"
+				select {
+				case <-r.ack:
+				case <-time.After(time.Second):
+				}
+				cancel()
+				return nil
+			default:
+				r.reply <- "Неизвестная команда"
+			}
+		}
+	}
+}
+func setup() error {
+	if _, e := os.Stat(configPath()); e == nil {
+		return errors.New("config.json уже существует")
+	}
+	c := defaults()
+	r := bufio.NewReader(os.Stdin)
+	fmt.Print("VLESS-подписка (HTTPS): ")
+	line, e := r.ReadString('\n')
+	if e != nil {
+		return e
+	}
+	c.Subscription = strings.TrimSpace(line)
+	u, e := url.Parse(c.Subscription)
+	if e != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("укажите HTTPS-ссылку подписки")
+	}
+	fmt.Print("Код страны [FI]: ")
+	line, e = r.ReadString('\n')
+	if e != nil {
+		return e
+	}
+	if x := strings.ToUpper(strings.TrimSpace(line)); x != "" {
+		if len(x) != 2 || x[0] < 'A' || x[0] > 'Z' || x[1] < 'A' || x[1] > 'Z' {
+			return errors.New("нужен код страны из двух букв")
+		}
+		c.Country = x
+	}
+	if e = os.MkdirAll(filepath.Dir(configPath()), 0700); e != nil {
+		return e
+	}
+	if e = saveConfig(c); e != nil {
+		return e
+	}
+	fmt.Println("Конфигурация сохранена. Для запуска: vward start")
+	return nil
+}
+func main() {
+	if len(os.Args) < 2 || os.Args[1] == "help" {
+		fmt.Println("VWARD 1.0.0: setup | start | stop | status | countries | country FI | next | version")
+		return
+	}
+	cmd := os.Args[1]
+	if cmd == "version" {
+		fmt.Println("VWARD " + version)
+		return
+	}
+	if cmd == "setup" {
+		if e := setup(); e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		return
+	}
+	c, e := loadConfig()
+	if e != nil {
+		fmt.Fprintln(os.Stderr, "Конфигурация:", e)
+		os.Exit(1)
+	}
+	switch cmd {
+	case "run":
+		e = run(c)
+	case "start":
+		if s, r := request(c, "status"); r == nil {
+			fmt.Println(s)
+			return
+		}
+		if e = os.MkdirAll(filepath.Dir(c.Log), 0755); e != nil {
+			break
+		}
+		f, er := os.OpenFile(c.Log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if er != nil {
+			e = er
+			break
+		}
+		defer f.Close()
+		self, er := os.Executable()
+		if er != nil {
+			e = er
+			break
+		}
+		p := exec.Command(self, "run")
+		p.Stdout = f
+		p.Stderr = f
+		p.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if e = p.Start(); e == nil {
+			_ = p.Process.Release()
+			fmt.Println("Запуск VWARD инициирован. Состояние: vward status")
+		}
+	case "stop", "status", "countries", "country", "next":
+		s, er := request(c, strings.Join(os.Args[1:], " "))
+		if er != nil {
+			if cmd == "status" {
+				fmt.Println("VWARD не запущен")
+				return
+			}
+			e = er
+		} else {
+			fmt.Println(s)
+		}
+	default:
+		e = errors.New("неизвестная команда")
+	}
+	if e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}

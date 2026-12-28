@@ -1,0 +1,14 @@
+{
+  "subscription": "https://example.invalid/your-subscription",
+  "country": "FI",
+  "wan": "eth3",
+  "lan": "br0",
+  "router_dns": "192.168.1.1",
+  "tunnel": "opkgtun0",
+  "native_tunnel": "OpkgTun0",
+  "auto_group": "AdaptiveAuto",
+  "xray": "/opt/bin/xray",
+  "ndmc": "/bin/ndmc",
+  "check_seconds": 30,
+  "domain_seconds": 5
+}

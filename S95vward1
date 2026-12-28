@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+ start|stop|status) /opt/bin/vward "$1";;
+ restart) /opt/bin/vward stop; /opt/bin/vward start;;
+ *) echo "Usage: $0 start|stop|status|restart"; exit 1;;
+esac
