@@ -27,7 +27,7 @@ if [ "$(uname -m)" = x86_64 ]; then
     vu_manifest_validate_v2 "$d/valid.json"
     jq 'del(.signed.component_candidates)' "$d/valid.json" > "$d/legacy.json"
     vu_manifest_validate_v2 "$d/legacy.json"
-    jq --arg floor "$VU_CORE_DELIVERY_ENGINE_FLOOR" ' .signed.min_updater_version = $floor ' "$d/valid.json" > "$d/core-missing.json"
+    jq --arg floor "$VU_CORE_DELIVERY_ENGINE_FLOOR" ' .signed.min_updater_version = $floor | del(.signed.routing_core) ' "$d/valid.json" > "$d/core-missing.json"
     if vu_manifest_validate_v2 "$d/core-missing.json"; then echo "Accepted missing routing_core at required engine floor" >&2; exit 1; fi
     # Pending state is written only after native signature/policy validation.
     pending="$d/valid.json"
