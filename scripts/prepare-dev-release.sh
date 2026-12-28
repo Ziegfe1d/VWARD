@@ -22,6 +22,11 @@ if [ -n "$REHEARSAL_PUBKEY" ]; then
     PUBKEY=$REHEARSAL_PUBKEY
 fi
 
+# The 2.0.17 native-core prerequisite requires a matching signed V2 receipt.
+# The historical acceptance-only feed has no such path; refuse before building
+# or signing any unusable V1 manifest (normal dev signing is unaffected).
+[ "$MODE" != --acceptance ] || fail "acceptance-only V1 publication needs a matching signed V2 feed"
+
 case "$SEQUENCE" in ''|*[!0-9]*) fail "sequence must be a positive integer" ;; esac
 [ "$SEQUENCE" -gt 0 ] || fail "sequence must be a positive integer"
 case "$MIN_VWARD" in ''|*[!0-9A-Za-z.-]*) fail "invalid MIN_VWARD" ;; esac
@@ -44,7 +49,7 @@ VERSION="$(sed -n '1p' "$ROOT/VERSION")"
 # legacy DNS bindings before replacing runtime files. The published updater
 # can adopt this new engine independently via the signed v2 housekeeping path.
 ENGINE_VERSION="$(sed -n 's/^VU_ENGINE_VERSION=//p' "$ROOT/components/update-engine/vward-update-common-base.sh")"
-MIN_UPDATER_VERSION="$(sed -n 's/^VU_DNS_MIGRATION_ENGINE_FLOOR=//p' "$ROOT/components/update-engine/vward-update-common-base.sh")"
+MIN_UPDATER_VERSION="$(sed -n 's/^VU_CORE_DELIVERY_ENGINE_FLOOR=//p' "$ROOT/components/update-engine/vward-update-common-base.sh")"
 [ -n "$ENGINE_VERSION" ] && [ -n "$MIN_UPDATER_VERSION" ] || fail "engine/version floor missing"
 [ "$(printf '%s\n%s\n' "$ENGINE_VERSION" "$MIN_UPDATER_VERSION" | sort -V | tail -n 1)" = "$ENGINE_VERSION" ] || fail "engine below migration floor"
 PACKAGE="$OUT/candidate/vward-$VERSION.tar.gz"
@@ -54,11 +59,7 @@ UNPACKED_SIZE="$(jq -r '.unpacked_size' "$OUT/candidate/candidate-metadata.json"
 COMPONENTS="$(awk -F '\t' '!/^#/ && NF {print $1}' "$ROOT/config/components/package-map.tsv" | LC_ALL=C sort -u | jq -R . | jq -s .)"
 PUBLISHED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 URL="https://raw.githubusercontent.com/Ziegfe1d/VWARD/dev/updates/dev/packages/vward-$VERSION.tar.gz"
-if [ "$MODE" = --acceptance ]; then
-    ACCEPTANCE_COMMIT=$(git -C "$ROOT" rev-parse --verify HEAD)
-    [[ "$ACCEPTANCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "invalid acceptance source commit"
-    URL="https://raw.githubusercontent.com/Ziegfe1d/VWARD/acceptance/pr-183/updates/acceptance/$ACCEPTANCE_COMMIT/vward-$VERSION.tar.gz"
-fi
+
 
 jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequence "$SEQUENCE" \
     --arg published_at "$PUBLISHED_AT" --arg url "$URL" --arg sha256 "$PACKAGE_SHA" \
@@ -77,11 +78,6 @@ sign_manifest() {
     rm -f "$1.canonical" "$1.sig" "$2.verify" "$2.verify.sig"
 }
 sign_manifest "$OUT/signed.json" "$OUT/update-manifest.json"
-
-if [ "$MODE" = --acceptance ]; then
-    printf 'PACKAGE=%s\nMANIFEST=%s\n' "$PACKAGE" "$OUT/update-manifest.json"
-    exit 0
-fi
 
 # ---------- Per-file feed (schema 2, Update Engine 2) ----------
 # Every program file and every engine file once, named by its sha256; the signed
@@ -110,9 +106,11 @@ for source in components/update-engine/vward-update-bootstrap.sh components/upda
     printf '%s\t%s\n' "${source##*/}" "$(file_row "$source" "$mode")" >> "$V2/engine.tsv"
 done
 COMPONENT_CANDIDATES="$(bash "$ROOT/scripts/read-component-candidates.sh" "$V2")"
+if [ "$MODE" = --stage ]; then VWARD_RELEASE_REQUIRE_CORE_EMULATORS=1; export VWARD_RELEASE_REQUIRE_CORE_EMULATORS; fi
+ROUTING_CORE="$(bash "$ROOT/scripts/read-routing-core-candidates.sh" "$V2/files")"
 jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequence "$SEQUENCE" \
     --arg published_at "$PUBLISHED_AT" --arg base "$V2_BASE" --arg min_vward "$MIN_VWARD" --arg updater_floor "$MIN_UPDATER_VERSION" --arg engine "$ENGINE_VERSION" --arg priority "$PRIORITY" \
-    --argjson component_candidates "$COMPONENT_CANDIDATES" \
+    --argjson routing_core "$ROUTING_CORE" --argjson component_candidates "$COMPONENT_CANDIDATES" \
     --rawfile files "$V2/files.tsv" --rawfile engine_files "$V2/engine.tsv" \
     '($files | split("\n") | map(select(length > 0) | split("\t")
         | {target: .[0], sha256: .[1], size: (.[2] | tonumber), mode: .[3], component: .[4]})) as $f
@@ -120,7 +118,7 @@ jq -n --arg version "$VERSION" --arg update_id "vward-$VERSION" --argjson sequen
         | {name: .[0], sha256: .[1], size: (.[2] | tonumber), mode: .[3]})) as $e
      | {schema:2,update_id:$update_id,sequence:$sequence,version:$version,channel:"dev",priority:$priority,
         published_at:$published_at,min_updater_version:$updater_floor,files_base:$base,files:$f,
-        engine:{version:$engine,files:$e},compatibility:{min_vward:$min_vward,max_vward:$version},
+        engine:{version:$engine,files:$e},routing_core:$routing_core,compatibility:{min_vward:$min_vward,max_vward:$version},
         affected_components:($f | map(.component) | unique),affected_services:[],health_profile:"full",
         requires_reboot:false,rollback_policy:"automatic",signature:{algorithm:"Ed25519",key_id:"vward-prod-2026-01"}}
      | if ($component_candidates | length) == 0 then . else . + {component_candidates:$component_candidates} end' > "$V2/signed.json"

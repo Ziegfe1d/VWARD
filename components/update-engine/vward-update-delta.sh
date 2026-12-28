@@ -65,6 +65,16 @@ VU_JQ_V2_DEFS='
         any($m.files[]; .target == $c.target and .sha256 == $c.sha256 and
           .component == "runtime" and .mode == "0755" and .size > 0))
     end;
+  def core_delivery_valid:
+    if (has("routing_core") | not) then true
+    else .routing_core |
+      type == "array" and length == 3 and
+      ((map(.arch) | sort) == ["arm64","mips","mipsle"]) and
+      ((map(.version) | unique | length) == 1) and
+      all(.[]; (keys == ["arch","gz_sha256","gz_size","raw_sha256","raw_size","version"]) and
+        (.version | dns_candidate_version) and (.gz_sha256 | hex64) and (.raw_sha256 | hex64) and
+        (.gz_size | count and . > 0 and . <= 4194304) and (.raw_size | count and . > 0 and . <= 16777216))
+    end;
   def fname: type == "string" and length > 0 and length <= 64 and
     (explode | all(. >= 48 and . <= 57 or . >= 65 and . <= 90 or . >= 97 and . <= 122 or . == 45 or . == 46 or . == 95));
 '
@@ -89,7 +99,7 @@ vu_manifest_validate_v2() {
       all(.signed.files[];
         (.target | type == "string" and startswith("/")) and (.sha256 | hex64) and (.size | count) and
         (.mode | IN("0644", "0755")) and (.component | type == "string" and length > 0)) and
-      (.signed | component_candidates_valid) and
+      (.signed | component_candidates_valid and core_delivery_valid) and
       (.signed.engine | type == "object") and
       (.signed.engine.version | type == "string") and
       (.signed.engine.files | type == "array" and length > 0 and length <= 32) and
@@ -108,6 +118,11 @@ vu_manifest_validate_v2() {
     manifest_update_id=$(jq -r '.signed.update_id' "$manifest") || return 1
     case "$manifest_update_id" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
     vu_semver_valid "$(jq -r '.signed.engine.version' "$manifest")" || return 1
+    vd_floor=$(jq -r '.signed.min_updater_version' "$manifest") || return 1
+    vu_semver_valid "$vd_floor" || return 1
+    if ! vu_version_lt "$vd_floor" "$VU_CORE_DELIVERY_ENGINE_FLOOR"; then
+        jq -e '.signed | has("routing_core")' "$manifest" >/dev/null || return 1
+    fi
     total=$(jq '[.signed.files[].size] | add' "$manifest") || return 1
     [ "$total" -le "$max_unpacked_size" ]
 }
@@ -152,6 +167,237 @@ vu_dns_pending_candidate() (
         {version, arch, manifest_hash:$hash, release:$s.version}
     ' "$dpc_manifest"
 )
+
+# Only a verified native architecture may select a signed routing-core asset.
+# Test overrides are confined to the existing isolated root fixture boundary.
+vu_core_arch() {
+    if [ -n "$VU_ROOT_PREFIX" ] && [ -n "${VWARD_TEST_CORE_ARCH:-}" ]; then
+        printf '%s\n' "$VWARD_TEST_CORE_ARCH"
+    else
+        vu_dns_arch
+    fi
+}
+
+# Reject symlinks, foreign ownership/mode and hard-linked stage leaves. Stop
+# before generic backup/install ever follows an unexpected staged path.
+vu_core_stage_authority() (
+    csa_path=$VU_ROOT_PREFIX$VU_CORE_STAGE_TARGET
+    csa_parent=${csa_path%/*}
+    while [ "$csa_parent" != "$VU_ROOT_PREFIX/opt" ]; do
+        if [ -e "$csa_parent" ] || [ -L "$csa_parent" ]; then
+            [ -d "$csa_parent" ] && [ ! -L "$csa_parent" ] && [ -O "$csa_parent" ] &&
+                LC_ALL=C ls -ld "$csa_parent" | awk 'NR==1 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' || exit 1
+        fi
+        csa_parent=${csa_parent%/*}
+    done
+    if [ -e "$csa_path" ] || [ -L "$csa_path" ]; then
+        [ -f "$csa_path" ] && [ ! -L "$csa_path" ] && [ -O "$csa_path" ] &&
+            LC_ALL=C ls -ld "$csa_path" | awk 'NR==1 && $2==1 && $1~/^-rwxr-xr-x/{ok=1} END{exit !ok}' || exit 1
+    fi
+)
+
+vu_core_version_check() (
+    cvc_file=$1 cvc_arch=$2 cvc_version=$3
+    cvc_out=$4
+    [ -x "$cvc_file" ] || exit 1
+    if [ -n "$VU_ROOT_PREFIX" ] && [ -n "${VWARD_TEST_CORE_EMULATOR:-}" ]; then
+        set -- "$VWARD_TEST_CORE_EMULATOR" "$cvc_file" version
+    else
+        set -- "$cvc_file" version
+    fi
+    ( ulimit -f 1 && exec timeout -s KILL 5 "$@" ) > "$cvc_out" 2>/dev/null || exit 1
+    [ "$(cat "$cvc_out")" = "vward-core $cvc_version linux/$cvc_arch" ]
+)
+
+# Called after normal signed archive/per-file validation, before admission or
+# runtime writes. Preserve the verified V2 receipt when the full archive uses V1.
+vu_core_stage() {
+    VU_CORE_STAGE_REQUIRED=0 VU_CORE_STAGE_FETCHED_BYTES=0
+    vcs_manifest=$1 vcs_package=$2
+    vcs_floor=$(jq -r '.signed.min_updater_version' "$vcs_manifest") || return 1
+    vu_version_lt "$vcs_floor" "$VU_CORE_DELIVERY_ENGINE_FLOOR" && return 0
+    vu_dns_migration_engine_admit "$vcs_manifest" || return 1
+    vcs_receipt=$vcs_manifest
+    if [ "$(vu_manifest_schema "$vcs_manifest")" = 1 ]; then
+        vcs_receipt=$SELF_DIR/engine-release-manifest.json
+    fi
+    (vu_manifest_validate_v2 "$vcs_receipt" && vu_manifest_verify_signature "$vcs_receipt") && vu_feed_bound || return 1
+    vcs_arch=$(vu_core_arch) || return 1
+    case "$vcs_arch" in
+        amd64) vu_log INFO "Routing core delivery not required: unsupported core architecture amd64"; return 0 ;;
+        arm64|mips|mipsle) ;;
+        *) return 1 ;;
+    esac
+    vcs_row=$(jq -er --arg a "$vcs_arch" '.signed.routing_core[] | select(.arch==$a) | [.version,.gz_sha256,.gz_size,.raw_sha256,.raw_size] | @tsv' "$vcs_receipt") || return 1
+    IFS="$(printf '\t')" read -r vcs_version vcs_zip_sha vcs_zip_size vcs_raw_sha vcs_raw_size <<EOF
+$vcs_row
+EOF
+    # Signed V2 file row binds the exact S91 bytes even if a full V1 archive
+    # carries them, or the per-file plan omits an unchanged launcher.
+    vcs_s91=/opt/etc/init.d/S91vward-route-engine
+    vcs_s91_sha=$(jq -er --arg t "$vcs_s91" '.signed.files[] | select(.target==$t and .mode=="0755" and .component=="runtime") | .sha256' "$vcs_receipt") || return 1
+    vcs_script=$vcs_package/files$vcs_s91
+    [ -f "$vcs_script" ] || vcs_script=$VU_ROOT_PREFIX$vcs_s91
+    [ -f "$vcs_script" ] && [ ! -L "$vcs_script" ] && [ -O "$vcs_script" ] &&
+        [ "$(sha256sum "$vcs_script" | awk '{print $1}')" = "$vcs_s91_sha" ] || return 1
+    [ "$(awk -v a="$vcs_arch" '$1==a")" && $2=="echo" && $4==";;" {print $3}' "$vcs_script")" = "$vcs_raw_sha" ] &&
+        [ "$(sed -n 's/^CORE_PIN_VERSION=//p' "$vcs_script")" = "$vcs_version" ] || return 1
+    vu_core_stage_authority || return 1
+    vcs_free=$(vu_free_kb staging "$VU_STAGING_DIR")
+    [ -n "$vcs_free" ] && [ "$vcs_free" -ge $(((vcs_zip_size+vcs_raw_size+1023)/1024+minimum_free_kb)) ] || return 1
+    vcs_dir=$(umask 077; mktemp -d "${vcs_package%/*}/core-stage.XXXXXX") || return 1
+    vcs_target=$vcs_package/files$VU_CORE_STAGE_TARGET
+    # Staging file is private, transport bound to signed content address and
+    # compressed size. The existing updater retries via the provider if needed.
+    vcs_cached=$VU_ROOT_PREFIX$VU_CORE_STAGE_TARGET
+    if [ -f "$vcs_cached" ] && [ ! -L "$vcs_cached" ] &&
+        [ "$(wc -c < "$vcs_cached")" = "$vcs_raw_size" ] &&
+        [ "$(sha256sum "$vcs_cached" | awk '{print $1}')" = "$vcs_raw_sha" ]; then
+        cp "$vcs_cached" "$vcs_dir/raw" || return 1
+    else
+        if [ -n "$VU_ROOT_PREFIX" ] && [ -n "${VWARD_TEST_FILES_DIR:-}" ]; then
+            cp "$VWARD_TEST_FILES_DIR/$vcs_zip_sha" "$vcs_dir/archive" || return 1
+        else
+            vcs_base=$(jq -r '.signed.files_base' "$vcs_receipt") || return 1
+            ( ulimit -f $(((vcs_zip_size+511)/512)) && vu_fetch_bounded "$vcs_base$vcs_zip_sha" "$vcs_dir/archive" "$vcs_zip_size" ) || return 1
+        fi
+        [ "$(wc -c < "$vcs_dir/archive")" = "$vcs_zip_size" ] &&
+            [ "$(sha256sum "$vcs_dir/archive" | awk '{print $1}')" = "$vcs_zip_sha" ] || return 1
+        ( ulimit -f $(((vcs_raw_size+511)/512)) && gunzip -c "$vcs_dir/archive" > "$vcs_dir/raw" ) || return 1
+        VU_CORE_STAGE_FETCHED_BYTES=$vcs_zip_size
+    fi
+    [ "$(wc -c < "$vcs_dir/raw")" = "$vcs_raw_size" ] &&
+        [ "$(sha256sum "$vcs_dir/raw" | awk '{print $1}')" = "$vcs_raw_sha" ] && chmod 0755 "$vcs_dir/raw" &&
+        vu_core_version_check "$vcs_dir/raw" "$vcs_arch" "$vcs_version" "$vcs_dir/version" || return 1
+    mkdir -p "${vcs_target%/*}" && mv "$vcs_dir/raw" "$vcs_target" || return 1
+    rm -f "$vcs_dir/archive" "$vcs_dir/version"; rmdir "$vcs_dir" || return 1
+    for vcs_inventory in "$vcs_package" ${VU_FULL_DIR:+"$VU_FULL_DIR"}; do
+        vcs_pm=$vcs_inventory/package-manifest.json
+        jq -e --arg t "$VU_CORE_STAGE_TARGET" 'all(.files[];.target!=$t)' "$vcs_pm" >/dev/null || return 1
+        jq --arg t "$VU_CORE_STAGE_TARGET" --arg h "$vcs_raw_sha" \
+            '.files += [{source:("files"+$t),target:$t,sha256:$h,mode:"0755",component:"runtime",restart_policy:"none",config_policy:"program-only"}]' "$vcs_pm" > "$vcs_pm.new" &&
+            mv "$vcs_pm.new" "$vcs_pm" || return 1
+    done
+    # Derived view for package validation only (never trusted/committed as a
+    # signed manifest). The synthetic runtime row came from independent V2.
+    vcs_view=${vcs_package%/*}/core-view.json
+    jq --slurpfile p "$vcs_package/package-manifest.json" '.signed.affected_components=([$p[0].files[].component]|unique)' "$vcs_manifest" > "$vcs_view" &&
+        (vu_package_validate "$vcs_package" "$vcs_view") || return 1
+    VU_CORE_STAGE_REQUIRED=1 VU_CORE_STAGE_SHA=$vcs_raw_sha VU_CORE_STAGE_S91_SHA=$vcs_s91_sha
+    VU_CORE_STAGE_VERSION=$vcs_version VU_CORE_STAGE_ARCH=$vcs_arch
+    if [ -n "${VU_FULL_DIR:-}" ]; then
+        VU_CHANGED_FILES=$((VU_CHANGED_FILES+1))
+        VU_FETCHED_BYTES=$((VU_FETCHED_BYTES+VU_CORE_STAGE_FETCHED_BYTES))
+    fi
+    vu_log INFO "Routing core native candidate staged: $vcs_arch $vcs_version (activation pending)"
+}
+
+# Verify again beneath the barrier before backup and after installation, not
+# while the router is still running its previous inode.
+vu_core_stage_prewrite() {
+    [ "${VU_CORE_STAGE_REQUIRED:-0}" = 1 ] || return 0
+    vu_core_stage_authority || return 1
+    vcp_file=$1/files$VU_CORE_STAGE_TARGET
+    vcp_s91=$1/files/opt/etc/init.d/S91vward-route-engine
+    [ -f "$vcp_s91" ] || vcp_s91=$VU_ROOT_PREFIX/opt/etc/init.d/S91vward-route-engine
+    [ -f "$vcp_file" ] && [ ! -L "$vcp_file" ] && [ -f "$vcp_s91" ] && [ ! -L "$vcp_s91" ] &&
+        [ "$(sha256sum "$vcp_file" | awk '{print $1}')" = "$VU_CORE_STAGE_SHA" ] &&
+        [ "$(sha256sum "$vcp_s91" | awk '{print $1}')" = "$VU_CORE_STAGE_S91_SHA" ]
+}
+
+vu_core_stage_readback() {
+    [ "${VU_CORE_STAGE_REQUIRED:-0}" = 1 ] || return 0
+    vu_core_stage_authority &&
+        [ "$(sha256sum "$VU_ROOT_PREFIX$VU_CORE_STAGE_TARGET" | awk '{print $1}')" = "$VU_CORE_STAGE_SHA" ] &&
+        [ "$(sha256sum "$VU_ROOT_PREFIX/opt/etc/init.d/S91vward-route-engine" | awk '{print $1}')" = "$VU_CORE_STAGE_S91_SHA" ]
+}
+
+
+# The installed core predates the signed release in common failure cases. Keep
+# its exact bytes (not the previous release pin) in the normal backup so a
+# later rollback never needs the network to reconstruct them.
+vu_core_active_hash() (
+    ca_path=$VU_ROOT_PREFIX/opt/share/vward/core/vward-core
+    if [ ! -e "$ca_path" ] && [ ! -L "$ca_path" ]; then printf '%s\n' absent; exit 0; fi
+    vu_core_stage_authority && [ -f "$ca_path" ] && [ ! -L "$ca_path" ] && [ -O "$ca_path" ] &&
+        [ "$(vu_file_mode "$ca_path")" = 755 ] && [ "$(wc -c < "$ca_path")" -le 16777216 ] || exit 1
+    sha256sum "$ca_path" | awk '{print $1}'
+)
+
+vu_core_backup_active() {
+    [ "${VU_CORE_STAGE_REQUIRED:-0}" = 1 ] || return 0
+    vcba_dir=$1
+    vcba_hash=$(vu_core_active_hash) || return 1
+    if [ "$vcba_hash" != absent ]; then
+        [ "${#vcba_hash}" = 64 ] && cp -p "$VU_ROOT_PREFIX/opt/share/vward/core/vward-core" "$vcba_dir/core-before" &&
+            [ "$(sha256sum "$vcba_dir/core-before" | awk '{print $1}')" = "$vcba_hash" ] &&
+            [ "$(vu_core_active_hash)" = "$vcba_hash" ] || return 1
+    fi
+    printf 'core_before_sha=%s\ncore_candidate_sha=%s\ncore_candidate_s91_sha=%s\n' "$vcba_hash" "$VU_CORE_STAGE_SHA" "$VU_CORE_STAGE_S91_SHA" >> "$vcba_dir/backup.meta"
+}
+
+# Verify backup bytes and the managed current inode before restoring. If the
+# live PID or disk provenance is ambiguous, HOLD before changing program files.
+vu_core_rollback_prepare() {
+    vcr_dir=$1
+    vcr_old=$(vu_state_get core_before_sha "$vcr_dir/backup.meta" 2>/dev/null || :)
+    vcr_new=$(vu_state_get core_candidate_sha "$vcr_dir/backup.meta" 2>/dev/null || :)
+    # No special stage row means a historical ordinary backup, unchanged.
+    vcr_count=$(awk -F '\t' -v t="$VU_CORE_STAGE_TARGET" '$1==t{n++}END{print n+0}' "$vcr_dir/files.tsv")
+    [ "$vcr_count" = 1 ] || { [ "$vcr_count" = 0 ] && [ -z "$vcr_old$vcr_new" ]; return; }
+    vu_core_stage_authority || return 1
+    case "$vcr_new" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#vcr_new}" = 64 ] || return 1
+    if [ "$vcr_old" != absent ]; then
+        case "$vcr_old" in ''|*[!0-9a-f]*) return 1 ;; esac
+        [ "${#vcr_old}" = 64 ] && [ -f "$vcr_dir/core-before" ] && [ ! -L "$vcr_dir/core-before" ] && [ -O "$vcr_dir/core-before" ] &&
+            [ "$(sha256sum "$vcr_dir/core-before" | awk '{print $1}')" = "$vcr_old" ] || return 1
+    fi
+    vcr_have=$(vu_core_active_hash) || return 1
+    [ "$vcr_have" = "$vcr_old" ] && return 0
+    [ "$vcr_have" = "$vcr_new" ] || return 1
+    # The updater lock/barrier excludes new VWARD writers. A live core is
+    # stopped only by the authenticated S91 control entry, with exact inode,
+    # PID start and command-line identity. Never kill a guessed process.
+    if [ -z "$VU_ROOT_PREFIX" ]; then
+        vcr_pidfile=/opt/var/run/vward/core-adaptive.pid
+        vcr_pid=$(sed -n '1p' "$vcr_pidfile" 2>/dev/null || :)
+        vcr_count=0
+        for vcr_exe in /proc/[0-9]*/exe; do
+            [ "$vcr_exe" -ef /opt/share/vward/core/vward-core ] || continue
+            vcr_count=$((vcr_count+1))
+            [ "$vcr_exe" = "/proc/$vcr_pid/exe" ] || return 1
+        done
+        if [ -n "$vcr_pid" ] && kill -0 "$vcr_pid" 2>/dev/null; then
+            [ "$vcr_count" = 1 ] && [ "/proc/$vcr_pid/exe" -ef /opt/share/vward/core/vward-core ] || return 1
+        fi
+        case "$vcr_count" in
+            0) : ;;
+            1)
+                vcr_launcher_sha=$(vu_state_get core_candidate_s91_sha "$vcr_dir/backup.meta" 2>/dev/null || :)
+                [ "${#vcr_launcher_sha}" = 64 ] && [ -O /opt/etc/init.d/S91vward-route-engine ] && [ ! -L /opt/etc/init.d/S91vward-route-engine ] &&
+                    [ "$(sha256sum /opt/etc/init.d/S91vward-route-engine | awk '{print $1}')" = "$vcr_launcher_sha" ] &&
+                    [ "$(vu_file_mode /opt/etc/init.d/S91vward-route-engine)" = 755 ] &&
+                    /opt/etc/init.d/S91vward-route-engine core-rollback-stop "$vcr_new" "$vcr_pid" "$VU_LOCK_TOKEN" || return 1
+                VU_RESTART_LIVE=1 ;;
+            *) return 1 ;;
+        esac
+        for vcr_exe in /proc/[0-9]*/exe; do
+            [ ! "$vcr_exe" -ef /opt/share/vward/core/vward-core ] || return 1
+        done
+    fi
+    [ "$(vu_core_active_hash)" = "$vcr_new" ] || return 1
+    vcr_path=$VU_ROOT_PREFIX/opt/share/vward/core/vward-core
+    if [ "$vcr_old" = absent ]; then
+        rm -f "$vcr_path.sum" "$vcr_path" || return 1
+    else
+        vcr_tmp=$(mktemp "${vcr_path%/*}/.core-rollback.XXXXXX") || return 1
+        cp -p "$vcr_dir/core-before" "$vcr_tmp" && [ "$(sha256sum "$vcr_tmp" | awk '{print $1}')" = "$vcr_old" ] &&
+            rm -f "$vcr_path.sum" && sync && mv -fT "$vcr_tmp" "$vcr_path" || { rm -f "$vcr_tmp"; return 1; }
+    fi
+    [ "$(vu_core_active_hash)" = "$vcr_old" ] || return 1
+    vu_log INFO "Routing core rollback restored exact pre-activation bytes (running status unverified)"
+}
 
 # ---------- Files ----------
 

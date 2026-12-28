@@ -119,6 +119,8 @@ if vu_dns_legacy_present; then
         rollback_fail "Legacy DNS rollback controller not preserving or baseline provenance missing"
 fi
 
+vu_core_rollback_prepare "$backup" || rollback_fail "Routing core rollback authority or pre-activation backup unverifiable; runtime files retained"
+
 count=0
 while IFS="$(printf '\t')" read -r target existed mode original_sha backup_sha; do
     count=$((count + 1))

@@ -179,6 +179,7 @@ python3 tests/repository/check-keenetic-parts.py || fail "Narrow reads of Keenet
 python3 tests/repository/check-flash-watch.py || fail "USB stick watch"
 python3 tests/repository/check-lite-defaults.py || fail "lightened VWARD: only Adaptive auto and the VPN by default"
 python3 tests/repository/check-core-release-epoch.py || fail "stale route-core installer cannot cross a release epoch"
+python3 tests/repository/check-core-staged-delivery.py || fail "signed native core activates offline"
 python3 tests/repository/check-agent-startup-cost.py || fail "idle agents: no router discovery or unrelated catalog writes"
 python3 tests/repository/check-core-adaptive.py || fail "Autopodbor in Go: S91 runs the core, one writer of AdaptiveAuto"
 python3 tests/repository/check-core-pinned-update.py || fail "Confirmed dormant Go-core update"

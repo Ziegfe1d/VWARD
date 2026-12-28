@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox
+        run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox qemu-user-static
 
       - uses: ./.github/actions/v1-gzip-host
 

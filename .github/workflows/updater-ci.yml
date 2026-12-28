@@ -197,7 +197,7 @@ jobs:
       - uses: ./.github/actions/v1-gzip-host
 
       - name: Install test dependencies
-        run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox
+        run: sudo apt-get update && sudo apt-get install -y jq openssl dash busybox qemu-user-static
 
       - name: Ads, HTTPS and domain classifier simulations
         run: tests/run-package-validation.sh
@@ -239,6 +239,10 @@ jobs:
         run: python3 tests/updater/check-fix40-engine-migration.py
       - name: Signed engine prerequisite and fallback transport
         run: python3 tests/updater/check-engine-floor-bridge.py
+      - name: Authenticated native routing core delivery
+        run: |
+          python3 tests/updater/check-core-delivery-stage.py
+          python3 tests/updater/check-routing-core-delivery.py
       - name: Update job identity and uncertain completion
         run: |
           python3 tests/updater/check-update-panel-job.py

@@ -189,6 +189,7 @@
       "update_method": "signed-package",
       "health_profile": "runtime",
       "core": true,
+      "transaction_targets": ["/opt/share/vward/core/vward-core.release-candidate"],
       "depends_on": [],
       "requires_running": [],
       "uses": [],

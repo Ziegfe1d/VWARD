@@ -2867,13 +2867,14 @@ EOF_ISTATS
             AUTO_DNS=${AUTO_DNS_RESULT#state=} ;;
     esac
     ROUTE_CORE_INIT=${VWARD_ROUTE_INIT:-${VWARD_ROOT_PREFIX:-}/opt/etc/init.d/S91vward-route-engine}
-    ROUTE_CORE_INSTALLED=unknown ROUTE_CORE_RUNNING=unknown
+    ROUTE_CORE_INSTALLED=unknown ROUTE_CORE_RUNNING=unknown ROUTE_CORE_DELIVERY=none
     if [ -x "$ROUTE_CORE_INIT" ]; then
         CORE_RESULT="$("$ROUTE_CORE_INIT" core-status 2>/dev/null)"
         while IFS='=' read -r CORE_KEY CORE_VALUE; do
             case "$CORE_KEY=$CORE_VALUE" in
                 installed=current|installed=outdated|installed=missing) ROUTE_CORE_INSTALLED=$CORE_VALUE ;;
                 running=current|running=outdated|running=not_running) ROUTE_CORE_RUNNING=$CORE_VALUE ;;
+                delivery=none|delivery=staged_unverified|delivery=activated) ROUTE_CORE_DELIVERY=$CORE_VALUE ;;
             esac
         done <<EOF
 $CORE_RESULT
@@ -2888,6 +2889,7 @@ EOF
       --arg auto_dns "$AUTO_DNS" \
       --arg core_installed "$ROUTE_CORE_INSTALLED" \
       --arg core_running "$ROUTE_CORE_RUNNING" \
+      --arg core_delivery "$ROUTE_CORE_DELIVERY" \
       --argjson domain_rows "$DOMAIN_ROWS" \
       --argjson domain_unique "$DOMAIN_UNIQUE" \
       --argjson domain_categories "$DOMAIN_CATEGORIES" \
@@ -2923,7 +2925,7 @@ EOF
         adaptive:{count:$adaptive_count,recent:$adaptive_recent,names:$adaptive_names},
         media_dns:{state:$media_dns},
         auto_dns:{state:$auto_dns},
-        core:{installed:$core_installed,running:$core_running},
+        core:{installed:$core_installed,running:$core_running,delivery:$core_delivery},
         ip:{
             categories:$ip_categories,
             cidr_total:$ip_cidr_total,

@@ -3283,7 +3283,8 @@ const RENDER = {
       resolver_unavailable: 'Нет подтверждённого DNS-ответа', unverified: 'Состояние не подтверждено'
     }[autoDns];
     const core = r.core;
-    const coreLabel = core && (core.running === 'outdated' ? 'Запущена прежняя сборка' :
+    const coreLabel = core && (core.delivery === 'staged_unverified' && core.running !== 'current' ? 'Доставлена сборка, активация не подтверждена' :
+      core.running === 'outdated' ? 'Запущена прежняя сборка' :
       core.installed === 'outdated' ? 'Ожидает загрузки новой сборки' : core.installed === 'missing' ? 'Не установлен' :
       core.running === 'current' ? 'Актуальная сборка запущена' : core.running === 'not_running' ? 'Не запущено' : 'Состояние не подтверждено');
     const mediaDnsLabel = {

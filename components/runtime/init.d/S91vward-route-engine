@@ -590,7 +590,13 @@ core_status()
             ST_RUNNING=outdated
         fi
     fi
+    ST_DELIVERY=none
+    if [ -e "$CORE_BIN.release-candidate" ] || [ -L "$CORE_BIN.release-candidate" ]; then
+        ST_DELIVERY=staged_unverified
+        [ "$ST_RUNNING" != current ] || ST_DELIVERY=activated
+    fi
     printf 'expected_sha256=%s\ninstalled=%s\nrunning=%s\n' "$ST_WANT" "$ST_DISK" "$ST_RUNNING"
+    [ "$ST_DELIVERY" = none ] || printf 'delivery=%s\n' "$ST_DELIVERY"
 }
 
 # A release can be replaced and rolled back to the same digest while a worker
@@ -770,6 +776,18 @@ core_panel_commit()
     fi
 }
 
+# The updater has already staged the release's authenticated native binary.
+# The active inode is never installed by the updater: normal core-install
+# still owns activation, epoch, admission and control locks.
+core_release_candidate()
+{
+    CRC_PATH=$CORE_BIN.release-candidate
+    [ -f "$CRC_PATH" ] && [ ! -L "$CRC_PATH" ] && [ -x "$CRC_PATH" ] &&
+        core_panel_authority "$CRC_PATH" && core_panel_authority "${CRC_PATH%/*}" &&
+        LC_ALL=C ls -ld "$CRC_PATH" | awk 'NR==1 && $2==1 && $5~/^[0-9]+$/ && $5>0 && $5<=16777216 {ok=1} END{exit !ok}' &&
+        [ "$(core_file_sum "$CRC_PATH")" = "$1" ]
+}
+
 core_install()
 {
     CI_PANEL=${2:-}
@@ -781,6 +799,8 @@ core_install()
     CI_A=$(core_arch) && CI_WANT=$(core_sum "$CI_A") || { echo "error=arch_unsupported"; return 1; }
     if [ -n "${1:-}" ] && [ "$1" != "$CI_WANT" ]; then echo "result=superseded"; return 0; fi
     ! vward_update_pending || { echo "error=update_pending"; return 1; }
+    CI_LOCAL_STAGE=0
+    [ ! -e "$CORE_BIN.release-candidate" ] && [ ! -L "$CORE_BIN.release-candidate" ] || CI_LOCAL_STAGE=1
     CI_T= CI_ADMITTED=0 CI_LOCKED=0 CI_SCRIPT_FD=0 CI_STATE_FD=0
     trap 'core_install_cleanup' EXIT
     trap 'exit 1' HUP INT TERM
@@ -788,10 +808,26 @@ core_install()
     if [ "$(core_file_sum "$CORE_BIN")" != "$CI_WANT" ] || [ ! -x "$CORE_BIN" ]; then
         CI_DIR=${CORE_BIN%/*}
         mkdir -p "$CI_DIR" || { core_install_error write_failed; return 1; }
+        if [ "$CI_LOCAL_STAGE" = 1 ]; then
+            core_release_candidate "$CI_WANT" || { core_install_error staged_candidate_invalid; return 1; }
+            CI_FREE=$(df -Pk "$CI_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+            CI_SIZE=$(wc -c < "$CORE_BIN.release-candidate" 2>/dev/null) || CI_SIZE=
+            case "$CI_FREE:$CI_SIZE" in *[!0-9:]*|:*|*:) core_install_error staged_candidate_invalid; return 1 ;; esac
+            if [ "$CI_FREE" -lt $(((CI_SIZE+1023)/1024+8192)) ]; then
+                echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_ACTIVATION_PENDING|arch=$CI_A|reason=space" >> "$EVENT_LOG" 2>/dev/null
+                echo "result=activation_pending_space"
+                return 1
+            fi
+        fi
         CI_T=$(mktemp -d "$CI_DIR/.install.XXXXXX" 2>/dev/null) || { core_install_error write_failed; return 1; }
         CI_PRIOR=$CORE_BIN.previous.$CI_WANT
         # A VWARD rollback can use the retained binary when the dev URL serves a newer build.
-        if [ -x "$CI_PRIOR" ] && cp -p "$CI_PRIOR" "$CI_T/vward-core" &&
+        if [ -e "$CORE_BIN.release-candidate" ] || [ -L "$CORE_BIN.release-candidate" ]; then
+            core_release_candidate "$CI_WANT" && cp -p "$CORE_BIN.release-candidate" "$CI_T/vward-core" &&
+                [ "$(core_file_sum "$CI_T/vward-core")" = "$CI_WANT" ] &&
+                [ "$(core_version_of "$CI_T/vward-core" "$CI_A")" = "$CORE_PIN_VERSION" ] ||
+                { core_install_error staged_candidate_invalid; return 1; }
+        elif [ -x "$CI_PRIOR" ] && cp -p "$CI_PRIOR" "$CI_T/vward-core" &&
             [ "$(core_file_sum "$CI_T/vward-core")" = "$CI_WANT" ]; then
             :
         elif ! { command -v vward_fetch >/dev/null 2>&1 && vward_fetch -fsSL --connect-timeout 15 --max-time 300 --max-filesize 16777216 \
@@ -844,15 +880,26 @@ core_install()
             [ "$CI_PRIOR" = "$CI_SAVED" ] || rm -f "$CI_PRIOR"
         done
         rm -f "$CORE_FALLBACK"
+        [ "$(core_file_sum "$CORE_BIN")" = "$CI_WANT" ] || { core_install_error installed_readback_failed; return 1; }
         echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_INSTALLED|arch=$CI_A|sha256=$CI_WANT" >> "$EVENT_LOG" 2>/dev/null
         CI_RESULT=changed
     fi
     core_save_sum "$CI_WANT" || :
     if [ "$COMPONENT_ENABLED" = 1 ] && route_engine_enabled && [ ! -e "$CORE_ETC/engine.shell" ]; then
         CI_PID=$(vward_core_adaptive_pid)
-        if { [ "$CI_RESULT" = changed ] || [ -n "$CI_PID" ]; } &&
+        if { [ "$CI_RESULT" = changed ] || [ -n "$CI_PID" ] ||
+            { [ "$CI_LOCAL_STAGE" = 1 ] && [ -z "$(find "$CORE_FALLBACK" -mmin -60 2>/dev/null)" ]; }; } &&
             [ ! "${VWARD_PROC:-/proc}/$CI_PID/exe" -ef "$CORE_BIN" ]; then
             engine_restart >/dev/null || { core_install_error restart_failed; return 1; }
+        fi
+        if [ "$CI_LOCAL_STAGE" = 1 ]; then
+            CI_PID=$(vward_core_adaptive_pid)
+            if [ -z "$CI_PID" ] || [ ! "${VWARD_PROC:-/proc}/$CI_PID/exe" -ef "$CORE_BIN" ]; then
+                echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_ACTIVATION_PENDING|arch=$CI_A|reason=running_inode_unverified" >> "$EVENT_LOG" 2>/dev/null
+                echo "result=activation_pending"
+                return 1
+            fi
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|CORE_ACTIVATED|arch=$CI_A|sha256=$CI_WANT" >> "$EVENT_LOG" 2>/dev/null
         fi
     fi
     echo "result=$CI_RESULT"
@@ -860,10 +907,10 @@ core_install()
 
 core_fetch_marker()
 {
-    CF_LAST=; { IFS= read -r CF_LAST < "$CORE_FETCH_TRY"; } 2>/dev/null || :
-    if [ "$CF_LAST" = "$CF_PIN" ] && [ -n "$(find "$CORE_FETCH_TRY" -mmin -60 2>/dev/null)" ]; then return 1; fi
-    CF_TMP=$(mktemp "$CORE_FETCH_TRY.XXXXXX" 2>/dev/null) || return 1
-    if ! printf '%s\n' "$CF_PIN" > "$CF_TMP" || ! mv -f "$CF_TMP" "$CORE_FETCH_TRY"; then
+    CF_LAST=; { IFS= read -r CF_LAST < "${CF_MARKER:-$CORE_FETCH_TRY}"; } 2>/dev/null || :
+    if [ "$CF_LAST" = "$CF_PIN" ] && [ -n "$(find "${CF_MARKER:-$CORE_FETCH_TRY}" -mmin -60 2>/dev/null)" ]; then return 1; fi
+    CF_TMP=$(mktemp "${CF_MARKER:-$CORE_FETCH_TRY}.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$CF_PIN" > "$CF_TMP" || ! mv -f "$CF_TMP" "${CF_MARKER:-$CORE_FETCH_TRY}"; then
         rm -f "$CF_TMP"
         return 1
     fi
@@ -875,14 +922,18 @@ core_fetch()
 {
     [ "${COMPONENT_ENABLED:-1}" = 1 ] && ! vward_update_pending || return 1
     CF_PIN=$(core_pin) || return 1
-    vward_lock_take "$CORE_FETCH_TRY.lock" || return 1
+    CF_MARKER=$CORE_FETCH_TRY
+    if [ -e "$CORE_BIN.release-candidate" ] || [ -L "$CORE_BIN.release-candidate" ]; then
+        CF_MARKER=$CORE_FETCH_TRY.staged
+    fi
+    vward_lock_take "$CF_MARKER.lock" || return 1
     CF_RC=0
     core_fetch_marker || CF_RC=1
-    vward_lock_release "$CORE_FETCH_TRY.lock" || :
+    vward_lock_release "$CF_MARKER.lock" || :
     [ "$CF_RC" = 0 ] || return 1
     ( CF_N=0
       while [ "$CF_N" -lt 6 ]; do
-          IFS= read -r CF_LAST < "$CORE_FETCH_TRY" && [ "$CF_LAST" = "$CF_PIN" ] || break
+          IFS= read -r CF_LAST < "${CF_MARKER:-$CORE_FETCH_TRY}" && [ "$CF_LAST" = "$CF_PIN" ] || break
           "$CORE_SELF" core-install "$CF_PIN" && break
           CF_N=$((CF_N + 1))
           [ "$CF_N" -ge 6 ] || sleep "${VWARD_CORE_FETCH_RETRY:-600}"
@@ -893,8 +944,14 @@ core_check_running()
 {
     [ "${COMPONENT_ENABLED:-1}" = 1 ] && [ ! -e "$CORE_ETC/engine.shell" ] &&
         ! vward_update_pending || { echo "result=deferred"; return 0; }
-    CK_PID=$(vward_core_adaptive_pid) || { echo "result=not_running"; return 0; }
+    CK_PID=$(vward_core_adaptive_pid) || CK_PID=
     CK_PIN=$(core_pin) || { echo "result=arch_unsupported"; return 0; }
+    if [ -z "$CK_PID" ]; then
+        if [ -f "$CORE_BIN.release-candidate" ] && [ -z "$(find "$CORE_FALLBACK" -mmin -60 2>/dev/null)" ]; then
+            core_fetch && echo "result=activating" || echo "result=activation_pending"
+        else echo "result=not_running"; fi
+        return 0
+    fi
     if core_cached_sum && [ "$CC_HAVE" = "$CK_PIN" ]; then
         CK_EXE=${VWARD_PROC:-/proc}/$CK_PID/exe
         if [ "$CK_EXE" -ef "$CORE_BIN" ]; then echo "result=unchanged"; return 0; fi
@@ -937,6 +994,24 @@ core_stop()
     fi
     rm -f "$VWARD_CORE_PIDFILE"
 }
+
+core_rollback_stop()
+(
+    CRS_PIN=$1 CRS_PID=$2 CRS_TOKEN=$3
+    case "$CRS_PID" in ''|*[!0-9]*) exit 1 ;; esac
+    case "$CRS_PIN" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#CRS_PIN}" = 64 ] && [ -n "$CRS_TOKEN" ] &&
+        [ "$(sed -n '1p' /opt/var/run/vward/updater.lock/owner 2>/dev/null)" = "$CRS_TOKEN" ] &&
+        [ "$(sed -n '1p' /tmp/vward-update.lock/owner 2>/dev/null)" = "$CRS_TOKEN" ] && control_lock || exit 1
+    trap 'control_unlock' EXIT
+    CRS_PROC=${VWARD_PROC:-/proc}
+    CRS_START=$(sed 's/.*) //' "$CRS_PROC/$CRS_PID/stat" 2>/dev/null | awk '{print $20}')
+    [ -n "$CRS_START" ] && [ "$(vward_core_adaptive_pid)" = "$CRS_PID" ] &&
+        [ "$CRS_PROC/$CRS_PID/exe" -ef "$CORE_BIN" ] && [ "$(core_file_sum "$CORE_BIN")" = "$CRS_PIN" ] &&
+        [ "$(sed 's/.*) //' "$CRS_PROC/$CRS_PID/stat" 2>/dev/null | awk '{print $20}')" = "$CRS_START" ] || exit 1
+    core_stop || exit 1
+    [ ! "$CRS_PROC/$CRS_PID/exe" -ef "$CORE_BIN" ]
+)
 
 core_start()
 {
@@ -1041,6 +1116,10 @@ core_service_operation()
 
 case "$1" in
 
+    core-rollback-stop)
+        [ "$#" -eq 4 ] || exit 64
+        core_rollback_stop "$2" "$3" "$4"
+        ;;
     core-install)
         core_install "${2:-}"
         ;;

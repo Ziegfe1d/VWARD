@@ -16,7 +16,9 @@ vu_component_registry_validate() {
       .schema == 1 and
       (.components | type == "array" and length > 0) and
       ([.components[].id] | length == (unique | length)) and
-      ([.components[].runtime_targets[]] | length == (unique | length)) and
+      ([.components[] | (.runtime_targets + (.transaction_targets // []))[]] | length == (unique | length)) and
+      all(.components[]; ((.transaction_targets // []) | type == "array") and
+        ((.transaction_targets // []) == [] or (.id == "runtime" and .transaction_targets == ["/opt/share/vward/core/vward-core.release-candidate"]))) and
       all(.components[];
         (.id | type == "string" and length > 0) and
         (.legacy_ids | type == "array") and
@@ -41,7 +43,7 @@ vu_component_canonical() {
 vu_component_owner() {
     target=$1
     jq -r --arg target "$target" '
-      first(.components[] | select(.runtime_targets | index($target) != null) | .id) // empty
+      first(.components[] | select(.runtime_targets + (.transaction_targets // []) | index($target) != null) | .id) // empty
     ' "$VU_COMPONENT_REGISTRY"
 }
 
@@ -236,6 +238,10 @@ vu_hard_safety_check() {
         [ ! -f "$source" ] || wc -c < "$source"
     done > "$backup_sizes" || return 1
 
+    if [ "${VU_CORE_STAGE_REQUIRED:-0}" = 1 ]; then
+        vhs_core=$VU_ROOT_PREFIX/opt/share/vward/core/vward-core
+        [ ! -f "$vhs_core" ] || wc -c < "$vhs_core" >> "$backup_sizes" || return 1
+    fi
     backup_bytes=$(awk '{sum += $1} END {print sum+0}' "$backup_sizes")
     backup_required=$(((backup_bytes + 1023) / 1024 + minimum_free_kb))
     backup_free=$(vu_free_kb backup "$VU_BACKUP_DIR")
@@ -255,6 +261,18 @@ vu_hard_safety_check() {
         payload_bytes=$(wc -c < "$package_dir/$source")
         printf '%s\t%s\t%s\n' "$fskey" "$probe" "$payload_bytes"
     done > "$target_plan" || return 1
+    # Offline core activation copies the retained stage to a private temp on
+    # the same filesystem after commit. Reserve that additional native size
+    # during the update's actual shared-filesystem space preflight.
+    if [ "${VU_CORE_STAGE_REQUIRED:-0}" = 1 ]; then
+        vh_core_target=$VU_ROOT_PREFIX$VU_CORE_STAGE_TARGET
+        vh_core_probe=${vh_core_target%/*}
+        while [ ! -d "$vh_core_probe" ] && [ "$vh_core_probe" != / ]; do vh_core_probe=$(dirname "$vh_core_probe"); done
+        vh_core_fs=$(df -Pk "$vh_core_probe" | awk 'NR==2 {print $1}')
+        vh_core_bytes=$(wc -c < "$package_dir/files$VU_CORE_STAGE_TARGET") || return 1
+        [ -n "$vh_core_fs" ] || return 1
+        printf '%s\t%s\t%s\n' "$vh_core_fs" "$vh_core_probe" "$vh_core_bytes" >> "$target_plan" || return 1
+    fi
 
     target_aggregate=$package_dir/target-space-aggregate.tsv
     awk -F '\t' '

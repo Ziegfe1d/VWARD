@@ -84,7 +84,7 @@ for need in ("(r.auto_dns || {}).state", "core.running === 'outdated'", "'Без
         fail(f"the routes page lacks {need}")
 route_data = API[API.index('if [ "$ACTION" = "route-data" ]'):]
 for need in ('"$MEDIA_DNS_HELPER" auto-status', '"$ROUTE_CORE_INIT" core-status', 'auto_dns:{state:$auto_dns}',
-             'core:{installed:$core_installed,running:$core_running}'):
+             'core:{installed:$core_installed,running:$core_running,delivery:$core_delivery}'):
     if need not in route_data:
         fail(f"the routes API lacks {need}")
 print("CONSOLE_ROUTE_SUMMARY=PASS")

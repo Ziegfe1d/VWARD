@@ -653,6 +653,9 @@ keep_route_engine()
         IFS= read -r RE_CMD < "/proc/$RE_P/cmdline" 2>/dev/null || :
         case "$RE_CMD" in
             "$BIN_DIR/vward-route-engine.sh"*|"/bin/sh$BIN_DIR/vward-route-engine.sh"*|"/opt/bin/sh$BIN_DIR/vward-route-engine.sh"*)
+                # A staged native build can replace the temporary shell fallback
+                # offline after its retry window. Explicit Shell mode stays off.
+                [ ! -f /opt/share/vward/core/vward-core.release-candidate ] || core_check
                 return 0 ;;
         esac
         RE_STALE=1
