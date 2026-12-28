@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"os/exec"
@@ -9,56 +8,27 @@ import (
 )
 
 type routeSnapshot struct {
-	Groups map[string][]string
-	Target map[string]string
-	Err    error
+	Groups     map[string][]string
+	Excludes   map[string][]string
+	Count      map[string]int
+	References map[string]bool
+	Target     map[string]string
+	Err        error
 }
 
 func parseRoutes(config string) routeSnapshot {
-	r := routeSnapshot{Groups: map[string][]string{}, Target: map[string]string{}}
-	group := ""
-	dns := false
-	s := bufio.NewScanner(strings.NewReader(config))
-	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
-		f := strings.Fields(line)
-		if len(f) == 0 {
-			continue
-		}
-		if f[0] == "!" {
-			group = ""
-			dns = false
-			continue
-		}
-		if len(f) == 3 && f[0] == "object-group" && f[1] == "fqdn" {
-			group = f[2]
-			if _, ok := r.Groups[group]; ok {
-				r.Err = errors.New("повтор FQDN-группы в конфигурации")
-				return r
-			}
-			r.Groups[group] = nil
-			dns = false
-			continue
-		}
-		if len(f) == 1 && f[0] == "dns-proxy" {
-			group = ""
-			dns = true
-			continue
-		}
-		if group != "" && f[0] == "include" && len(f) == 2 {
-			r.Groups[group] = append(r.Groups[group], strings.TrimSuffix(strings.ToLower(f[1]), "."))
-			continue
-		}
-		if dns && len(f) >= 4 && f[0] == "route" && f[1] == "object-group" {
-			if _, ok := r.Target[f[2]]; ok {
-				r.Err = errors.New("повтор FQDN-маршрута в конфигурации")
-				return r
-			}
-			r.Target[f[2]] = f[3]
-		}
-	}
-	if e := s.Err(); e != nil {
+	r := routeSnapshot{Groups: map[string][]string{}, Excludes: map[string][]string{}, Count: map[string]int{}, Target: map[string]string{}, References: map[string]bool{}}
+	lists, e := parseNativeLists(config)
+	if e != nil {
 		r.Err = e
+		return r
+	}
+	for k, g := range lists {
+		r.Groups[k] = g.Includes
+		r.Excludes[k] = g.Excludes
+		r.Count[k] = len(g.Includes) + len(g.Excludes)
+		r.Target[k] = g.Target
+		r.References[k] = g.References
 	}
 	return r
 }
@@ -84,17 +54,18 @@ func eligible(r routeSnapshot, d, auto, tun string) bool {
 	if r.Err != nil || !validHost(d) || covers(d, "ru") || covers(d, "xn--p1ai") || covers(d, "local") || covers(d, "lan") || covers(d, "localhost") {
 		return false
 	}
-	if _, ok := r.Groups[auto]; !ok || !strings.EqualFold(r.Target[auto], tun) {
+	if _, ok := r.Groups[auto]; !ok || !strings.EqualFold(r.Target[auto], tun) || len(r.Groups[auto]) >= nativeListLimit || r.Count[auto] >= nativeListLimit || r.References[auto] {
 		return false
 	}
 	for g, ss := range r.Groups {
-		if r.Target[g] == "" {
+		if r.Target[g] == "" && !r.References[g] {
 			continue
 		}
-		for _, s := range ss {
-			// Avoid an automatically added ancestor of any explicitly routed child.
-			if covers(d, s) || covers(s, d) {
-				return false
+		for _, entries := range [][]string{ss, r.Excludes[g]} {
+			for _, s := range entries {
+				if covers(d, s) || covers(s, d) {
+					return false
+				}
 			}
 		}
 	}

@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "1.0.4"
+const version = "1.0.5"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -362,9 +362,14 @@ func run(c configuration) error {
 		if !probe(ctx, via, "https://"+d+"/", false) {
 			return
 		}
+		lock, le := lockNativeLists(c.Runtime)
+		if le != nil {
+			return
+		}
 		q, stop := context.WithTimeout(ctx, 10*time.Second)
 		added, e := appendDomain(q, c.NDMC, c.AutoGroup, c.NativeTunnel, d)
 		stop()
+		lock.Close()
 		if e != nil {
 			log.Print("Route: ", e)
 			return
@@ -480,7 +485,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD 1.0.4: setup | start | stop | status | countries | country FI | next | ads | version")
+		fmt.Println("VWARD " + version + ": setup | start | stop | status | countries | country FI | next | domains | ads | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -503,6 +508,8 @@ func main() {
 	switch cmd {
 	case "ads":
 		e = adsCLI(c, os.Args[2:])
+	case "domains":
+		e = domainsCLI(c, os.Args[2:])
 	case "run":
 		e = run(c)
 	case "start":
