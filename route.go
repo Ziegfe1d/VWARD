@@ -103,7 +103,7 @@ func safeGroup(g string) bool {
 func nativeCommand(ctx context.Context, ndmc, cmd string) (string, error) {
 	b, e := exec.CommandContext(ctx, ndmc, "-c", cmd).CombinedOutput()
 	s := string(b)
-	if e != nil || strings.Contains(strings.ToLower(s), "error:") {
+	if e != nil || strings.Contains(strings.ToLower(s), "error:") || strings.Contains(strings.ToLower(s), "error[") {
 		return "", errors.New("ошибка ndmc")
 	}
 	return s, nil

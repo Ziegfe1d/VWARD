@@ -1,15 +1,53 @@
 #!/bin/sh
-# Запускать только на чистом Entware после форматирования, не на старом VWARD.
+# VWARD 1.0.2: новая установка или обновление только нового поколения.
 set -e
+export PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
+umask 077
 cd "$(dirname "$0")"
+[ "$(id -u)" = 0 ] || { echo 'Запустите из SSH от root'; exit 1; }
 [ -d /opt/bin ] && [ -d /opt/etc/init.d ] || { echo 'Сначала установите Entware'; exit 1; }
-[ -f vward-linux-mipsle ] && [ -f xray ] || { echo 'Неполный комплект'; exit 1; }
-for f in /opt/bin/vward /opt/bin/xray /opt/etc/init.d/S95vward1; do [ ! -e "$f" ] || { echo "Уже существует: $f"; exit 1; }; done
+sha256sum -c SHA256SUMS
+V=/opt/bin/vward
+X=/opt/bin/xray
+C=/opt/etc/vward-v1/config.json
+I=/opt/etc/init.d/S95vward1
 mkdir -p /opt/etc/vward-v1 /opt/var/log
-cp vward-linux-mipsle /opt/bin/vward
-cp xray /opt/bin/xray
-chmod 755 /opt/bin/vward /opt/bin/xray
-cp S95vward1 /opt/etc/init.d/S95vward1
-chmod 755 /opt/etc/init.d/S95vward1
-/opt/bin/vward setup
-echo 'Установка закончена. Настройте штатные списки и TUN Keenetic, затем: vward start'
+replace(){
+  t=$(mktemp "${2%/*}/.vward-install.XXXXXX")
+  if ! cp "$1" "$t" || ! chmod 755 "$t" || ! mv -f "$t" "$2"; then rm -f "$t"; return 1; fi
+}
+start(){
+  "$V" version
+  "$V" start
+  sleep 35
+  "$V" status
+}
+if [ -x "$V" ] && [ -s "$C" ] && [ -x "$X" ] && [ -x "$I" ]; then
+  old=$($V version)
+  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
+  # Этот пакет поставляет тот же Xray. Не заменяем используемый движок.
+  [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ] || { echo 'Xray отличается; обновление отменено'; exit 1; }
+  if [ "$old" != 'VWARD 1.0.2' ]; then
+    if [ -S /tmp/vward1/control.sock ]; then "$V" stop; fi
+    for i in 1 2 3 4 5; do [ ! -S /tmp/vward1/control.sock ] && break; sleep 1; done
+    [ ! -S /tmp/vward1/control.sock ] || exit 1
+    replace vward-linux-mipsle "$V"
+    replace S95vward1 "$I"
+  fi
+  echo 'Конфигурация, Xray и настройки роутера сохранены.'
+  start
+  exit
+fi
+# Повтор незавершённой чистой установки допустим, чужой Xray не перезаписываем.
+if [ -e "$V" ] || [ -e "$X" ] || [ -e "$I" ]; then
+  [ ! -e "$V" ] || { [ -x "$V" ] && [ "$($V version)" = 'VWARD 1.0.2' ]; } || { echo 'Найдена другая программа'; exit 1; }
+  [ ! -e "$X" ] || { [ -x "$X" ] && [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ]; } || { echo 'Найден другой Xray'; exit 1; }
+  [ -e "$V" ] || { echo 'Существующий Xray без VWARD; установка отменена'; exit 1; }
+fi
+[ ! -e "$V" ] || [ ! -S /tmp/vward1/control.sock ] || { echo 'VWARD уже запущен'; exit 1; }
+replace vward-linux-mipsle "$V"
+[ -x "$X" ] || replace xray "$X"
+[ -s "$C" ] || "$V" setup
+sh router-prepare.sh
+replace S95vward1 "$I"
+start

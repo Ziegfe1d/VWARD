@@ -57,7 +57,7 @@ func downloadSubscription(ctx context.Context, link, wan string) ([]node, error)
 	if e != nil {
 		return nil, errors.New("неверная ссылка подписки")
 	}
-	req.Header.Set("User-Agent", "VWARD/1.0.0")
+	req.Header.Set("User-Agent", "VWARD/"+version)
 	client := httpClient(wan, "", 20*time.Second)
 	client.CheckRedirect = func(r *http.Request, prev []*http.Request) error {
 		if r.URL.Scheme != "https" || len(prev) >= 5 {
