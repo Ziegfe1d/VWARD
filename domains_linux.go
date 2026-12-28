@@ -23,15 +23,22 @@ func packetDNS(p []byte, router net.IP) string {
 		}
 		dst = net.IP(p[30:34])
 		pos += int(p[14]&15) * 4
-		if pos < 34 {
+		total := int(binary.BigEndian.Uint16(p[16:18]))
+		if pos < 34 || total < pos-14+8 || len(p) < 14+total {
 			return ""
 		}
+		p = p[:14+total]
 	case 0x86dd:
 		if len(p) < 54 || p[14]>>4 != 6 || p[20] != 17 {
 			return ""
 		}
 		dst = net.IP(p[38:54])
 		pos = 54
+		payload := int(binary.BigEndian.Uint16(p[18:20]))
+		if payload < 8 || len(p) < pos+payload {
+			return ""
+		}
+		p = p[:pos+payload]
 	default:
 		return ""
 	}

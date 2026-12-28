@@ -11,6 +11,7 @@ import (
 type routeSnapshot struct {
 	Groups map[string][]string
 	Target map[string]string
+	Err    error
 }
 
 func parseRoutes(config string) routeSnapshot {
@@ -31,9 +32,11 @@ func parseRoutes(config string) routeSnapshot {
 		}
 		if len(f) == 3 && f[0] == "object-group" && f[1] == "fqdn" {
 			group = f[2]
-			if _, ok := r.Groups[group]; !ok {
-				r.Groups[group] = nil
+			if _, ok := r.Groups[group]; ok {
+				r.Err = errors.New("повтор FQDN-группы в конфигурации")
+				return r
 			}
+			r.Groups[group] = nil
 			dns = false
 			continue
 		}
@@ -47,8 +50,15 @@ func parseRoutes(config string) routeSnapshot {
 			continue
 		}
 		if dns && len(f) >= 4 && f[0] == "route" && f[1] == "object-group" {
+			if _, ok := r.Target[f[2]]; ok {
+				r.Err = errors.New("повтор FQDN-маршрута в конфигурации")
+				return r
+			}
 			r.Target[f[2]] = f[3]
 		}
+	}
+	if e := s.Err(); e != nil {
+		r.Err = e
 	}
 	return r
 }
@@ -71,7 +81,7 @@ func validHost(h string) bool {
 func covers(d, s string) bool { return d == s || strings.HasSuffix(d, "."+s) }
 func eligible(r routeSnapshot, d, auto, tun string) bool {
 	d = strings.TrimSuffix(strings.ToLower(d), ".")
-	if !validHost(d) || covers(d, "ru") || covers(d, "xn--p1ai") || covers(d, "local") || covers(d, "lan") || covers(d, "localhost") {
+	if r.Err != nil || !validHost(d) || covers(d, "ru") || covers(d, "xn--p1ai") || covers(d, "local") || covers(d, "lan") || covers(d, "localhost") {
 		return false
 	}
 	if _, ok := r.Groups[auto]; !ok || !strings.EqualFold(r.Target[auto], tun) {
@@ -103,7 +113,8 @@ func safeGroup(g string) bool {
 func nativeCommand(ctx context.Context, ndmc, cmd string) (string, error) {
 	b, e := exec.CommandContext(ctx, ndmc, "-c", cmd).CombinedOutput()
 	s := string(b)
-	if e != nil || strings.Contains(strings.ToLower(s), "error:") || strings.Contains(strings.ToLower(s), "error[") {
+	lower := strings.ToLower(s)
+	if e != nil || strings.Contains(lower, "error:") || strings.Contains(lower, "error[") || strings.Contains(lower, "core::configurator: not found") {
 		return "", errors.New("ошибка ndmc")
 	}
 	return s, nil
@@ -113,9 +124,14 @@ func nativeRoutes(ctx context.Context, ndmc string) (routeSnapshot, error) {
 	if e != nil {
 		return routeSnapshot{}, e
 	}
-	return parseRoutes(s), nil
+	r := parseRoutes(s)
+	if r.Err != nil {
+		return routeSnapshot{}, r.Err
+	}
+	return r, nil
 }
 func appendDomain(ctx context.Context, ndmc, g, tun, d string) (bool, error) {
+	d = strings.TrimSuffix(strings.ToLower(d), ".")
 	r, e := nativeRoutes(ctx, ndmc)
 	if e != nil {
 		return false, e
@@ -125,6 +141,22 @@ func appendDomain(ctx context.Context, ndmc, g, tun, d string) (bool, error) {
 	}
 	if _, e = nativeCommand(ctx, ndmc, "object-group fqdn "+g+" include "+d); e != nil {
 		return false, e
+	}
+	r, e = nativeRoutes(ctx, ndmc)
+	if e != nil {
+		return false, e
+	}
+	verified := false
+	if strings.EqualFold(r.Target[g], tun) {
+		for _, member := range r.Groups[g] {
+			if member == d {
+				verified = true
+				break
+			}
+		}
+	}
+	if !verified {
+		return false, errors.New("добавление FQDN не подтверждено")
 	}
 	_, e = nativeCommand(ctx, ndmc, "system configuration save")
 	return e == nil, e

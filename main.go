@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "1.0.2"
+const version = "1.0.3"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -94,6 +94,33 @@ func request(c configuration, command string) (string, error) {
 	fmt.Fprintln(x, command)
 	s, e := bufio.NewReader(x).ReadString('\n')
 	return strings.TrimSpace(s), e
+}
+
+// The stop reply is acknowledged before the daemon runs deferred cleanup.
+// Wait for its actual lock release before permitting an immediate restart.
+func waitStopped(c configuration, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		lock, e := os.Open(filepath.Join(c.Runtime, "daemon.lock"))
+		if os.IsNotExist(e) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		lock.Close()
+		if e == nil {
+			return nil
+		}
+		if e != syscall.EWOULDBLOCK && e != syscall.EAGAIN {
+			return e
+		}
+		if time.Now().After(deadline) {
+			return errors.New("остановка VWARD не подтверждена")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 func countryList(nodes []node) string {
 	m := map[string]int{}
@@ -170,6 +197,7 @@ type req struct {
 	command string
 	reply   chan string
 	ack     chan struct{}
+	gone    <-chan struct{}
 }
 
 func control(ctx context.Context, l net.Listener, q chan<- req) {
@@ -179,12 +207,17 @@ func control(ctx context.Context, l net.Listener, q chan<- req) {
 			return
 		}
 		c.SetDeadline(time.Now().Add(20 * time.Second))
-		line, e := bufio.NewReader(c).ReadString('\n')
+		reader := bufio.NewReader(c)
+		line, e := reader.ReadString('\n')
 		if e != nil {
 			c.Close()
 			continue
 		}
-		r := req{strings.TrimSpace(line), make(chan string, 1), make(chan struct{})}
+		// One command per connection. A client that has disconnected or
+		// exhausted the read deadline must not leave a queued action behind.
+		gone := make(chan struct{})
+		go func() { _, _ = reader.ReadByte(); close(gone) }()
+		r := req{strings.TrimSpace(line), make(chan string, 1), make(chan struct{}), gone}
 		select {
 		case q <- r:
 			select {
@@ -192,9 +225,11 @@ func control(ctx context.Context, l net.Listener, q chan<- req) {
 				fmt.Fprintln(c, m)
 				close(r.ack)
 			case <-ctx.Done():
+			case <-gone:
 			case <-time.After(19 * time.Second):
 			}
 		case <-ctx.Done():
+		case <-gone:
 		}
 		c.Close()
 	}
@@ -353,6 +388,11 @@ func run(c configuration) error {
 			default:
 			}
 		case r := <-requests:
+			select {
+			case <-r.gone:
+				continue
+			default:
+			}
 			a := strings.Fields(r.command)
 			if len(a) == 0 {
 				r.reply <- "Неизвестная команда"
@@ -440,7 +480,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD 1.0.2: setup | start | stop | status | countries | country FI | next | version")
+		fmt.Println("VWARD 1.0.3: setup | start | stop | status | countries | country FI | next | ads | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -461,6 +501,8 @@ func main() {
 		os.Exit(1)
 	}
 	switch cmd {
+	case "ads":
+		e = adsCLI(c, os.Args[2:])
 	case "run":
 		e = run(c)
 	case "start":
@@ -493,12 +535,18 @@ func main() {
 	case "stop", "status", "countries", "country", "next":
 		s, er := request(c, strings.Join(os.Args[1:], " "))
 		if er != nil {
-			if cmd == "status" {
+			if cmd == "status" || (cmd == "stop" && waitStopped(c, 0) == nil) {
 				fmt.Println("VWARD не запущен")
 				return
 			}
 			e = er
 		} else {
+			if cmd == "stop" {
+				e = waitStopped(c, 6*time.Second)
+				if e != nil {
+					break
+				}
+			}
 			fmt.Println(s)
 		}
 	default:

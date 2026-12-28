@@ -14,6 +14,7 @@ dns-proxy
  route object-group existing OpkgTun0 auto
 !\n'''
 existing='''interface OpkgTun0
+ ip address 198.18.0.1 255.255.255.252
 !
 object-group fqdn Auto_Domains
  include example.net
@@ -45,4 +46,10 @@ assert r.returncode==0,(r.stderr,r.stdout)
 assert log.splitlines()==['show running-config'],log
 r,log=run(existing.replace('RU_Segment ISP','RU_Segment OpkgTun0'))
 assert r.returncode!=0 and log.splitlines()==['show running-config'],log
-print('router preparation: clean/existing/conflict PASS')
+r,log=run(existing.replace(' ip address 198.18.0.1 255.255.255.252\n',''))
+assert r.returncode!=0 and log.splitlines()==['show running-config'],log
+r,log=run(existing.replace(' ip address 198.18.0.1 255.255.255.252',' ip address 198.18.0.5 255.255.255.252'))
+assert r.returncode==0 and log.splitlines()==['show running-config'],log
+r,log=run(existing.replace(' ip address 198.18.0.1 255.255.255.252',' ip address 198.18.0.1 255.255.255.252\n down'))
+assert r.returncode!=0 and log.splitlines()==['show running-config'],log
+print('router preparation: clean/existing/conflict/partial-hold/custom-preserved/down-hold PASS')

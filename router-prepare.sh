@@ -19,6 +19,19 @@ member(){ printf '%s\n' "$cfg" | awk -v g="$1" -v d="$2" '$1=="!"{a=0} $1=="obje
 ru=$(target RU_Segment); auto=$(target Auto_Domains)
 [ -z "$ru" ] || [ "$ru" = ISP ] || { echo 'RU_Segment имеет другой маршрут; настройки сохранены без изменений.' >&2; exit 1; }
 [ -z "$auto" ] || [ "$auto" = OpkgTun0 ] || { echo 'Auto_Domains имеет другой маршрут; настройки сохранены без изменений.' >&2; exit 1; }
+# Never finish an existing interface by guesswork: it may be user-owned,
+# or be left half-created by an interrupted initial installation.
+if has 'interface OpkgTun0'; then
+  if ! printf '%s\n' "$cfg" | awk '
+    $1=="!" {a=0}
+    $1=="interface" {a=($2=="OpkgTun0"&&NF==2)}
+    a&&$1=="ip"&&$2=="address"&&$3~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/&&$3!~/^0\.0\.0\.0(\/|$)/ {ok=1}
+    a&&$1=="down" {down=1}
+    END{exit !(ok&&!down)}'; then
+    echo 'OpkgTun0 существует, но IPv4/состояние не подтверждены. Настройки не изменены.' >&2
+    exit 1
+  fi
+fi
 if ! has 'interface OpkgTun0'; then
   apply 'interface OpkgTun0'
   apply 'interface OpkgTun0 description VWARD'

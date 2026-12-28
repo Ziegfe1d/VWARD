@@ -102,11 +102,19 @@ func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 	if n.ID == "" || n.Host == "" || n.Port < 1 || tun == "" || wan == "" {
 		return nil, errors.New("неполный профиль")
 	}
+	// Xray v26.12.22 accepts custom IDs up to 30 bytes or UUIDs of
+	// 32..36 bytes; the gap and overlong values cannot build an outbound.
+	if len(n.ID) == 31 || len(n.ID) > 36 {
+		return nil, errors.New("недопустимая длина VLESS ID")
+	}
 	settings := map[string]any{"address": n.Host, "port": n.Port, "id": n.ID, "encryption": "none"}
 	if x := q.Get("encryption"); x != "" {
 		settings["encryption"] = x
 	}
 	if x := q.Get("flow"); x != "" {
+		if x != "xtls-rprx-vision" && x != "xtls-rprx-vision-udp443" {
+			return nil, errors.New("неподдерживаемый VLESS flow")
+		}
 		settings["flow"] = x
 	}
 	stream := map[string]any{"network": typ, "security": sec, "sockopt": map[string]any{"interface": wan}}
@@ -126,6 +134,11 @@ func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 		}
 		stream["tlsSettings"] = tls
 	case "reality":
+		// Exact upstream StreamConfig.Build admits REALITY only on
+		// RAW (tcp alias), XHTTP and gRPC.
+		if typ != "tcp" && typ != "xhttp" && typ != "grpc" {
+			return nil, errors.New("неподдерживаемый транспорт REALITY")
+		}
 		if q.Get("pbk") == "" || q.Get("sni") == "" {
 			return nil, errors.New("неполный REALITY профиль")
 		}
