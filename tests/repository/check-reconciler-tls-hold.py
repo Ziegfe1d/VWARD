@@ -159,7 +159,12 @@ check("turn given back after the loop", after.lstrip().startswith("rc_turn_give"
 check("cleanup gives the turn back", "rc_turn_give" in fn("cleanup"))
 check("no subshell takes for a removal", "rc_turn_check 2\n        CR=$(classify_isp_vs_vpn" in RECON)
 check("removal gives back before router changes", 'CR=$(classify_isp_vs_vpn "$H" "$MIP")\n        # Router changes follow: the turn is not held during them.\n        rc_turn_give' in RECON)
-check("given back before a name's lookups", "rc_turn_name\n\n    AGH=$(nslookup" in body)
+# The local DNS admission block now separates turn release from the lookup.
+# Require ordering against the first lookup (and that configured resolver),
+# not the previous whitespace-only adjacency.
+release = body.find("\n    rc_turn_name\n")
+lookup = body.find('AGH=$(nslookup "$H" "$VWARD_DNS_SERVER"')
+check("given back before a name's lookups", 0 <= release < lookup and body.find("nslookup") == lookup + len("AGH=$("))
 
 if fails:
     raise SystemExit("RECONCILER_TLS_HOLD=FAIL\n" + "\n".join(fails))

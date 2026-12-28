@@ -50,10 +50,13 @@ with tempfile.TemporaryDirectory() as d:
         calls.unlink(missing_ok=True)
         cfg = {'unknown': 'return 1', 'error-text': 'printf "error: config unavailable\\n"', 'write-error': 'printf "dns-proxy\\n!\\n"', 'absent': 'printf "dns-proxy\\n!\\n"',
                'present': 'printf "object-group fqdn AdaptiveAuto\\n    include example.org\\n!\\n"'}[mode]
+        hyst = t / 'hysteresis'
+        hyst.mkdir(exist_ok=True)
+        (hyst / 'example.org.state').unlink(missing_ok=True)
         setup = f'''. "{ADMISSION}"
 STATE="{t}"
 LOG="{t}/events"
-HYST_DIR="{t}"
+HYST_DIR="{hyst}"
 CHANGE="{t}/change"
 TARGETS="{targets}"
 PERSIST="{persist}"
@@ -61,14 +64,25 @@ GROUP=AdaptiveAuto
 CONFIG_DIRTY="{t}/dirty"
 DIRECT_OK_THRESHOLD=1
 DIRECT_OK_MIN_INTERVAL=0
+RC_TURN=0
+# Supply the real current boot/profile epoch; this fixture exercises removal
+# after a positive classification, not the separate local DNS admission test.
+VWARD_DNS_SERVER=192.0.2.1
+LOCAL_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+[ -n "$LOCAL_BOOT" ] || LOCAL_BOOT=$(awk '$1=="btime" {{print $2;exit}}' /proc/stat 2>/dev/null)
+LOCAL_DNS_EPOCH="$LOCAL_BOOT:$VWARD_DNS_SERVER"
 force_vpn_match() {{ return 1; }}
 classify_isp_vs_vpn() {{ echo 'ISP_OK|0|200|0|200'; }}
 ndmc() {{ printf '%s\\n' "$*" >> "{calls}"; return 1; }}
 vward_running_config() {{ {cfg}; }}
 '''
-        script = setup + function(REC, 'adaptive_names') + function(REC, 'save_state')
+        script = setup + ''.join(function(REC, name) for name in (
+            'adaptive_names', 'safe_name', 'save_state', 'rc_turn_check', 'rc_turn_give',
+        ))
         script += function(REC, 'remove_adaptive').replace('/opt/bin/vward-route-resolve4.sh', str(resolver)).replace('/opt/var/backups/vward/route-reconciler', str(t / 'backups'))
-        script += ('mv() { return 1; }\n' if mode == 'write-error' else '') + 'remove_adaptive example.org\n'
+        # Fail only the intended persist commit, not the new prerequisite
+        # hysteresis publication, which must succeed before native removal.
+        script += ('mv() { last=; for arg do last=$arg; done; [ "$last" != "$PERSIST" ] || return 1; command mv "$@"; }\n' if mode == 'write-error' else '') + 'remove_adaptive example.org\n'
         r = subprocess.run(SHELL + ['-c', script], capture_output=True, text=True)
         # The real shared lock must be acquired and released before accepting
         # a persist assertion. Early refusal cannot masquerade as preservation.
@@ -82,6 +96,19 @@ vward_running_config() {{ {cfg}; }}
             errors.append(mode + ': false DIRECT_OK')
         state.unlink(missing_ok=True)
         (t / 'example.org.state.tmp').unlink(missing_ok=True)
+    # When the new hysteresis evidence cannot be committed, the production
+    # function must refuse before any native removal and retain the list.
+    persist.write_text('example.org\nother.example\n')
+    calls.unlink(missing_ok=True)
+    (hyst / 'example.org.state').unlink(missing_ok=True)
+    script = setup + ''.join(function(REC, name) for name in (
+        'adaptive_names', 'safe_name', 'save_state', 'rc_turn_check', 'rc_turn_give',
+    ))
+    script += function(REC, 'remove_adaptive').replace('/opt/bin/vward-route-resolve4.sh', str(resolver)).replace('/opt/var/backups/vward/route-reconciler', str(t / 'backups'))
+    script += 'mv() { last=; for arg do last=$arg; done; case "$last" in "$HYST_DIR"/*) return 1;; esac; command mv "$@"; }\nremove_adaptive example.org\n'
+    r = subprocess.run(SHELL + ['-c', script], capture_output=True, text=True)
+    if r.returncode == 0 or calls.exists() or (t / 'change').exists() or persist.read_text() != 'example.org\nother.example\n':
+        errors.append('hysteresis write-error: native removal not held or persist changed')
     for operation in ('agh_unbind', 'ns_release'):
         ledger = t / 'bindings'
         original = 'ok.example 127.0.0.1:65053\nbad.example 127.0.0.1:65053\nmanual.example ext\nretry.example failed 42\n'
