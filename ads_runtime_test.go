@@ -5,6 +5,7 @@ import (
 	"github.com/AdguardTeam/dnsproxy/upstream"
 	"github.com/miekg/dns"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func TestADSProxyLocal(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	p, e := newADSProxy(port, "light/BASE", base, nil, &adsCounters{}, []upstream.Upstream{adsFakeUpstream{}})
+	p, e := newADSProxy(netip.MustParseAddr("127.0.0.1"), port, "light/BASE", base, nil, &adsCounters{}, []upstream.Upstream{adsFakeUpstream{}})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -61,5 +62,19 @@ func TestADSProxyLocal(t *testing.T) {
 	}
 	if s, e := adsCheck(port); e != nil || !strings.Contains(s, "blocked=") {
 		t.Fatal(s, e)
+	}
+}
+
+func TestADSRouterOnly(t *testing.T) {
+	lan := netip.MustParseAddr("192.168.1.1")
+	for _, a := range []string{"127.0.0.1", "192.168.1.1"} {
+		if !adsAllowedPeer(netip.MustParseAddr(a), lan) {
+			t.Fatal(a)
+		}
+	}
+	for _, a := range []string{"192.168.1.45", "100.86.111.87", "1.1.1.1"} {
+		if adsAllowedPeer(netip.MustParseAddr(a), lan) {
+			t.Fatal("unexpected client", a)
+		}
 	}
 }

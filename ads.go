@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -152,7 +153,11 @@ func adsRun(c configuration) error {
 		if e != nil {
 			return e
 		}
-		srv, e := newADSProxy(pr.port, tier.Name+"/"+pr.label, base, extra, &adsCounters{}, up)
+		lan, e := netip.ParseAddr(c.RouterDNS)
+		if e != nil || !lan.Is4() || lan.IsLoopback() || lan.IsUnspecified() {
+			return errors.New("неверный LAN DNS адрес роутера")
+		}
+		srv, e := newADSProxy(lan, pr.port, tier.Name+"/"+pr.label, base, extra, &adsCounters{}, up)
 		if e != nil {
 			for _, u := range up {
 				_ = u.Close()
@@ -172,20 +177,20 @@ func adsRun(c configuration) error {
 		return e
 	}
 	defer os.Remove(pidfile)
-	fmt.Printf("VWARD ADS: %s %d domains (%d HONOR entries moved out), TCL %d unique domains (%d redundant removed), HONOR APM/custom; listen localhost only\n", tier.Name, num-vendorRemoved, vendorRemoved, tn-tvRemoved, tvRemoved)
+	fmt.Printf("VWARD ADS: %s %d domains (%d HONOR entries moved out), TCL %d unique domains (%d redundant removed), HONOR APM/custom; listen router LAN + loopback, router-only peers\n", tier.Name, num-vendorRemoved, vendorRemoved, tn-tvRemoved, tvRemoved)
 	<-ctx.Done()
 	return nil
 }
-func adsAllReady() bool {
+func adsAllReady(c configuration) bool {
 	for _, p := range adsProfiles {
-		if _, e := adsCheck(p.port); e != nil {
+		if _, e := adsCheckAt(c.RouterDNS, p.port); e != nil {
 			return false
 		}
 	}
 	return true
 }
 func adsStart(c configuration) error {
-	if adsAllReady() {
+	if adsAllReady(c) {
 		return nil
 	}
 	if e := adsLists(c); e != nil {
@@ -209,7 +214,7 @@ func adsStart(c configuration) error {
 	}
 	_ = p.Process.Release()
 	for n := 0; n < 15; n++ {
-		if adsAllReady() {
+		if adsAllReady(c) {
 			return nil
 		}
 		time.Sleep(time.Second)
@@ -276,7 +281,11 @@ func adsNDM(c configuration, cmd string) error {
 	}
 	return e
 }
-func adsPlanOn(lines []string) (commands []string, ownEngine bool, err error) {
+func adsPlanOn(lines []string, routerDNS string) (commands []string, ownEngine bool, err error) {
+	ip, e := netip.ParseAddr(routerDNS)
+	if e != nil || !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() {
+		return nil, false, errors.New("нужен LAN DNS адрес роутера")
+	}
 	engine := ""
 	homeAssigned := false
 	existing := map[string]bool{}
@@ -307,7 +316,7 @@ func adsPlanOn(lines []string) (commands []string, ownEngine bool, err error) {
 		if !existing[p.name] {
 			missing++
 		}
-		if u := upstreams[p.name]; len(u) > 0 && (len(u) != 1 || u[0] != fmt.Sprintf("dns53 127.0.0.1:%d", p.port)) {
+		if u := upstreams[p.name]; len(u) > 0 && (len(u) != 1 || u[0] != fmt.Sprintf("dns53 %s:%d", routerDNS, p.port)) {
 			return nil, false, errors.New("имя DNS-профиля занято")
 		}
 	}
@@ -319,7 +328,7 @@ func adsPlanOn(lines []string) (commands []string, ownEngine bool, err error) {
 			commands = append(commands, "dns-proxy filter profile "+p.name, "dns-proxy filter profile "+p.name+" description \"VWARD ADS "+p.label+"\"")
 		}
 		if len(upstreams[p.name]) == 0 {
-			commands = append(commands, fmt.Sprintf("dns-proxy filter profile %s dns53 upstream 127.0.0.1:%d", p.name, p.port))
+			commands = append(commands, fmt.Sprintf("dns-proxy filter profile %s dns53 upstream %s:%d", p.name, routerDNS, p.port))
 		}
 	}
 	if !homeAssigned {
@@ -336,7 +345,7 @@ func adsNativeOn(c configuration) error {
 	if e != nil {
 		return e
 	}
-	cmds, own, e := adsPlanOn(lines)
+	cmds, own, e := adsPlanOn(lines, c.RouterDNS)
 	if e != nil {
 		return e
 	}
@@ -354,7 +363,7 @@ func adsNativeOn(c configuration) error {
 	if e != nil {
 		return e
 	}
-	pending, _, e := adsPlanOn(lines)
+	pending, _, e := adsPlanOn(lines, c.RouterDNS)
 	if e != nil || len(pending) != 0 {
 		return errors.New("штатная конфигурация VWARD ADS не подтверждена")
 	}
@@ -431,12 +440,12 @@ func adsCLI(c configuration, args []string) error {
 		adsStatus()
 		return nil
 	case "test":
-		return adsTest()
+		return adsTest(c)
 	case "on":
 		if e := adsStart(c); e != nil {
 			return e
 		}
-		if e := adsTest(); e != nil {
+		if e := adsTest(c); e != nil {
 			return e
 		}
 		if e := adsNativeOn(c); e != nil {
@@ -483,7 +492,7 @@ func adsDevice(c configuration, mac, kind string) error {
 	if profile == "" {
 		return errors.New("профиль base, honor или tcl")
 	}
-	if !adsAllReady() {
+	if !adsAllReady(c) {
 		return errors.New("включите VWARD ADS")
 	}
 	lines, e := adsConfig(c)
@@ -522,7 +531,7 @@ func adsNativeStatus(c configuration) {
 	}
 	fmt.Printf("Назначения VWARD ADS в Keenetic: %d\n", n)
 }
-func adsTest() error {
+func adsTest(c configuration) error {
 	failed := false
 	for _, p := range adsProfiles {
 		cases := []struct {
@@ -543,7 +552,7 @@ func adsTest() error {
 		}
 		for _, tc := range cases {
 			q := new(dns.Msg).SetQuestion(tc.name, dns.TypeA)
-			r, _, e := (&dns.Client{Timeout: 8 * time.Second}).Exchange(q, fmt.Sprintf("127.0.0.1:%d", p.port))
+			r, _, e := (&dns.Client{Timeout: 8 * time.Second}).Exchange(q, net.JoinHostPort(c.RouterDNS, fmt.Sprint(p.port)))
 			ok := e == nil && r != nil && (tc.block && r.Rcode == dns.RcodeNameError || !tc.block && r.Rcode == dns.RcodeSuccess && len(r.Answer) > 0)
 			fmt.Printf("%s %s expected_block=%t PASS=%t\n", p.label, tc.name, tc.block, ok)
 			if !ok {

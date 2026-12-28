@@ -92,7 +92,8 @@ func eligible(r routeSnapshot, d, auto, tun string) bool {
 			continue
 		}
 		for _, s := range ss {
-			if covers(d, s) {
+			// Avoid an automatically added ancestor of any explicitly routed child.
+			if covers(d, s) || covers(s, d) {
 				return false
 			}
 		}

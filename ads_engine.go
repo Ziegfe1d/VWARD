@@ -48,16 +48,31 @@ func adsReply(q *dns.Msg, rcode int) *dns.Msg {
 	r.RecursionAvailable = true
 	return r
 }
-func newADSProxy(port int, tier string, base, extra *dnsfilter.Policy, cnt *adsCounters, servers []upstream.Upstream) (*proxy.Proxy, error) {
+
+var adsLoopback = netip.MustParseAddr("127.0.0.1")
+
+func adsAllowedPeer(peer, lan netip.Addr) bool {
+	peer = peer.Unmap()
+	return peer == adsLoopback || peer == lan.Unmap()
+}
+func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.Policy, cnt *adsCounters, servers []upstream.Upstream) (*proxy.Proxy, error) {
+	if !lan.Is4() || lan.IsUnspecified() {
+		return nil, fmt.Errorf("invalid ADS listen address")
+	}
+	udp := []*net.UDPAddr{{IP: adsLoopback.AsSlice(), Port: port}}
+	tcp := []*net.TCPAddr{{IP: adsLoopback.AsSlice(), Port: port}}
+	if lan != adsLoopback {
+		udp = append(udp, &net.UDPAddr{IP: lan.AsSlice(), Port: port})
+		tcp = append(tcp, &net.TCPAddr{IP: lan.AsSlice(), Port: port})
+	}
 	return proxy.New(&proxy.Config{
-		UDPListenAddr:  []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: port}},
-		TCPListenAddr:  []*net.TCPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: port}},
+		UDPListenAddr: udp, TCPListenAddr: tcp,
 		Logger:         slog.New(slog.DiscardHandler),
 		UpstreamConfig: &proxy.UpstreamConfig{Upstreams: servers}, UpstreamMode: proxy.UpstreamModeParallel,
 		MaxGoroutines: 32, CacheEnabled: true, CacheSizeBytes: 256 * 1024,
 		RequestHandler: func(p *proxy.Proxy, r *proxy.DNSContext) error {
 			q := r.Req
-			if q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 || q.Question[0].Qclass != dns.ClassINET {
+			if !adsAllowedPeer(r.Addr.Addr(), lan) || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 || q.Question[0].Qclass != dns.ClassINET {
 				r.Res = adsReply(q, dns.RcodeRefused)
 				return nil
 			}
@@ -96,11 +111,12 @@ func adsUpstreams() ([]upstream.Upstream, error) {
 	}
 	return all, nil
 }
-func adsCheck(port int) (string, error) {
+func adsCheck(port int) (string, error) { return adsCheckAt("127.0.0.1", port) }
+func adsCheckAt(host string, port int) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	q := new(dns.Msg).SetQuestion(adsHealthName, dns.TypeTXT)
-	r, _, e := (&dns.Client{Timeout: 2 * time.Second}).ExchangeContext(ctx, q, fmt.Sprintf("127.0.0.1:%d", port))
+	r, _, e := (&dns.Client{Timeout: 2 * time.Second}).ExchangeContext(ctx, q, net.JoinHostPort(host, fmt.Sprint(port)))
 	if e != nil || r == nil || r.Rcode != dns.RcodeSuccess {
 		return "", fmt.Errorf("ADS не отвечает")
 	}

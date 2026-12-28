@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -480,7 +480,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD 1.0.3: setup | start | stop | status | countries | country FI | next | ads | version")
+		fmt.Println("VWARD 1.0.4: setup | start | stop | status | countries | country FI | next | ads | version")
 		return
 	}
 	cmd := os.Args[1]
