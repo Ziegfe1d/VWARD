@@ -1,0 +1,54 @@
+name: Single-use fix.40.5 signed dev release gate
+
+on:
+  push:
+    branches: [fix40-5-signed-gate-retry1]
+    paths: [.github/workflows/fix40-5-release-gate.yml]
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: vward-fix40-5-signed-gate-retry1
+  cancel-in-progress: false
+
+jobs:
+  gate-and-dispatch:
+    if: >-
+      github.repository == 'Ziegfe1d/VWARD' &&
+      github.event.before == '582547353eae6a58853c0eec1300ef35ff0baf31' &&
+      github.event.head_commit.message == 'Dispatch signed fix.40.5 after verified dev CI'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_DEV: '582547353eae6a58853c0eec1300ef35ff0baf31'
+    steps:
+      - name: Verify exact approved dev commit, full CI and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          test "$(gh api "repos/$repo/branches/dev" --jq '.commit.sha')" = "$EXPECTED_DEV"
+          test "$(gh api "repos/$repo/commits/$EXPECTED_DEV" --jq '.commit.tree.sha')" = '4e817beb308006fdcbb459f6e6f6d83b5e74a22c'
+          for run in 52292322468 52292322315; do
+            gh api "repos/$repo/actions/runs/$run" | jq -e --arg h "$EXPECTED_DEV" '.head_sha == $h and .event == "push" and .status == "completed" and .conclusion == "success"' >/dev/null
+          done
+          for name in routing-core-go vward-dns repository-consistency resource-audit updater-tests; do
+            gh api "repos/$repo/actions/runs/52292322468/jobs?per_page=100" | jq -e --arg n "$name" '[.jobs[] | select(.name == $n and .conclusion == "success")] | length == 1' >/dev/null
+          done
+          gh api "repos/$repo/actions/runs/52292322315/jobs?per_page=100" | jq -e '[.jobs[] | select(.name == "build-candidate" and .conclusion == "success")] | length == 1' >/dev/null
+          test "$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/VERSION?ref=$EXPECTED_DEV")" = '0.2.0-rc.2.fix.40.5'
+          for path in updates/dev/update-manifest.json updates/dev/v2/manifest.json; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/$path?ref=dev" | jq -e '.signed.version == "0.2.0-rc.2.fix.40.4" and .signed.sequence == 2026122703 and .signed.min_updater_version == "2.0.15"' >/dev/null
+          done
+          gh api "repos/$repo/actions/workflows/build-dev-release.yml/runs?head_sha=$EXPECTED_DEV&event=workflow_dispatch&per_page=100" | jq -e '.total_count == 0' >/dev/null
+          echo "CHECKS=PASS HEAD=$EXPECTED_DEV CI=52292322468 CANDIDATE=52292322315"
+      - name: Dispatch unchanged production signing workflow on dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq '.commit.sha')" = "$EXPECTED_DEV"
+          gh workflow run build-dev-release.yml --repo "$GITHUB_REPOSITORY" --ref dev -f sequence=2026122801 -f min_vward=0.1.9-beta -f priority=CRITICAL
+          echo 'SIGNED_RELEASE=DISPATCHED; verify signed feed before reporting publication'
