@@ -16,7 +16,7 @@ func TestComponentVersionCLI(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestComponentVersionCLI$")
 	cmd.Env = append(os.Environ(), "VWARD_VERSION_TEST_CHILD=1")
 	got, err := cmd.CombinedOutput()
-	want := "vward-core 0.1.1 " + runtime.GOOS + "/" + runtime.GOARCH + " write=selftest,adaptive,list\n"
+	want := "vward-core 0.1.2 " + runtime.GOOS + "/" + runtime.GOARCH + " write=selftest,adaptive,list\n"
 	if err != nil || string(got) != want {
 		t.Fatalf("version CLI = %q, err=%v; want %q", got, err, want)
 	}

@@ -75,7 +75,7 @@ const popup = n => notices.push(n);
   assert.equal(notices.length,1);
   assert.equal(notices[0].sev,'warn');
   assert(notices[0].title.includes(API_ERRORS.tunnel_survivor_unverified));
-  assert.deepEqual(renders,['down','ready']);
+  assert.deepEqual(renders,['down','ready','ready']); // release before readback, render its outcome
   reply={ok:true}; await tunnelState('down','Wireguard2');
   assert.equal(TUNERR.Wireguard2,undefined);
   assert.equal(notices.length,1); // ordinary owner switch-off remains quiet

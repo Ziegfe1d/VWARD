@@ -178,6 +178,9 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 		m.DNSFilterMayApply = false
 	}
 	m.Routes, m.DoH = []Route{}, []DoH{}
+	seenIndex := map[string]bool{}
+	seenGroup := map[string]int{}
+	metadataGroup := map[string]bool{}
 	for _, x := range list(o["route"]) {
 		r, _ := x.(map[string]any)
 		for k, v := range r {
@@ -189,6 +192,26 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 			case "auto", "reject":
 				if _, ok := v.(bool); !ok {
 					return fmt.Errorf("dns-proxy route: invalid %s", k)
+				}
+			case "index":
+				id, ok := v.(string)
+				if !ok || len(id) != 32 {
+					return fmt.Errorf("dns-proxy route: invalid index")
+				}
+				id = strings.ToLower(id)
+				for _, c := range id {
+					if !strings.ContainsRune("0123456789abcdef", c) {
+						return fmt.Errorf("dns-proxy route: invalid index")
+					}
+				}
+				if seenIndex[id] {
+					return fmt.Errorf("dns-proxy route: duplicate index")
+				}
+				seenIndex[id] = true
+			case "comment":
+				comment, ok := v.(string)
+				if !ok || comment != "" {
+					return fmt.Errorf("dns-proxy route: unverified comment")
 				}
 			default:
 				return fmt.Errorf("dns-proxy route: unsupported field %s", k)
@@ -209,6 +232,27 @@ func DNSProxyFromRCI(b []byte, m *Model) error {
 		t := str(r, "interface", "target", "gateway")
 		if g == "" || t == "" {
 			return fmt.Errorf("dns-proxy route: unknown element shape")
+		}
+		_, idxPresent := r["index"]
+		_, commentPresent := r["comment"]
+		hasMeta := idxPresent || commentPresent
+		if hasMeta {
+			for _, v := range []string{g, t} {
+				if len(v) > 64 {
+					return fmt.Errorf("dns-proxy route: invalid metadata row identity")
+				}
+				for _, c := range v {
+					if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-", c) {
+						return fmt.Errorf("dns-proxy route: invalid metadata row identity")
+					}
+				}
+			}
+		}
+		groupKey := strings.ToLower(g)
+		seenGroup[groupKey]++
+		metadataGroup[groupKey] = metadataGroup[groupKey] || hasMeta
+		if metadataGroup[groupKey] && seenGroup[groupKey] > 1 {
+			return fmt.Errorf("dns-proxy route: unverified ordered/duplicate metadata group")
 		}
 		opts := ""
 		if b, ok := r["auto"].(bool); ok && b {

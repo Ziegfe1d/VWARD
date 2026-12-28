@@ -259,6 +259,8 @@ function stabCheckRows(k) {
 const stabCls = i => i == null ? '' : i >= 95 ? 'ok' : i >= 80 ? 'warn' : 'crit';
 const pct = x => x == null ? '—' : (Math.round(x * 1000) / 10).toString().replace('.', ',') + '%';
 const API_ERRORS = {
+  entware_check_tool_unavailable: 'Средства безопасного чтения недоступны', entware_check_unavailable: 'Проверка недоступна',
+  entware_check_busy: 'Проверка уже выполняется или предыдущая была прервана', entware_check_rate_limited: 'Повторите проверку через минуту',
   receipt_not_found: 'результат операции не найден', ai_bulk_interrupted: 'операция прервана; проверь журнал восстановления',
   service_job_interrupted: 'изменение сервиса прервано; проверьте журнал восстановления',
   invalid_probe_method: 'неизвестный метод проверки', invalid_probe_timeout: 'тайм-аут от 5 до 15 секунд',
@@ -1800,7 +1802,8 @@ function partPill(p) {
     const roles = [(S.route.media_dns || {}).state, (S.route.auto_dns || {}).state];
     if (roles.every(x => x === 'off' || x === 'idle')) return CS.installed;
     if (roles.includes('ready') && roles.every(x => ['ready', 'off', 'idle'].includes(x))) return CS.works;
-    if (roles.some(x => ['resolver_unavailable','recovery_required'].includes(x))) return CS.bad;
+    if (roles.includes('resolver_unavailable')) return ['crit', 'Не отвечает'];
+    if (roles.includes('recovery_required') || roles.includes('recovering')) return ['warn', 'Восстановление'];
     return ['warn', 'Не подтверждён'];
   }
   if (p.id === 'vless' && S.awg) return compStatus(vlessFacts());
@@ -1900,6 +1903,35 @@ function componentDependencyDetails(id) {
     'Обновить AmneziaWG ' + awg.installed + ' → ' + awg.candidate + ' (Linux, ' + awg.arch +
     ')? Можно только без настроенных туннелей AmneziaWG.', 'Обновить AmneziaWG') : '';
   return panel('Версии и зависимости', kv(componentDependencyRows(id)) + ask + (conf || '') + xask + (xconf || '') + aask + (aconf || '') + cask + (cconf || ''), { icon: 'tools', readonly: true });
+}
+
+// Explicit dependency comparison, never part of LOADERS or a page refresh.
+let ENTWARE_CHECK = null;
+async function entwareIntegrityRun() {
+  if (ENTWARE_CHECK && ENTWARE_CHECK.busy) return;
+  ENTWARE_CHECK = {busy:true}; if (current === 'u-opkg') render();
+  try {
+    const x = await apiGet('entware-check');
+    if (!x.ok || !Array.isArray(x.files)) throw new Error(errText(x));
+    ENTWARE_CHECK = {files:x.files,at:Date.now()};
+  } catch (e) { ENTWARE_CHECK = {error:e.message}; }
+  finally { if (current === 'u-opkg') render(); }
+}
+function entwareIntegrityPanel() {
+  const r = ENTWARE_CHECK;
+  const state = {
+    matches_reference:['Совпадает с эталоном','ok'], different_reference:['Отличается от эталона','warn'],
+    reference_unknown:['Эталон не подтверждён',''], path_unverified:['Путь не подтверждён','warn'],
+    read_unverified:['Чтение не подтверждено','warn'], unstable_read:['Повторное чтение отличается','warn'],
+    budget_exhausted:['Не проверено: лимит времени','']
+  };
+  const rows = r && r.files ? kv(r.files.slice(0,13).map(f => {
+    const v = state[f.state] || ['Не проверено',''];
+    return [String(f.file || '').slice(0,80),v[0],v[1]];
+  })) : '';
+  return panel('Целостность Entware', '<p class="panel-desc">Сравнение 13 файлов с эталоном Entware от 27.12.2026 для точной версии пакета и mipsel-3.4. Разница хэшей может означать другую сборку, а не неисправность. Ничего не устанавливается.</p>' +
+    (r && r.error ? '<p class="field-warn">' + esc(r.error) + '</p>' : '') + rows +
+    '<div class="panel-actions">' + btn('entware-integrity','check',r && r.busy ? 'Проверка…' : 'Проверить целостность','',r&&r.busy?' disabled aria-busy="true"':'') + '</div>');
 }
 
 // partRow PART: a switch where the part has one (state in the line under its name), else its state.
@@ -3224,7 +3256,7 @@ const RENDER = {
     // The switch: on and off right in the list (off asks first; the default tunnel is not
     // switched off - its lists would go direct).
     const tsw = t => '<span class="row-acts">' + sw('data-tunsw="' + esc(t.name) + '"', TUNBUSY[t.name] ? TUNBUSY[t.name] !== 'down' : !tunOff(t), (tunOff(t) ? 'Включить ' : 'Выключить ') + (t.description || t.name),
-      t.name === managed || tunLost(t) || !cfgOk() || !!TUNBUSY[t.name]) + '</span>';
+      t.name === managed || tunLost(t) || !cfgOk() || !!TUNBUSY[t.name] || !!TUNUP[t.name]) + '</span>';
     const row = t => { const up = isTrue(t.connected); return '<li class="row link tun" role="button" tabindex="0" data-go="t-' + esc(t.name) + '"><div class="row-main"><b>' + esc(t.description || t.name) + '</b><small>' + (t.name === managed ? '<span class="st ok">по умолчанию</span>' + (tunSub(t) ? ' · ' : '') : '') + esc(tunSub(t) + (tqShort(t) ? ' · ' + tqShort(t) : '')) + '</small>' + (TUNERR[t.name] ? '<small class="st crit">' + esc(TUNERR[t.name]) + '</small>' : '') + '</div><span class="pill ' + tunPill(t)[0] + '">' + tunPill(t)[1] + '</span>' + tsw(t) + ico('chevron', 'chev') + '</li>'; };
     return loadError(['status']) + (cfg().last_vpn_pending && cfg().last_vpn_retry && cfg().last_vpn_operation ? panel('Восстановление VPN', '<p class="field-warn">Изменение последнего туннеля не подтверждено. Сначала завершите проверку сохранённого состояния.</p>' + (confirmBox('last-vpn-retry', 'Проверить и завершить исходную операцию?', 'Проверить', true) || '<div class="panel-actions">' + btn('ask', 'refresh', 'Проверить состояние', '', ' data-confirm="last-vpn-retry"') + '</div>')) : cfg().last_vpn_paused && cfg().last_vpn_resume ? panel('VPN приостановлен', '<p class="panel-desc">Последний туннель сохранён, но маршрутизация VWARD через VPN ожидает включения.</p>' + (confirmBox('last-vpn-resume','Включить сохранённый туннель?','Включить') || '<div class="panel-actions">'+btn('ask','check','Включить VPN','primary',' data-confirm="last-vpn-resume"')+'</div>') + (cfg().last_vpn_kind === 'vless' ? (confirmBox('last-vless-delete','Удалить сохранённый VLESS? Защищённые маршруты не будут перенаправлены провайдеру.','Удалить',true) || '<div class="panel-actions">'+btn('ask','trash','Удалить последний туннель','danger',' data-confirm="last-vless-delete"')+'</div>') : '')) : '') + awgLostPanel() + nativePanel() +
       panel('Туннели', (list.length ? '<ul class="rows">' + list.map(row).join('') + '</ul>' : empty((st().wg || {}).interfaces_unknown ? 'Keenetic не ответил: список туннелей не загружен. Обновите страницу через несколько секунд.' : cfg().no_vpn_verified ? 'Режим без VPN. Маршрутизация VWARD через VPN ожидает подключения.' : 'Туннелей нет')) +
@@ -3696,6 +3728,7 @@ const RENDER = {
       (vp.length ? panel('Пакеты VWARD', kv(vp.map(p => [p.name, !known ? '—' : p.installed ? extVer(p.installed) : 'не установлен', known && !p.installed ? 'crit' : ''])),
         { desc: !known ? 'Список установленных пакетов не прочитан.' : miss.length ? 'Без ' + miss.map(p => p.name).join(', ') + ' часть VWARD не работает: поставьте заново установщиком.' : 'Нужны VWARD; обновляются вместе с остальными пакетами.' }) : '') +
       panel('Действия', '<div class="panel-actions">' + extCheckBtn('Проверить обновления') + '</div>' + (pk.length ? '' : resultBox('ext'))) +
+      entwareIntegrityPanel() +
       panel('Настройки', '<dl class="kv">' + ctrlRow('Обновлять автоматически', sw('data-ext-auto="entware"', x.auto && x.auto.entware, 'Обновлять пакеты Entware автоматически'), 'кроме системных пакетов: их - только вручную') + '</dl>') +
       extHistory(x.history, h => h.name !== 'adguardhome-go');
   },
@@ -3785,7 +3818,7 @@ const RENDER = {
       '<p class="field-warn" id="logWarn"' + (shown && LOGWARN[logTab] ? '' : ' hidden') + '>' + esc(LOGWARN[logTab] || '') + '</p>' +
       (shown ? '<p class="log-at" id="logAt">' + esc(logStamp(logTab)) + '</p>' : '') +
       '<div class="panel-actions"><button class="btn primary log-show' + (busy ? ' spinning' : '') + '" type="button" data-act="log-show"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + ico(shown ? 'refresh' : 'logs') + (shown ? 'Обновить журнал' : 'Показать журнал') + '</button></div>' +
-      '<div class="panel-actions even log-acts">' + (logTab === 'all' ? '' : btn('log-save', 'download', 'Скачать журнал', '', ' aria-label="Скачать выбранный журнал" title="Скачать выбранный журнал"')) + btn('log-copy', 'copy', 'Копировать') + btn('log-save-all', 'archive', 'Скачать', '', ' aria-label="Скачать журналы VWARD и Keenetic" title="Скачать журналы VWARD и Keenetic"') +
+      '<div class="panel-actions even log-acts">' + (logTab === 'all' ? '' : btn('log-save', 'download', 'Скачать журнал', '', ' aria-label="Скачать выбранный журнал" title="Скачать выбранный журнал"' + (LOGSAVE ? ' disabled aria-busy="true"' : ''))) + btn('log-copy', 'copy', 'Копировать') + btn('log-save-all', 'archive', 'Скачать', '', ' aria-label="Скачать журналы VWARD и Keenetic" title="Скачать журналы VWARD и Keenetic"' + (LOGSAVE ? ' disabled aria-busy="true"' : '')) +
         (logTab === 'keenetic' ? '' : btn('ask', 'trash', 'Очистить', 'danger', ' data-confirm="log-clear" data-what="' + esc(logTab === 'vward' ? 'all' : logTab) + '"')) + '</div>' +
       (logTab === 'keenetic' ? '' : confirmBox('log-clear', 'Очистить ' + name + '? Записи удалятся с роутера, архивы останутся.', 'Очистить', true)) +
       '</div></section>' + journalPanel();
@@ -4863,7 +4896,7 @@ function tunnelPage(name) {
   return (lost ? mp[0] : '') + (gOff ? panel('Выключен агентом', '<p class="panel-desc">' + esc((wgs.failopen_at ? 'С ' + fmtTime(wgs.failopen_at * 1000) + '. ' : '') + (foText(wgs) ? 'Причина: ' + foText(wgs) + '. ' : '') +
       'Сайты из списков идут напрямую. Агент проверяет туннель раз в 5 минут и включит его сам, когда туннель ответит.') + '</p>') : '') +
     (off ? panel('Туннель выключен', '<p class="panel-desc">Трафик через туннель не идёт' + (managed ? ': он назначен по умолчанию, маршрут списков не подтверждён. Его выключили в настройках Keenetic или вне Панели. ' : '. ') + '«Включить» включит его' + (e || v ? ' вместе с программой модуля' : '') + ' и сохранит настройку.</p>' +
-      '<div class="panel-actions">' + btn('tunnel-up', 'check', 'Включить', 'primary', ' data-name="' + esc(name) + '"' + (cfgOk() && !TUNBUSY[name] ? '' : ' disabled')) + '</div>') : '') +
+      '<div class="panel-actions">' + btn('tunnel-up', 'check', 'Включить', 'primary', ' data-name="' + esc(name) + '"' + (cfgOk() && !TUNBUSY[name] && !TUNUP[name] ? '' : ' disabled')) + '</div>') : '') +
     // Owner 16.11.2026: «Основное» - only what a person looks for: the server's name (with its flag) at
     // the top beside «В сети», its address, traffic, uptime; the link and Keenetic's state only when not
     // well. Everything technical goes to the section «Подробнее» at the end (never a folding list).
@@ -4881,7 +4914,7 @@ function tunnelPage(name) {
     (TUNERR[name] ? '<p class="field-warn">' + esc(TUNERR[name]) + '</p>' : '') +
     use + cfgNote(), { desc: managed ? '' : 'Маршруты VWARD можно перевести на этот туннель, назначив его туннелем по умолчанию.',
       left: v && v.server_name ? v.server_name : '',
-      right: headPill(tunPill(t)[0], tunPill(t)[1]) + (managed || lost ? '' : sw('data-tun-onoff="' + esc(name) + '"', !off, off ? 'Включить туннель' : 'Выключить туннель', !cfgOk() || !!TUNBUSY[name])) }) +
+      right: headPill(tunPill(t)[0], tunPill(t)[1]) + (managed || lost ? '' : sw('data-tun-onoff="' + esc(name) + '"', !off, off ? 'Включить туннель' : 'Выключить туннель', !cfgOk() || !!TUNBUSY[name] || !!TUNUP[name])) }) +
     // Every block of the management panels: an engine's tunnel has three (firmware note,
     // configuration, deletion) and the deletion must not get lost.
     awgLostPanel(name) + (lost ? '' : mp[0]) + tunnelProbePanel(name) + tunnelTrafficPanel(name) + mp.slice(1).join('') + tunnelMorePanel(name, t, e, v, managed);
@@ -5040,8 +5073,8 @@ const tunOff = t => String(t.state || '').toLowerCase() === 'down' && !tunGuardO
 const FO_WHY = { silent: 'туннель не отвечал', restart: 'перезапуск модуля не помог', restart_servers: 'перезапуск Xray и другие серверы подписки не помогли', no_fallback: 'другого туннеля на связи нет', fallback_off: 'переход на другой туннель выключен' };
 const foText = wg => tunLost(tunNow(prof().tunnel_interface)) ? 'настройки туннеля не найдены - добавьте его заново' : ((wg && wg.failopen_reason) || []).map(r => FO_WHY[r]).filter(Boolean).join('; ');
 // Status of a tunnel in lists: switched off by the owner - grey, not a fault; by the VPN agent - a warning.
-const tunPill = t => TUNBUSY[t.name] ? ['', TUN_BUSY[TUNBUSY[t.name]]] : tunLost(t) ? ['warn', 'Нет настроек'] : tunOff(t) ? ['', 'Выключен'] : tunGuardOff(t) ? ['warn', 'Выключен агентом'] : isTrue(t.connected) ? ['ok', 'В сети']
-  : TUNUP[t.name] ? ['', 'Подключение'] : ['warn', 'Не в сети'];
+const tunPill = t => TUNBUSY[t.name] ? ['', TUN_BUSY[TUNBUSY[t.name]]] : TUNUP[t.name] ? ['', 'Подключение'] : tunLost(t) ? ['warn', 'Нет настроек'] : tunOff(t) ? ['', 'Выключен'] : tunGuardOff(t) ? ['warn', 'Выключен агентом'] : isTrue(t.connected) ? ['ok', 'В сети']
+  : ['warn', 'Не в сети'];
 // The guard switched it off itself (fail-open: the lists go direct until it answers).
 const tunGuardOff = t => String(t.state || '').toLowerCase() === 'down' && isTrue((st().wg || {}).failopen_active) && t.name === prof().tunnel_interface;
 // On, off and restart in place, at once, as Keenetic's own switch (owner 2026-10-12: no window,
@@ -5049,6 +5082,18 @@ const tunGuardOff = t => String(t.state || '').toLowerCase() === 'down' && isTru
 // «Подключение» until the server answers (a minute at most); a refusal puts the switch back and
 // says why under the tunnel.
 const TUNBUSY = {}, TUNUP = {}, TUNERR = {};
+let VLESS_PREVIEW = null;
+async function vlessOwnershipPreview(name) {
+  if (VLESS_PREVIEW) return;
+  VLESS_PREVIEW = name; S.vlessLast = null; render();
+  try {
+    const x = await apiPost('tunnel-conf', {op:'adoption-preview',name});
+    S.vlessLast = {...x,name};
+    if (!x.ok) toast('Не выполнено: ' + errText(x), 'warn');
+  } catch (e) {
+    toast('Ошибка: ' + e.message, 'err');
+  } finally { VLESS_PREVIEW = null; render(); }
+}
 const TUN_BUSY = { up: 'Включение', down: 'Выключение', restart: 'Перезапуск' };
 async function tunnelOp(op, name) {
   let x;
@@ -5056,31 +5101,42 @@ async function tunnelOp(op, name) {
   return x.ok ? { ok: true } : { ok: false, code: x.error, text: errText(x) + (x.reason ? ' (ответ роутера: ' + x.reason + ')' : '') };
 }
 async function tunnelState(op, name) {
-  if (TUNBUSY[name]) return;
+  if (TUNBUSY[name] || TUNUP[name]) return;
   TUNBUSY[name] = op; delete TUNERR[name]; render();
-  const r = await tunnelOp(op, name);
-  if (!r.ok) TUNERR[name] = r.text;
-  if (r.ok && op !== 'down') TUNUP[name] = Date.now(); else delete TUNUP[name];
-  await Promise.all([load('status', true), load('awg', true)]);
-  if (r.ok && op === 'up' && tunOff(tunNow(name))) { r.ok = false; TUNERR[name] = 'Туннель не включился'; delete TUNUP[name]; }
-  delete TUNBUSY[name]; render();
+  let r;
+  try {
+    r = await tunnelOp(op, name);
+    if (!r.ok) TUNERR[name] = r.text;
+    if (r.ok && op !== 'down') TUNUP[name] = Date.now(); else delete TUNUP[name];
+  } catch (e) {
+    r = {ok:false,text:'Ошибка: ' + e.message}; TUNERR[name] = r.text; delete TUNUP[name];
+  } finally { delete TUNBUSY[name]; render(); }
+  // A refusal or missing acknowledgement ends the command's progress now.
+  // Slow, read-only refreshes must not keep it looking like a restart.
   if (!r.ok) popup({ sev: 'warn', title: 'Не выполнено: ' + TUNERR[name] });
-  if (r.ok && op !== 'down') await tunnelConnecting(name);
+  try {
+    await Promise.all([load('status', true), load('awg', true)]);
+    if (r.ok && op !== 'down' && !await tunnelConnecting(name)) {
+      r = {...r,ok:false,acknowledged:true,text:'Команда принята, подключение не подтверждено.'};
+      TUNERR[name] = r.text; popup({sev:'warn',title:r.text});
+    }
+  } finally { delete TUNUP[name]; render(); }
   return r;
 }
 const tunNow = name => ((st().wg || {}).interfaces || []).find(x => x.name === name);
 // After on or restart: the status every 3 s until the server answers, a minute at most.
 async function tunnelConnecting(name) {
-  const until = Date.now() + 60000;
+  const started = TUNUP[name], until = started + 60000;
   while (Date.now() < until && TUNUP[name]) {
     const t = tunNow(name);
-    if (!t || isTrue(t.connected) || tunOff(t)) break;
+    const confirmed = !S.errors.status && !S.cached.status && (S.loadedAt.status || 0) >= started;
+    if (confirmed && t && (isTrue(t.connected) || tunOff(t))) break;
     await new Promise(res => setTimeout(res, 3000));
     await load('status', true); render();
   }
   delete TUNUP[name]; render();
   const t = tunNow(name);
-  return !!t && isTrue(t.connected);
+  return !!t && !S.errors.status && !S.cached.status && (S.loadedAt.status || 0) >= started && isTrue(t.connected);
 }
 // KeeneticOS 5.2 carries AmneziaWG 3.x itself: once Keenetic offers 5.2 or newer while the
 // router runs older, the engine's tunnels say so. The versions are what the router's own
@@ -5518,7 +5574,7 @@ function tunnelDeleteHtml(name, managed) {
     const verified = adoption && adoption.ok && adoption.groups === 0 && adoption.other_dependencies === 0 && !routed;
     return (confirmBox('last-vless-pause','Приостановить последний VLESS? Конфигурация сохранится. Программа повторно проверит отсутствие зависимых маршрутов.','Приостановить',true) ||
       '<p class="panel-desc">' + (adoption && adoption.ok ? (verified ? 'Принадлежность VLESS подтверждена; зависимых строк не обнаружено. Перед изменением программа повторит проверку.' : 'Есть зависимые или неподтверждённые маршруты. Приостановка недоступна.') : 'Проверка старого VLESS перед приостановкой последнего VPN.') + '</p><div class="panel-actions even">' +
-      btn('last-vless-preview','refresh','Проверить VPN','', ' data-name="'+esc(name)+'"'+(cfgOk()?'':' disabled')) +
+      btn('last-vless-preview','refresh',VLESS_PREVIEW===name?'Проверка…':'Проверить VPN','', ' data-name="'+esc(name)+'"'+(cfgOk()&&!VLESS_PREVIEW?'':' disabled')) +
       (verified ? btn('ask','pause','Приостановить VPN','',' data-confirm="last-vless-pause" data-name="'+esc(name)+'"') : '') + '</div>');
   }
   return managed ? '<p class="panel-desc">Это туннель по умолчанию, его нельзя удалить или выключить. Сначала назначьте туннелем по умолчанию другой туннель.</p>' :
@@ -6483,11 +6539,47 @@ function schedulePageDraw(id) {
 document.addEventListener('focusout', () => {
   if (pendingPageDraw !== null) schedulePageDraw(pendingPageDraw);
 });
+// Cold navigation and automatic refresh share a small queue. Explicit
+// interactive reads/writes continue to use load/apiPost independently. A
+// queued operation for a departed page is discarded before it touches the
+// router; already-started reads retain their normal timeout and response guard.
+const pageReads = new Map(), pageReadQueue = [];
+let pageReadActive = 0;
+function pumpPageReads() {
+  while (pageReadActive < 3 && pageReadQueue.length) {
+    const job = pageReadQueue.shift();
+    if (panelLocked || document.hidden || current !== job.id || resourceRequestKey(job.key) !== job.target) {
+      pageReads.delete(job.slot); job.resolve(); continue;
+    }
+    pageReadActive++;
+    Promise.resolve().then(() => load(job.key)).then(job.resolve, job.reject).finally(() => {
+      pageReadActive--; pageReads.delete(job.slot); pumpPageReads();
+    });
+  }
+}
+function pageLoad(key, id) {
+  // Resolve abandoned queued promises as soon as the next page is requested;
+  // a long sequence of navigation taps must not grow a stale work backlog.
+  for (let i = pageReadQueue.length - 1; i >= 0; i--) {
+    const old = pageReadQueue[i];
+    if (old.id !== current || resourceRequestKey(old.key) !== old.target) {
+      pageReadQueue.splice(i,1); pageReads.delete(old.slot); old.resolve();
+    }
+  }
+  const target = resourceRequestKey(key), slot = id + '\n' + target;
+  if (pageReads.has(slot)) return pageReads.get(slot);
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  pageReads.set(slot, promise);
+  pageReadQueue.push({ key, id, target, slot, resolve, reject });
+  pumpPageReads();
+  return promise;
+}
 async function refreshPage(busy, auto) {
   const id = current, keys = DATA_FOR(id).concat('off', 'notes'), b = busy ? busyStart(id, keys) : null;
   // owner 12.11.2026: «Журналы» load on «Показать журнал» only; a history loads on opening and on
   // «Обновить», never by the 15 s refresh.
-  if (id === 'logs') { busyEnd(b); load('journal').then(() => { if (current === 'logs') render(); }, () => {}); return; }
+  if (id === 'logs') { busyEnd(b); pageLoad('journal', id).then(() => { if (current === 'logs') render(); }, () => {}); return; }
   if (id.startsWith('a-') && !(auto && ACTAT[id.slice(2)])) loadActivity(id.slice(2));
   if (id.startsWith('t-')) keys.push('status', 'lists', 'awg', 'ext', 'tq');
   if (id.startsWith('tn-')) keys.push('status', 'lists');
@@ -6506,7 +6598,7 @@ async function refreshPage(busy, auto) {
   // Cached answers are already visible. New answers can share a paint without
   // making a fast card wait for the slowest request.
   const draw = () => schedulePageDraw(id);
-  await Promise.all([...new Set(keys)].filter(k => inflight[resourceRequestKey(k)] || !freshResource(k)).map(k => load(k).then(draw, draw)));
+  await Promise.all([...new Set(keys)].filter(k => inflight[resourceRequestKey(k)] || !freshResource(k)).map(k => pageLoad(k, id).then(draw, draw)));
   if (b && pageBusy === b) { busyEnd(b); draw(); }
 }
 // The open journal follows the router: on opening, every REFRESH_SEC while shown,
@@ -6561,6 +6653,30 @@ async function logFull(tab) {
   const hours = LOG_HOURS;
   const got = logSplit(await apiText('log', { name: tab, timeline: 1, history: 1, hours: hours }));
   return logTimelineExport(tab, hours, got, logNewest);
+}
+let LOGSAVE = null;
+function logSaveButtons() {
+  if (current !== 'logs') return;
+  for (const b of document.querySelectorAll('[data-act="log-save"],[data-act="log-save-all"]')) {
+    b.disabled = !!LOGSAVE;
+    if (LOGSAVE) b.setAttribute('aria-busy','true'); else b.removeAttribute('aria-busy');
+  }
+}
+async function saveLog(tab, name) {
+  if (LOGSAVE) return;
+  LOGSAVE = tab;
+  const gone = popup({sev:'info', stay:true, title:tab === 'all' ? 'Скачиваем журналы Keenetic и VWARD…' : 'Скачиваем журнал…'});
+  logSaveButtons();
+  try {
+    const text = await logFull(tab);
+    download(name, text);
+    // Missing sources/limits are recorded in the export header, not hidden
+    // by a successful browser download.
+    if (/^\[(?:VWARD · [^\]]+|Keenetic)\] (?:Журнал недоступен:|.*лимит(?:а|ом)? (?:времени|объёма))/m.test(text))
+      popup({sev:'warn',title:'Журнал скачан частично. Ограничения указаны в файле.'});
+  }
+  catch (e) { toast((tab === 'all' ? 'Журналы не скачаны: ' : 'Журнал не скачан: ') + e.message, 'err'); }
+  finally { if (gone) gone(); LOGSAVE = null; logSaveButtons(); }
 }
 async function loadLogOnce(tab) {
   const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -7062,7 +7178,7 @@ const CONFIRMED = {
   'comp-off': c => { const id = c.comp || current.slice(2); return cfgSet({ op: 'component', target: id, value: '0', confirm: 'COMPONENT_DISABLE' }, '«' + compName(id) + '» выключен', ['status']); },
   'comp-on': c => { const id = c.comp || current.slice(2); return cfgSet({ op: 'component', target: id, value: '1' }, '«' + compName(id) + '» включён', ['status']); },
   'tunnel-move': () => { const name = current.slice(2); return apiPost('tunnel-conf', { op: 'move', name: name }).then(x => { toast(x.ok ? 'Списки и подсети перенесены на ' + tunLabel(prof().tunnel_interface) : 'Не перенесено: ' + errText(x), x.ok ? 'ok' : 'err', 'a-tunnel-move'); return Promise.all([load('status', true), load('lists', true)]).then(render); }, e => { toast('Ошибка: ' + e.message); render(); }); },
-  'last-vpn-pause': c => apiPost('tunnel-conf',{op:'delete',name:current.slice(2),target:'pause',confirm:'TUNNEL_DELETE',revision:c.revision||''}).then(x=>{toast(x.ok?'VPN приостановлен':errText(x));return Promise.all([load('status',true),load('config',true)]).then(()=>go('vpn',null,'replace'));},e=>{toast('Ошибка: '+e.message);render();}),
+  'last-vpn-pause': c => apiPost('tunnel-conf',{op:'delete',name:current.slice(2),target:'pause',confirm:'TUNNEL_DELETE',revision:c.revision||''}).then(x=>{if(!x.ok){toast('Не выполнено: '+errText(x),'warn');render();return;}toast('VPN приостановлен','ok');return Promise.all([load('status',true),load('config',true)]).then(()=>go('vpn',null,'replace'));},e=>{toast('Ошибка: '+e.message);render();}),
   'last-vless-pause': c => { S.vlessLast=null; return apiPost('tunnel-conf',{op:'delete',name:c.name,target:'pause',confirm:'TUNNEL_DELETE',revision:c.revision||''}).then(x=>{toast(x.ok?'VPN приостановлен':errText(x));return Promise.all([load('status',true),load('config',true)]).then(()=>go('vpn',null,'replace'));},e=>{toast('Ошибка: '+e.message);render();}); },
   'last-vless-delete': c => apiPost('tunnel-conf',{op:'delete',name:c.name,target:'wait',confirm:'TUNNEL_DELETE',revision:c.revision||''}).then(x=>{toast(x.ok?'VPN удалён':errText(x));return Promise.all([load('status',true),load('config',true),load('lists',true)]).then(render);},e=>{toast('Ошибка: '+e.message);render();}),
   'last-vpn-resume': c => apiPost('tunnel-conf',{op:'delete',name:c.name,target:'resume',confirm:'TUNNEL_DELETE',revision:c.revision||''}).then(x=>{toast(x.ok?'VPN включён':errText(x));return Promise.all([load('status',true),load('config',true)]).then(render);},e=>{toast('Ошибка: '+e.message);render();}),
@@ -7374,7 +7490,7 @@ async function runLongBody(resultId, action, fields, dataAction, okMsg, show) {
 
   }
   // An empty okMsg: the caller reports the outcome itself.
-  if (okMsg || !answered) toast(done);
+  if (okMsg || !answered) toast(done, answered ? 'ok' : run.finished ? 'err' : 'warn');
   // Keep the latest check outcome visible below its own action until the next action/navigation.
   if (['updates','routes'].includes(resultId) && (done || !answered)) show(done); else actionResult = null;
   render();
@@ -7710,7 +7826,7 @@ document.addEventListener('click', e => {
   else if (a === 'comp-yes') { if (confirm && confirm.id === 'comp') compRun(confirm); }
   else if (a === 'tunnel-create') tunnelConfSheet('create');
   else if (a === 'tunnel-replace') tunnelConfSheet('replace', current.slice(2));
-  else if (a === 'last-vless-preview') { const name=t.dataset.name; S.vlessLast=null; apiPost('tunnel-conf',{op:'adoption-preview',name}).then(x=>{S.vlessLast={...x,name};if(!x.ok)toast(errText(x));render();},e=>{toast('Ошибка: '+e.message);render();}); }
+  else if (a === 'last-vless-preview') vlessOwnershipPreview(t.dataset.name);
   else if (a === 'tunnel-delete') { const s2 = document.querySelector('[data-tunnel-del-to]'); confirm = { id: 'tunnel-delete', to: t.dataset.lastVpn === '1' ? 'wait' : s2 ? s2.value : 'vpn', revision: t.dataset.lastVpn === '1' ? cfg().last_vpn_token : '' }; render(); }
   else if (a === 'tunnel-speed') {
     // One start per tap: two taps started two measurements of 10 MB a tunnel (Viva 2026-10-16).
@@ -7730,6 +7846,7 @@ document.addEventListener('click', e => {
   else if (a === 'update-op') updateOp(t.dataset.op);
   else if (a === 'panel-reload') location.reload();
   else if (a === 'diag-run') diagRun();
+  else if (a === 'entware-integrity') entwareIntegrityRun();
   else if (a === 'diag-save-local') saveLocalReport();
   else if (a === 'agh-clients') aghClientsOp('sync');
   else if (a === 'filter-profile-read') { t.disabled=true; load('filterProfiles',true).then(render); }
@@ -7764,14 +7881,8 @@ document.addEventListener('click', e => {
   }
   // «Скачать» saves the whole live journal of the source (owner 13.11.2026: it saved only the entries
   // shown, «Показать ещё» is for the eyes): one quiet request, the page is not redrawn (owner 12.11.2026).
-  else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt';
-    toast('Скачиваем журнал…', 'info');
-    logFull(tab).then(text => download(name, text || ''), e => toast('Журнал не скачан: ' + e.message, 'err')); }
-  else if (a === 'log-save-all') {
-    toast('Скачиваем журналы Keenetic и VWARD…', 'info');
-    logFull('all').then(text => download('keenetic-vward-' + today() + '.txt', text),
-      e => toast('Журналы не скачаны: ' + e.message, 'err'));
-  }
+  else if (a === 'log-save') { const tab = logTab, name = 'vward-' + tab + '-' + today() + '.txt'; saveLog(tab, name); }
+  else if (a === 'log-save-all') { saveLog('all', 'keenetic-vward-' + today() + '.txt'); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !e.defaultPrevented) closeLayer();
@@ -8162,7 +8273,7 @@ function tick() {
   if (theme === 'time') applyTheme();
   if (current !== 'logs') refreshPage(false, true);
   if (current === 'd-adaptive' && !ADV.paused) adFeedLoad();
-  load('status', true).then(() => {
+  pageLoad('status', current).then(() => {
     // Background journal phases have no manual job identity. A transient IDLE
     // or an unavailable status response is not evidence that an install succeeded.
     if (!S.errors.status && !S.cached.status && (!updOverlay || !updOverlay.manual)) {
@@ -8225,7 +8336,7 @@ function startPanel() {
   const initialPage = current;
   refreshPage(true);
   for (const key of ['status', 'security', 'update']) {
-    load(key).then(() => schedulePageDraw(initialPage));
+    pageLoad(key, initialPage).then(() => schedulePageDraw(initialPage));
   }
   restartTimer();
 }

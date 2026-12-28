@@ -344,18 +344,31 @@ PROFILE_READY=false
 # Ping tests the local CGI API, not discovery of the routing topology. In
 # particular, the updater has already loaded the device profile and a second
 # blocking profile read here can outlive its five-second health request.
-# Host and method guards below still apply.
+# GET auth view=gate reads only local authentication settings (and, when
+# required, the registered-device list). Full auth/settings and all POSTs
+# retain topology discovery; host, session and method guards below still apply.
+PROFILE_GATE=0
+if [ "$ACTION:${REQUEST_METHOD:-GET}" = auth:GET ] && [ "$(qget view)" = gate ]; then
+    PROFILE_GATE=1
+fi
 if [ "$ACTION" != diagnostic-report ] && [ "$ACTION" != ping ] &&
    [ "$ACTION:${REQUEST_METHOD:-GET}" != smartdns-server:GET ] && [ -r "$VWARD_PROFILE_LIB" ]; then
+    # The library declarations and environment sanitization are cheap; keep
+    # them for the local readers. Skip only discovery of live topology.
     . "$VWARD_PROFILE_LIB"
-    vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true
+    if [ "$PROFILE_GATE" = 0 ]; then
+        case "$ACTION:${REQUEST_METHOD:-GET}" in
+            entware-check:GET|component-versions:GET|control-data:GET|log:GET) ;;
+            *) vward_profile_load >/dev/null 2>&1 && PROFILE_READY=true ;;
+        esac
+    fi
 fi
 # No policy group is fine: only the domain operations need one, and
 # vward-console-config.sh refuses those itself.
 [ -n "${VWARD_WAN_INTERFACE:-}" ] || PROFILE_READY=false
 
 case "$ACTION" in
-    status|ping|component-versions|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-intent|doh-service|smartdns-server|portable-import|portable-list-plan|portable-settings) ;;
+    status|ping|component-versions|entware-check|log|settings|security-data|route-data|lists-data|list-addrs|diagnostics|diagnostic-report|route-probe|tunnel-probe|update-data|control-data|control|update-control|config-data|config|cron-data|auth|wifi-data|wifi-control|ads-data|ads-view|ads-https-data|ads-settings|ads-control|ads-https-control|agh-auth|tunnel-conf|backup-data|backup-control|backup-download|wifi-host|files|release-notes|ext-update-data|ext-update-control|list-data|portable-list|services-data|services|awg-data|site-test|tunnel-quality|stability|vward-off|notes|journal-data|log-archive|cleanup-data|ai-data|doh-catalog|doh-intent|doh-service|smartdns-server|portable-import|portable-list-plan|portable-settings) ;;
     *)
         header_json
         echo '{"ok":false,"error":"unknown_action"}'
@@ -1183,6 +1196,140 @@ if [ "$ACTION" = auth ]; then
             ;;
         *) header_json; echo '{"ok":false,"error":"invalid_operation"}' ;;
     esac
+    exit 0
+fi
+
+# Explicit Entware reference comparison, never called by background polling.
+# Reference bytes: official HTTPS mipselsf-k3.4 Packages.gz and exact IPKs,
+# checked against the index on 2026-12-27; not an authenticated historic
+# installation record. A same-version rebuild is possible. No install,
+# package execution, network request or repair is performed here.
+entware_ref_rows() {
+    cat <<'EOF'
+curl|8.23.0-1|bin/curl|bin/curl|9e68a80cbac519f77d4a0d2f9f01fa12b90c236324809989320580b150dfdaf9|c574651cac742b5e291a001c7c246e3cdb98a580f210b8bd3874d8868b99be5a
+libcurl|8.23.0-1|lib/libcurl.so.4|lib/libcurl.so.4.8.0|48d613add1c926817438ce9f15f645a1a6c688b186fd19337e9d39a8dbe6c205|d9388bd8c7f74178ed8615c2669f79ce16142de7096ae7a8c587f6a453dc592d
+jq|1.8.2-1|bin/jq|bin/jq|0e470fc9b4dd48dac4d8b41f48bb95714cde6ebd0b42be39f245a3ddceb881c2|ddc64a738e64776beb1886a23db527c40862c92a1354ec017726593f942dbdb8
+jq|1.8.2-1|lib/libjq.so.1|lib/libjq.so.1.0.4|f274a97b967acede33e2c26b4f9869d2cf4dd9cd01c54e021bd680738d8a9081|ddc64a738e64776beb1886a23db527c40862c92a1354ec017726593f942dbdb8
+libc|2.27-12|lib/ld-2.27.so|lib/ld-2.27.so|1dd45b0bcd13aa1b175aaa2a8884febfe93893fd649fdbd60b6644bd59fd23c5|45c7ef0bda2acb4475a75efee9734e83f69f54e128971b7a196d88c8b048a222
+libc|2.27-12|lib/libc.so.6|lib/libc-2.27.so|2ec27563529ca8afd7380500bf9eb87a4831c176446d1012d870bd8abddbe981|45c7ef0bda2acb4475a75efee9734e83f69f54e128971b7a196d88c8b048a222
+libgcc|8.4.0-12|lib/libgcc_s.so.1|lib/libgcc_s.so.1|0f43a1629f5414c7b7f38ded75198c06ee46ccff07893b98d70489c635985abd|bbecc26b579470d52053b72e41dddb70415963eac9f74baf1747b9d2ecdcaaa3
+libpthread|2.27-12|lib/libpthread.so.0|lib/libpthread-2.27.so|f7b578dc32a2a706a9d98a997a1fc5187254884569dcfd9605bcf9daa0b2af15|8f50a9f331ad7b2bf6125c8826f71b643db62a113f09a93a3827ef3520bb3d34
+libopenssl|3.5.9-3|lib/libssl.so.3|lib/libssl.so.3|e8f4975eb5b5b983a461a43961015395fb3d82cbdee787904898480de1cb3938|f9fa18a15c0e8683c92ec00831fdc25ae0b71fca2652597c83492ea950502061
+libopenssl|3.5.9-3|lib/libcrypto.so.3|lib/libcrypto.so.3|eeb84105cbb25c7e1d4729bda5cbc11bf12f4bbb1949b223a0bf18bd05df0426|f9fa18a15c0e8683c92ec00831fdc25ae0b71fca2652597c83492ea950502061
+libnghttp2|1.70.0-1|lib/libnghttp2.so.14|lib/libnghttp2.so.14.29.5|f682ff5af5a030dabc377827ca382d4b1356abd133a3ac1039a6b7bd5dc4d8d4|cd0a37d8a31b79b5382448b3b00c25e9ca45e01c61cf911f5aee3c353e9da4f0
+zlib|2.3.3-2|lib/libz.so.1|lib/libz.so.1.3.1.zlib-ng|08aa29ae35ad6bd3ea59b4666a0da1493de2e634ceac1822a174f759adc4fa4d|e0a35204c1bea9e8ee024fce28eb318735ca0f7dbd4d4f81488cce02fcc3f6f3
+libatomic|8.4.0-12|lib/libatomic.so.1|lib/libatomic.so.1.2.0|be11f02836b1ff73fd4b524c9ec487ce9c778c861d2f4e1f9a1a34ce7af85aea|acaf79117b6195761f01b7188ed69bd3253580060b0bd5e4062a476290a26a5b
+EOF
+}
+console_uptime() {
+    IFS=' ' read -r eu_rest _ < /proc/uptime || return 1
+    eu_rest=${eu_rest%%.*}
+    case "$eu_rest" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$eu_rest"
+}
+entware_sha() {
+    es_sum=$(timeout -s KILL 2 "$ed_sha" "$1" 2>/dev/null) || return 1
+    es_sum=${es_sum%% *}
+    case "$es_sum" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#es_sum}" -eq 64 ] || return 1
+    printf '%s\n' "$es_sum"
+}
+entware_check() (
+    umask 077
+    ed_sha=$(command -v sha256sum) && command -v timeout >/dev/null 2>&1 &&
+        [ "$(printf abc | timeout -s KILL 2 "$ed_sha" 2>/dev/null | awk 'NR==1{print $1}')" = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ] ||
+        { echo '{"ok":false,"error":"entware_check_tool_unavailable"}'; exit; }
+    ed_dir=${VWARD_ENTWARE_DIAG_DIR:-/tmp/vward-entware-diag}
+    mkdir -m 0700 "$ed_dir" 2>/dev/null || :
+    [ -d "$ed_dir" ] && [ ! -L "$ed_dir" ] && [ -O "$ed_dir" ] &&
+      [ "$(ls -ldn "$ed_dir" | awk 'NR==1{print $1}')" = drwx------ ] ||
+        { echo '{"ok":false,"error":"entware_check_unavailable"}'; exit; }
+    mkdir "$ed_dir/lock" 2>/dev/null ||
+        { echo '{"ok":false,"error":"entware_check_busy"}'; exit; }
+    trap 'rmdir "$ed_dir/lock" 2>/dev/null || :' EXIT
+    trap 'exit 130' HUP INT TERM
+    ed_start=$(console_uptime) || { echo '{"ok":false,"error":"entware_check_unavailable"}'; exit; }
+    ed_last=
+    if [ -f "$ed_dir/last" ] && [ ! -L "$ed_dir/last" ]; then read -r ed_last < "$ed_dir/last"; fi
+    case "$ed_last" in ''|*[!0-9]*) ;; *)
+        if [ "${#ed_last}" -le 12 ] && [ "$ed_start" -ge "$ed_last" ] && [ "$((ed_start-ed_last))" -lt 60 ]; then
+            echo '{"ok":false,"error":"entware_check_rate_limited"}'; exit
+        fi ;;
+    esac
+    [ ! -L "$ed_dir/last" ] && printf '%s\n' "$ed_start" > "$ed_dir/last" ||
+        { echo '{"ok":false,"error":"entware_check_unavailable"}'; exit; }
+    ed_db=${VWARD_OPKG_STATUS:-/opt/lib/opkg/status}
+    ed_meta=
+    if [ -f "$ed_db" ] && [ ! -L "$ed_db" ] && [ -O "$ed_db" ]; then
+        ed_size=$(ls -ldn "$ed_db" | awk 'NR==1{print $5}')
+        case "$ed_size" in ''|*[!0-9]*) ;; *)
+            if [ "$ed_size" -le 1048576 ]; then
+                ed_meta=$(timeout -s KILL 2 awk '
+                    BEGIN {RS="";FS="\n"}
+                    {
+                        p=v=a=st=""; np=nv=na=ns=0
+                        for(i=1;i<=NF;i++) {
+                            if($i~/^Package: /){p=substr($i,10);np++}
+                            if($i~/^Version: /){v=substr($i,10);nv++}
+                            if($i~/^Architecture: /){a=substr($i,15);na++}
+                            if($i~/^Status: /){st=substr($i,9);ns++}
+                        }
+                        if(p~/^(curl|libcurl|jq|libc|libgcc|libpthread|libopenssl|libnghttp2|zlib|libatomic)$/){
+                            seen[p]++
+                            if(np==1&&nv==1&&na==1&&ns==1&&st~/ installed$/&&v~/^[A-Za-z0-9.+~-]+$/&&length(v)<=64&&a~/^[A-Za-z0-9_.-]+$/&&length(a)<=64){ver[p]=v;arch[p]=a}
+                        }
+                    }
+                    END{for(p in seen)if(seen[p]==1&&ver[p]!=""&&arch[p]!="")print p "|" ver[p] "|" arch[p]}
+                ' "$ed_db" 2>/dev/null) || ed_meta=
+            fi ;;
+        esac
+    fi
+    ed_prefix=$(readlink -f "${VWARD_ROOT_PREFIX:-}/opt" 2>/dev/null) || ed_prefix=
+    entware_ref_rows | while IFS='|' read -r ed_pkg ed_version ed_alias ed_target ed_expected ed_ipk; do
+        ed_installed=$(printf '%s\n' "$ed_meta" | awk -F'|' -v p="$ed_pkg" '$1==p{print $2 "|" $3}')
+        ed_v=${ed_installed%%|*}; ed_a=${ed_installed#*|}
+        ed_state=reference_unknown ed_first= ed_second=
+        if [ "$ed_v" = "$ed_version" ] && [ "$ed_a" = mipsel-3.4 ]; then
+            ed_now=$(console_uptime) || ed_now=$((ed_start+12))
+            ed_file="$ed_prefix/$ed_alias"
+            ed_real=$(readlink -f "$ed_file" 2>/dev/null)
+            if [ "$((ed_now-ed_start))" -ge 12 ]; then ed_state=budget_exhausted
+            elif [ -z "$ed_prefix" ] || [ "$ed_real" != "$ed_prefix/$ed_target" ] || [ ! -f "$ed_real" ] || [ -L "$ed_real" ] || [ ! -O "$ed_real" ]; then
+                ed_state=path_unverified
+            else
+                ed_before=$(LC_ALL=C ls -ldni "$ed_real" 2>/dev/null)
+                ed_safe=$(printf '%s\n' "$ed_before" | awk 'NR==1&&substr($2,1,1)=="-"&&substr($2,6,1)!="w"&&substr($2,9,1)!="w"&&$6~/^[0-9]+$/&&$6<=8388608{print "yes"}')
+                if [ "$ed_safe" != yes ]; then ed_state=path_unverified
+                else
+                    ed_state=read_unverified
+                    ed_first=$(entware_sha "$ed_real") || ed_first=
+                    ed_now=$(console_uptime) || ed_now=$((ed_start+12))
+                    if [ -n "$ed_first" ] && [ "$((ed_now-ed_start))" -lt 12 ]; then
+                        ed_second=$(entware_sha "$ed_real") || ed_second=
+                        ed_after=$(LC_ALL=C ls -ldni "$ed_real" 2>/dev/null)
+                        if [ "$(readlink -f "$ed_file" 2>/dev/null)" != "$ed_real" ] || [ "$ed_before" != "$ed_after" ]; then
+                            ed_state=unstable_read
+                        elif [ -n "$ed_second" ]; then
+                            if [ "$ed_first" != "$ed_second" ]; then ed_state=unstable_read
+                            elif [ "$ed_first" = "$ed_expected" ]; then ed_state=matches_reference
+                            else ed_state=different_reference
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        fi
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ed_pkg" "$ed_alias" "$ed_v" "$ed_a" "$ed_version" "$ed_state" "$ed_expected" "$ed_ipk" "$ed_first" "$ed_second"
+    done | "$JQ" -Rn '
+        def optional: if .=="" then null else . end;
+        {ok:true, reference:{date:"2026-12-27",feed:"https://bin.entware.net/mipselsf-k3.4/",architecture:"mipsel-3.4",signature_verified:false},
+         files:[inputs|split("|")|{package:.[0],file:.[1],installed_version:(.[2]|optional),installed_arch:(.[3]|optional),
+            reference_version:.[4],state:.[5],reference_sha256:.[6],package_sha256:.[7],sha256_first:(.[8]|optional),sha256_second:(.[9]|optional)}]}'
+)
+if [ "$ACTION" = entware-check ]; then
+    header_json
+    [ "${REQUEST_METHOD:-GET}" = GET ] || { echo '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+    entware_check
     exit 0
 fi
 
@@ -5559,8 +5706,21 @@ if [ "$ACTION" = "log" ]; then
             fi
         )
 
+        # A history has a bounded admission window for new sources/archives.
+        # An already-running filesystem read may still overrun (the browser's
+        # existing response deadline is unchanged); don't start more work then.
+        log_history_time_left() {
+            [ "$HISTORY" = 1 ] || return 0
+            local lh_now
+            [ -n "$LOG_HIST_START" ] && lh_now=$(console_uptime) &&
+                [ "$lh_now" -ge "$LOG_HIST_START" ] && [ "$((lh_now-LOG_HIST_START))" -lt 12 ]
+        }
         log_timeline_source() {
             local source="$1" file size archive name n cap
+            if ! log_history_time_left; then
+                echo 'Журнал недоступен: лимит времени выгрузки.'
+                return
+            fi
             if [ "$source" = keenetic ]; then
                 keenetic_snapshot > "$LOG_WORK/native" || echo 'Журнал недоступен: снимок Keenetic ещё не получен.' > "$LOG_WORK/native"
                 sed -n '/^@@VWARD-SNAPSHOT /p; /^@@VWARD-NOTE /p; /^Журнал /p' "$LOG_WORK/native"
@@ -5579,6 +5739,10 @@ if [ "$ACTION" = "log" ]; then
                     printf '%s\n' "$archive"
                 done | LC_ALL=C sort -r | head -n 5 > "$LOG_WORK/archives"
                 while IFS= read -r archive; do
+                    if ! log_history_time_left; then
+                        echo '@@VWARD-NOTE Часть архивов VWARD не прочитана из-за лимита времени.'
+                        break
+                    fi
                     n=$((n+1))
                     if [ "$n" -gt 4 ]; then echo '@@VWARD-NOTE Часть архивов VWARD не прочитана из-за лимита.'; n=4; break; fi
                     (gzip -dc "$archive" 2>/dev/null; echo $? > "$LOG_WORK/gzip-status") | head -c 131073 > "$LOG_WORK/raw"
@@ -5590,7 +5754,11 @@ if [ "$ACTION" = "log" ]; then
                     log_rows "$LOG_WORK/raw" "$source" 0 > "$LOG_WORK/archive.$n"
                 done < "$LOG_WORK/archives"
             fi
-            if [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ]; then
+            if ! log_history_time_left; then
+                : > "$LOG_WORK/live"
+                if [ "$n" -eq 0 ]; then echo 'Журнал недоступен: лимит времени выгрузки.'
+                else echo '@@VWARD-NOTE Текущий файл VWARD не прочитан из-за лимита времени.'; fi
+            elif [ -f "$file" ] && [ -r "$file" ] && [ ! -L "$file" ]; then
                 size=$(wc -c < "$file")
                 if [ "$size" -gt 131072 ]; then echo '@@VWARD-NOTE Начало файла VWARD пропущено из-за лимита объёма.'; fi
                 tail -c 131072 "$file" > "$LOG_WORK/live"
@@ -5608,7 +5776,11 @@ if [ "$ACTION" = "log" ]; then
         }
 
         header_text
-        [ "$HISTORY" != 1 ] || renice -n 19 -p $$ >/dev/null 2>&1 || :
+        LOG_HIST_START=
+        if [ "$HISTORY" = 1 ]; then
+            renice -n 19 -p $$ >/dev/null 2>&1 || :
+            LOG_HIST_START=$(console_uptime) || LOG_HIST_START=
+        fi
         printf '@@VWARD-TZ %s\n' "$LOG_TZ"
         case "$NAME" in
             all|vward)

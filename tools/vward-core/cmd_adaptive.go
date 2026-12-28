@@ -762,7 +762,10 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 		rc := adaptive.DefaultReconcile()
 		rc.TunnelDev = f.tunDev
 		rc.DNSBlock = cfg.DNSBlock
+		rc.RequireLocalDNS = true
+		rc.LocalProofEpoch = time.Now().UnixNano()
 		prober := adaptive.NewProber(f.timeout, f.dns)
+		prober.ConfigureLocalDNSProof(os.Getenv("VWARD_DNS_SERVER"))
 		prober.ReceiveLimit = 96 << 10
 		var serviceRounds *serviceRecoveryRounds
 		var serviceRouter *router.RCI
@@ -908,13 +911,6 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 				snap := &adaptive.Owned{Names: map[string]*adaptive.Name{}}
 				for h, n := range owned.Names {
 					c := *n
-					// Do not combine old confirmations across a long pause.
-					if c.LastOK.After(now) || now.Sub(c.LastOK) > 2*rc.Every {
-						c.Streak, c.LastOK = 0, time.Time{}
-					}
-					if c.LastVPNFail.After(now) || now.Sub(c.LastVPNFail) > 2*rc.Every {
-						c.VPNFail, c.LastVPNFail = 0, time.Time{}
-					}
 					snap.Names[h] = &c
 				}
 				omu.Unlock()
@@ -940,6 +936,7 @@ func runAdaptiveWorker(parent context.Context, f *adaptiveFlags, openCapture fun
 					if cur, ok := owned.Names[h]; ok {
 						cur.Streak, cur.LastOK, cur.Checked = n.Streak, n.LastOK, n.Checked
 						cur.Why, cur.VPNFail, cur.LastVPNFail = n.Why, n.VPNFail, n.LastVPNFail
+						cur.LocalDNSHold, cur.LocalProofEpoch = n.LocalDNSHold, n.LocalProofEpoch
 					}
 				}
 				// A VPN that does not answer its control sites: said once an hour, not every round.

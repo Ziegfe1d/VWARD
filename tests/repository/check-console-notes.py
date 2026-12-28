@@ -121,8 +121,9 @@ const S = {notes: {read_at: 5, items: [
   {at: 6, sev: 'ok', title: 'Установлено обновление fix.39.21'}
 ]}};
 const LOG_HOURS = 24, logTab = 'wan', today = () => '2026-12-04';
+const current='logs', render=()=>{}, document={querySelectorAll:()=>[]};
 let response = 'journal line', savedSheet = '';
-const popup = n => notices.push(n), renderNav = () => {};
+const popup = n => { notices.push(n); return ()=>{}; }, renderNav = () => {};
 const apiPost = (action, fields) => { posted.push({ action, fields }); return Promise.resolve(); };
 const apiText = async (action, params) => { requests.push({ action, params }); if (response instanceof Error) throw response; return response; };
 
@@ -173,7 +174,8 @@ fixture += r'''
   assert.match(saved[1].data, /WAN fixture/);
   assert.match(saved[1].data, /источник отсутствует в ответе/);
   assert.deepEqual(requests.at(-1), {action: 'log', params: {name: 'all', timeline: 1, history: 1, hours: 24}});
-  assert.equal(notices.at(-1).sev, 'info');
+  assert.equal(notices.at(-1).sev, 'warn'); // missing sources make this a partial export
+  assert.match(notices.at(-1).title,/частично/);
   assert.equal(posted.length, 2, 'successful downloads do not add history');
   response = new Error('ответ роутера оборвался');
   click('log-save-all');

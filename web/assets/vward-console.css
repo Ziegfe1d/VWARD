@@ -698,7 +698,7 @@ details.missing-comps>summary::-webkit-details-marker{display:none}
 .sd-servers .row-main small{display:block;white-space:normal;overflow:visible;text-overflow:clip}
 .sd-servers .stat{display:flex;align-items:center;gap:6px}
 .ai-res{margin:4px 16px 0}
-.log-wait{min-height:3em}
+.log-wait{min-height:3em;display:flex;align-items:center;justify-content:center;padding:8px 16px;text-align:center}
 
 /* fix.35.5: a locked slider keeps its chosen segment visible (accent, faded) - grey is not «chosen»;
    the reason is the note under it. Recovery actions wrap on a phone. */

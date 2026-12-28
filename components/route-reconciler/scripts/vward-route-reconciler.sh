@@ -55,6 +55,12 @@ CONFIG_SAVE_EVERY_MIN=${VWARD_RECONCILER_SAVE_EVERY_MIN:-60}
 HYST_DIR="/opt/var/lib/vward/route-reconciler"
 DIRECT_OK_THRESHOLD=3
 DIRECT_OK_MIN_INTERVAL=240
+# A generation change (including boot, local resolver change and migration)
+# requires three new confirmations, not a historical near-threshold streak.
+LOCAL_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+[ -n "$LOCAL_BOOT" ] || LOCAL_BOOT=$(awk '$1=="btime" {print $2;exit}' /proc/stat 2>/dev/null)
+LOCAL_DNS_EPOCH="$LOCAL_BOOT:$VWARD_DNS_SERVER"
+
 
 MAX_PER_RUN=8
 
@@ -536,6 +542,16 @@ remove_adaptive()
         HSTREAK=$(awk -F= '$1=="DIRECT_OK_STREAK"{print $2;exit}' "$HF")
         LAST_OK=$(awk -F= '$1=="LAST_SUCCESS"{print $2;exit}' "$HF")
     fi
+    OLD_EPOCH=$(awk -F= '$1=="LOCAL_DNS_EPOCH"{print $2;exit}' "$HF" 2>/dev/null)
+    if [ -z "$LOCAL_BOOT" ] || [ "$OLD_EPOCH" != "$LOCAL_DNS_EPOCH" ] || [ -e "$HYST_DIR/$SAFE_H.dns-hold" ]; then
+        HSTREAK=0
+        LAST_OK=0
+    fi
+    if [ -z "$LOCAL_BOOT" ]; then
+        vward_lock_release "$CHANGE"
+        return 0
+    fi
+
 
     case "$HSTREAK" in
         ''|*[!0-9]*) HSTREAK=0 ;;
@@ -566,9 +582,16 @@ remove_adaptive()
         echo "HOST=$H"
         echo "DIRECT_OK_STREAK=$HSTREAK"
         echo "LAST_SUCCESS=$NOW_OK"
-    } > "$HTMP" &&
-
-    mv "$HTMP" "$HF" || rm -f "$HTMP"
+        echo "LOCAL_DNS_EPOCH=$LOCAL_DNS_EPOCH"
+    } > "$HTMP" && mv "$HTMP" "$HF" || {
+        rm -f "$HTMP"
+        vward_lock_release "$CHANGE"
+        return 1
+    }
+    if ! rm -f "$HYST_DIR/$SAFE_H.dns-hold"; then
+        vward_lock_release "$CHANGE"
+        return 1
+    fi
 
     if [ "$HSTREAK" -lt "$DIRECT_OK_THRESHOLD" ]; then
 
@@ -691,11 +714,62 @@ while [ "$DONE" -lt "$MAX_PER_RUN" ] &&
     esac
     rc_turn_name
 
-    AGH=$(nslookup "$H" $VWARD_DNS_SERVER 2>&1)
-
-    if echo "$AGH" |
-       grep -qE 'Address [0-9]+: (0\.0\.0\.0|::)$'; then
-        save_state "$H" "ADAPTIVE_AGH_BLOCKED"
+    # Do not ask an external resolver or begin HTTPS checks on a name
+    # whose configured local resolver has not returned a usable answer.
+    # Keep the last successful counters/state; mark eligibility as interrupted.
+    safe_name "$H"; SAFE_H=$SAFE_NAME
+    DNS_HOLD="$HYST_DIR/$SAFE_H.dns-hold"
+    LOCAL_DNS=unverified
+    LOCAL_RC=1
+    if [ -n "$VWARD_DNS_SERVER" ]; then
+        AGH=$(nslookup "$H" "$VWARD_DNS_SERVER" 2>&1)
+        LOCAL_RC=$?
+        if [ "$LOCAL_RC" -eq 0 ]; then
+            LOCAL_DNS=$(printf '%s\n' "$AGH" | awk -v host="$H" '
+                function norm(h){sub(/[.]$/, "", h);return tolower(h)}
+                function groups(s, a,n,i) {
+                    if(s=="") return 0
+                    n=split(s,a,":")
+                    for(i=1;i<=n;i++) if(length(a[i])<1||length(a[i])>4||a[i]!~/^[0-9a-f]+$/) return -99
+                    return n
+                }
+                function v6(a, x,l,r,c) {
+                    a=tolower(a)
+                    if(a!~/^[23]/ || a~/[^0-9a-f:]/) return 0
+                    x=index(a,"::")
+                    if(!x) return groups(a)==8
+                    l=groups(substr(a,1,x-1));r=groups(substr(a,x+2))
+                    return l>=0&&r>=0&&l+r<8
+                }
+                $1=="Name:" {answer=norm($2)==norm(host); next}
+                answer {
+                    if ($1=="Address:") a=$2
+                    else if ($1=="Address" && $2~/^[0-9]+:$/) a=$3
+                    else next
+                    if (a=="0.0.0.0" || a=="::") {blocked=1;next}
+                    if (index(a,":")) {if (!v6(a)) invalid=1;next}
+                    if (split(a,o,/[.]/)!=4) {invalid=1;next}
+                    for (i=1;i<=4;i++) if(o[i]!~/^[0-9]+$/||length(o[i])>3||o[i]+0>255) break
+                    if (i!=5 || o[1]==0 || o[1]==10 || o[1]==127 || o[1]>=224 ||
+                        (o[1]==100 && o[2]>=64 && o[2]<=127) ||
+                        (o[1]==169 && o[2]==254) || (o[1]==172 && o[2]>=16 && o[2]<=31) ||
+                        (o[1]==192 && o[2]==168)) invalid=1
+                    else found=1
+                }
+                END {print blocked ? "blocked" : found && !invalid ? "allow" : "unverified"}')
+        fi
+    fi
+    if [ "$LOCAL_DNS" != allow ]; then
+        if ! : > "$DNS_HOLD"; then
+            # Do not reuse old eligibility when the interruption marker cannot
+            # be persisted; invalidate the old streak instead if possible.
+            rm -f "$HYST_DIR/$SAFE_H.state"
+        fi
+        if [ "$LOCAL_DNS" = blocked ]; then
+            save_state "$H" "ADAPTIVE_AGH_BLOCKED"
+        else
+            echo "$(date '+%Y-%m-%d %H:%M:%S')|MAINT_LOCAL_DNS_HOLD|$H|rc=$LOCAL_RC" >> "$LOG"
+        fi
         continue
     fi
 

@@ -510,9 +510,9 @@ command -v vward_core_adaptive_pid >/dev/null 2>&1 || vward_core_adaptive_pid() 
 core_sum()
 {
     case "$1" in
-        mipsle) echo 4f52fc815e997ca1f0e21a05520ae1dc6dd5d4e9ae1f830c20c6951fb679a12c ;;
-        mips) echo 3f7f6f3b092ce701e0624cdb0a70ee782c17598dc5eafa16594c6265d341cd15 ;;
-        arm64) echo 73a0376df68d1febfb14896ed9c80f787cbc9c846df10883032c687621fe5253 ;;
+        mipsle) echo 459f44a53af12e7bc6747a794ea2a9f4431e92660a2ae768791c9653b9ad44ac ;;
+        mips) echo 1b96f6eb526ce9f9485385368c872e36df3e2674f026db9d36d1e6d04536e8ae ;;
+        arm64) echo dcb96d8592691619ff6d1f43c306a6e0ee8f7c4f88da46700a891051fc3a11dd ;;
         *) return 1 ;;
     esac
 }
@@ -646,7 +646,7 @@ core_install_error()
 
 # Only an explicitly selected and still idle Shell engine can offer this
 # independently pinned payload. No automatic worker can supply its receipt.
-CORE_PIN_VERSION=0.1.1
+CORE_PIN_VERSION=0.1.2
 
 core_panel_authority()
 {
