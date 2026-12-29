@@ -27,17 +27,18 @@ for mode in ('absent','false','true','late'):
   fake=root/'bin/vward';counter=p/'counter';counter.write_text('0')
   fake.write_text('''#!/bin/sh
 case "$1" in
- version) echo "VWARD 1.0.8";;
+ version) echo "VWARD 1.0.9";;
  start) echo "Запуск инициирован";;
  status)
   c=$(cat "$COUNTER"); c=$((c+1)); echo "$c" > "$COUNTER"
-  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.8 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.8 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.8 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.8 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
+  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.9 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.9 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.9 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.9 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
 esac
 exit 0
 ''');fake.chmod(0o755)
   x=root/'bin/xray';x.write_bytes(b'fake xray');x.chmod(0o755);(root/'etc/init.d/S95vward1').write_text('#!/bin/sh\n');(root/'etc/init.d/S95vward1').chmod(0o755);(root/'etc/vward-v1/config.json').write_text('{}')
-  pkg=p/'pkg';pkg.mkdir();(pkg/'xray').write_bytes(x.read_bytes());(pkg/'vward-linux-mipsle').write_bytes(fake.read_bytes())
-  (pkg/'SHA256SUMS').write_text(''.join(hashlib.sha256((pkg/n).read_bytes()).hexdigest()+'  '+n+'\n' for n in ('vward-linux-mipsle','xray')))
+  pkg=p/'pkg';pkg.mkdir();(pkg/'xray').write_bytes(x.read_bytes());(pkg/'vward-linux').write_bytes(fake.read_bytes())
+  (pkg/'PACKAGE-ID').write_text('mipsle-softfloat\n');(pkg/'hardware-probe.sh').write_text('#!/bin/sh\necho mipsle-softfloat\n')
+  (pkg/'SHA256SUMS').write_text(''.join(hashlib.sha256((pkg/n).read_bytes()).hexdigest()+'  '+n+'\n' for n in ('vward-linux','xray','hardware-probe.sh','PACKAGE-ID')))
   script=(D/'install.sh').read_text().replace('/opt/',str(root)+'/').replace('[ "$(id -u)" = 0 ]','[ 1 = 1 ]').replace('sleep 35','sleep 0').replace('sleep 5','sleep 0')
   (pkg/'install.sh').write_text(script)
   env=dict(os.environ,COUNTER=str(counter),MODE=mode);r=subprocess.run(['sh',str(pkg/'install.sh')],env=env,capture_output=True,text=True)

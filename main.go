@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.8"
+const version = "1.0.9"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -43,7 +43,7 @@ type configuration struct {
 }
 
 func defaults() configuration {
-	return configuration{Country: "FI", WAN: "eth3", LAN: "br0", RouterDNS: "192.168.1.1", Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "Auto_Domains", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
+	return configuration{Country: "FI", Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "Auto_Domains", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
 }
 func configPath() string {
 	if x := os.Getenv("VWARD_CONFIG"); x != "" {
@@ -61,7 +61,7 @@ func loadConfig() (configuration, error) {
 		return c, e
 	}
 	c.Country = strings.ToUpper(c.Country)
-	if c.Subscription == "" || c.CheckSeconds < 5 || c.DomainSeconds < 1 || c.ProbePort < 1024 || c.ProbePort > 65535 || net.ParseIP(c.RouterDNS) == nil || !safeGroup(c.AutoGroup) {
+	if c.Subscription == "" || c.CheckSeconds < 5 || c.DomainSeconds < 1 || c.ProbePort < 1024 || c.ProbePort > 65535 || c.WAN == "" || c.LAN == "" || net.ParseIP(c.RouterDNS) == nil || !safeGroup(c.AutoGroup) {
 		return c, errors.New("неполная конфигурация")
 	}
 	return c, nil
@@ -417,8 +417,14 @@ func run(c configuration) error {
 func setup() error {
 	if _, e := os.Stat(configPath()); e == nil {
 		return errors.New("config.json уже существует")
+	} else if !os.IsNotExist(e) {
+		return e
 	}
 	c := defaults()
+	if e := discoverFreshNetwork(&c); e != nil {
+		return fmt.Errorf("Автоопределение сети: %w; конфигурация не создана", e)
+	}
+	fmt.Printf("WAN: %s | LAN: %s | DNS роутера: %s\n", c.WAN, c.LAN, c.RouterDNS)
 	r := bufio.NewReader(os.Stdin)
 	fmt.Print("VLESS-подписка (HTTPS): ")
 	line, e := r.ReadString('\n')
@@ -452,12 +458,24 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | start | stop | status | countries | country FI | next | domains | ads | version")
+		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ads | version")
 		return
 	}
 	cmd := os.Args[1]
 	if cmd == "version" {
 		fmt.Println("VWARD " + version)
+		return
+	}
+	if cmd == "info" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		probe := exec.CommandContext(ctx, "/bin/sh", "/opt/share/vward-v1/hardware-probe.sh", "--summary")
+		probe.Stdout, probe.Stderr = os.Stdout, os.Stderr
+		fmt.Println("VWARD " + version)
+		if e := probe.Run(); e != nil {
+			fmt.Fprintln(os.Stderr, "Не удалось получить сведения о роутере:", e)
+			os.Exit(1)
+		}
 		return
 	}
 	if cmd == "setup" {

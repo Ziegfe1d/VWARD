@@ -1,9 +1,9 @@
 {
   "subscription": "https://example.invalid/your-subscription",
   "country": "FI",
-  "wan": "eth3",
-  "lan": "br0",
-  "router_dns": "192.168.1.1",
+  "wan": "REPLACE_WITH_WAN_INTERFACE",
+  "lan": "REPLACE_WITH_LAN_INTERFACE",
+  "router_dns": "REPLACE_WITH_ROUTER_IPV4",
   "tunnel": "opkgtun0",
   "native_tunnel": "OpkgTun0",
   "auto_group": "Auto_Domains",

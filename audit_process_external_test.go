@@ -22,6 +22,7 @@ func TestAuditChildHarness(t *testing.T) {
 		t.Skip("subprocess harness only")
 	}
 	c := defaults()
+	c.WAN = "fixture-wan"
 	c.Runtime = dir
 	c.Xray = filepath.Join(dir, "fake-xray")
 	p := process{}
@@ -100,6 +101,7 @@ func TestAuditLockedProcessCycles(t *testing.T) {
 		t.Fatal(e)
 	}
 	c := defaults()
+	c.WAN = "fixture-wan"
 	c.Runtime = dir
 	c.Xray = f
 	var p process

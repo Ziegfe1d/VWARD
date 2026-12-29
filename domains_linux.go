@@ -51,7 +51,13 @@ func packetDNS(p []byte, router net.IP) string {
 	}
 	return readDNSQuestion(p[pos+8 : pos+n])
 }
-func htons16(v uint16) uint16 { return v<<8 | v>>8 } // target MIPSLE and amd64
+
+// Linux AF_PACKET protocol is a network-order uint16 on every CPU.
+func htons16(v uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return binary.NativeEndian.Uint16(b[:])
+}
 func captureDNS(ctx context.Context, lan string, router net.IP, out chan<- string, observe ...func(string)) error {
 	iface, e := net.InterfaceByName(lan)
 	if e != nil {
