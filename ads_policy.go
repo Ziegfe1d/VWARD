@@ -11,9 +11,9 @@ type adsList struct {
 }
 
 // User-selected standard list; no automatic tier switching.
-const adsNormalSHA256 = "8bb461808b98ba4b375adb20d14e52792301766b0e29b7fc1bd96ab8294cca7d"
+const adsBaseSHA256 = "58fb72665de1d168c376f692c3c7a4d3adca6c062849e74bf96da6a7b3fab754"
 
-var adsBase = adsList{"normal", "https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/multi-onlydomains.txt", 260000, 10000}
+var adsBase = adsList{"pro", "https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/pro-onlydomains.txt", 260000, 10000}
 
 func adsParseDomains(r io.Reader, max, min int) (*dnsfilter.Policy, int, error) {
 	return dnsfilter.ParseDomains(r, max, min)

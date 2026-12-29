@@ -29,11 +29,26 @@ func adsProtected(name string) bool {
 	}
 	return false
 }
+
+// Only exact telemetry endpoints present in the pinned base list may
+// override the broader service allow; no Google service suffix is blocked.
+func adsKnownTelemetry(name string) bool {
+	switch dnsfilter.NormalizeName(name) {
+	case "clientmetrics-pa.googleapis.com", "clienttracing-pa.googleapis.com",
+		"firebaselogging-pa.googleapis.com", "play-services-telemetry.googleapis.com",
+		"mobilecrashreporting.googleapis.com", "crashlyticsreports-pa.googleapis.com":
+		return true
+	}
+	return false
+}
 func adsBlocked(base, extra *dnsfilter.Policy, name string, answer *dns.Msg) bool {
 	if extra.AllowsQuery(name) {
 		return false
 	}
 	if adsProtected(name) {
+		if adsKnownTelemetry(name) && base.BlocksQuery(name) {
+			return true
+		}
 		// Only explicit HONOR telemetry rules override the vendor-wide allow.
 		n := dnsfilter.NormalizeName(name)
 		if covers(n, "hihonor.com") || covers(n, "honor.com") {
@@ -46,6 +61,21 @@ func adsBlocked(base, extra *dnsfilter.Policy, name string, answer *dns.Msg) boo
 	}
 	return answer != nil && (base.BlocksAnswer(name, answer) || extra.BlocksAnswer(name, answer))
 }
+
+// Exact user exceptions take priority across the shared base and device rules.
+func adsBlockedWithCustom(base, extra, local *dnsfilter.Policy, name string, answer *dns.Msg) bool {
+	if local.AllowsQuery(name) {
+		return false
+	}
+	if local.BlocksQuery(name) {
+		return true
+	}
+	if answer != nil && !adsProtected(name) && local.BlocksAnswer(name, answer) {
+		return true
+	}
+	return adsBlocked(base, extra, name, answer)
+}
+
 func adsReply(q *dns.Msg, rcode int) *dns.Msg {
 	r := new(dns.Msg).SetRcode(q, rcode)
 	r.RecursionAvailable = true
@@ -58,7 +88,23 @@ func adsAllowedPeer(peer, lan netip.Addr) bool {
 	peer = peer.Unmap()
 	return peer == adsLoopback || peer == lan.Unmap()
 }
-func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.Policy, cnt *adsCounters, servers []upstream.Upstream) (*proxy.Proxy, error) {
+
+// Only upstream transport failures or SERVFAIL activate the configured
+// reserve. Valid negative answers are not repeated to another provider.
+type adsPrimary struct{ upstream.Upstream }
+
+func (u adsPrimary) Exchange(q *dns.Msg) (*dns.Msg, error) {
+	r, err := u.Upstream.Exchange(q)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.Rcode == dns.RcodeServerFailure {
+		return nil, fmt.Errorf("primary DNS unavailable")
+	}
+	return r, nil
+}
+
+func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.Policy, cnt *adsCounters, servers []upstream.Upstream, custom ...*dnsfilter.Policy) (*proxy.Proxy, error) {
 	if !lan.Is4() || lan.IsUnspecified() {
 		return nil, fmt.Errorf("invalid ADS listen address")
 	}
@@ -68,10 +114,23 @@ func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.P
 		udp = append(udp, &net.UDPAddr{IP: lan.AsSlice(), Port: port})
 		tcp = append(tcp, &net.TCPAddr{IP: lan.AsSlice(), Port: port})
 	}
+	var local *dnsfilter.Policy
+	if len(custom) > 0 {
+		local = custom[0]
+	}
+	if len(servers) == 0 || len(servers) > 2 {
+		return nil, fmt.Errorf("invalid ADS upstreams")
+	}
+	primary := []upstream.Upstream{servers[0]}
+	var fallback *proxy.UpstreamConfig
+	if len(servers) == 2 {
+		primary[0] = adsPrimary{servers[0]}
+		fallback = &proxy.UpstreamConfig{Upstreams: servers[1:]}
+	}
 	return proxy.New(&proxy.Config{
 		UDPListenAddr: udp, TCPListenAddr: tcp,
 		Logger:         slog.New(slog.DiscardHandler),
-		UpstreamConfig: &proxy.UpstreamConfig{Upstreams: servers}, UpstreamMode: proxy.UpstreamModeParallel,
+		UpstreamConfig: &proxy.UpstreamConfig{Upstreams: primary}, Fallbacks: fallback, UpstreamMode: proxy.UpstreamModeLoadBalance,
 		MaxGoroutines: 32, CacheEnabled: true, CacheSizeBytes: 256 * 1024,
 		RequestHandler: func(p *proxy.Proxy, r *proxy.DNSContext) error {
 			q := r.Req
@@ -86,13 +145,13 @@ func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.P
 				return nil
 			}
 			cnt.queries.Add(1)
-			if adsBlocked(base, extra, name, nil) {
+			if adsBlockedWithCustom(base, extra, local, name, nil) {
 				cnt.blocked.Add(1)
 				r.Res = adsReply(q, dns.RcodeNameError)
 				return nil
 			}
 			e := p.Resolve(r)
-			if e == nil && adsBlocked(base, extra, name, r.Res) {
+			if e == nil && adsBlockedWithCustom(base, extra, local, name, r.Res) {
 				cnt.blocked.Add(1)
 				r.Res = adsReply(q, dns.RcodeNameError)
 			}
@@ -102,8 +161,8 @@ func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.P
 }
 func adsUpstreams() ([]upstream.Upstream, error) {
 	var all []upstream.Upstream
-	for _, s := range []struct{ url, ip string }{{"https://dns.google/dns-query", "8.8.8.8"}, {"https://cloudflare-dns.com/dns-query", "1.1.1.1"}} {
-		u, e := upstream.AddressToUpstream(s.url, &upstream.Options{Bootstrap: upstream.StaticResolver{netip.MustParseAddr(s.ip)}, Timeout: 5 * time.Second, RootCAs: roots(), Logger: slog.New(slog.DiscardHandler)})
+	for _, s := range []struct{ url, ip string }{{"https://cloudflare-dns.com/dns-query", "1.1.1.1"}, {"https://dns.google/dns-query", "8.8.8.8"}} {
+		u, e := upstream.AddressToUpstream(s.url, &upstream.Options{Bootstrap: upstream.StaticResolver{netip.MustParseAddr(s.ip)}, Timeout: 2500 * time.Millisecond, DisableDoHRetry: true, RootCAs: roots(), Logger: slog.New(slog.DiscardHandler)})
 		if e != nil {
 			for _, x := range all {
 				_ = x.Close()

@@ -72,6 +72,11 @@ func TestAuditDoHSilentTLSHandshake(t *testing.T) {
 		}()
 	}
 	reqWG.Wait()
+	// Stop accepting new sockets and join the accept loop before comparing
+	// counters. This closes only the listener, not any accepted TLS connection.
+	// Otherwise late Accept can race the equality observation and assertion.
+	_ = l.Close()
+	<-done
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && closed.Load() != opened.Load() {
 		time.Sleep(10 * time.Millisecond)

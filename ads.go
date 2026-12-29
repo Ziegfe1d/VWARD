@@ -79,6 +79,35 @@ func adsExtra(p adsProfile, base *dnsfilter.Policy) (*dnsfilter.Policy, error) {
 	x.PruneCovered(base)
 	return x, nil
 }
+
+// Optional local-only exact domain rules. No watchers or automatic network
+// requests, bounded file and explicit validation before restarting ADS.
+func adsLoadCustom(path string) (*dnsfilter.Policy, error) {
+	f, e := os.Open(path)
+	if os.IsNotExist(e) {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, 65537))
+	if e != nil || len(b) > 65536 {
+		return nil, errors.New("некорректный размер custom.rules")
+	}
+	count := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		a := strings.Fields(line)
+		if len(a) == 0 || strings.HasPrefix(a[0], "#") {
+			continue
+		}
+		count++
+		if count > 512 || len(a) != 3 || a[1] != "exact" {
+			return nil, errors.New("custom.rules: только до 512 точных правил")
+		}
+	}
+	return dnsfilter.Parse(strings.NewReader(string(b)))
+}
 func adsLoad(path string, max, min int) (*dnsfilter.Policy, int, error) {
 	f, e := os.Open(path)
 	if e != nil {
@@ -87,8 +116,26 @@ func adsLoad(path string, max, min int) (*dnsfilter.Policy, int, error) {
 	defer f.Close()
 	return adsParseDomains(f, max, min)
 }
+
+// Verify the cached snapshot too, not only newly downloaded data.
+func adsLoadPinned(path string, l adsList) (*dnsfilter.Policy, int, error) {
+	f, e := os.Open(path)
+	if e != nil {
+		return nil, 0, e
+	}
+	defer f.Close()
+	h := sha256.New()
+	p, n, e := adsParseDomains(io.TeeReader(f, h), l.Max, l.Min)
+	if e != nil {
+		return nil, 0, e
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != adsBaseSHA256 {
+		return nil, 0, errors.New("контрольная сумма списка не совпадает")
+	}
+	return p, n, nil
+}
 func adsDownload(c configuration, path string, l adsList) error {
-	if _, _, e := adsLoad(path, l.Max, l.Min); e == nil {
+	if _, _, e := adsLoadPinned(path, l); e == nil {
 		return nil
 	}
 	f, e := os.CreateTemp(adsHome, ".list-")
@@ -123,7 +170,7 @@ func adsDownload(c configuration, path string, l adsList) error {
 	if e != nil || n > dnsfilter.MaxRuleBytes {
 		return errors.New("некорректный размер списка")
 	}
-	if fmt.Sprintf("%x", digest.Sum(nil)) != adsNormalSHA256 {
+	if fmt.Sprintf("%x", digest.Sum(nil)) != adsBaseSHA256 {
 		return errors.New("контрольная сумма списка не совпадает")
 	}
 	if e = f.Close(); e != nil {
@@ -157,7 +204,11 @@ func adsRun(c configuration, profiles []adsProfile) error {
 		return errors.New("ADS уже запущен")
 	}
 	tier := adsBase
-	base, num, e := adsLoad(filepath.Join(adsHome, tier.Name+".txt"), tier.Max, tier.Min)
+	base, num, e := adsLoadPinned(filepath.Join(adsHome, tier.Name+".txt"), tier)
+	if e != nil {
+		return e
+	}
+	local, e := adsLoadCustom(filepath.Join(adsHome, "custom.rules"))
 	if e != nil {
 		return e
 	}
@@ -185,7 +236,7 @@ func adsRun(c configuration, profiles []adsProfile) error {
 		if e != nil || !lan.Is4() || lan.IsLoopback() || lan.IsUnspecified() {
 			return errors.New("неверный LAN DNS адрес роутера")
 		}
-		srv, e := newADSProxy(lan, pr.port, adsHealthTier(pr), base, extra, &adsCounters{}, up)
+		srv, e := newADSProxy(lan, pr.port, adsHealthTier(pr), base, extra, &adsCounters{}, up, local)
 		if e != nil {
 			for _, u := range up {
 				_ = u.Close()
@@ -313,8 +364,8 @@ func adsCheckPort(lan netip.Addr, p adsProfile) error {
 	}
 	return nil
 }
-func adsStartWith(c configuration, profiles []adsProfile) error {
-	if adsRuntimeSelected(profiles) && adsReady(c, profiles, true) {
+func adsStartWith(c configuration, profiles []adsProfile, force ...bool) error {
+	if (len(force) == 0 || !force[0]) && adsRuntimeSelected(profiles) && adsReady(c, profiles, true) {
 		return nil
 	}
 	lan, e := netip.ParseAddr(c.RouterDNS)
@@ -323,15 +374,18 @@ func adsStartWith(c configuration, profiles []adsProfile) error {
 	}
 	// Parse the cached base once. A missing/invalid list is downloaded and
 	// verified before disrupting the old process.
-	base, _, e := adsLoad(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase.Max, adsBase.Min)
+	base, _, e := adsLoadPinned(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase)
 	if e != nil {
 		if e = adsLists(c); e != nil {
 			return e
 		}
-		base, _, e = adsLoad(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase.Max, adsBase.Min)
+		base, _, e = adsLoadPinned(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase)
 		if e != nil {
 			return e
 		}
+	}
+	if _, e = adsLoadCustom(filepath.Join(adsHome, "custom.rules")); e != nil {
+		return e
 	}
 	base.ExcludeZone("hihonor.com", "honor.com")
 	for _, p := range profiles {
@@ -854,6 +908,16 @@ func adsCLI(c configuration, args []string) error {
 	defer lock.Close()
 	enabled := filepath.Join(adsHome, "enabled")
 	switch args[0] {
+	case "prefetch":
+		if _, e := os.Stat(enabled); os.IsNotExist(e) {
+			return nil
+		} else if e != nil {
+			return e
+		}
+		if _, e := adsLoadCustom(filepath.Join(adsHome, "custom.rules")); e != nil {
+			return e
+		}
+		return adsLists(c)
 	case "prepare":
 		if e := adsStart(c); e != nil {
 			return e
@@ -884,6 +948,15 @@ func adsCLI(c configuration, args []string) error {
 		}
 		adsStatus()
 		return nil
+	case "reload":
+		if _, e := os.Stat(enabled); e != nil {
+			return errors.New("ADS не включён")
+		}
+		ps, e := adsRequired(c)
+		if e != nil {
+			return e
+		}
+		return adsStartWith(c, ps, true)
 	case "resume":
 		if _, e := os.Stat(enabled); e == nil {
 			return adsStart(c)
@@ -909,7 +982,7 @@ func adsCLI(c configuration, args []string) error {
 		}
 		return adsDevice(c, args[1], args[2])
 	default:
-		return errors.New("vward ads on|off|prepare|test|status|profile KIND|device MAC base|honor|tcl|samsung|lg")
+		return errors.New("vward ads on|off|prepare|reload|test|status|profile KIND|device MAC base|honor|tcl|samsung|lg")
 	}
 }
 

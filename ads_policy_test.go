@@ -9,7 +9,7 @@ import (
 )
 
 func TestADSDefault(t *testing.T) {
-	if adsBase.Name != "normal" || !strings.HasSuffix(adsBase.URL, "/multi-onlydomains.txt") {
+	if adsBase.Name != "pro" || !strings.HasSuffix(adsBase.URL, "/pro-onlydomains.txt") {
 		t.Fatal(adsBase)
 	}
 }

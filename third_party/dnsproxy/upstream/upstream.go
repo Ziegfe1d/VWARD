@@ -97,6 +97,9 @@ type Options struct {
 	// bootstrap DNS requests.  Zero value disables the timeout.
 	Timeout time.Duration
 
+	// DisableDoHRetry lets sequential fallback callers use one HTTP attempt per resolver.
+	DisableDoHRetry bool
+
 	// InsecureSkipVerify disables verifying the server's certificate.
 	InsecureSkipVerify bool
 
@@ -110,6 +113,7 @@ func (o *Options) Clone() (clone *Options) {
 	return &Options{
 		Bootstrap:                 o.Bootstrap,
 		Timeout:                   o.Timeout,
+		DisableDoHRetry:           o.DisableDoHRetry,
 		HTTPVersions:              o.HTTPVersions,
 		VerifyServerCertificate:   o.VerifyServerCertificate,
 		VerifyConnection:          o.VerifyConnection,

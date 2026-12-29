@@ -83,7 +83,8 @@ type dnsOverHTTPS struct {
 	addrRedacted string
 
 	// timeout is used in HTTP client and for H3 probes.
-	timeout time.Duration
+	timeout      time.Duration
+	disableRetry bool
 }
 
 // newDoH returns the DNS-over-HTTPS Upstream.
@@ -126,6 +127,7 @@ func newDoH(addr *url.URL, opts *Options) (u Upstream, err error) {
 		logger:       opts.Logger,
 		addrRedacted: addr.Redacted(),
 		timeout:      opts.Timeout,
+		disableRetry: opts.DisableDoHRetry,
 	}
 	for _, v := range httpVersions {
 		ups.tlsConf.NextProtos = append(ups.tlsConf.NextProtos, string(v))
@@ -176,7 +178,7 @@ func (p *dnsOverHTTPS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
 	// is necessary to make HTTP client usable.  We need to make 2 attempts in
 	// the case when the connection was closed (due to inactivity for example)
 	// AND the server refuses to open a 0-RTT connection.
-	for i := 0; isCached && p.shouldRetry(err) && i < 2; i++ {
+	for i := 0; !p.disableRetry && isCached && p.shouldRetry(err) && i < 2; i++ {
 		client, err = p.resetClient(client, err)
 		if err != nil {
 			return nil, fmt.Errorf("failed to reset http client: %w", err)

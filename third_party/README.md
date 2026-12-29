@@ -8,3 +8,6 @@ VWARD ADS uses AdGuardTeam/dnsproxy v0.76.2 (Apache-2.0; license in `dnsproxy/LI
 - Patched `upstream/doh.go` SHA-256: `ffe5cbd92448e4edef81335f1198aaaeea11644a932348c4728e7156a157ac4e`.
 - Official handshake timeout correction: https://github.com/AdguardTeam/dnsproxy/issues/533 and https://github.com/AdguardTeam/dnsproxy/pull/534, incorporated by upstream commit bc7deff and released in v0.87.1.
 - VWARD-specific mitigation: close idle connections on the actual retired H1/H2 client, drain on completing in-flight queries, avoid redundant resets of already retired H1/H2 clients, and limit idle connections to 30 seconds. No plaintext fallback, listener, or tunnel changes.
+
+## 1.0.11 ADS sequential fallback
+Small local opt-in DisableDoHRetry in upstream.Options and dnsOverHTTPS. Default false preserves upstream behavior; VWARD ADS opts in because the single primary's timed-out request should proceed promptly to its encrypted reserve rather than repeat up to three HTTP attempts. The transport retirement path remains active. Unit test uses a local TLS server, warms the upstream, forces a timeout, checks exactly one call and verifies recovery. No new daemon or thread is introduced.

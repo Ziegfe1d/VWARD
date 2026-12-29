@@ -126,9 +126,25 @@ func (p *Policy) BlocksAnswer(q string, msg *dns.Msg) bool {
 	}
 	aliases := make(map[string][]string)
 	for _, rr := range msg.Answer {
-		if cn, ok := rr.(*dns.CNAME); ok && cn.Hdr.Class == dns.ClassINET {
-			name := NormalizeName(cn.Hdr.Name)
-			aliases[name] = append(aliases[name], NormalizeName(cn.Target))
+		if rr.Header().Class != dns.ClassINET {
+			continue
+		}
+		var target string
+		switch v := rr.(type) {
+		case *dns.CNAME:
+			target = v.Target
+		case *dns.SVCB:
+			if len(msg.Question) == 1 && msg.Question[0].Qtype == dns.TypeSVCB && v.Priority == 0 {
+				target = v.Target
+			}
+		case *dns.HTTPS:
+			if len(msg.Question) == 1 && msg.Question[0].Qtype == dns.TypeHTTPS && v.Priority == 0 {
+				target = v.Target
+			}
+		}
+		if target != "" && target != "." {
+			name := NormalizeName(rr.Header().Name)
+			aliases[name] = append(aliases[name], NormalizeName(target))
 		}
 	}
 	visited := map[string]bool{NormalizeName(q): true}
