@@ -1,0 +1,32 @@
+name: VWARD optional DPI disposable laboratory
+on:
+  push:
+    branches: [lab/vward112-dpi]
+permissions:
+  contents: read
+jobs:
+  exact-worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch pinned worker and local-only lab
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = Ziegfe1d/VWARD
+          test "$GITHUB_REF" = refs/heads/lab/vward112-dpi
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tests/dpi-lab/pass-through.py" -o dpi-lab.py
+          curl --proto '=https' -fsSL https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13-openwrt-embedded.tar.gz -o zapret.tar.gz
+          echo 'b2a9f454523264899e0e7ba19c662e59e29fb20ebb354aa3631cd76885f4c2e6  zapret.tar.gz' | sha256sum -c -
+      - name: Run in new empty network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cd "$RUNNER_TEMP"
+          parent="$(readlink /proc/self/ns/net)"
+          # Kernel module only in disposable GitHub VM, no host firewall changes.
+          sudo modprobe nfnetlink_queue
+          sudo unshare -n -- env VWARD_RP1_DPI_PARENT_NS="$parent" python3 "$RUNNER_TEMP/dpi-lab.py" "$RUNNER_TEMP/zapret.tar.gz"
