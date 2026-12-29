@@ -469,6 +469,7 @@ func adsNDM(c configuration, cmd string) error {
 
 type adsNativeProfile struct {
 	descriptions, upstreams []string
+	interceptEnabled        bool
 	unknown                 bool
 }
 type adsNativeState struct {
@@ -504,6 +505,13 @@ func adsReadState(lines []string) adsNativeState {
 			}
 			if len(a) == 6 && a[4] == "upstream" {
 				p.upstreams = append(p.upstreams, a[3]+" "+a[5])
+				continue
+			}
+			// KeeneticOS native transit DNS interception is an independent
+			// profile option. Accept exactly the documented readback row;
+			// it does not change the required description or sole upstream.
+			if len(a) == 5 && a[3] == "intercept" && a[4] == "enable" && !p.interceptEnabled {
+				p.interceptEnabled = true
 				continue
 			}
 			p.unknown = true
