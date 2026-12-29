@@ -5,6 +5,7 @@ The production controller remains HOLD. No bypass profile, external target,
 DNS reconfiguration, NAT or persistent policy is installed by this lab.
 """
 import contextlib
+import difflib
 import hashlib
 import tarfile
 import os
@@ -270,7 +271,13 @@ def main():
                         with start() as replacement:trial('restarted',tag);assert replacement.verify_identity()
                     assert not live_rows()
                 trial('rollback')
-                assert foundation.snapshot()==before
+                after=foundation.snapshot()
+                if after!=before:
+                    for idx,(a,b) in enumerate(zip(before,after)):
+                        if a!=b:
+                            print("SNAPSHOT_DIFF",idx,flush=True)
+                            print("\n".join(difflib.unified_diff(a.splitlines(),b.splitlines(),fromfile="before",tofile="after",lineterm="")),flush=True)
+                    raise AssertionError("policy snapshot mismatch")
                 assert foreign.poll() is None
             finally:
                 foreign.terminate();foreign.wait(timeout=3)
