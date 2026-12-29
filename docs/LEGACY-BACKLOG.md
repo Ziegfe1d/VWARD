@@ -118,3 +118,20 @@
 - `rs7-stage1-plan-20261031` → `d50c5d9958e3ece901b6cec6eea576b39e3edca2` (dev, main/staging)
 - `rs7-stage2-journal-20261031` → `d106e6a322d67a13d899cef4efaa218df28ca063` (dev, main/staging)
 - `rs7-stage3-dryrun-20261031` → `f9da844080a9f0102b08aef7116bbce6e7440fba` (dev, main/staging)
+
+## Результат первой уборки
+
+- Закрыты 13 старых pull requests без слияния и 12 задач как not planned. Проверено: открытых задач/PR старого поколения больше нет.
+- Удалены 9 слитых ссылок; все соответствующие коммиты достижимы из оставляемых веток.
+- Оставлены 65 других проверенных слитых ссылок до отдельного решения. Ветки с уникальными коммитами не удаляются. main, dev, v1.0.0 и lab/vward112-dpi сохранены.
+
+Удалённые ссылки:
+- `codex/fix40-dns-stock-chain-preview` → `94bd216e149d3d21505f5badbbe30f3d8d1d431f`
+- `codex/fix40-integration-ci-only` → `9b9b3047e83081d375c12838b2b4914bd0570422`
+- `fix40-2-network-recovery` → `ea7686ed095263044bcf5f11c030b3262be700dc`
+- `fix40-3-panel-polish` → `70503fd270396efc3c72e196003c12203722f205`
+- `fix40-4-reliability` → `93bb778e65f36832a9bd32eeacef8d807e241454`
+- `fix40-5-reliability` → `3644c57c74077706ab8bd775d8221ac3660dfbb4`
+- `fix40-5-signed-fixture` → `1cc23ff52e88d0d9c117d8bbf17b3b16549bab18`
+- `fix40.1-portable-chooser-recovery` → `f22d95c50882852a6ee6a4cab7d73c755c8fe85f`
+- `fix40.1-updater-recovery` → `dbb599524de89c7e5632f1bf6676c638bd9867a0`
