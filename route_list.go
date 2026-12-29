@@ -301,8 +301,19 @@ func removeRouteCommand(g *fqdnList) (string, error) {
 	return "", errors.New("неизвестная форма маршрута")
 }
 func nativeItemPrefix(s string) (netip.Prefix, bool) {
-	if p, e := netip.ParsePrefix(s); e == nil {
-		return p, true
+	// Ordinary FQDNs cannot be IPs. Avoid allocating parser errors for
+	// every domain in large native lists. Retain netip's exact semantics
+	// for IPv4, IPv6 (including zones) and CIDR.
+	if strings.IndexByte(s, '/') >= 0 {
+		if p, e := netip.ParsePrefix(s); e == nil {
+			return p, true
+		}
+	} else if strings.IndexByte(s, ':') < 0 {
+		for i := 0; i < len(s); i++ {
+			if c := s[i]; c != '.' && (c < '0' || c > '9') {
+				return netip.Prefix{}, false
+			}
+		}
 	}
 	if a, e := netip.ParseAddr(s); e == nil {
 		return netip.PrefixFrom(a, a.BitLen()), true

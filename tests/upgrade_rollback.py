@@ -17,13 +17,13 @@ echo "{ver}:$*" >> "$CALLS"
 case "$1" in
 version) echo "VWARD {ver}";;
 stop) rm -f "$SOCKET";;
-start) [ "{ver}:$FAIL" != "1.0.12:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
-status) if [ "{ver}:$FAIL" = "1.0.12:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
-ads) [ "{ver}:$2:$FAIL" != "1.0.12:resume:ads" ] || exit 1;;
+start) [ "{ver}:$FAIL" != "1.0.13:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
+status) if [ "{ver}:$FAIL" = "1.0.13:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
+ads) [ "{ver}:$2:$FAIL" != "1.0.13:resume:ads" ] || exit 1;;
 esac
 '''
-  v=opt/'bin/vward';v.write_text(exe('1.0.11'));v.chmod(0o755)
-  (pkg/'vward-linux').write_text(exe('1.0.12'));(pkg/'vward-linux').chmod(0o755)
+  v=opt/'bin/vward';v.write_text(exe('1.0.12'));v.chmod(0o755)
+  (pkg/'vward-linux').write_text(exe('1.0.13'));(pkg/'vward-linux').chmod(0o755)
   x=opt/'bin/xray';x.write_bytes(b'unchanged-xray');x.chmod(0o755);(pkg/'xray').write_bytes(x.read_bytes())
   init=opt/'etc/init.d/S95vward1';init.write_text('#!/bin/sh\n# old\n');init.chmod(0o755)
   (pkg/'S95vward1').write_text('#!/bin/sh\n# new\n');(pkg/'S95vward1').chmod(0o755)
@@ -45,9 +45,9 @@ esac
    continue
   assert all(z.read_bytes()==b for z,b in before.items()),(failed,r.stdout,r.stderr)
   if failed=='stopped-start':
-   assert not sock.exists() and '1.0.11:start' not in log.read_text(),(failed,log.read_text())
+   assert not sock.exists() and '1.0.12:start' not in log.read_text(),(failed,log.read_text())
   else:
-   assert sock.read_text().strip()=='1.0.11',(failed,log.read_text())
-  assert x.stat().st_ino==ino and '1.0.11:ads resume' in log.read_text()
+   assert sock.read_text().strip()=='1.0.12',(failed,log.read_text())
+  assert x.stat().st_ino==ino and '1.0.12:ads resume' in log.read_text()
   assert not list((opt/'etc/vward-v1').glob('.upgrade-backup.*'))
   print(failed,'PASS old binary, init, probe, service intent, config and shared Xray preserved')

@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.12"
+const version = "1.0.13"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -270,7 +270,7 @@ func run(c configuration) error {
 	_ = os.Chmod(socketPath(c), 0600)
 	requests := make(chan req)
 	go control(ctx, l, requests)
-	domains := make(chan string, 128)
+	domains := newAutoProbeQueue(128)
 	domainCtx, domainCancel := context.WithCancel(ctx)
 	book := newAutoSeenBook(filepath.Join(filepath.Dir(configPath()), "auto-seen.json"), time.Now())
 	captureDone := make(chan struct{})
@@ -301,7 +301,7 @@ func run(c configuration) error {
 	autoConfig := c
 	go func() {
 		defer close(workerDone)
-		autoDomainLoop(domainCtx, autoConfig, book, domains, vpnGeneration.Load, direct, via)
+		autoDomainLoop(domainCtx, autoConfig, book, domains.ch, vpnGeneration.Load, direct, via, domains.dequeued)
 	}()
 	defer func() { domainCancel(); <-captureDone; <-workerDone; book.flush(time.Now(), true, true) }()
 	applyCountry := func() {

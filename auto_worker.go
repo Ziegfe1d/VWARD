@@ -6,17 +6,25 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 )
 
 // Capture updates the small set of existing Auto entries before the bounded
 // probe queue. Queue backpressure must not drop usage evidence.
-func publishDNSHost(d string, out chan<- string, observe func(string)) {
+func publishDNSHost(d string, out chan<- string, observe func(string), enqueue ...func(string)) {
 	if d == "" {
 		return
 	}
 	if observe != nil {
 		observe(d)
+	}
+	if !autoHost(d) {
+		return
+	}
+	if len(enqueue) > 0 && enqueue[0] != nil {
+		enqueue[0](d)
+		return
 	}
 	select {
 	case out <- d:
@@ -62,12 +70,18 @@ func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book
 	defer stop()
 	return applyAutoDomain(q, call, base, tun, d, book, time.Now(), permit, choice)
 }
-func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, domains <-chan string, vpnGeneration func() uint64, direct, via *http.Client) {
+func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, domains <-chan string, vpnGeneration func() uint64, direct, via *http.Client, dequeue ...func(string) time.Time) {
 	tick := time.NewTicker(time.Duration(c.DomainSeconds) * time.Second)
 	defer tick.Stop()
 	flush := time.NewTicker(time.Hour)
 	defer flush.Stop()
 	seen := map[string]time.Time{}
+	release := func(d string) time.Time {
+		if len(dequeue) > 0 && dequeue[0] != nil {
+			return dequeue[0](d)
+		}
+		return time.Time{}
+	}
 	call := func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }
 	var snapshot string
 	var snapshotAt time.Time
@@ -98,36 +112,119 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 		case <-flush.C:
 			book.flush(time.Now(), false, false)
 		case <-tick.C:
-			select {
-			case d := <-domains:
-				token := vpnGeneration()
-				if token&1 == 0 || !autoHost(d) {
-					continue
-				}
-				if t, ok := seen[d]; ok && time.Since(t) < 10*time.Minute {
-					continue
-				}
-				if len(seen) >= 1024 {
-					seen = map[string]time.Time{}
-				}
-				seen[d] = time.Now()
-				permit := func() bool { return ctx.Err() == nil && vpnGeneration() == token }
-				probeVPN := func(ctx context.Context, d string) bool {
-					if !permit() || probe(ctx, direct, "https://"+d+"/", false) || !permit() {
-						return false
+			token := vpnGeneration()
+			if token&1 == 0 {
+				// Retain the previous one-item discard cadence while VPN is down.
+				select {
+				case candidate, ok := <-domains:
+					if !ok {
+						return
 					}
-					return probe(ctx, via, "https://"+d+"/", false) && permit()
+					release(candidate)
+				default:
 				}
-				dest, e := autoDomainStep(ctx, call, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) { return lockNativeLists(c.Runtime) }, preview)
-				if e != nil {
-					snapshot = ""
-					log.Print("Route: ", e)
-				} else if dest != "" {
-					snapshot = ""
-					log.Printf("Domains: %s -> %s", d, dest)
+				continue
+			}
+			// Invalid names and recent duplicates are cheap to discard. Do not
+			// spend a whole probe interval on each one, but bound work to the
+			// queue capacity plus one so a busy capture cannot starve cancel/flush.
+			d := ""
+			var queuedAt time.Time
+			for i := 0; i < cap(domains)+1 && ctx.Err() == nil; i++ {
+				select {
+				case candidate, ok := <-domains:
+					if !ok {
+						return
+					}
+					stamp := release(candidate)
+					if !autoHost(candidate) {
+						continue
+					}
+					if t, ok := seen[candidate]; ok && time.Since(t) < 10*time.Minute {
+						continue
+					}
+					d, queuedAt = candidate, stamp
+				default:
+					break
 				}
-			default:
+				break
+			}
+			if d == "" || ctx.Err() != nil {
+				continue
+			}
+			if len(seen) >= 1024 {
+				seen = map[string]time.Time{}
+			}
+			seen[d] = time.Now()
+			permit := func() bool { return ctx.Err() == nil && vpnGeneration() == token }
+			probeVPN := func(ctx context.Context, d string) bool {
+				if !permit() || probe(ctx, direct, "https://"+d+"/", false) || !permit() {
+					return false
+				}
+				return probe(ctx, via, "https://"+d+"/", false) && permit()
+			}
+			// Keep the last authoritative readback only for the next preliminary
+			// decision after a successful save. Every writer still reads the
+			// actual router under domains.lock, before and after mutation.
+			var lastRead string
+			var lastReadAt time.Time
+			authoritative := func(ctx context.Context, cmd string) (string, error) {
+				data, e := call(ctx, cmd)
+				if cmd == "show running-config" && e == nil {
+					lastRead, lastReadAt = data, time.Now()
+				}
+				return data, e
+			}
+			started := time.Now()
+			dest, e := autoDomainStep(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) { return lockNativeLists(c.Runtime) }, preview)
+			if e != nil {
+				snapshot = ""
+				log.Print("Route: ", e)
+			} else if dest != "" {
+				snapshot, snapshotAt = lastRead, lastReadAt
+				processing := time.Since(started)
+				// One existing success log line; record queue versus actual
+				// probe/read/write/save latency without any extra I/O.
+				if queuedAt.IsZero() {
+					log.Printf("Domains: %s -> %s processing_ms=%d", d, dest, processing.Milliseconds())
+				} else {
+					log.Printf("Domains: %s -> %s queue_ms=%d processing_ms=%d", d, dest, started.Sub(queuedAt).Milliseconds(), processing.Milliseconds())
+				}
 			}
 		}
 	}
+}
+
+// autoProbeQueue admits at most one pending item per domain. It adds no
+// goroutine, timer, or unbounded history; skipped packets still update usage.
+type autoProbeQueue struct {
+	ch      chan string
+	mu      sync.Mutex
+	pending map[string]time.Time
+}
+
+func newAutoProbeQueue(size int) *autoProbeQueue {
+	return &autoProbeQueue{ch: make(chan string, size), pending: make(map[string]time.Time, size)}
+}
+func (q *autoProbeQueue) offer(d string, observe func(string)) {
+	publishDNSHost(d, q.ch, observe, func(d string) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if _, exists := q.pending[d]; exists {
+			return
+		}
+		select {
+		case q.ch <- d:
+			q.pending[d] = time.Now()
+		default:
+			// A genuinely full queue must not leave an entry pending forever.
+		}
+	})
+}
+func (q *autoProbeQueue) dequeued(d string) time.Time {
+	q.mu.Lock()
+	stamp := q.pending[d]
+	delete(q.pending, d)
+	q.mu.Unlock()
+	return stamp
 }

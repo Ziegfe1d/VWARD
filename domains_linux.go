@@ -58,7 +58,7 @@ func htons16(v uint16) uint16 {
 	binary.BigEndian.PutUint16(b[:], v)
 	return binary.NativeEndian.Uint16(b[:])
 }
-func captureDNS(ctx context.Context, lan string, router net.IP, out chan<- string, observe ...func(string)) error {
+func captureDNS(ctx context.Context, lan string, router net.IP, out *autoProbeQueue, observe ...func(string)) error {
 	iface, e := net.InterfaceByName(lan)
 	if e != nil {
 		return e
@@ -94,7 +94,7 @@ func captureDNS(ctx context.Context, lan string, router net.IP, out chan<- strin
 		if len(observe) > 0 {
 			observer = observe[0]
 		}
-		publishDNSHost(packetDNS(b[:n], router), out, observer)
+		out.offer(packetDNS(b[:n], router), observer)
 	}
 	return nil
 }
