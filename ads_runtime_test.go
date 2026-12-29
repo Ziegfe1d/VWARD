@@ -72,7 +72,7 @@ func TestADSRouterOnly(t *testing.T) {
 			t.Fatal(a)
 		}
 	}
-	for _, a := range []string{"192.168.1.45", "100.86.111.87", "1.1.1.1"} {
+	for _, a := range []string{"192.168.1.45", "100.64.0.2", "1.1.1.1"} {
 		if adsAllowedPeer(netip.MustParseAddr(a), lan) {
 			t.Fatal("unexpected client", a)
 		}
