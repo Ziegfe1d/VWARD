@@ -71,7 +71,7 @@ esac
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		autoDomainLoop(ctx, c, newAutoSeenBook("", time.Now()), buf, func() uint64 { return 1 }, direct, via, release...)
+		autoDomainLoop(ctx, c, newAutoSeenBook("", time.Now()), buf, func() uint64 { return 1 }, direct, via, nil, release...)
 	}()
 	stop := func() { cancel(); <-done }
 	t.Cleanup(stop)

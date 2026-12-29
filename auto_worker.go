@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,7 +70,7 @@ func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book
 	defer stop()
 	return applyAutoDomain(q, call, base, tun, d, book, time.Now(), permit, choice)
 }
-func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, domains <-chan string, vpnGeneration func() uint64, direct, via *http.Client, dequeue ...func(string) time.Time) {
+func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, domains <-chan string, vpnGeneration func() uint64, direct, via *http.Client, refresh *atomic.Bool, dequeue ...func(string) time.Time) {
 	tick := time.NewTicker(time.Duration(c.DomainSeconds) * time.Second)
 	defer tick.Stop()
 	flush := time.NewTicker(time.Hour)
@@ -85,6 +86,8 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 	// The cached data is parsed list metadata, never a full config string.
 	// It is read-only and restricted to the same one-minute preview window.
 	var snapshot autoPreviewCache
+	var ipTick ipCategoryCadence
+	var ipCache ipCategoryCache
 	preview := func(ctx context.Context) (map[string]*fqdnList, error) {
 		return snapshot.read(ctx, call, time.Now())
 	}
@@ -107,6 +110,31 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 				default:
 				}
 				continue
+			}
+			// Run only on the existing worker with a bounded native cadence.
+			// A domain-manager notification advances the next check, never
+			// performs network I/O on the daemon control thread.
+			if refresh != nil {
+				now := time.Now()
+				if refresh.Swap(false) {
+					ipTick.changed(now)
+				}
+				if ipTick.due(now) {
+					q, stop := context.WithTimeout(ctx, 90*time.Second)
+					r, e := runIPCategory(c, q, via, func(ctx context.Context) (ipCategoryFeed, error) { return ipCache.get(ctx, via) }, func() bool { return ctx.Err() == nil && vpnGeneration() == token })
+					stop()
+					if e != nil {
+						log.Print("IP categories: ", e)
+						if e.Error() == "списки заняты" {
+							ipTick.changed(time.Now())
+						}
+					} else if r.active || r.removed > 0 {
+						log.Print(r.String())
+					}
+					if ctx.Err() != nil || vpnGeneration() != token {
+						continue
+					}
+				}
 			}
 			// Invalid names and recent duplicates are cheap to discard. Do not
 			// spend a whole probe interval on each one, but bound work to the
@@ -165,6 +193,9 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 				log.Print("Route: ", e)
 			} else if dest != "" {
 				snapshot.store(lastRead, lastReadAt)
+				if refresh != nil && telegramDomain(d) {
+					ipTick.changed(time.Now())
+				}
 				processing := time.Since(started)
 				// One existing success log line; record queue versus actual
 				// probe/read/write/save latency without any extra I/O.

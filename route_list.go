@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -883,6 +884,7 @@ func domainsCLI(c configuration, args []string) error {
 		return e
 	}
 	epochRotated := false
+	saved := false
 	s, e := manageLists(ctx, func(ctx context.Context, cmd string) (string, error) {
 		if !epochRotated && manualTouchesAuto(cmd, c.AutoGroup) {
 			if e := rotateManualEpoch(filepath.Join(filepath.Dir(configPath()), "auto-seen.json")); e != nil {
@@ -890,10 +892,28 @@ func domainsCLI(c configuration, args []string) error {
 			}
 			epochRotated = true
 		}
-		return nativeCommand(ctx, c.NDMC, cmd)
+		out, er := nativeCommand(ctx, c.NDMC, cmd)
+		if er == nil && cmd == "system configuration save" {
+			saved = true
+		}
+		return out, er
 	}, c.NativeTunnel, args)
 	if e == nil {
 		fmt.Println(s)
+		if saved {
+			_ = lock.Close()
+			// The auto worker already observes native state periodically.
+			// A successful CLI change asks it to check earlier, without
+			// waiting on DNS/IP network work or adding another process.
+			if conn, err := net.DialTimeout("unix", socketPath(c), 100*time.Millisecond); err == nil {
+				_ = conn.SetDeadline(time.Now().Add(150 * time.Millisecond))
+				_, _ = fmt.Fprintln(conn, "ip-refresh")
+				// Control sends a reply only while the client is still open.
+				var b [64]byte
+				_, _ = conn.Read(b[:])
+				_ = conn.Close()
+			}
+		}
 	}
 	return e
 }

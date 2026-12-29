@@ -17,13 +17,13 @@ echo "{ver}:$*" >> "$CALLS"
 case "$1" in
 version) echo "VWARD {ver}";;
 stop) rm -f "$SOCKET";;
-start) [ "{ver}:$FAIL" != "1.0.16:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
-status) if [ "{ver}:$FAIL" = "1.0.16:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
-ads) [ "{ver}:$2:$FAIL" != "1.0.16:resume:ads" ] || exit 1;;
+start) [ "{ver}:$FAIL" != "1.0.17:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
+status) if [ "{ver}:$FAIL" = "1.0.17:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
+ads) [ "{ver}:$2:$FAIL" != "1.0.17:resume:ads" ] || exit 1;;
 esac
 '''
   v=opt/'bin/vward';v.write_text(exe('1.0.13'));v.chmod(0o755)
-  (pkg/'vward-linux').write_text(exe('1.0.16'));(pkg/'vward-linux').chmod(0o755)
+  (pkg/'vward-linux').write_text(exe('1.0.17'));(pkg/'vward-linux').chmod(0o755)
   x=opt/'bin/xray';x.write_bytes(b'unchanged-xray');x.chmod(0o755);(pkg/'xray').write_bytes(x.read_bytes())
   init=opt/'etc/init.d/S95vward1';init.write_text('#!/bin/sh\n# old\n');init.chmod(0o755)
   (pkg/'S95vward1').write_text('#!/bin/sh\n# new\n');(pkg/'S95vward1').chmod(0o755)

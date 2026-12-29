@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.16"
+const version = "1.0.17"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -282,6 +282,7 @@ func run(c configuration) error {
 		}
 	}()
 	var vpnGeneration atomic.Uint64
+	var ipRefresh atomic.Bool
 	var nodes, selected []node
 	// Only network I/O runs off the state-owning OS thread. At most one
 	// subscription/health check is pending; rotations cancel it, and its
@@ -316,7 +317,7 @@ func run(c configuration) error {
 		workerDone = make(chan struct{})
 		go func(done chan struct{}) {
 			defer close(done)
-			autoDomainLoop(domainCtx, autoConfig, book, domains.ch, vpnGeneration.Load, direct, via, domains.dequeued)
+			autoDomainLoop(domainCtx, autoConfig, book, domains.ch, vpnGeneration.Load, direct, via, &ipRefresh, domains.dequeued)
 		}(workerDone)
 	}
 	defer func() {
@@ -481,6 +482,9 @@ func run(c configuration) error {
 					invalidateVPN()
 				}
 				r.reply <- fmt.Sprintf("VWARD %s | страна=%s | сервер=%s | VPN=%t", version, c.Country, current, healthy)
+			case "ip-refresh":
+				ipRefresh.Store(true)
+				r.reply <- "IP refresh queued"
 			case "countries":
 				if len(nodes) == 0 && pending != nil {
 					r.reply <- "Подписка загружается"
@@ -578,7 +582,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ads | tunnel check | uninstall | restore | version")
+		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ip status/sync | ads | tunnel check | uninstall | restore | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -611,6 +615,8 @@ func main() {
 		os.Exit(1)
 	}
 	switch cmd {
+	case "ip":
+		e = ipCategoryCLI(c, os.Args[2:])
 	case "tunnel":
 		e = tunnelCheckCLI(c, os.Args[2:])
 	case "uninstall":
