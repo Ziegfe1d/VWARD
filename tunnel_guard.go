@@ -115,6 +115,13 @@ func inspectNativeTunnel(raw string, c configuration, local []localInterface) tu
 	if !safeGroup(c.NativeTunnel) || c.Tunnel == "" || strings.ContainsAny(raw, "\x00\r") {
 		return unknown
 	}
+	// ndmc on KeeneticOS 5.2.2 emits an isolated terminal erase-to-end
+	// sequence after the final frame. Strip only that exact suffix; any
+	// other escape still makes the snapshot unverified.
+	raw = strings.TrimSuffix(strings.TrimRight(raw, "\n"), "\n\x1b[K")
+	if strings.Contains(raw, "\x1b") {
+		return tunnelCheck{warning: "неподтверждённый управляющий символ running-config; конфликты не проверены"}
+	}
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
 	if len(lines) < 2 || lines[len(lines)-1] != "!" {
 		return tunnelCheck{warning: "неполный running-config; конфликты не проверены"}

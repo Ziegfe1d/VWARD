@@ -1,5 +1,5 @@
 #!/bin/sh
-# VWARD 1.0.15: новая установка или обновление только нового поколения.
+# VWARD 1.0.16: новая установка или обновление только нового поколения.
 set -e
 export PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 umask 077
@@ -43,7 +43,7 @@ start(){
   "$V" version || return 1
   "$V" start || return 1
   sleep 35
-  wait_vpn 'VWARD 1.0.15'
+  wait_vpn 'VWARD 1.0.16'
 }
 wait_socket_down(){
   for i in 1 2 3 4 5; do [ ! -S /tmp/vward1/control.sock ] && break; sleep 1; done
@@ -96,11 +96,11 @@ rollback_upgrade(){
 }
 if [ -x "$V" ] && [ -s "$C" ] && [ -x "$X" ] && [ -x "$I" ]; then
   old=$($V version)
-  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
+  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
   # Этот пакет поставляет тот же Xray. Не заменяем используемый движок.
   [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ] || { echo 'Xray отличается; обновление отменено'; exit 1; }
   new=$(./vward-linux version)
-  [ "$new" = 'VWARD 1.0.15' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
+  [ "$new" = 'VWARD 1.0.16' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
   # Verify and stage the new ADS list before stopping/replacing old runtime.
   if [ -f /opt/etc/vward-v1/ads/enabled ]; then ./vward-linux ads prefetch; fi
   # Same-version repair preserves the interrupted-install retry semantics.
@@ -142,7 +142,7 @@ if [ -x "$V" ] && [ -s "$C" ] && [ -x "$X" ] && [ -x "$I" ]; then
 fi
 # Повтор незавершённой чистой установки допустим, чужой Xray не перезаписываем.
 if [ -e "$V" ] || [ -e "$X" ] || [ -e "$I" ]; then
-  [ ! -e "$V" ] || { [ -x "$V" ] && [ "$($V version)" = 'VWARD 1.0.15' ]; } || { echo 'Найдена другая программа'; exit 1; }
+  [ ! -e "$V" ] || { [ -x "$V" ] && [ "$($V version)" = 'VWARD 1.0.16' ]; } || { echo 'Найдена другая программа'; exit 1; }
   [ ! -e "$X" ] || { [ -x "$X" ] && [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ]; } || { echo 'Найден другой Xray'; exit 1; }
   [ -e "$V" ] || { echo 'Существующий Xray без VWARD; установка отменена'; exit 1; }
 fi

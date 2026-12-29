@@ -46,4 +46,14 @@ with tempfile.TemporaryDirectory() as td:
   assert r.returncode==0 and calls.read_text().splitlines()==['show running-config'] and config.read_bytes()==before
   raw.write_text(base.replace('"Existing tunnel from earlier VWARD"','VWARD'));calls.write_text('');r=call('tunnel','check');print('CHECK_CANONICAL',r.returncode,r.stdout.strip(),r.stderr.strip(),flush=True)
   assert r.returncode in (0,1) and ('неполна' in r.stderr if r.returncode==1 else 'конфликтов не обнаружено' in r.stdout) and calls.read_text().splitlines()==['show running-config'] and config.read_bytes()==before
-  print('GREEN 5/5 CLI read-only/hold/legacy controls',flush=True)
+  # Exact observed terminal trailer: canonical and conflicting snapshots
+  # must produce the same diagnostic as their plain-text counterparts.
+  canonical=base.replace('"Existing tunnel from earlier VWARD"','VWARD')
+  for case,snapshot in [('canonical',canonical),('conflict',base+foreign)]:
+   raw.write_text(snapshot);calls.write_text('');plain=call('tunnel','check')
+   assert calls.read_text().splitlines()==['show running-config']
+   raw.write_text(snapshot+'\x1b[K');calls.write_text('');framed=call('tunnel','check')
+   assert (plain.returncode,plain.stdout,plain.stderr)==(framed.returncode,framed.stdout,framed.stderr),case
+   assert calls.read_text().splitlines()==['show running-config'] and config.read_bytes()==before
+   print('TRAILER',case,'PASS',flush=True)
+  print('GREEN 7/7 CLI read-only/hold/legacy/trailer controls',flush=True)

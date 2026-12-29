@@ -85,3 +85,31 @@ func TestRuntimeTunnelCoexist(t *testing.T) {
 		})
 	}
 }
+
+// KeeneticOS 5.2.2 ndmc appends ESC[K on its own line after the
+// last frame marker. It is not part of the configuration.
+func TestRuntimeTunnelTerminalTrailer(t *testing.T) {
+	cfg := defaults()
+	foreign := strings.Replace(nativeUserTunnel, "10.77.0.1/24", "198.18.0.2/32", 1)
+	for _, tc := range []struct {
+		name, raw         string
+		checked, conflict bool
+	}{
+		{"actual-trailer", nativeOwnTunnel + "\x1b[K", true, false},
+		{"trailer-crlf", strings.ReplaceAll(nativeOwnTunnel, "\n", "\r\n") + "\x1b[K\r\n", true, false},
+		{"conflict-with-trailer", nativeOwnTunnel + foreign + "\x1b[K", false, true},
+		{"missing-marker", strings.TrimSuffix(nativeOwnTunnel, "!\n") + "\x1b[K", false, false},
+		{"inline-trailer", strings.TrimSuffix(nativeOwnTunnel, "\n") + "\x1b[K", false, false},
+		{"unknown-trailer", nativeOwnTunnel + "\x1b[0m", false, false},
+		{"double-trailer", nativeOwnTunnel + "\x1b[K\n\x1b[K", false, false},
+		{"embedded-control", strings.Replace(nativeOwnTunnel, "description VWARD", "description VWARD\x1b[K", 1), false, false},
+		{"trailing-command", nativeOwnTunnel + "\x1b[K\ninterface Unknown", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := inspectNativeTunnel(tc.raw, cfg, nil)
+			if r.checked != tc.checked || (r.conflict != "") != tc.conflict || (!tc.checked && !tc.conflict && r.warning == "") {
+				t.Fatalf("unexpected result: %+v", r)
+			}
+		})
+	}
+}
