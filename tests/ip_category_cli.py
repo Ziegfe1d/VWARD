@@ -49,3 +49,13 @@ with tempfile.TemporaryDirectory() as td:
   r=call('ip','sync')
   assert (r.returncode==0 and 'active=false' in r.stdout) or (r.returncode==1 and 'локальные IP-адреса' in r.stderr),r
   print('IP sync without VPN does not add; inactive external kept PASS (kernel access may HOLD)')
+
+ # Pending catalog receipt holds mutations without concealing native lists.
+ pending=p/'catalog-domains.pending.json';pending.write_text(json.dumps(dict(Service='roblox',Group='NativeTelegram',Plan=['rbxcdn.com'])))
+ r=call('domains','pending');assert r.returncode==0 and 'rbxcdn.com' in r.stdout and calls.read_text()=='',r
+ r=call('domains','list');assert r.returncode==0 and 'незавершённое' in r.stderr,r
+ r=call('domains','add','NativeTelegram','example.com');assert r.returncode!=0 and 'незавершённое' in r.stderr and calls.read_text()=='',r
+ r=call('domains','sync');assert r.returncode!=0 and 'незавершённое' in r.stderr and calls.read_text()=='',r
+ r=call('ip','sync');assert r.returncode!=0 and 'незавершённое' in r.stderr and calls.read_text()=='',r
+ r=call('domains','release');assert r.returncode==0 and not pending.exists() and calls.read_text()=='',r
+ print('Catalog pending/status/hold/release PASS; all native settings unchanged')

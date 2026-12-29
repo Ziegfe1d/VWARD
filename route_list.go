@@ -18,7 +18,7 @@ import (
 )
 
 const nativeListLimit = 300
-const listsHelp = "domains sync | list | show ID | create ID NAME [vpn|isp|none] | rename ID NAME | route ID vpn|isp|none | add ID ITEM | remove ID ITEM | exclude ID ITEM | unexclude ID ITEM | move FROM TO ITEM | edit ID OLD NEW | clear ID | delete ID"
+const listsHelp = "domains sync | pending | release | list | show ID | create ID NAME [vpn|isp|none] | rename ID NAME | route ID vpn|isp|none | add ID ITEM | remove ID ITEM | exclude ID ITEM | unexclude ID ITEM | move FROM TO ITEM | edit ID OLD NEW | clear ID | delete ID"
 
 type fqdnList struct {
 	ID, Description, Target, RouteArgs string
@@ -885,6 +885,19 @@ func domainsCLI(c configuration, args []string) error {
 	defer lock.Close()
 	if e = retirementGuard(); e != nil {
 		return e
+	}
+	if len(args) == 1 && (args[0] == "pending" || args[0] == "release") {
+		return catalogPendingCLI(args[0] == "release")
+	}
+	if len(args) > 0 && (args[0] == "list" || args[0] == "show") {
+		if e := catalogPendingGuard(); e != nil {
+			fmt.Fprintln(os.Stderr, e)
+		}
+	}
+	if len(args) > 0 && args[0] != "list" && args[0] != "show" && args[0] != "help" {
+		if e = catalogPendingGuard(); e != nil {
+			return e
+		}
 	}
 	epochRotated := false
 	saved := false

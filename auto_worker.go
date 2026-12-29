@@ -207,7 +207,17 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 				return data, e
 			}
 			started := time.Now()
-			dest, e := autoDomainStep(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) { return lockNativeLists(c.Runtime) }, preview)
+			dest, e := autoDomainStep(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) {
+				l, e := lockNativeLists(c.Runtime)
+				if e != nil {
+					return nil, e
+				}
+				if e = catalogPendingGuard(); e != nil {
+					l.Close()
+					return nil, e
+				}
+				return l, nil
+			}, preview)
 			if e != nil {
 				snapshot = autoPreviewCache{}
 				log.Print("Route: ", e)

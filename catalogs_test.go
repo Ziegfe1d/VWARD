@@ -93,6 +93,7 @@ func TestCatalogDomainInputAndPlan(t *testing.T) {
 }
 
 func TestCatalogDomainNativeUpdate(t *testing.T) {
+	t.Setenv("VWARD_CONFIG", filepath.Join(t.TempDir(), "config.json"))
 	c := defaults()
 	raw := strings.ReplaceAll(strings.ReplaceAll(catBase, "Telegram", "Roblox"), "telegram.org", "roblox.com")
 	f := &ipCatFixture{raw: raw}
@@ -275,5 +276,107 @@ func TestCatalogBackgroundDoesNotBlockAutoQueue(t *testing.T) {
 	case <-ended:
 	case <-time.After(3 * time.Second):
 		t.Fatal("source request did not cancel")
+	}
+}
+
+func TestCatalogDomainFailedBatchRetainsPending(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		lostACK, external bool
+	}{{"second write fails", false, false}, {"second write loses ACK", true, false}, {"foreign edit", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("VWARD_CONFIG", filepath.Join(dir, "config.json"))
+			c := defaults()
+			raw := strings.ReplaceAll(strings.ReplaceAll(catBase, "Telegram", "Roblox"), "telegram.org", "roblox.com")
+			f := &ipCatFixture{raw: raw}
+			writes, saves := 0, 0
+			call := func(ctx context.Context, cmd string) (string, error) {
+				if strings.HasPrefix(cmd, "object-group fqdn Domain27 include ") {
+					writes++
+					if _, err := readCatalogPending(); err != nil {
+						t.Errorf("receipt not durable before write: %v", err)
+					}
+					d := strings.TrimPrefix(cmd, "object-group fqdn Domain27 include ")
+					if writes != 2 || tc.lostACK {
+						f.raw = strings.Replace(f.raw, " include roblox.com\n", " include roblox.com\n include "+d+"\n", 1)
+					}
+					if writes == 2 {
+						if tc.external {
+							f.raw = strings.Replace(f.raw, " description Roblox", " description Roblox\n include external.example", 1)
+						}
+						return "", fmt.Errorf("write failure")
+					}
+					return "ok", nil
+				}
+				if cmd == "system configuration save" {
+					saves++
+				}
+				return f.call(ctx, cmd)
+			}
+			feed := catalogDomainCacheEntry{primary: []string{"rbxcdn.com", "new-roblox.example", "another-roblox.example"}, confirmed: []string{"new-roblox.example", "another-roblox.example"}}
+			n, _, e := syncCatalogDomains(context.Background(), c, call, "roblox", feed, func() bool { return true })
+			if e == nil || n != 1 || saves != 0 {
+				t.Fatalf("expected partial failure n=%d saves=%d err=%v", n, saves, e)
+			}
+			if !strings.Contains(f.raw, " include rbxcdn.com") {
+				t.Fatal("fixture did not apply first addition")
+			}
+			pending := filepath.Join(dir, "catalog-domains.pending.json")
+			if _, e = os.Stat(pending); e != nil {
+				t.Errorf("no durable pending record after partial write: %v", e)
+			}
+			prior := f.raw
+			_, _, e = syncCatalogDomains(context.Background(), c, call, "roblox", feed, func() bool { return true })
+			if e == nil || writes != 2 || saves != 0 || f.raw != prior {
+				t.Errorf("a later refresh continued partial batch: writes=%d saves=%d err=%v", writes, saves, e)
+			}
+			if _, e := runSelectiveCatalog(context.Background(), c, nil, &catalogCache{}, func() bool { return true }, true, true, true); e == nil || !strings.Contains(e.Error(), "незавершённое") {
+				t.Fatal("catalog did not hold on pending", e)
+			}
+			if e := catalogPendingCLI(true); e != nil {
+				t.Fatal(e)
+			}
+			if f.raw != prior || catalogPendingGuard() != nil {
+				t.Fatal("release changed native state or did not clear marker")
+			}
+		})
+	}
+}
+
+func TestCatalogDomainSaveAndReadbackFailure(t *testing.T) {
+	for _, kind := range []string{"save", "readback"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv("VWARD_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+			c := defaults()
+			raw := strings.ReplaceAll(strings.ReplaceAll(catBase, "Telegram", "Roblox"), "telegram.org", "roblox.com")
+			f := &ipCatFixture{raw: raw}
+			wrote := false
+			saves := 0
+			call := func(ctx context.Context, cmd string) (string, error) {
+				if strings.HasPrefix(cmd, "object-group fqdn Domain27 include ") {
+					wrote = true
+					d := strings.TrimPrefix(cmd, "object-group fqdn Domain27 include ")
+					f.raw = strings.Replace(f.raw, " include roblox.com\n", " include roblox.com\n include "+d+"\n", 1)
+					return "ok", nil
+				}
+				if cmd == "show running-config" && wrote && kind == "readback" {
+					return "", fmt.Errorf("readback unavailable")
+				}
+				if cmd == "system configuration save" {
+					saves++
+					return "", fmt.Errorf("save ACK lost")
+				}
+				return f.call(ctx, cmd)
+			}
+			feed := catalogDomainCacheEntry{primary: []string{"rbxcdn.com"}}
+			_, _, e := syncCatalogDomains(context.Background(), c, call, "roblox", feed, func() bool { return true })
+			if e == nil || catalogPendingGuard() == nil {
+				t.Fatalf("expected hold %v", e)
+			}
+			if kind == "save" && saves != 1 || kind == "readback" && saves != 0 {
+				t.Fatal("unexpected save count", saves)
+			}
+		})
 	}
 }

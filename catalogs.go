@@ -431,6 +431,9 @@ func withoutCatalogDomain(lines []string, id, d string) ([]string, bool) {
 	return out, found == 1
 }
 func syncCatalogDomains(ctx context.Context, c configuration, call ndmCall, svc string, feed catalogDomainCacheEntry, permit func() bool) (int, bool, error) {
+	if e := catalogPendingGuard(); e != nil {
+		return 0, false, e
+	}
 	allowed := func() bool { return ctx.Err() == nil && permit != nil && permit() }
 	if !allowed() {
 		return 0, false, errors.New("VPN/состояние изменилось")
@@ -447,6 +450,9 @@ func syncCatalogDomains(ctx context.Context, c configuration, call ndmCall, svc 
 	more := len(plan) > 10
 	if more {
 		plan = plan[:10]
+	}
+	if e := beginCatalogPending(svc, g.ID, plan); e != nil {
+		return 0, false, e
 	}
 	n := 0
 	for _, d := range plan {
@@ -490,6 +496,9 @@ func syncCatalogDomains(ctx context.Context, c configuration, call ndmCall, svc 
 	if e != nil || !slices.Equal(saved.lines, before.lines) {
 		return n, false, errors.New("сохранение доменного списка не подтверждено")
 	}
+	if e := clearCatalogPending(); e != nil {
+		return n, false, e
+	}
 	return n, more, nil
 }
 
@@ -500,6 +509,9 @@ type catalogRefreshResult struct {
 
 func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Client, cache *catalogCache, permit func() bool, ip, domain, fetchOK bool) (catalogRefreshResult, error) {
 	var r catalogRefreshResult
+	if e := catalogPendingGuard(); e != nil {
+		return r, e
+	}
 	allowed := func() bool { return ctx.Err() == nil && permit != nil && permit() }
 	if !allowed() {
 		return r, errors.New("VPN/состояние изменилось")
@@ -559,6 +571,10 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 				continue
 			}
 			if e = retirementGuard(); e != nil {
+				lock.Close()
+				return r, e
+			}
+			if e = catalogPendingGuard(); e != nil {
 				lock.Close()
 				return r, e
 			}
@@ -626,10 +642,17 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 				lock.Close()
 				return r, e
 			}
+			if e = catalogPendingGuard(); e != nil {
+				lock.Close()
+				return r, e
+			}
 			n, more, e := syncCatalogDomains(ctx, c, call, spec.name, feed, allowed)
 			lock.Close()
 			if e != nil {
 				record(spec.name, e)
+				if p := catalogPendingGuard(); p != nil {
+					return r, errors.Join(append(errs, p)...)
+				}
 				continue
 			}
 			if n > 0 {
