@@ -10,11 +10,11 @@ D=$(mktemp -d /opt/tmp/vward-install.XXXXXX)
 trap 'rm -rf "$D"' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$D"
-wget -O hardware-probe.sh "$BASE/hardware-probe.sh"
-echo 'cee71505ac81cdd9e2892c524aed916be38dbed824b0f576bd037539668d0995  hardware-probe.sh' | sha256sum -c -
-ID=$(sh hardware-probe.sh --package-id) || { echo 'Не удалось определить поддерживаемую архитектуру Entware.' >&2; exit 1; }
+wget -O hardware-probe.verified "$BASE/hardware-probe.sh"
+echo '3248881d6f1e5551db28e06ff9f4f13bda2ceb929bc3ffed9ac8707c990f3a56  hardware-probe.verified' | sha256sum -c -
+ID=$(sh hardware-probe.verified --package-id) || { echo 'Не удалось определить поддерживаемую архитектуру Entware.' >&2; exit 1; }
 case "$ID" in mipsle-softfloat|mips-softfloat|arm64) ;; *) echo 'Архитектура не поддерживается.' >&2; exit 1;; esac
-sh hardware-probe.sh
+sh hardware-probe.verified
 wget -O manifest.tsv "$BASE/packages/manifest-1.0.10.tsv"
 echo 'eea1aa45df8a57ad18569b1b7862e88901ad3d8dab6d905f4603f7795fb23eb0  manifest.tsv' | sha256sum -c -
 row=$(awk -v id="$ID" '
@@ -46,4 +46,15 @@ printf '%s  vward.tar.gz\n' "$hash" | sha256sum -c -
 tar -xzf vward.tar.gz
 [ "$(cat PACKAGE-ID)" = "$ID" ] || { echo 'Архив другой архитектуры.' >&2; exit 1; }
 rm -f vward.tar.gz
+# The immutable original 1.0.10 archives contain the pre-hotfix probe.
+# Check every extracted payload before replacing only that exact script.
+sha256sum -c SHA256SUMS
+printf '%s  hardware-probe.sh\n' 'cee71505ac81cdd9e2892c524aed916be38dbed824b0f576bd037539668d0995' | sha256sum -c -
+awk -v old='cee71505ac81cdd9e2892c524aed916be38dbed824b0f576bd037539668d0995' -v new='3248881d6f1e5551db28e06ff9f4f13bda2ceb929bc3ffed9ac8707c990f3a56' '
+ $2=="hardware-probe.sh" {if(NF!=2||$1!=old||++seen!=1)exit 1;print new "  hardware-probe.sh";next}
+ {print}
+ END{if(seen!=1)exit 1}' SHA256SUMS > SHA256SUMS.new
+mv hardware-probe.verified hardware-probe.sh
+mv SHA256SUMS.new SHA256SUMS
+printf '%s  hardware-probe.sh\n' '3248881d6f1e5551db28e06ff9f4f13bda2ceb929bc3ffed9ac8707c990f3a56' | sha256sum -c -
 sh install.sh

@@ -14,7 +14,10 @@ fail(){ printf 'VWARD hardware: %s\n' "$*" >&2; exit 1; }
 [ -x "$OPKG" ] && [ -f "$OPKG_ELF" ] || fail 'Entware opkg unavailable'
 # Read actual ELF identification and, where present, MIPS ABI flags. No readelf dependency.
 # Limit the read to 4096 bytes; missing/late flags are unknown, never assumed soft.
-header=$(od -An -v -tu1 -N 4096 "$OPKG_ELF" 2>/dev/null) || fail 'Entware ELF read failed'
+if ! header=$(od -An -v -tu1 -N 4096 "$OPKG_ELF" 2>/dev/null); then
+ # Some Keenetic BusyBox builds only provide the legacy od applet.
+ header=$(hexdump -n 4096 -v -e '1/1 "%u "' "$OPKG_ELF" 2>/dev/null) || fail 'Entware ELF read failed'
+fi
 elf=$(printf '%s\n' "$header" | awk '
  function u(o,n,  i,v,mul) {v=0;mul=1; if(o+n>N)return -1; for(i=0;i<n;i++) if(e==1){v+=b[o+i]*mul;mul*=256}else v=v*256+b[o+i]; return v}
  {for(i=1;i<=NF;i++) {if($i!~/^[0-9]+$/||$i>255){bad=1;next}; b[N++]=$i+0}}

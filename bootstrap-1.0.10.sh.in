@@ -10,11 +10,11 @@ D=$(mktemp -d /opt/tmp/vward-install.XXXXXX)
 trap 'rm -rf "$D"' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$D"
-wget -O hardware-probe.sh "$BASE/hardware-probe.sh"
-echo '@PROBE_SHA@  hardware-probe.sh' | sha256sum -c -
-ID=$(sh hardware-probe.sh --package-id) || { echo 'Не удалось определить поддерживаемую архитектуру Entware.' >&2; exit 1; }
+wget -O hardware-probe.verified "$BASE/hardware-probe.sh"
+echo '@PROBE_SHA@  hardware-probe.verified' | sha256sum -c -
+ID=$(sh hardware-probe.verified --package-id) || { echo 'Не удалось определить поддерживаемую архитектуру Entware.' >&2; exit 1; }
 case "$ID" in mipsle-softfloat|mips-softfloat|arm64) ;; *) echo 'Архитектура не поддерживается.' >&2; exit 1;; esac
-sh hardware-probe.sh
+sh hardware-probe.verified
 wget -O manifest.tsv "$BASE/packages/manifest-1.0.10.tsv"
 echo '@MANIFEST_SHA@  manifest.tsv' | sha256sum -c -
 row=$(awk -v id="$ID" '
@@ -46,4 +46,15 @@ printf '%s  vward.tar.gz\n' "$hash" | sha256sum -c -
 tar -xzf vward.tar.gz
 [ "$(cat PACKAGE-ID)" = "$ID" ] || { echo 'Архив другой архитектуры.' >&2; exit 1; }
 rm -f vward.tar.gz
+# The immutable original 1.0.10 archives contain the pre-hotfix probe.
+# Check every extracted payload before replacing only that exact script.
+sha256sum -c SHA256SUMS
+printf '%s  hardware-probe.sh\n' '@OLD_PROBE_SHA@' | sha256sum -c -
+awk -v old='@OLD_PROBE_SHA@' -v new='@PROBE_SHA@' '
+ $2=="hardware-probe.sh" {if(NF!=2||$1!=old||++seen!=1)exit 1;print new "  hardware-probe.sh";next}
+ {print}
+ END{if(seen!=1)exit 1}' SHA256SUMS > SHA256SUMS.new
+mv hardware-probe.verified hardware-probe.sh
+mv SHA256SUMS.new SHA256SUMS
+printf '%s  hardware-probe.sh\n' '@PROBE_SHA@' | sha256sum -c -
 sh install.sh
