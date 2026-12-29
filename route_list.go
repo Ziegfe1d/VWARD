@@ -323,6 +323,32 @@ func overlapsExcluded(g *fqdnList, item string) bool {
 	return false
 }
 
+// Compare exact native semantics without depending on the serialization order
+// of include/exclude entries. Duplicate counts are preserved by comparison.
+func sameNativeItems(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	aa, bb := slices.Clone(a), slices.Clone(b)
+	slices.Sort(aa)
+	slices.Sort(bb)
+	return slices.Equal(aa, bb)
+}
+func sameNativeMetadata(a, b *fqdnList) bool {
+	return a != nil && b != nil && a.ID == b.ID && a.Description == b.Description &&
+		a.RouteArgs == b.RouteArgs && a.References == b.References &&
+		a.PolicyReferences == b.PolicyReferences && a.RouteControls == b.RouteControls
+}
+func sameNativeContents(post, before *fqdnList, includes []string) bool {
+	return sameNativeMetadata(post, before) && sameNativeItems(post.Includes, includes) &&
+		sameNativeItems(post.Excludes, before.Excludes)
+}
+func nativeAdded(entries []string, d string) []string {
+	if slices.Contains(entries, d) {
+		return entries
+	}
+	return append(slices.Clone(entries), d)
+}
 func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (string, error) {
 	if len(args) == 0 || args[0] == "help" {
 		return listsHelp, nil
@@ -416,11 +442,24 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		if e = apply("object-group fqdn " + id); e != nil {
 			return "", e
 		}
-		if _, e = checked(id); e != nil {
+		created, e := checked(id)
+		if e != nil {
 			return "", e
+		}
+		if created.Description != "" || created.RouteArgs != "" || created.References || target != "" && created.RouteControls ||
+			len(created.Includes)+len(created.Excludes) != 0 {
+			return "", errors.New("создание не подтверждено: ID уже занят")
 		}
 		if e = apply("object-group fqdn " + id + " description " + label); e != nil {
 			return "", e
+		}
+		named, e := checked(id)
+		if e != nil {
+			return "", e
+		}
+		if named.Description != args[2] || named.RouteArgs != "" || named.References || target != "" && named.RouteControls ||
+			len(named.Includes)+len(named.Excludes) != 0 {
+			return "", errors.New("создание не подтверждено: список изменился")
 		}
 		if target != "" {
 			if e = apply("dns-proxy route object-group " + id + " " + target + " auto"); e != nil {
@@ -431,7 +470,12 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		if e != nil {
 			return "", e
 		}
-		if g.Description != args[2] || !strings.EqualFold(g.Target, target) {
+		expectedRoute := ""
+		if target != "" {
+			expectedRoute = target + " auto"
+		}
+		if g.Description != args[2] || !strings.EqualFold(g.RouteArgs, expectedRoute) ||
+			g.References || target != "" && g.RouteControls || len(g.Includes)+len(g.Excludes) != 0 {
 			return "", errors.New("создание списка не подтверждено")
 		}
 		return finish("Создан: " + id)
@@ -577,29 +621,53 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			return "", errors.New("запись пересекается с исключением целевого списка")
 		}
 		if g.ID == dest.ID && !slices.Contains(dest.Includes, next) && len(g.Includes)+len(g.Excludes) >= nativeListLimit {
-			// Explicit replacement at capacity: free exactly the old entry, then
-			// restore it if the replacement cannot be verified.
-			if e = setItem(g, old, false, false); e != nil {
-				return "", e
+			// At capacity, only the exact old entry may be temporarily removed.
+			removed := withoutAutoEntry(g.Includes, old)
+			removeErr := setItem(g, old, false, false)
+			current, re := checked(id)
+			if re != nil {
+				return "", fmt.Errorf("замена не подтверждена; новое состояние не прочитано: %w", re)
 			}
-			current, e := checked(id)
-			if e != nil {
-				return "", fmt.Errorf("удаление старой записи подтверждено; новое состояние не прочитано: %w", e)
+			if !sameNativeContents(current, g, removed) {
+				return "", errors.New("замена не подтверждена; исходное состояние изменилось")
 			}
-			if e = setItem(current, next, false, true); e != nil {
-				post, re := checked(id)
+			restore := func(post *fqdnList) error {
+				if !sameNativeContents(post, g, removed) {
+					return errors.New("состояние изменилось")
+				}
+				if re := setItem(post, old, false, true); re != nil {
+					return re
+				}
+				restored, re := checked(id)
 				if re != nil {
-					return "", fmt.Errorf("замена не подтверждена; восстановление не проверено: %w", e)
+					return re
 				}
-				if slices.Contains(post.Includes, next) && !slices.Contains(post.Includes, old) {
-					return finish("Запись заменена")
+				if !sameNativeContents(restored, g, g.Includes) {
+					return errors.New("восстановление не подтверждено")
 				}
-				if re = setItem(post, old, false, true); re != nil {
-					return "", fmt.Errorf("замена не удалась; восстановление старой записи: %w", re)
-				}
-				return "", fmt.Errorf("замена не удалась; старая запись восстановлена: %w", e)
+				return nil
 			}
-			return finish("Запись заменена")
+			if removeErr != nil {
+				if re = restore(current); re != nil {
+					return "", fmt.Errorf("удаление не подтверждено; восстановление: %w", re)
+				}
+				return "", fmt.Errorf("удаление не подтверждено; старая запись восстановлена: %w", removeErr)
+			}
+			addErr := setItem(current, next, false, true)
+			post, re := checked(id)
+			if re != nil {
+				return "", fmt.Errorf("замена не подтверждена; восстановление не проверено: %w", re)
+			}
+			if sameNativeContents(post, g, nativeAdded(removed, next)) {
+				return finish("Запись заменена")
+			}
+			if re = restore(post); re != nil {
+				return "", fmt.Errorf("замена не подтверждена; восстановление: %w", re)
+			}
+			if addErr != nil {
+				return "", fmt.Errorf("замена не удалась; старая запись восстановлена: %w", addErr)
+			}
+			return "", errors.New("замена не подтверждена; старая запись восстановлена")
 		}
 		if e = setItem(dest, next, false, true); e != nil {
 			return "", e
@@ -608,33 +676,60 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		if e != nil {
 			return "", e
 		}
-		if !slices.Contains(postDest.Includes, next) || overlapsExcluded(postDest, next) || postDest.RouteArgs != dest.RouteArgs {
+		if !sameNativeContents(postDest, dest, nativeAdded(dest.Includes, next)) || overlapsExcluded(postDest, next) {
 			return "", errors.New("назначение не подтверждено; исходная запись не удалена")
 		}
 		orig, e := checked(id)
 		if e != nil {
 			return "", e
 		}
-		if orig.RouteArgs != g.RouteArgs {
-			return "", errors.New("исходный маршрут изменился; запись не удалена")
+		expectedOrig := g
+		if id == dest.ID {
+			expectedOrig = postDest
 		}
-		if e = setItem(orig, old, false, false); e != nil {
-			return "", fmt.Errorf("назначение подтверждено, удаление исходной записи не подтверждено: %w", e)
+		if !sameNativeContents(orig, expectedOrig, expectedOrig.Includes) {
+			return "", errors.New("исходный список изменился; запись не удалена")
 		}
-		final, e := readNativeLists(ctx, call)
-		if e != nil {
-			return "", fmt.Errorf("итоговый перенос не подтверждён: %w", e)
+		removed := withoutAutoEntry(orig.Includes, old)
+		removeErr := setItem(orig, old, false, false)
+		// Even after a lost ACK, retry only observation, not the destructive
+		// removal. Compensation requires exact metadata/membership of both
+		// groups, including any external policy references and exclusions.
+		final, re := readNativeLists(ctx, call)
+		if re != nil && ctx.Err() == nil {
+			final, re = readNativeLists(ctx, call)
+		}
+		if re != nil {
+			return "", fmt.Errorf("итоговый перенос не подтверждён: %w", re)
 		}
 		srcFinal, destFinal := lookupFQDN(final, id), lookupFQDN(final, dest.ID)
-		if srcFinal != nil && destFinal != nil && !slices.Contains(srcFinal.Includes, old) && slices.Contains(destFinal.Includes, next) && !overlapsExcluded(destFinal, next) && srcFinal.RouteArgs == g.RouteArgs && destFinal.RouteArgs == dest.RouteArgs {
+		if id == dest.ID {
+			if removeErr == nil && sameNativeContents(srcFinal, orig, removed) {
+				return finish("Запись заменена")
+			}
+		} else if removeErr == nil && sameNativeContents(srcFinal, orig, removed) &&
+			sameNativeContents(destFinal, postDest, postDest.Includes) && !overlapsExcluded(destFinal, next) {
 			return finish("Запись перенесена")
 		}
-		if srcFinal != nil && srcFinal.RouteArgs == g.RouteArgs && !slices.Contains(srcFinal.Includes, old) {
-			if restore := setItem(srcFinal, old, false, true); restore != nil {
-				return "", fmt.Errorf("перенос не подтверждён; восстановление исходной записи: %w", restore)
+		canRestore := false
+		if id == dest.ID {
+			canRestore = sameNativeContents(srcFinal, orig, withoutAutoEntry(removed, next))
+		} else {
+			canRestore = sameNativeContents(srcFinal, orig, removed) &&
+				sameNativeContents(destFinal, postDest, withoutAutoEntry(postDest.Includes, next))
+		}
+		if canRestore && !slices.Contains(srcFinal.Includes, old) {
+			if re = setItem(srcFinal, old, false, true); re != nil {
+				return "", fmt.Errorf("перенос не подтверждён; восстановление исходной записи: %w", re)
 			}
+			restored, re := checked(id)
+			if re != nil || !sameNativeContents(restored, orig, nativeAdded(srcFinal.Includes, old)) {
+				return "", errors.New("перенос не подтверждён; восстановление не подтверждено")
+			}
+			return "", errors.New("перенос не подтверждён; исходная запись восстановлена")
 		}
 		return "", errors.New("перенос не подтверждён; исходный список повторно проверен")
+
 	case "clear":
 		if len(g.Includes) > 0 {
 			if e = apply("no object-group fqdn " + id + " include"); e != nil {
@@ -670,13 +765,40 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			if e != nil {
 				return "", e
 			}
-			if post.RouteArgs != "" || post.References {
+			if post.RouteArgs != "" || post.References || post.RouteControls || post.Description != g.Description || !slices.Equal(post.Includes, g.Includes) || !slices.Equal(post.Excludes, g.Excludes) {
 				return "", errors.New("отвязка маршрута не подтверждена")
 			}
 		}
+		// Restore only the exact group we detached, never a competing change
+		// or a missing group after a lost acknowledgement.
+		restore := func(post *fqdnList) error {
+			if g.RouteArgs == "" || post == nil || post.RouteArgs != "" ||
+				post.References || post.RouteControls || post.Description != g.Description ||
+				!slices.Equal(post.Includes, g.Includes) || !slices.Equal(post.Excludes, g.Excludes) {
+				return errors.New("исходный маршрут не восстановлен: состояние изменилось")
+			}
+			if _, re := call(ctx, "dns-proxy route object-group "+id+" "+g.RouteArgs); re != nil {
+				return re
+			}
+			p, re := checked(id)
+			if re != nil {
+				return re
+			}
+			if p.RouteArgs != g.RouteArgs || p.References || p.RouteControls || p.Description != g.Description ||
+				!slices.Equal(p.Includes, g.Includes) || !slices.Equal(p.Excludes, g.Excludes) {
+				return errors.New("восстановление маршрута не подтверждено")
+			}
+			return nil
+		}
 		if e = apply("no object-group fqdn " + id); e != nil {
 			if g.RouteArgs != "" {
-				_, _ = call(ctx, "dns-proxy route object-group "+id+" "+g.RouteArgs)
+				post, re := refresh(id)
+				if re == nil {
+					re = restore(post)
+				}
+				if re != nil {
+					return "", fmt.Errorf("удаление не подтверждено; восстановление не подтверждено: %w", re)
+				}
 			}
 			return "", e
 		}
@@ -685,8 +807,10 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			return "", e
 		}
 		if post != nil {
-			if g.RouteArgs != "" && post.RouteArgs == "" {
-				_, _ = call(ctx, "dns-proxy route object-group "+id+" "+g.RouteArgs)
+			if g.RouteArgs != "" {
+				if re := restore(post); re != nil {
+					return "", fmt.Errorf("удаление не подтверждено; восстановление не подтверждено: %w", re)
+				}
 			}
 			return "", errors.New("удаление списка не подтверждено")
 		}
@@ -711,6 +835,23 @@ func lockNativeLists(runtime string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// Only manual changes to reserved Auto groups can transfer ownership of
+// an automatically inserted entry. Other native list edits do not invalidate
+// the Auto receipt inventory.
+func manualTouchesAuto(cmd, base string) bool {
+	f := strings.Fields(cmd)
+	for i, v := range f {
+		if v == "object-group" && i+1 < len(f) {
+			j := i + 1
+			if f[j] == "fqdn" {
+				j++
+			}
+			return j < len(f) && autoNumber(f[j], base) > 0
+		}
+	}
+	return false
+}
 func domainsCLI(c configuration, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -719,7 +860,19 @@ func domainsCLI(c configuration, args []string) error {
 		return e
 	}
 	defer lock.Close()
-	s, e := manageLists(ctx, func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }, c.NativeTunnel, args)
+	if e = retirementGuard(); e != nil {
+		return e
+	}
+	epochRotated := false
+	s, e := manageLists(ctx, func(ctx context.Context, cmd string) (string, error) {
+		if !epochRotated && manualTouchesAuto(cmd, c.AutoGroup) {
+			if e := rotateManualEpoch(filepath.Join(filepath.Dir(configPath()), "auto-seen.json")); e != nil {
+				return "", fmt.Errorf("ручное изменение не начато: подтверждение владения Auto недоступно: %w", e)
+			}
+			epochRotated = true
+		}
+		return nativeCommand(ctx, c.NDMC, cmd)
+	}, c.NativeTunnel, args)
 	if e == nil {
 		fmt.Println(s)
 	}

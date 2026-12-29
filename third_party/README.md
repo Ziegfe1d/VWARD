@@ -11,3 +11,6 @@ VWARD ADS uses AdGuardTeam/dnsproxy v0.76.2 (Apache-2.0; license in `dnsproxy/LI
 
 ## 1.0.11 ADS sequential fallback
 Small local opt-in DisableDoHRetry in upstream.Options and dnsOverHTTPS. Default false preserves upstream behavior; VWARD ADS opts in because the single primary's timed-out request should proceed promptly to its encrypted reserve rather than repeat up to three HTTP attempts. The transport retirement path remains active. Unit test uses a local TLS server, warms the upstream, forces a timeout, checks exactly one call and verifies recovery. No new daemon or thread is introduced.
+
+## 1.0.12 DoH resilience
+Bound decompressed DNS response at DNS MaxMsgSize+1, reject non-success statuses before reading a body, forbid redirects for ADS one-attempt mode, allow up to four active H1 connections with retained idle bound of two. Tests with actual synthetic TLS demonstrate body-limit, redirect and two independent stalled-peer isolation. No new resolver or daemon.

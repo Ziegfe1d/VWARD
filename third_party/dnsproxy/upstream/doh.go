@@ -35,9 +35,10 @@ const (
 	transportDefaultIdleConnTimeout = 30 * time.Second
 
 	// dohMaxConnsPerHost controls the maximum number of connections for
-	// each host.  Note, that setting it to 1 may cause issues with Go's http
-	// implementation, see https://github.com/AdguardTeam/dnsproxy/issues/278.
-	dohMaxConnsPerHost = 2
+	// each host.  Keep the pool bounded, but allow a pair of stalled HTTP/1.1
+	// requests and a concurrent pair of healthy requests to make progress.
+	// The independent idle limit remains two to avoid increasing idle usage.
+	dohMaxConnsPerHost = 4
 
 	// dohMaxIdleConns controls the maximum number of connections being idle
 	// at the same time.
@@ -294,11 +295,6 @@ func (p *dnsOverHTTPS) exchangeHTTPSClient(
 	}
 	defer slogutil.CloseAndLog(httpReq.Context(), p.logger, httpResp.Body, slog.LevelDebug)
 
-	body, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", p.addrRedacted, err)
-	}
-
 	if httpResp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf(
 			"expected status %d, got %d from %s",
@@ -306,6 +302,16 @@ func (p *dnsOverHTTPS) exchangeHTTPSClient(
 			httpResp.StatusCode,
 			p.addrRedacted,
 		)
+	}
+
+	// DNS wire messages are limited to 65,535 bytes.  Read at most one
+	// extra byte to detect oversized responses without unbounded allocation.
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, dns.MaxMsgSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", p.addrRedacted, err)
+	}
+	if len(body) > dns.MaxMsgSize {
+		return nil, fmt.Errorf("DNS response from %s exceeds %d bytes", p.addrRedacted, dns.MaxMsgSize)
 	}
 
 	resp = &dns.Msg{}
@@ -442,6 +448,14 @@ func (p *dnsOverHTTPS) createClient() (*http.Client, error) {
 		// timeout for client, consider using the default.
 		Timeout: p.timeout,
 		Jar:     nil,
+	}
+
+	if p.disableRetry {
+		// A single-attempt caller must not implicitly resend a DNS request
+		// through an HTTP redirect (potentially to a different authority).
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 	}
 
 	p.client = client

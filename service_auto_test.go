@@ -128,6 +128,9 @@ func TestAutoStaleOnlyOwnedAtThreshold(t *testing.T) {
 	now := time.Now()
 	old := now.AddDate(0, 0, -31)
 	b := newAutoSeenBook("", old)
+	for _, d := range f.groups["Auto_Domains"].Includes {
+		b.record("Auto_Domains", d, old)
+	}
 	b.sync(f.groups, "Auto_Domains", "OpkgTun0", old)
 	b.observe("www.used.example.net", now)
 	_, e := applyAutoDomain(context.Background(), f.command, "Auto_Domains", "OpkgTun0", "fresh.example.com", b, now, func() bool { return true })
@@ -140,6 +143,7 @@ func TestAutoObservationUnknownAndClockHold(t *testing.T) {
 	f := autoFixture()
 	f.groups["Auto_Domains"].Includes = []string{"example.net"}
 	b := newAutoSeenBook("", now)
+	b.record("Auto_Domains", "example.net", now)
 	b.sync(f.groups, "Auto_Domains", "OpkgTun0", now)
 	if b.stale("example.net", now) || b.stale("unknown.net", now.AddDate(0, 0, 90)) {
 		t.Fatal("unobserved baseline or unknown declared stale")
@@ -195,6 +199,9 @@ func TestAutoBookUncleanRebootAndDailyFlush(t *testing.T) {
 	f := autoFixture()
 	f.groups["Auto_Domains"].Includes = []string{"example.net"}
 	b := newAutoSeenBook(p, old)
+	for _, d := range f.groups["Auto_Domains"].Includes {
+		b.record("Auto_Domains", d, old)
+	}
 	b.sync(f.groups, "Auto_Domains", "OpkgTun0", old)
 	b.observe("unused.other.net", old)
 	b.flush(now, false, true) // crash; persisted old timestamp must not authorize stale
@@ -270,6 +277,9 @@ func TestAutoReAddAfterStale(t *testing.T) {
 	now := time.Now()
 	old := now.AddDate(0, 0, -31)
 	b := newAutoSeenBook("", old)
+	for _, d := range f.groups["Auto_Domains"].Includes {
+		b.record("Auto_Domains", d, old)
+	}
 	b.sync(f.groups, "Auto_Domains", "OpkgTun0", old)
 	b.observe("unrelated.net", now)
 	stale := g.Includes[0]
@@ -302,6 +312,9 @@ func TestAutoStaleNeverDeletesIPLiteral(t *testing.T) {
 	now := time.Now()
 	old := now.AddDate(0, 0, -31)
 	b := newAutoSeenBook("", old)
+	for _, d := range f.groups["Auto_Domains"].Includes {
+		b.record("Auto_Domains", d, old)
+	}
 	b.sync(f.groups, "Auto_Domains", "OpkgTun0", old)
 	b.observe("other.net", now)
 	_, e := applyAutoDomain(context.Background(), f.command, "Auto_Domains", "OpkgTun0", "fresh.example.com", b, now, func() bool { return true })

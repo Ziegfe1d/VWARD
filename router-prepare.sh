@@ -1,8 +1,11 @@
 #!/bin/sh
 # VWARD: штатные объекты Keenetic. Другие интерфейсы и списки не меняем.
 set -e
+umask 077
 N=${VWARD_NDMC:-/bin/ndmc}
 changed=0
+P=${VWARD_PREPARE_STATE:-/opt/etc/vward-v1/router-prepare.pending}
+prepared=0
 ndm(){
   out=$("$N" -c "$1" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
   if printf '%s\n' "$out" | grep -Eiq 'error\[|error:|not found|invalid argument|permission denied'; then
@@ -10,13 +13,79 @@ ndm(){
   fi
   printf '%s\n' "$out"
 }
-apply(){ ndm "$1"; changed=1; }
-cfg=$(ndm 'show running-config')
+fail(){ echo "$1" >&2; exit 1; }
+hash(){ h=$(printf '%s\n' "$1" | sha256sum) || return 1; h=${h%% *}; printf '%s\n' "$h" | grep -Eq '^[0-9a-f]{64}$' || return 1; printf '%s\n' "$h"; }
+# Only known changes in the bootstrap's own scope may differ. Other group
+# members, descriptions, policies, upstreams and unrelated config remain in the
+# same normalized order. Unknown output forms fail closed in final checks.
+foreign_hash(){ printf '%s\n' "$1" | awk -v own="$newtun" '
+  /^! *\$\$\$ Last change:/ {next}
+  $1=="!" {if(scope=="")print "|"$0;scope="";next}
+  /^[^[:space:]]/ {
+    scope=""
+    if($1=="interface"&&$2=="OpkgTun0"&&NF==2&&own==1){scope="tun";next}
+    if($1=="object-group"&&$2=="fqdn"&&NF==3&&($3=="RU_Segment"||$3=="Auto_Domains")){scope=$3;next}
+    if($1=="dns-proxy"&&NF==1){scope="dns";next}
+  }
+  scope=="tun" {next}
+  scope=="RU_Segment"&&$1=="include"&&NF==2&&(tolower($2)=="ru"||tolower($2)=="xn--p1ai"){next}
+  scope=="dns"&&$1=="route"&&$2=="object-group"&&(($3=="RU_Segment"&&$4=="ISP")||($3=="Auto_Domains"&&$4=="OpkgTun0"))&&NF==5&&$5=="auto"{next}
+  scope=="dns"&&$1=="https"&&$2=="upstream"&&($3=="https://dns.google/dns-query"||$3=="https://cloudflare-dns.com/dns-query")&&(NF==3||(NF==4&&$4=="dnsm")){next}
+  {print scope "|" $0}' | sha256sum | awk '{print $1}'; }
+write_pending(){
+  t=$(mktemp "${P%/*}/.router-prepare.XXXXXX") || fail 'Не удалось создать журнал подготовки; настройки не менялись.'
+  expected="VWARD_NATIVE_PREPARE_1 $latest $foreign $newtun $changed"
+  if ! printf '%s\n' "$expected" > "$t" || ! mv -f "$t" "$P" || [ ! -f "$P" ] || [ -L "$P" ] || [ "$(cat "$P")" != "$expected" ]; then rm -f "$t"; fail 'Не удалось записать журнал подготовки.'; fi
+}
+read_valid(){ ndm 'show running-config'; }
+check_current(){ checked=$(read_valid) || fail 'Текущая конфигурация не читается.'; [ "$(hash "$checked")" = "$latest" ] || fail 'Конфигурация изменилась; подготовка отменена.'; }
+cfg=$(read_valid) || fail 'Текущая конфигурация не читается.'
+latest=$(hash "$cfg") || fail 'Не удалось проверить снимок конфигурации.'
+newtun=1
+if printf '%s\n' "$cfg" | grep -Fqx 'interface OpkgTun0'; then newtun=0; fi
+if [ -e "$P" ] || [ -L "$P" ]; then
+  [ -f "$P" ] && [ ! -L "$P" ] || fail 'Неизвестный журнал подготовки; настройки не изменены.'
+  row=$(cat "$P")
+  printf '%s\n' "$row" | awk 'NF!=5||$1!="VWARD_NATIVE_PREPARE_1"||length($2)!=64||$2~/[^0-9a-f]/||length($3)!=64||$3~/[^0-9a-f]/||$4!~/^[01]$/||$5!~/^[01]$/{bad=1} END{exit !(NR==1&&!bad)}' || fail 'Неизвестный журнал подготовки; настройки не изменены.'
+  set -- $row
+  [ "$2" = "$latest" ] || fail 'Конфигурация изменилась после прерывания; автоматическое сохранение отменено.'
+  foreign=$3; newtun=$4; changed=$5; prepared=1
+  [ "$(foreign_hash "$cfg")" = "$foreign" ] || fail 'Посторонняя конфигурация изменилась; сохранение отменено.'
+else
+  foreign=$(foreign_hash "$cfg")
+fi
+begin(){
+  [ "$prepared" = 0 ] || return 0
+  # Keenetic 5.2 may deny text access to startup-config. Do not silently save
+  # unrelated unsaved changes if the initial saved state cannot be proven.
+  running=$(ndm 'more running-config' 2>/dev/null) || running=
+  startup=$(ndm 'more startup-config' 2>/dev/null) || startup=
+  if [ -z "$running" ] || [ "$running" != "$startup" ] || [ "$running" != "$cfg" ]; then
+    [ "${VWARD_ALLOW_SAVE_CURRENT:-0}" = 1 ] || fail 'Не подтверждено, что текущие настройки уже сохранены. Сохраните их вручную или повторите только если согласны сохранить все текущие настройки: VWARD_ALLOW_SAVE_CURRENT=1.'
+    echo 'Подтверждено явное разрешение сохранить текущие настройки вместе с подготовкой VWARD.' >&2
+  fi
+  check_current
+  write_pending
+  prepared=1
+}
+apply(){
+  begin
+  check_current
+  # The journal still contains the previous exact fingerprint. Lost ACK with
+  # changed readback is ambiguous and must HOLD on repeat, not pretend success.
+  ndm "$1" || fail 'Команда не подтверждена; журнал сохранён.'
+  now=$(read_valid) || fail 'Текущая конфигурация не читается; журнал сохранён.'
+  [ "$(foreign_hash "$now")" = "$foreign" ] || fail 'Обнаружено постороннее изменение; сохранение отменено.'
+  next=$(hash "$now") || fail 'Снимок не подтверждён; журнал сохранён.'
+  [ "$next" = "$latest" ] || changed=1
+  latest=$next
+  write_pending
+}
 # Keep indentation: KeeneticOS 5.2 adds FQDN routing inside ip policy.
 # Only top-level dns-proxy may define the global routes we own.
 has(){ printf '%s\n' "$cfg" | grep -Fqx "$1"; }
 # Refuse ambiguous native routing before making even the first change.
-if ! printf '%s\n' "$cfg" | awk '
+valid_native(){ printf '%s\n' "$cfg" | awk '
   $1=="!" {frame=1; dns=0; critical=0; next}
   /^[^[:space:]]/ {
     dns=($1=="dns-proxy" && NF==1)
@@ -33,7 +102,8 @@ if ! printf '%s\n' "$cfg" | awk '
     next
   }
   {for(i=1;i<NF;i++) if($i=="object-group") {g=tolower($(i+1));if(g=="ru_segment"||g=="auto_domains") bad=1}}
-  END{exit !(frame&&known&&!bad&&!critical)}'; then
+  END{exit !(frame&&known&&!bad&&!critical)}'; }
+if ! valid_native; then
   echo 'Не подтверждены глобальные DNS-маршруты или общие ссылки; настройки не изменены.' >&2
   exit 1
 fi
@@ -45,6 +115,16 @@ ru=$(target RU_Segment); auto=$(target Auto_Domains)
 # Never finish an existing interface by guesswork: it may be user-owned,
 # or be left half-created by an interrupted initial installation.
 if has 'interface OpkgTun0'; then
+  if ! printf '%s\n' "$cfg" | awk -v own="$newtun" '
+    $1=="!" {a=0;next} /^[^[:space:]]/ {a=($1=="interface"&&$2=="OpkgTun0"&&NF==2); if(a)count++}
+    a&&$1=="description"&&($2=="VWARD"||$2=="\"VWARD\""){desc=1}
+    a&&$1=="ip"&&$2=="address"&&($3=="198.18.0.1"||$3=="198.18.0.1/30"){defaultip=1;if(($3=="198.18.0.1"&&$4=="255.255.255.252"&&NF==4)||($3=="198.18.0.1/30"&&NF==3))mask=1}
+    a&&$1=="security-level"&&$2=="public"&&NF==2{security=1}
+    a&&$1=="ip"&&$2=="tcp"&&$3=="adjust-mss"&&$4=="pmtu"&&NF==4{mss=1}
+    a&&$1=="up"&&NF==1{up=1}
+    END{exit !(count==1&&(!(own||desc||defaultip)||(desc&&defaultip&&mask&&security&&mss&&up)))}'; then
+    fail 'OpkgTun0 похож на незавершённую штатную настройку VWARD; параметры не изменены.'
+  fi
   if ! printf '%s\n' "$cfg" | awk '
     $1=="!" {a=0; next}
     /^[^[:space:]]/ {a=($1=="interface"&&$2=="OpkgTun0"&&NF==2)}
@@ -74,5 +154,29 @@ for url in https://dns.google/dns-query https://cloudflare-dns.com/dns-query; do
     apply "dns-proxy https upstream $url"
   fi
 done
-[ "$changed" = 0 ] || ndm 'system configuration save'
-echo 'Штатная настройка Keenetic завершена.'
+# Re-read every managed object before any save. An ACK is not configuration
+# readback, and a partial interface must never be treated as prepared.
+if [ "$prepared" = 1 ]; then
+  cfg=$(read_valid) || fail 'Текущая конфигурация не читается; журнал сохранён.'
+  valid_native || fail 'Штатные маршруты неоднозначны; сохранение отменено.'
+  [ "$(hash "$cfg")" = "$latest" ] && [ "$(foreign_hash "$cfg")" = "$foreign" ] || fail 'Конфигурация изменилась; сохранение отменено.'
+  has 'interface OpkgTun0' && has 'object-group fqdn RU_Segment' && has 'object-group fqdn Auto_Domains' || fail 'Штатные объекты не подтверждены.'
+  member RU_Segment ru && member RU_Segment xn--p1ai && [ "$(target RU_Segment)" = ISP ] && [ "$(target Auto_Domains)" = OpkgTun0 ] || fail 'Штатные маршруты не подтверждены.'
+  for url in https://dns.google/dns-query https://cloudflare-dns.com/dns-query; do
+    printf '%s\n' "$cfg" | awk -v u="$url" '$1=="!"{dns=0;next} /^[^[:space:]]/{dns=($1=="dns-proxy"&&NF==1)} dns&&$1=="https"&&$2=="upstream"&&$3==u{ok=1} END{exit !ok}' || fail 'Штатный DoH не подтверждён.'
+  done
+  if [ "$newtun" = 1 ]; then
+    printf '%s\n' "$cfg" | awk '$1=="!"{a=0;next} /^[^[:space:]]/{a=($1=="interface"&&$2=="OpkgTun0"&&NF==2);if(a)n++} a&&$1=="description"&&($2=="VWARD"||$2=="\"VWARD\""){d=1} a&&$1=="ip"&&$2=="address"&&(($3=="198.18.0.1"&&$4=="255.255.255.252")||$3=="198.18.0.1/30"){ip=1} a&&$1=="security-level"&&$2=="public"{s=1} a&&$1=="ip"&&$2=="tcp"&&$3=="adjust-mss"&&$4=="pmtu"{m=1} a&&$1=="up"{u=1} a&&$1=="down"{bad=1} END{exit !(n==1&&d&&ip&&s&&m&&u&&!bad)}' || fail 'Полная настройка OpkgTun0 не подтверждена; конфигурация не сохранена.'
+  fi
+  if [ "$changed" = 1 ]; then
+    check_current
+    # Documented KN-1913 synchronous copy, not the asynchronous save request.
+    out=$(ndm 'copy running-config startup-config') || fail 'Сохранение не подтверждено; журнал сохранён для повтора.'
+    printf '%s\n' "$out" | grep -Fqx 'Copied: running-config -> startup-config' || fail 'Подтверждение сохранения неизвестно; журнал сохранён для повтора.'
+    printf '%s\n' "$out"
+  fi
+  rm -f "$P"
+  echo 'Штатная настройка Keenetic завершена.'
+else
+  echo 'Штатные объекты уже настроены; сохранение не выполнялось.'
+fi

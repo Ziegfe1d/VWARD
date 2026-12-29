@@ -37,9 +37,9 @@ func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book
 	if e != nil {
 		return "", e
 	}
-	if book != nil {
-		book.sync(m, base, tun, time.Now())
-	}
+	// Preliminary native data may be cached and predate an automatic
+	// write. Only applyAutoDomain's authoritative locked read may reconcile
+	// ownership receipts; a stale preview can only choose whether to probe.
 	choice := chooseAuto(m, base, tun, d)
 	if !choice.fallback && choice.dest == "" {
 		return "", nil

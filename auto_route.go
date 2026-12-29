@@ -191,16 +191,20 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 			removed := 0
 			if book != nil {
 				for _, v := range append([]string{}, g.Includes...) {
-					if removed >= autoPruneBatch || len(g.Includes)+len(g.Excludes) < autoSoftLimit || !autoHost(v) || overlapsExcluded(g, v) || !book.stale(v, now) {
+					if removed >= autoPruneBatch || len(g.Includes)+len(g.Excludes) < autoSoftLimit || !autoHost(v) || overlapsExcluded(g, v) || !book.stale(v, now, g.ID) {
 						continue
 					}
 					before := g.RouteArgs
 					next, err := mutate("no object-group fqdn " + g.ID + " include " + v)
 					if err != nil {
+						// A lost ACK can mean the entry was removed. Do not retain
+						// the old receipt for an unknown future reincarnation.
+						book.forget(v)
 						return "", err
 					}
 					post := lookupFQDN(next, g.ID)
 					if !usableAuto(post, base, tun) || post.RouteArgs != before || slices.Contains(post.Includes, v) {
+						book.forget(v)
 						return "", errors.New("удаление Auto не подтверждено")
 					}
 					changed = true
@@ -208,17 +212,21 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 					m = next
 					g = post
 					// A DNS query observed while the command was in flight protects the entry.
-					if !book.stale(v, time.Now()) {
+					if !book.stale(v, time.Now(), g.ID) {
 						next, err = mutate("object-group fqdn " + g.ID + " include " + v)
 						if err != nil {
+							book.forget(v)
 							return "", err
 						}
 						post = lookupFQDN(next, g.ID)
 						if !usableAuto(post, base, tun) || post.RouteArgs != before || !slices.Contains(post.Includes, v) {
+							book.forget(v)
 							return "", errors.New("восстановление активного Auto не подтверждено")
 						}
 						m = next
 						g = post
+					} else {
+						book.forget(v)
 					}
 				}
 			}
@@ -279,6 +287,7 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 	if plan.fallback && !check.fallback || !plan.fallback && (check.dest != plan.dest || check.source != plan.source) {
 		return "", errors.New("списки изменились")
 	}
+	added := false
 	if !slices.Contains(dest.Includes, d) {
 		if len(dest.Includes)+len(dest.Excludes) >= nativeListLimit {
 			return "", errors.New("лимит 300 записей")
@@ -292,6 +301,7 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 			return "", errors.New("добавление FQDN не подтверждено")
 		}
 		changed = true
+		added = true
 		m = next
 		dest = post
 	}
@@ -304,19 +314,30 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 			return "", errors.New("перенос не подтверждён")
 		}
 		next, err := mutate("no object-group fqdn " + src.ID + " include " + d)
+		// The native removal may have happened even if its ACK/readback was
+		// lost. Re-read once while the same VPN permission and deadline hold.
+		// Never repeat the destructive command or report failed ACK as success.
+		book.forget(d)
 		if err != nil {
-			return "", err
+			if !permit() || ctx.Err() != nil {
+				return "", err
+			}
+			var re error
+			next, re = readNativeLists(ctx, call)
+			if re != nil {
+				return "", fmt.Errorf("перенос Auto не подтверждён; повторное чтение: %w", re)
+			}
 		}
 		post := lookupFQDN(next, src.ID)
 		target := lookupFQDN(next, dest.ID)
-		if !usableAuto(post, base, tun) || post.RouteArgs != src.RouteArgs || slices.Contains(post.Includes, d) || target == nil || autoGuarded(target) || target.RouteArgs != dest.RouteArgs || !slices.Contains(target.Includes, d) || overlapsExcluded(target, d) {
+		if err != nil || !usableAuto(post, base, tun) || post.RouteArgs != src.RouteArgs || slices.Contains(post.Includes, d) || target == nil || autoGuarded(target) || target.RouteArgs != dest.RouteArgs || !slices.Contains(target.Includes, d) || overlapsExcluded(target, d) {
 			// Roll back only our own exact removal, when both group routes and
 			// memberships are otherwise unchanged. A competing policy/route/edit
 			// must HOLD, never overwrite the new native state.
-			if usableAuto(post, base, tun) && post.RouteArgs == src.RouteArgs &&
+			if usableAuto(post, base, tun) && post.RouteArgs == src.RouteArgs && post.Description == src.Description &&
 				!slices.Contains(post.Includes, d) && !overlapsExcluded(post, d) &&
 				slices.Equal(post.Includes, withoutAutoEntry(src.Includes, d)) && slices.Equal(post.Excludes, src.Excludes) &&
-				target != nil && !autoGuarded(target) && target.RouteArgs == dest.RouteArgs &&
+				target != nil && !autoGuarded(target) && target.RouteArgs == dest.RouteArgs && target.Description == dest.Description &&
 				!slices.Contains(target.Includes, d) && !overlapsExcluded(target, d) &&
 				slices.Equal(target.Includes, withoutAutoEntry(dest.Includes, d)) && slices.Equal(target.Excludes, dest.Excludes) {
 				if rollback := chooseAuto(next, base, tun, d); rollback.dest == dest.ID && rollback.source == "" {
@@ -341,6 +362,9 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 	}
 	if book != nil {
 		book.sync(m, base, tun, now)
+		if added && plan.fallback && usableAuto(lookupFQDN(m, plan.dest), base, tun) {
+			book.record(plan.dest, d, now)
+		}
 		book.observe(d, now)
 	}
 	return plan.dest, nil

@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.11"
+const version = "1.0.12"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -257,6 +257,9 @@ func run(c configuration) error {
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		return errors.New("VWARD уже запущен")
 	}
+	if e = retirementGuard(); e != nil {
+		return e
+	}
 	_ = os.Remove(socketPath(c))
 	l, e := net.Listen("unix", socketPath(c))
 	if e != nil {
@@ -475,7 +478,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ads | version")
+		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ads | uninstall | restore | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -508,6 +511,10 @@ func main() {
 		os.Exit(1)
 	}
 	switch cmd {
+	case "uninstall":
+		e = retireCLI(c, os.Args[2:])
+	case "restore":
+		e = restoreRetired(c, os.Args[2:])
 	case "ads":
 		e = adsCLI(c, os.Args[2:])
 	case "domains":
@@ -515,6 +522,9 @@ func main() {
 	case "run":
 		e = run(c)
 	case "start":
+		if e = retirementGuard(); e != nil {
+			break
+		}
 		if s, r := request(c, "status"); r == nil {
 			fmt.Println(s)
 			return

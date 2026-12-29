@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -89,6 +90,38 @@ func nextIndex(n, i int) int {
 	}
 	return (i + 1 + n) % n
 }
+
+// Matches the address classification used by pinned Xray v26.12.22.
+// See infra/conf/xray.go requiresTransportSecurity and
+// common/geodata/consts.go GetPrivateDomainMatcher. This is purely syntactic:
+// no DNS, guessed address classification, or router/provider request.
+func xrayPlaintextAllowed(host string) bool {
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.TrimSpace(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	for _, suffix := range []string{"lan", "localdomain", "example", "invalid", "localhost", "test", "local", "home.arpa", "internal"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	// Same dotless ASCII hostname acceptance as Xray's private-domain regex.
+	if len(host) == 0 || len(host) > 63 || host[0] < 'a' || host[0] > 'z' || host[len(host)-1] == '-' {
+		return false
+	}
+	for i := 1; i < len(host); i++ {
+		c := host[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 	q := n.Q
 	typ := q.Get("type")
@@ -106,6 +139,9 @@ func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 	// 32..36 bytes; the gap and overlong values cannot build an outbound.
 	if len(n.ID) == 31 || len(n.ID) > 36 {
 		return nil, errors.New("недопустимая длина VLESS ID")
+	}
+	if enc := q.Get("encryption"); sec == "none" && (enc == "" || enc == "none") && !xrayPlaintextAllowed(n.Host) {
+		return nil, errors.New("VLESS без шифрования допустим только для локального адреса")
 	}
 	settings := map[string]any{"address": n.Host, "port": n.Port, "id": n.ID, "encryption": "none"}
 	if x := q.Get("encryption"); x != "" {

@@ -203,6 +203,9 @@ func adsRun(c configuration, profiles []adsProfile) error {
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		return errors.New("ADS уже запущен")
 	}
+	if e = retirementGuard(); e != nil {
+		return e
+	}
 	tier := adsBase
 	base, num, e := adsLoadPinned(filepath.Join(adsHome, tier.Name+".txt"), tier)
 	if e != nil {
@@ -260,7 +263,9 @@ func adsRun(c configuration, profiles []adsProfile) error {
 	<-ctx.Done()
 	return nil
 }
-func adsHealthTier(p adsProfile) string { return adsBase.Name + "/" + p.label + "/profile-v2" }
+func adsHealthTier(p adsProfile) string {
+	return adsBase.Name + "/" + p.label + "/profile-v2/v" + version
+}
 func adsReady(c configuration, profiles []adsProfile, current bool) bool {
 	for _, p := range profiles {
 		s, e := adsCheckAt(c.RouterDNS, p.port)
@@ -318,6 +323,14 @@ func adsLaunch(c configuration, profiles []adsProfile) error {
 	}
 	return errors.New("ADS не запустился; проверьте журнал")
 }
+func adsSameExecutable(pid int) bool {
+	a, e := os.Stat("/proc/self/exe")
+	if e != nil {
+		return false
+	}
+	b, e := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	return e == nil && os.SameFile(a, b)
+}
 func adsRuntimeSelected(profiles []adsProfile) bool {
 	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
 	if e != nil {
@@ -333,6 +346,12 @@ func adsRuntimeSelected(profiles []adsProfile) bool {
 	}
 	args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
 	if len(args) != 3+len(profiles) || filepath.Base(args[0]) != "vward" || args[1] != "ads" || args[2] != "run" {
+		return false
+	}
+	// An atomic replacement can leave the old executable live at the same
+	// argv path, even after an interrupted same-version update. Require the
+	// running ADS process to have the exact current executable inode.
+	if !adsSameExecutable(pid) {
 		return false
 	}
 	for _, p := range profiles {
@@ -906,6 +925,9 @@ func adsCLI(c configuration, args []string) error {
 		return e
 	}
 	defer lock.Close()
+	if e = retirementGuard(); e != nil {
+		return e
+	}
 	enabled := filepath.Join(adsHome, "enabled")
 	switch args[0] {
 	case "prefetch":
