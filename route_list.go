@@ -22,7 +22,8 @@ const listsHelp = "domains list | show ID | create ID NAME [vpn|isp|none] | rena
 type fqdnList struct {
 	ID, Description, Target, RouteArgs string
 	Includes, Excludes                 []string
-	References                         bool
+	References, PolicyReferences       bool
+	RouteControls                      bool
 }
 type ndmCall func(context.Context, string) (string, error)
 
@@ -67,7 +68,9 @@ func parseNativeLists(raw string) (map[string]*fqdnList, error) {
 	out := map[string]*fqdnList{}
 	names := map[string]string{}
 	routes := map[string]string{}
-	var refs []string
+	refs := map[string]bool{} // value records a policy-scoped reference
+	policy := false
+	routeControls := false
 	var group *fqdnList
 	dns := false
 	framed, recognized := false, false
@@ -84,12 +87,14 @@ func parseNativeLists(raw string) (map[string]*fqdnList, error) {
 			framed = true
 			group = nil
 			dns = false
+			policy = false
 			continue
 		}
 		top := rawLine[0] != ' ' && rawLine[0] != '\t'
 		if top {
 			group = nil
 			dns = false
+			policy = len(f) >= 3 && f[0] == "ip" && f[1] == "policy"
 			switch f[0] {
 			case "object-group", "dns-proxy", "interface", "system", "ip", "user", "hostname":
 				recognized = true
@@ -132,12 +137,22 @@ func parseNativeLists(raw string) (map[string]*fqdnList, error) {
 				continue
 			}
 		}
+		// Native rule indices refer to configuration order, not group IDs. Until
+		// actual 5.2 serialization is verified, keep the configured target visible
+		// but never assume route enablement or renumber native rules.
+		if (dns && len(f) >= 2 && f[0] == "route" && f[1] == "rule") || (top && len(f) >= 3 && f[0] == "dns-proxy" && f[1] == "route" && f[2] == "rule") {
+			routeControls = true
+			continue
+		}
 		if dns && len(f) >= 4 && f[0] == "route" && f[1] == "object-group" {
 			k := strings.ToLower(f[2])
 			if _, dup := routes[k]; dup {
 				return nil, errors.New("повтор FQDN-маршрута")
 			}
 			routes[k] = strings.Join(f[3:], " ")
+			if !knownRouteArgs(f[3:]) {
+				routeControls = true
+			}
 			continue
 		}
 		for i, tok := range f {
@@ -146,15 +161,16 @@ func parseNativeLists(raw string) (map[string]*fqdnList, error) {
 				if f[j] == "fqdn" && j+1 < len(f) {
 					j++
 				}
-				refs = append(refs, strings.ToLower(f[j]))
+				k := strings.ToLower(f[j])
+				refs[k] = refs[k] || policy
 			}
 		}
 	}
 	if e := s.Err(); e != nil {
 		return nil, e
 	}
-	if !framed || !recognized {
-		return nil, errors.New("ответ не похож на running-config")
+	if !framed || !recognized || group != nil || dns || policy {
+		return nil, errors.New("неполный running-config")
 	}
 	for k, r := range routes {
 		name, ok := names[k]
@@ -164,12 +180,68 @@ func parseNativeLists(raw string) (map[string]*fqdnList, error) {
 		out[name].RouteArgs = r
 		out[name].Target = strings.Fields(r)[0]
 	}
-	for _, k := range refs {
+	for k, scoped := range refs {
 		if name, ok := names[k]; ok {
 			out[name].References = true
+			out[name].PolicyReferences = scoped
 		}
 	}
+	if routeControls && len(out) == 0 {
+		return nil, errors.New("неподтверждённые правила DNS-маршрутизации")
+	}
+	for _, g := range out {
+		g.RouteControls = routeControls
+	}
 	return out, nil
+}
+
+// Recognize the documented interface or gateway [+ interface] form and
+// auto/reject options. Unknown fields (e.g. disabled metadata) fail closed.
+func knownNativeInterface(name string) bool {
+	for _, part := range strings.Split(name, "/") {
+		if !safeGroup(part) {
+			return false
+		}
+	}
+	return true
+}
+func knownRouteArgs(f []string) bool {
+	if len(f) == 0 {
+		return false
+	}
+	i := 1
+	if _, e := netip.ParseAddr(f[0]); e == nil {
+		if i < len(f) && f[i] != "auto" && f[i] != "reject" {
+			if !knownNativeInterface(f[i]) {
+				return false
+			}
+			i++
+		}
+	} else if !knownNativeInterface(f[0]) {
+		return false
+	}
+	if i < len(f) && f[i] == "auto" {
+		i++
+		if i < len(f) && f[i] == "reject" {
+			i++
+		}
+	}
+	return i == len(f)
+}
+func nativeScope(g *fqdnList) string {
+	var parts []string
+	if g.PolicyReferences {
+		parts = append(parts, "политики Keenetic")
+	} else if g.References {
+		parts = append(parts, "внешняя настройка Keenetic")
+	}
+	if g.RouteControls {
+		parts = append(parts, "активность/порядок DNS-маршрутов не подтверждены")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " | " + strings.Join(parts, "; ")
 }
 func readNativeLists(ctx context.Context, call ndmCall) (map[string]*fqdnList, error) {
 	r, e := call(ctx, "show running-config")
@@ -265,6 +337,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		return "", e
 	}
 	changed := false
+	sharedEdit := false
 	apply := func(s string) error {
 		_, e := call(ctx, s)
 		if e == nil {
@@ -295,6 +368,9 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 				return "", fmt.Errorf("изменения в runtime применены; сохранение не подтверждено: %w", e)
 			}
 		}
+		if sharedEdit {
+			s += " | Общая группа: изменение затрагивает все использующие её политики/настройки Keenetic"
+		}
 		return s, nil
 	}
 	if cmd == "list" {
@@ -306,7 +382,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		var lines []string
 		for _, k := range keys {
 			g := m[k]
-			lines = append(lines, fmt.Sprintf("%s | %s | %s | %d/%d (+%d исключений)", g.ID, g.Description, g.Target, len(g.Includes)+len(g.Excludes), nativeListLimit, len(g.Excludes)))
+			lines = append(lines, fmt.Sprintf("%s | %s | %s | %d/%d (+%d исключений)", g.ID, g.Description, g.Target, len(g.Includes)+len(g.Excludes), nativeListLimit, len(g.Excludes))+nativeScope(g))
 		}
 		return strings.Join(lines, "\n"), nil
 	}
@@ -328,6 +404,13 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			target, e = routeSelector(args[3], tun)
 			if e != nil {
 				return "", e
+			}
+		}
+		if target != "" {
+			for _, existing := range m {
+				if existing.RouteControls {
+					return "", errors.New("активность/порядок DNS-маршрутов не подтверждены; маршруты не изменены")
+				}
 			}
 		}
 		if e = apply("object-group fqdn " + id); e != nil {
@@ -357,6 +440,10 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		return "", errors.New("список не найден")
 	}
 	id = g.ID
+	sharedEdit = g.References && cmd != "show"
+	if cmd == "route" && (g.References || g.RouteControls) || cmd == "delete" && g.RouteControls {
+		return "", errors.New("внешние ссылки или активность DNS-маршрута не подтверждены; маршруты не изменены")
+	}
 	setItem := func(group *fqdnList, item string, exclude, add bool) error {
 		collection := group.Includes
 		action := "include"
@@ -393,7 +480,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 	}
 	switch cmd {
 	case "show":
-		return fmt.Sprintf("%s | %s | %s\ninclude: %s\nexclude: %s", id, g.Description, g.RouteArgs, strings.Join(g.Includes, "\ninclude: "), strings.Join(g.Excludes, "\nexclude: ")), nil
+		return fmt.Sprintf("%s | %s | %s\ninclude: %s\nexclude: %s", id, g.Description, g.RouteArgs+nativeScope(g), strings.Join(g.Includes, "\ninclude: "), strings.Join(g.Excludes, "\nexclude: ")), nil
 	case "rename":
 		label, e := labelArgument(args[2])
 		if e != nil {
@@ -468,6 +555,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			if dest == nil {
 				return "", errors.New("список назначения не найден")
 			}
+			sharedEdit = sharedEdit || dest.References
 			oldRaw = args[3]
 			newRaw = oldRaw
 		}

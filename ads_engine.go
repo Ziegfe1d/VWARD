@@ -30,6 +30,9 @@ func adsProtected(name string) bool {
 	return false
 }
 func adsBlocked(base, extra *dnsfilter.Policy, name string, answer *dns.Msg) bool {
+	if extra.AllowsQuery(name) {
+		return false
+	}
 	if adsProtected(name) {
 		// Only explicit HONOR telemetry rules override the vendor-wide allow.
 		n := dnsfilter.NormalizeName(name)

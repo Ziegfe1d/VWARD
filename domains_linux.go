@@ -52,7 +52,7 @@ func packetDNS(p []byte, router net.IP) string {
 	return readDNSQuestion(p[pos+8 : pos+n])
 }
 func htons16(v uint16) uint16 { return v<<8 | v>>8 } // target MIPSLE and amd64
-func captureDNS(ctx context.Context, lan string, router net.IP, out chan<- string) error {
+func captureDNS(ctx context.Context, lan string, router net.IP, out chan<- string, observe ...func(string)) error {
 	iface, e := net.InterfaceByName(lan)
 	if e != nil {
 		return e
@@ -84,12 +84,11 @@ func captureDNS(ctx context.Context, lan string, router net.IP, out chan<- strin
 		if e != nil {
 			return e
 		}
-		if d := packetDNS(b[:n], router); d != "" {
-			select {
-			case out <- d:
-			default:
-			}
+		var observer func(string)
+		if len(observe) > 0 {
+			observer = observe[0]
 		}
+		publishDNSHost(packetDNS(b[:n], router), out, observer)
 	}
 	return nil
 }

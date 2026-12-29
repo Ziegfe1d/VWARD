@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"github.com/AdguardTeam/dnsproxy/proxy"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,12 +28,57 @@ const adsHome = "/opt/etc/vward-v1/ads"
 const adsRuntime = "/tmp/vward-ads"
 const adsLog = "/opt/var/log/vward-ads.log"
 
-var adsProfiles = []struct {
+type adsProfile struct {
 	name, label string
 	port        int
-}{{"VWARD_ADS", "BASE", 15353}, {"VWARD_ADS_HONOR", "HONOR", 15354}, {"VWARD_ADS_TCL", "TCL", 15355}}
-var adsTV = adsList{"smart-tv", "https://raw.githubusercontent.com/PCTestAdmin/tv-blocklist/main/lists/domains.txt", 10000, 10}
+}
 
+var adsProfiles = []adsProfile{
+	{"VWARD_ADS", "BASE", 15353}, {"VWARD_ADS_HONOR", "HONOR", 15354},
+	{"VWARD_ADS_TCL", "TCL", 15355}, {"VWARD_ADS_SAMSUNG", "SAMSUNG", 15356},
+	{"VWARD_ADS_LG", "LG", 15357},
+}
+
+func adsProfileByKind(kind string) (adsProfile, bool) {
+	for _, p := range adsProfiles {
+		if strings.EqualFold(kind, p.label) {
+			return p, true
+		}
+	}
+	return adsProfile{}, false
+}
+func adsContains(ps []adsProfile, p adsProfile) bool {
+	for _, x := range ps {
+		if x == p {
+			return true
+		}
+	}
+	return false
+}
+func adsExtra(p adsProfile, base *dnsfilter.Policy) (*dnsfilter.Policy, error) {
+	var raw string
+	switch p.label {
+	case "HONOR":
+		raw = adsHonorRules
+		if b, e := os.ReadFile(filepath.Join(adsHome, "honor.rules")); e == nil {
+			raw += "\n" + string(b)
+		} else if !os.IsNotExist(e) {
+			return nil, e
+		}
+	case "TCL":
+		raw = adsTCLRules
+	case "SAMSUNG":
+		raw = adsSamsungRules
+	case "LG":
+		raw = adsLGRules
+	}
+	x, e := dnsfilter.Parse(strings.NewReader(raw))
+	if e != nil {
+		return nil, e
+	}
+	x.PruneCovered(base)
+	return x, nil
+}
 func adsLoad(path string, max, min int) (*dnsfilter.Policy, int, error) {
 	f, e := os.Open(path)
 	if e != nil {
@@ -71,9 +118,13 @@ func adsDownload(c configuration, path string, l adsList) error {
 	if res.StatusCode != 200 {
 		return fmt.Errorf("список %s: HTTP %d", l.Name, res.StatusCode)
 	}
-	n, e := io.Copy(f, io.LimitReader(res.Body, dnsfilter.MaxRuleBytes+1))
+	digest := sha256.New()
+	n, e := io.Copy(io.MultiWriter(f, digest), io.LimitReader(res.Body, dnsfilter.MaxRuleBytes+1))
 	if e != nil || n > dnsfilter.MaxRuleBytes {
 		return errors.New("некорректный размер списка")
+	}
+	if fmt.Sprintf("%x", digest.Sum(nil)) != adsNormalSHA256 {
+		return errors.New("контрольная сумма списка не совпадает")
 	}
 	if e = f.Close(); e != nil {
 		return e
@@ -91,16 +142,9 @@ func adsLists(c configuration) error {
 	}
 	tier := adsBase
 	fmt.Println("VWARD ADS: основной список", tier.Name)
-	if e := adsDownload(c, filepath.Join(adsHome, tier.Name+".txt"), tier); e != nil {
-		return e
-	}
-	// HONOR combines base and the verified-listed APM endpoints.
-	if e := adsDownload(c, filepath.Join(adsHome, "tcl.txt"), adsTV); e != nil {
-		return e
-	}
-	return nil
+	return adsDownload(c, filepath.Join(adsHome, tier.Name+".txt"), tier)
 }
-func adsRun(c configuration) error {
+func adsRun(c configuration, profiles []adsProfile) error {
 	if e := os.MkdirAll(adsRuntime, 0700); e != nil {
 		return e
 	}
@@ -117,20 +161,7 @@ func adsRun(c configuration) error {
 	if e != nil {
 		return e
 	}
-	tcl, tn, e := adsLoad(filepath.Join(adsHome, "tcl.txt"), adsTV.Max, adsTV.Min)
-	if e != nil {
-		return e
-	}
 	vendorRemoved := base.ExcludeZone("hihonor.com", "honor.com")
-	tvRemoved := tcl.PruneCovered(base)
-	honorInput := adsHonorRules
-	if b, e := os.ReadFile(filepath.Join(adsHome, "honor.rules")); e == nil {
-		honorInput += "\n" + string(b)
-	}
-	honor, e := dnsfilter.Parse(strings.NewReader(honorInput))
-	if e != nil {
-		return e
-	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	var servers []*proxy.Proxy
@@ -141,13 +172,10 @@ func adsRun(c configuration) error {
 			stop()
 		}
 	}()
-	for i, pr := range adsProfiles {
-		var extra *dnsfilter.Policy
-		if i == 1 {
-			extra = honor
-		}
-		if i == 2 {
-			extra = tcl
+	for _, pr := range profiles {
+		extra, e := adsExtra(pr, base)
+		if e != nil {
+			return e
 		}
 		up, e := adsUpstreams()
 		if e != nil {
@@ -157,7 +185,7 @@ func adsRun(c configuration) error {
 		if e != nil || !lan.Is4() || lan.IsLoopback() || lan.IsUnspecified() {
 			return errors.New("неверный LAN DNS адрес роутера")
 		}
-		srv, e := newADSProxy(lan, pr.port, tier.Name+"/"+pr.label, base, extra, &adsCounters{}, up)
+		srv, e := newADSProxy(lan, pr.port, adsHealthTier(pr), base, extra, &adsCounters{}, up)
 		if e != nil {
 			for _, u := range up {
 				_ = u.Close()
@@ -177,25 +205,39 @@ func adsRun(c configuration) error {
 		return e
 	}
 	defer os.Remove(pidfile)
-	fmt.Printf("VWARD ADS: %s %d domains (%d HONOR entries moved out), TCL %d unique domains (%d redundant removed), HONOR APM/custom; listen router LAN + loopback, router-only peers\n", tier.Name, num-vendorRemoved, vendorRemoved, tn-tvRemoved, tvRemoved)
+	fmt.Printf("VWARD ADS: %s %d domains (%d HONOR entries moved out), %d selected profiles\n", tier.Name, num-vendorRemoved, vendorRemoved, len(profiles))
 	<-ctx.Done()
 	return nil
 }
-func adsAllReady(c configuration) bool {
-	for _, p := range adsProfiles {
-		if _, e := adsCheckAt(c.RouterDNS, p.port); e != nil {
+func adsHealthTier(p adsProfile) string { return adsBase.Name + "/" + p.label + "/profile-v2" }
+func adsReady(c configuration, profiles []adsProfile, current bool) bool {
+	for _, p := range profiles {
+		s, e := adsCheckAt(c.RouterDNS, p.port)
+		if e != nil || current && !strings.HasPrefix(s, adsHealthTier(p)+" ") {
 			return false
 		}
 	}
 	return true
 }
-func adsStart(c configuration) error {
-	if adsAllReady(c) {
-		return nil
+func adsAllReady(c configuration) bool {
+	ps, e := adsRequired(c)
+	return e == nil && adsReady(c, ps, true)
+}
+func adsWaitStopped() error {
+	for i := 0; i < 15; i++ {
+		f, e := os.OpenFile(filepath.Join(adsRuntime, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if e == nil {
+			e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			f.Close()
+			if e == nil {
+				return nil
+			}
+		}
+		time.Sleep(time.Second)
 	}
-	if e := adsLists(c); e != nil {
-		return e
-	}
+	return errors.New("ADS не остановлен")
+}
+func adsLaunch(c configuration, profiles []adsProfile) error {
 	self, e := os.Executable()
 	if e != nil {
 		return e
@@ -205,21 +247,135 @@ func adsStart(c configuration) error {
 		return e
 	}
 	defer f.Close()
-	p := exec.Command(self, "ads", "run")
-	p.Stdout = f
-	p.Stderr = f
-	p.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if e = p.Start(); e != nil {
+	args := []string{"ads", "run"}
+	for _, p := range profiles {
+		args = append(args, p.label)
+	}
+	proc := exec.Command(self, args...)
+	proc.Stdout = f
+	proc.Stderr = f
+	proc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if e = proc.Start(); e != nil {
 		return e
 	}
-	_ = p.Process.Release()
+	_ = proc.Process.Release()
 	for n := 0; n < 15; n++ {
-		if adsAllReady(c) {
+		if adsReady(c, profiles, true) {
 			return nil
 		}
 		time.Sleep(time.Second)
 	}
 	return errors.New("ADS не запустился; проверьте журнал")
+}
+func adsRuntimeSelected(profiles []adsProfile) bool {
+	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
+	if e != nil {
+		return false
+	}
+	pid, e := strconv.Atoi(string(b))
+	if e != nil || pid < 2 {
+		return false
+	}
+	b, e = os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if e != nil {
+		return false
+	}
+	args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+	if len(args) != 3+len(profiles) || filepath.Base(args[0]) != "vward" || args[1] != "ads" || args[2] != "run" {
+		return false
+	}
+	for _, p := range profiles {
+		found := false
+		for _, arg := range args[3:] {
+			if arg == p.label {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+func adsCheckPort(lan netip.Addr, p adsProfile) error {
+	for _, host := range []string{"127.0.0.1", lan.String()} {
+		addr := net.JoinHostPort(host, strconv.Itoa(p.port))
+		tcp, e := net.Listen("tcp4", addr)
+		if e != nil {
+			return e
+		}
+		udp, e := net.ListenPacket("udp4", addr)
+		tcp.Close()
+		if e != nil {
+			return e
+		}
+		udp.Close()
+	}
+	return nil
+}
+func adsStartWith(c configuration, profiles []adsProfile) error {
+	if adsRuntimeSelected(profiles) && adsReady(c, profiles, true) {
+		return nil
+	}
+	lan, e := netip.ParseAddr(c.RouterDNS)
+	if e != nil || !lan.Is4() || lan.IsUnspecified() || lan.IsLoopback() {
+		return errors.New("неверный LAN DNS адрес роутера")
+	}
+	// Parse the cached base once. A missing/invalid list is downloaded and
+	// verified before disrupting the old process.
+	base, _, e := adsLoad(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase.Max, adsBase.Min)
+	if e != nil {
+		if e = adsLists(c); e != nil {
+			return e
+		}
+		base, _, e = adsLoad(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase.Max, adsBase.Min)
+		if e != nil {
+			return e
+		}
+	}
+	base.ExcludeZone("hihonor.com", "honor.com")
+	for _, p := range profiles {
+		if _, e = adsExtra(p, base); e != nil {
+			return e
+		}
+	}
+	base = nil
+	debug.FreeOSMemory()
+	if e = os.MkdirAll(adsRuntime, 0700); e != nil {
+		return e
+	}
+	old := []adsProfile{}
+	for _, p := range profiles {
+		if adsReady(c, []adsProfile{p}, false) {
+			old = append(old, p)
+		} else if e = adsCheckPort(lan, p); e != nil {
+			return fmt.Errorf("порт ADS %d занят или LAN недоступен: %w", p.port, e)
+		}
+	}
+	if e = adsStop(); e != nil {
+		return e
+	}
+	if e = adsWaitStopped(); e != nil {
+		return e
+	}
+	if e = adsLaunch(c, profiles); e == nil {
+		return nil
+	}
+	if len(old) > 0 {
+		if se := adsStop(); se == nil && adsWaitStopped() == nil {
+			if re := adsLaunch(c, old); re != nil {
+				return fmt.Errorf("%w; восстановление ADS: %v", e, re)
+			}
+		}
+	}
+	return e
+}
+func adsStart(c configuration) error {
+	ps, e := adsRequired(c)
+	if e != nil {
+		return e
+	}
+	return adsStartWith(c, ps)
 }
 func adsStop() error {
 	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
@@ -264,13 +420,42 @@ func adsConfig(c configuration) ([]string, error) {
 	if e != nil {
 		return nil, e
 	}
+	return adsConfigLines(s)
+}
+func adsConfigLines(raw string) ([]string, error) {
 	var out []string
-	scan := bufio.NewScanner(strings.NewReader(s))
+	scan := bufio.NewScanner(strings.NewReader(raw))
 	scan.Buffer(make([]byte, 4096), 1024*1024)
+	framed, recognized, dnsScope := false, false, false
 	for scan.Scan() {
-		out = append(out, strings.Join(strings.Fields(scan.Text()), " "))
+		line := scan.Text()
+		a := strings.Fields(line)
+		if len(a) == 0 {
+			continue
+		}
+		if a[0] == "!" {
+			framed = true
+			dnsScope = false
+			continue
+		}
+		top := line[0] != ' ' && line[0] != '\t'
+		if top {
+			dnsScope = len(a) == 1 && a[0] == "dns-proxy"
+			switch a[0] {
+			case "dns-proxy", "interface", "system", "ip", "object-group", "user", "hostname":
+				recognized = true
+			}
+		} else if dnsScope && a[0] == "filter" {
+			out = append(out, strings.Join(a, " "))
+		}
 	}
-	return out, scan.Err()
+	if e := scan.Err(); e != nil {
+		return nil, e
+	}
+	if !framed || !recognized {
+		return nil, errors.New("ответ не похож на running-config")
+	}
+	return out, nil
 }
 func adsNDM(c configuration, cmd string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -281,64 +466,142 @@ func adsNDM(c configuration, cmd string) error {
 	}
 	return e
 }
-func adsPlanOn(lines []string, routerDNS string) (commands []string, ownEngine bool, err error) {
-	ip, e := netip.ParseAddr(routerDNS)
-	if e != nil || !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() {
-		return nil, false, errors.New("нужен LAN DNS адрес роутера")
-	}
-	engine := ""
-	homeAssigned := false
-	existing := map[string]bool{}
-	upstreams := map[string][]string{}
+
+type adsNativeProfile struct {
+	descriptions, upstreams []string
+	unknown                 bool
+}
+type adsNativeState struct {
+	engine       string
+	profiles     map[string]*adsNativeProfile
+	assignments  [][]string
+	homeAssigned bool
+}
+
+func adsReadState(lines []string) adsNativeState {
+	st := adsNativeState{profiles: map[string]*adsNativeProfile{}}
 	for _, l := range lines {
 		a := strings.Fields(l)
 		if len(a) < 3 || a[0] != "filter" {
 			continue
 		}
-		if a[1] == "engine" {
-			engine = a[2]
-		}
-		if a[1] == "profile" {
-			existing[a[2]] = true
-			if adsOwned(a[2]) && len(a) >= 6 && a[4] == "upstream" {
-				upstreams[a[2]] = append(upstreams[a[2]], a[3]+" "+a[5])
+		switch a[1] {
+		case "engine":
+			st.engine = a[2]
+		case "profile":
+			n := a[2]
+			p := st.profiles[n]
+			if p == nil {
+				p = &adsNativeProfile{}
+				st.profiles[n] = p
+			}
+			if len(a) == 3 {
+				continue
+			}
+			if a[3] == "description" && len(a) >= 5 {
+				p.descriptions = append(p.descriptions, strings.Trim(strings.Join(a[4:], " "), "\""))
+				continue
+			}
+			if len(a) == 6 && a[4] == "upstream" {
+				p.upstreams = append(p.upstreams, a[3]+" "+a[5])
+				continue
+			}
+			p.unknown = true
+		case "assign":
+			if len(a) >= 6 {
+				st.assignments = append(st.assignments, a)
+				if a[2] == "interface" && (strings.EqualFold(a[4], "Home") || strings.EqualFold(a[4], "Bridge0")) {
+					st.homeAssigned = true
+				}
 			}
 		}
-		if a[1] == "assign" && len(a) >= 6 && a[2] == "interface" && (strings.EqualFold(a[4], "Home") || strings.EqualFold(a[4], "Bridge0")) {
-			homeAssigned = true
+	}
+	return st
+}
+func adsProfileMatches(st adsNativeState, p adsProfile, lan string) bool {
+	x := st.profiles[p.name]
+	return x != nil && !x.unknown && len(x.descriptions) == 1 && x.descriptions[0] == "VWARD ADS "+p.label && len(x.upstreams) == 1 && x.upstreams[0] == fmt.Sprintf("dns53 %s:%d", lan, p.port)
+}
+func adsExisting(st adsNativeState, p adsProfile) bool {
+	for name := range st.profiles {
+		if strings.EqualFold(name, p.name) {
+			return true
 		}
 	}
-	if engine != "" && engine != "public" {
+	return false
+}
+func adsRequiredFrom(lines []string, lan string) ([]adsProfile, error) {
+	st := adsReadState(lines)
+	ps := []adsProfile{adsProfiles[0]}
+	for _, p := range adsProfiles {
+		if adsProfileMatches(st, p, lan) {
+			if !adsContains(ps, p) {
+				ps = append(ps, p)
+			}
+		} else if adsExisting(st, p) {
+			for name, x := range st.profiles {
+				if !strings.EqualFold(name, p.name) {
+					continue
+				}
+				for _, u := range x.upstreams {
+					if u == fmt.Sprintf("dns53 %s:%d", lan, p.port) {
+						return nil, errors.New("неподтверждённый профиль использует локальный ADS")
+					}
+				}
+			}
+		}
+	}
+	// A custom-named profile can also use one of our native listener ports.
+	// Never silently stop that listener or reinterpret its policy.
+	for name, x := range st.profiles {
+		for _, u := range x.upstreams {
+			for _, p := range adsProfiles {
+				if u == fmt.Sprintf("dns53 %s:%d", lan, p.port) && name != p.name {
+					return nil, errors.New("сторонний DNS-профиль использует локальный ADS")
+				}
+			}
+		}
+	}
+	return ps, nil
+}
+func adsRequired(c configuration) ([]adsProfile, error) {
+	lines, e := adsConfig(c)
+	if e != nil {
+		return nil, e
+	}
+	return adsRequiredFrom(lines, c.RouterDNS)
+}
+func adsPlanSelected(lines []string, routerDNS string, requested adsProfile, home bool) (commands []string, ownEngine bool, err error) {
+	ip, e := netip.ParseAddr(routerDNS)
+	if e != nil || !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() {
+		return nil, false, errors.New("нужен LAN DNS адрес роутера")
+	}
+	st := adsReadState(lines)
+	if st.engine != "" && st.engine != "public" {
 		return nil, false, errors.New("уже работает другой DNS-фильтр; его настройки не изменены")
 	}
-	missing := 0
-	for _, p := range adsProfiles {
-		if !existing[p.name] {
-			missing++
-		}
-		if u := upstreams[p.name]; len(u) > 0 && (len(u) != 1 || u[0] != fmt.Sprintf("dns53 %s:%d", routerDNS, p.port)) {
+	if adsExisting(st, requested) {
+		if !adsProfileMatches(st, requested, routerDNS) {
 			return nil, false, errors.New("имя DNS-профиля занято")
 		}
-	}
-	if len(existing)+missing > 8 {
-		return nil, false, errors.New("недостаточно свободных профилей DNS Keenetic")
-	}
-	for _, p := range adsProfiles {
-		if !existing[p.name] {
-			commands = append(commands, "dns-proxy filter profile "+p.name, "dns-proxy filter profile "+p.name+" description \"VWARD ADS "+p.label+"\"")
+	} else {
+		if len(st.profiles) >= 8 {
+			return nil, false, errors.New("недостаточно свободных профилей DNS Keenetic")
 		}
-		if len(upstreams[p.name]) == 0 {
-			commands = append(commands, fmt.Sprintf("dns-proxy filter profile %s dns53 upstream %s:%d", p.name, routerDNS, p.port))
-		}
+		commands = append(commands, "dns-proxy filter profile "+requested.name, "dns-proxy filter profile "+requested.name+" description \"VWARD ADS "+requested.label+"\"",
+			fmt.Sprintf("dns-proxy filter profile %s dns53 upstream %s:%d", requested.name, routerDNS, requested.port))
 	}
-	if !homeAssigned {
+	if home && !st.homeAssigned {
 		commands = append(commands, "dns-proxy filter assign interface profile Home VWARD_ADS")
 	}
-	if engine == "" {
+	if st.engine == "" {
 		commands = append(commands, "dns-proxy filter engine public")
 		ownEngine = true
 	}
-	return commands, ownEngine, nil
+	return
+}
+func adsPlanOn(lines []string, routerDNS string) ([]string, bool, error) {
+	return adsPlanSelected(lines, routerDNS, adsProfiles[0], true)
 }
 func adsNativeOn(c configuration) error {
 	lines, e := adsConfig(c)
@@ -374,32 +637,45 @@ func adsNativeOff(c configuration) error {
 	if e != nil {
 		return e
 	}
+	st := adsReadState(lines)
 	other := false
-	profiles := map[string]bool{}
-	for _, l := range lines {
-		a := strings.Fields(l)
-		if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" && (a[2] == "host" || a[2] == "interface") && a[3] == "profile" {
-			if adsOwned(a[5]) {
-				if e = adsNDM(c, "dns-proxy no filter assign "+a[2]+" profile "+a[4]); e != nil {
-					return e
-				}
-			} else {
-				other = true
-			}
-		} else if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" {
-			other = true
-		}
-		if len(a) >= 3 && a[0] == "filter" && a[1] == "profile" && adsOwned(a[2]) {
-			profiles[a[2]] = true
+	ownedProfiles := map[string]bool{}
+	for _, p := range adsProfiles {
+		if adsProfileMatches(st, p, c.RouterDNS) {
+			ownedProfiles[p.name] = true
 		}
 	}
-	for p := range profiles {
-		if e = adsNDM(c, "dns-proxy no filter profile "+p); e != nil {
-			return e
+	for name, p := range st.profiles {
+		if !ownedProfiles[name] {
+			other = true
+			// An unrelated profile using one of our ports must not be stranded.
+			for _, u := range p.upstreams {
+				for _, pr := range adsProfiles {
+					if u == fmt.Sprintf("dns53 %s:%d", c.RouterDNS, pr.port) {
+						return errors.New("сторонний DNS-профиль использует ADS")
+					}
+				}
+			}
+		}
+	}
+	for _, a := range st.assignments {
+		if a[3] == "profile" && ownedProfiles[a[5]] && (a[2] == "host" || a[2] == "interface") {
+			if e = adsNDM(c, "dns-proxy no filter assign "+a[2]+" profile "+a[4]); e != nil {
+				return e
+			}
+		} else {
+			other = true
+		}
+	}
+	for _, p := range adsProfiles {
+		if ownedProfiles[p.name] {
+			if e = adsNDM(c, "dns-proxy no filter profile "+p.name); e != nil {
+				return e
+			}
 		}
 	}
 	owned := filepath.Join(adsHome, "engine-owned")
-	if _, e = os.Stat(owned); e == nil && !other {
+	if _, e = os.Stat(owned); e == nil && !other && st.engine == "public" {
 		if e = adsNDM(c, "dns-proxy no filter engine"); e != nil {
 			return e
 		}
@@ -408,12 +684,14 @@ func adsNativeOff(c configuration) error {
 	if e != nil {
 		return e
 	}
-	for _, l := range lines {
-		a := strings.Fields(l)
-		if len(a) >= 3 && a[0] == "filter" && a[1] == "profile" && adsOwned(a[2]) {
+	post := adsReadState(lines)
+	for name := range ownedProfiles {
+		if post.profiles[name] != nil {
 			return errors.New("профиль ADS всё ещё активен")
 		}
-		if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" && adsOwned(a[5]) {
+	}
+	for _, a := range post.assignments {
+		if ownedProfiles[a[5]] {
 			return errors.New("назначение ADS всё ещё активно")
 		}
 	}
@@ -423,16 +701,148 @@ func adsNativeOff(c configuration) error {
 	_ = os.Remove(owned)
 	return nil
 }
+func adsProfileCreate(c configuration, kind string) error {
+	p, ok := adsProfileByKind(kind)
+	if !ok {
+		return errors.New("профиль base|honor|tcl|samsung|lg")
+	}
+	lines, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	st := adsReadState(lines)
+	if st.engine != "public" || !adsProfileMatches(st, adsProfiles[0], c.RouterDNS) {
+		return errors.New("сначала включите VWARD ADS")
+	}
+	cmds, _, e := adsPlanSelected(lines, c.RouterDNS, p, false)
+	if e != nil {
+		return e
+	}
+	ps, e := adsRequiredFrom(lines, c.RouterDNS)
+	if e != nil {
+		return e
+	}
+	if !adsContains(ps, p) {
+		ps = append(ps, p)
+	}
+	if e = adsStartWith(c, ps); e != nil {
+		return e
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	for _, cmd := range cmds {
+		if e = adsNDM(c, cmd); e != nil {
+			return e
+		}
+	}
+	lines, e = adsConfig(c)
+	if e != nil {
+		return e
+	}
+	pending, _, e := adsPlanSelected(lines, c.RouterDNS, p, false)
+	if e != nil || len(pending) != 0 {
+		return errors.New("создание DNS-профиля не подтверждено")
+	}
+	return adsNDM(c, "system configuration save")
+}
+func adsPlanRemove(lines []string, lan string, p adsProfile) (string, error) {
+	if p.label == "BASE" {
+		return "", errors.New("BASE выключается через ads off")
+	}
+	st := adsReadState(lines)
+	if !adsExisting(st, p) {
+		return "", nil
+	}
+	if !adsProfileMatches(st, p, lan) {
+		return "", errors.New("принадлежность профиля не подтверждена")
+	}
+	for _, a := range st.assignments {
+		if strings.EqualFold(a[5], p.name) {
+			return "", errors.New("профиль назначен устройству или сегменту; сначала смените назначение")
+		}
+	}
+	return "dns-proxy no filter profile " + p.name, nil
+}
+func adsProfileRemove(c configuration, kind string) error {
+	p, ok := adsProfileByKind(kind)
+	if !ok {
+		return errors.New("неизвестный профиль")
+	}
+	lines, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	cmd, e := adsPlanRemove(lines, c.RouterDNS, p)
+	if e != nil || cmd == "" {
+		return e
+	}
+	if e = adsNDM(c, cmd); e != nil {
+		return e
+	}
+	lines, e = adsConfig(c)
+	if e != nil {
+		return e
+	}
+	if adsExisting(adsReadState(lines), p) {
+		return errors.New("удаление профиля не подтверждено")
+	}
+	if e = adsNDM(c, "system configuration save"); e != nil {
+		return e
+	}
+	if _, e = os.Stat(filepath.Join(adsHome, "enabled")); e == nil {
+		return adsStart(c)
+	}
+	return nil
+}
+func adsCLILock() (*os.File, error) {
+	if e := os.MkdirAll(adsRuntime, 0700); e != nil {
+		return nil, e
+	}
+	f, e := os.OpenFile(filepath.Join(adsRuntime, "cli.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return nil, e
+	}
+	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		f.Close()
+		return nil, errors.New("ADS занят")
+	}
+	return f, nil
+}
 func adsCLI(c configuration, args []string) error {
 	if len(args) == 0 || args[0] == "status" {
 		adsStatus()
 		adsNativeStatus(c)
 		return nil
 	}
+	if args[0] == "run" {
+		ps := []adsProfile{}
+		for _, kind := range args[1:] {
+			p, ok := adsProfileByKind(kind)
+			if !ok || adsContains(ps, p) {
+				return errors.New("неверный список профилей ADS")
+			}
+			ps = append(ps, p)
+		}
+		if len(ps) == 0 {
+			var e error
+			ps, e = adsRequired(c)
+			if e != nil {
+				return e
+			}
+		}
+		if !adsContains(ps, adsProfiles[0]) {
+			return errors.New("профиль BASE обязателен")
+		}
+		return adsRun(c, ps)
+	}
+	lock, e := adsCLILock()
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
 	enabled := filepath.Join(adsHome, "enabled")
 	switch args[0] {
-	case "run":
-		return adsRun(c)
 	case "prepare":
 		if e := adsStart(c); e != nil {
 			return e
@@ -442,6 +852,13 @@ func adsCLI(c configuration, args []string) error {
 	case "test":
 		return adsTest(c)
 	case "on":
+		lines, e := adsConfig(c)
+		if e != nil {
+			return e
+		}
+		if _, _, e = adsPlanOn(lines, c.RouterDNS); e != nil {
+			return e
+		}
 		if e := adsStart(c); e != nil {
 			return e
 		}
@@ -467,13 +884,21 @@ func adsCLI(c configuration, args []string) error {
 		}
 		_ = os.Remove(enabled)
 		return adsStop()
+	case "profile":
+		if len(args) == 3 && args[1] == "remove" {
+			return adsProfileRemove(c, args[2])
+		}
+		if len(args) != 2 {
+			return errors.New("vward ads profile base|honor|tcl|samsung|lg")
+		}
+		return adsProfileCreate(c, args[1])
 	case "device":
 		if len(args) != 3 {
-			return errors.New("vward ads device MAC base|honor|tcl")
+			return errors.New("vward ads device MAC base|honor|tcl|samsung|lg")
 		}
 		return adsDevice(c, args[1], args[2])
 	default:
-		return errors.New("vward ads on|off|prepare|test|status|device MAC base|honor|tcl")
+		return errors.New("vward ads on|off|prepare|test|status|profile KIND|device MAC base|honor|tcl|samsung|lg")
 	}
 }
 
@@ -483,39 +908,67 @@ func adsDevice(c configuration, mac, kind string) error {
 		return errors.New("укажите MAC устройства")
 	}
 	mac = strings.ToLower(m.String())
-	profile := ""
-	for _, p := range adsProfiles {
-		if strings.EqualFold(kind, p.label) {
-			profile = p.name
-		}
-	}
-	if profile == "" {
-		return errors.New("профиль base, honor или tcl")
-	}
-	if !adsAllReady(c) {
-		return errors.New("включите VWARD ADS")
+	p, ok := adsProfileByKind(kind)
+	if !ok {
+		return errors.New("профиль base|honor|tcl|samsung|lg")
 	}
 	lines, e := adsConfig(c)
 	if e != nil {
 		return e
 	}
-	for _, l := range lines {
-		a := strings.Fields(l)
-		if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" && a[2] == "host" && strings.EqualFold(a[4], mac) {
-			if a[3] != "profile" || !adsOwned(a[5]) {
-				return errors.New("у устройства уже выбран другой DNS-профиль; он сохранён")
+	st := adsReadState(lines)
+	for _, a := range st.assignments {
+		if a[2] == "host" && strings.EqualFold(a[4], mac) {
+			own := false
+			for _, pr := range adsProfiles {
+				if a[3] == "profile" && a[5] == pr.name && adsProfileMatches(st, pr, c.RouterDNS) {
+					own = true
+				}
 			}
-			if a[5] == profile {
-				return nil
+			if !own {
+				return errors.New("у устройства уже выбран другой DNS-профиль; он сохранён")
 			}
 		}
 	}
-	if e = adsNDM(c, "dns-proxy filter assign host profile "+mac+" "+profile); e != nil {
+	if e = adsProfileCreate(c, kind); e != nil {
 		return e
 	}
-	return adsNDM(c, "system configuration save")
+	lines, e = adsConfig(c)
+	if e != nil {
+		return e
+	}
+	st = adsReadState(lines)
+	for _, a := range st.assignments {
+		if a[2] == "host" && strings.EqualFold(a[4], mac) {
+			if a[3] == "profile" && a[5] == p.name {
+				return nil
+			}
+			own := false
+			for _, pr := range adsProfiles {
+				if a[3] == "profile" && a[5] == pr.name && adsProfileMatches(st, pr, c.RouterDNS) {
+					own = true
+				}
+			}
+			if !own {
+				return errors.New("профиль устройства изменился; он сохранён")
+			}
+		}
+	}
+	if e = adsNDM(c, "dns-proxy filter assign host profile "+mac+" "+p.name); e != nil {
+		return e
+	}
+	lines, e = adsConfig(c)
+	if e != nil {
+		return e
+	}
+	st = adsReadState(lines)
+	for _, a := range st.assignments {
+		if a[2] == "host" && a[3] == "profile" && strings.EqualFold(a[4], mac) && a[5] == p.name && adsProfileMatches(st, p, c.RouterDNS) {
+			return adsNDM(c, "system configuration save")
+		}
+	}
+	return errors.New("назначение DNS-профиля не подтверждено")
 }
-
 func adsNativeStatus(c configuration) {
 	lines, e := adsConfig(c)
 	if e != nil {
@@ -525,15 +978,23 @@ func adsNativeStatus(c configuration) {
 	n := 0
 	for _, l := range lines {
 		a := strings.Fields(l)
-		if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" && adsOwned(a[5]) {
-			n++
+		if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" {
+			for _, p := range adsProfiles {
+				if a[5] == p.name && adsProfileMatches(adsReadState(lines), p, c.RouterDNS) {
+					n++
+				}
+			}
 		}
 	}
 	fmt.Printf("Назначения VWARD ADS в Keenetic: %d\n", n)
 }
 func adsTest(c configuration) error {
 	failed := false
-	for _, p := range adsProfiles {
+	ps, e := adsRequired(c)
+	if e != nil {
+		return e
+	}
+	for _, p := range ps {
 		cases := []struct {
 			name  string
 			block bool
@@ -549,6 +1010,18 @@ func adsTest(c configuration) error {
 				name  string
 				block bool
 			}{"events.cid.samba.tv.", true})
+		}
+		if p.label == "SAMSUNG" {
+			cases = append(cases, struct {
+				name  string
+				block bool
+			}{"samsungads.com.", true})
+		}
+		if p.label == "LG" {
+			cases = append(cases, struct {
+				name  string
+				block bool
+			}{"lgsmartad.com.", true})
 		}
 		for _, tc := range cases {
 			q := new(dns.Msg).SetQuestion(tc.name, dns.TypeA)

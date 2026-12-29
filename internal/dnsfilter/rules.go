@@ -153,6 +153,9 @@ func (p *Policy) BlocksAnswer(q string, msg *dns.Msg) bool {
 // BlocksQuery reports a local block before any transport or resolver is selected.
 func (p *Policy) BlocksQuery(name string) bool { return p.decision(name) == block }
 
+// AllowsQuery reports an explicit exception; absence of a rule is not permission.
+func (p *Policy) AllowsQuery(name string) bool { return p.decision(name) == allow }
+
 // ParseDomains loads a trusted plain domain list into VWARD's suffix policy.
 // Do not silently truncate lists: a failed refresh keeps the previous file.
 func ParseDomains(r io.Reader, max, min int) (*Policy, int, error) {
@@ -205,6 +208,12 @@ func (p *Policy) PruneCovered(base *Policy) int {
 		return 0
 	}
 	n := 0
+	for d, a := range p.exact {
+		if a == block && base.BlocksQuery(d) {
+			delete(p.exact, d)
+			n++
+		}
+	}
 	for d, a := range p.suffix {
 		if a != block {
 			continue

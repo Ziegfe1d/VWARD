@@ -3,7 +3,7 @@
 import os,pathlib,subprocess,tempfile,hashlib,sys
 D=pathlib.Path(sys.argv[1]).resolve();fixed=sys.argv[2]=='fixed';npass=0
 with tempfile.TemporaryDirectory() as td:
- p=pathlib.Path(td);n=p/'ndmc';log=p/'calls';state=p/'state';state.write_text('')
+ p=pathlib.Path(td);n=p/'ndmc';log=p/'calls';state=p/'state';state.write_text('system\n!\n')
  n.write_text('''#!/bin/sh
 printf '%s\\n' "$2" >> "$MOCK_LOG"
 case "$2" in
@@ -27,11 +27,11 @@ for mode in ('absent','false','true','late'):
   fake=root/'bin/vward';counter=p/'counter';counter.write_text('0')
   fake.write_text('''#!/bin/sh
 case "$1" in
- version) echo "VWARD 1.0.6";;
+ version) echo "VWARD 1.0.7";;
  start) echo "Запуск инициирован";;
  status)
   c=$(cat "$COUNTER"); c=$((c+1)); echo "$c" > "$COUNTER"
-  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.6 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.6 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.6 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.6 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
+  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.7 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.7 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.7 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.7 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
 esac
 exit 0
 ''');fake.chmod(0o755)

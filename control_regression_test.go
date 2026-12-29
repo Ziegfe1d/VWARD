@@ -98,9 +98,17 @@ func TestAuditStopWait(t *testing.T) {
 		t.Fatal(e)
 	}
 	start := time.Now()
-	go func() { time.Sleep(150 * time.Millisecond); _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
-	if e = waitStopped(c, time.Second); e != nil || time.Since(start) < 150*time.Millisecond {
-		t.Fatalf("stop wait %v %v", e, time.Since(start))
+	unlocked := make(chan error, 1)
+	go func() { time.Sleep(150 * time.Millisecond); unlocked <- syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	e = waitStopped(c, time.Second)
+	elapsed := time.Since(start)
+	// Observing a kernel lock release does not establish a Go happens-before.
+	// Join the test helper before the deferred file Close, even on a failure.
+	if unlockErr := <-unlocked; unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if e != nil || elapsed < 150*time.Millisecond {
+		t.Fatalf("stop wait %v %v", e, elapsed)
 	}
 	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		t.Fatal(e)

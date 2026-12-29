@@ -13,13 +13,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-const version = "1.0.6"
+const version = "1.0.7"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -170,6 +172,9 @@ func (p *process) launch(c configuration, n node) error {
 		return e
 	}
 	p.cmd = exec.Command(c.Xray, "run", "-c", f)
+	// The daemon keeps its creating thread locked until all child cleanup.
+	// A crashed/killed daemon cannot leave its own Xray holding TUN/probe.
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	p.cmd.Stdout = os.Stdout
 	p.cmd.Stderr = os.Stderr
 	if e = p.cmd.Start(); e != nil {
@@ -235,6 +240,10 @@ func control(ctx context.Context, l net.Listener, q chan<- req) {
 	}
 }
 func run(c configuration) error {
+	// Linux Pdeathsig is tied to the creating OS thread, not merely
+	// the process. Keep this thread alive through deferred p.stop().
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	if e := os.MkdirAll(c.Runtime, 0700); e != nil {
@@ -259,11 +268,18 @@ func run(c configuration) error {
 	requests := make(chan req)
 	go control(ctx, l, requests)
 	domains := make(chan string, 128)
+	domainCtx, domainCancel := context.WithCancel(ctx)
+	book := newAutoSeenBook(filepath.Join(filepath.Dir(configPath()), "auto-seen.json"), time.Now())
+	captureDone := make(chan struct{})
 	go func() {
-		if e := captureDNS(ctx, c.LAN, net.ParseIP(c.RouterDNS), domains); e != nil && ctx.Err() == nil {
+		defer close(captureDone)
+		if e := captureDNS(domainCtx, c.LAN, net.ParseIP(c.RouterDNS), domains, func(d string) { book.observe(d, time.Now()) }); e != nil && domainCtx.Err() == nil {
+			book.captureFailure()
 			log.Print("Domains: ", e)
 		}
 	}()
+	var vpnGeneration atomic.Uint64
+	workerDone := make(chan struct{})
 	nodes, e := downloadSubscription(ctx, c.Subscription, c.WAN)
 	if e != nil {
 		log.Print("VPN: ", e)
@@ -273,11 +289,20 @@ func run(c configuration) error {
 	defer p.stop()
 	cur := -1
 	healthy := false
+	invalidateVPN := func() { vpnGeneration.Store((vpnGeneration.Load() &^ 1) + 2) }
 	current := "нет"
 	proxy := fmt.Sprintf("http://127.0.0.1:%d", c.ProbePort)
 	direct := httpClient(c.WAN, "", 5*time.Second)
 	via := httpClient("", proxy, 5*time.Second)
+	// Routing probes, snapshot reads and bounded cleanup never block health or CLI.
+	autoConfig := c
+	go func() {
+		defer close(workerDone)
+		autoDomainLoop(domainCtx, autoConfig, book, domains, vpnGeneration.Load, direct, via)
+	}()
+	defer func() { domainCancel(); <-captureDone; <-workerDone; book.flush(time.Now(), true, true) }()
 	applyCountry := func() {
+		invalidateVPN()
 		selected = countryNodes(nodes, c.Country)
 		cur = -1
 		current = "нет"
@@ -286,6 +311,7 @@ func run(c configuration) error {
 	}
 	applyCountry()
 	next := func() {
+		invalidateVPN()
 		healthy = false
 		if len(selected) == 0 {
 			return
@@ -305,11 +331,6 @@ func run(c configuration) error {
 	next()
 	healthTick := time.NewTicker(time.Duration(c.CheckSeconds) * time.Second)
 	defer healthTick.Stop()
-	domainTick := time.NewTicker(time.Duration(c.DomainSeconds) * time.Second)
-	defer domainTick.Stop()
-	seen := map[string]time.Time{}
-	var snap routeSnapshot
-	var snapTime time.Time
 	healthCheck := func() {
 		if len(selected) == 0 {
 			if n, e := downloadSubscription(ctx, c.Subscription, c.WAN); e == nil {
@@ -326,59 +347,11 @@ func run(c configuration) error {
 				log.Printf("VPN: доступен %s", current)
 			}
 			healthy = true
+			vpnGeneration.Store(vpnGeneration.Load() | 1)
 		} else {
 			log.Printf("VPN: смена сервера %s", current)
 			next()
 		}
-	}
-	domainCheck := func(d string) {
-		if !healthy || covers(d, "ru") || covers(d, "xn--p1ai") || !validHost(d) {
-			return
-		}
-		if t, ok := seen[d]; ok && time.Since(t) < 10*time.Minute {
-			return
-		}
-		if len(seen) >= 1024 {
-			seen = map[string]time.Time{}
-		}
-		seen[d] = time.Now()
-		if time.Since(snapTime) > time.Minute {
-			q, stop := context.WithTimeout(ctx, 5*time.Second)
-			r, e := nativeRoutes(q, c.NDMC)
-			stop()
-			if e != nil {
-				log.Print("Route: не прочитаны списки")
-				return
-			}
-			snap = r
-			snapTime = time.Now()
-		}
-		if !eligible(snap, d, c.AutoGroup, c.NativeTunnel) {
-			return
-		}
-		if probe(ctx, direct, "https://"+d+"/", false) {
-			return
-		}
-		if !probe(ctx, via, "https://"+d+"/", false) {
-			return
-		}
-		lock, le := lockNativeLists(c.Runtime)
-		if le != nil {
-			return
-		}
-		q, stop := context.WithTimeout(ctx, 10*time.Second)
-		added, e := appendDomain(q, c.NDMC, c.AutoGroup, c.NativeTunnel, d)
-		stop()
-		lock.Close()
-		if e != nil {
-			log.Print("Route: ", e)
-			return
-		}
-		if !added {
-			return
-		}
-		snapTime = time.Time{}
-		log.Printf("Domains: %s -> %s", d, c.AutoGroup)
 	}
 	for {
 		select {
@@ -386,12 +359,6 @@ func run(c configuration) error {
 			return nil
 		case <-healthTick.C:
 			healthCheck()
-		case <-domainTick.C:
-			select {
-			case d := <-domains:
-				domainCheck(d)
-			default:
-			}
 		case r := <-requests:
 			select {
 			case <-r.gone:
@@ -517,6 +484,11 @@ func main() {
 			fmt.Println(s)
 			return
 		}
+		// A busy or unreadable daemon lock is not proof of a stopped process.
+		if waitStopped(c, 0) != nil {
+			e = errors.New("VWARD: состояние неизвестно, управление не отвечает")
+			break
+		}
 		if e = os.MkdirAll(filepath.Dir(c.Log), 0755); e != nil {
 			break
 		}
@@ -542,11 +514,15 @@ func main() {
 	case "stop", "status", "countries", "country", "next":
 		s, er := request(c, strings.Join(os.Args[1:], " "))
 		if er != nil {
-			if cmd == "status" || (cmd == "stop" && waitStopped(c, 0) == nil) {
+			if (cmd == "status" || cmd == "stop") && waitStopped(c, 0) == nil {
 				fmt.Println("VWARD не запущен")
 				return
 			}
-			e = er
+			if cmd == "status" {
+				e = errors.New("VWARD: состояние неизвестно, управление не отвечает")
+			} else {
+				e = er
+			}
 		} else {
 			if cmd == "stop" {
 				e = waitStopped(c, 6*time.Second)

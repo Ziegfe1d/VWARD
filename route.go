@@ -28,7 +28,7 @@ func parseRoutes(config string) routeSnapshot {
 		r.Excludes[k] = g.Excludes
 		r.Count[k] = len(g.Includes) + len(g.Excludes)
 		r.Target[k] = g.Target
-		r.References[k] = g.References
+		r.References[k] = g.References || g.RouteControls
 	}
 	return r
 }
