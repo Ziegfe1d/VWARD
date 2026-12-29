@@ -50,13 +50,13 @@ done
 metadata=$(awk '
  BEGIN{RS="";FS="\n"}
  {
-  p=a=s=""; pn=an=sn=0
+  p=a=s=""; pn=an=sn=tracked=0
   for(i=1;i<=NF;i++) {
-   if($i~/^Package: /){p=substr($i,10);pn++}
+   if($i~/^Package: /){p=substr($i,10);pn++;if(p=="libc"||p=="opkg")tracked=1}
    if($i~/^Architecture: /){a=substr($i,15);an++}
    if($i~/^Status: /){s=substr($i,9);sn++}
   }
-  if(p=="libc"||p=="opkg"){
+  if(tracked){
    if(pn!=1||an>1||sn!=1||s!~/^[a-z-]+ [a-z-]+ installed$/||seen[p]++)bad=1
    if(a!=""&&a!~/^[A-Za-z0-9._-]+$/)bad=1
    arch[p]=a

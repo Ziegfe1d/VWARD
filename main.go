@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.9"
+const version = "1.0.10"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -341,7 +341,7 @@ func run(c configuration) error {
 			}
 			return
 		}
-		ok := p.alive() && probe(ctx, via, c.HealthURL, true)
+		ok := p.alive() && probe(ctx, via, c.HealthURL, true) && p.alive()
 		if ok {
 			if !healthy {
 				log.Printf("VPN: доступен %s", current)
@@ -354,9 +354,20 @@ func run(c configuration) error {
 		}
 	}
 	for {
+		// An exited child invalidates cached VPN readiness immediately,
+		// independently of the periodic remote health check. Keep retry
+		// bounded by the existing health ticker to avoid a crash loop.
+		var childDone <-chan error
+		if p.cmd != nil {
+			childDone = p.done
+		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-childDone:
+			p.cmd = nil
+			healthy = false
+			invalidateVPN()
 		case <-healthTick.C:
 			healthCheck()
 		case r := <-requests:
@@ -372,6 +383,12 @@ func run(c configuration) error {
 			}
 			switch a[0] {
 			case "status":
+				// A queued status and child exit may be selected in either
+				// order. Never report healthy after a completed child wait.
+				if healthy && !p.alive() {
+					healthy = false
+					invalidateVPN()
+				}
 				r.reply <- fmt.Sprintf("VWARD %s | страна=%s | сервер=%s | VPN=%t", version, c.Country, current, healthy)
 			case "countries":
 				r.reply <- countryList(nodes)

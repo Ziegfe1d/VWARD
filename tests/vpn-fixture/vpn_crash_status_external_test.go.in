@@ -1,0 +1,170 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestAuditCrashStatus(t *testing.T) {
+	dir := t.TempDir()
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sub" {
+			fmt.Fprint(w, "vless://11111111-1111-1111-1111-111111111111@first.invalid:443#FI%20One\nvless://11111111-1111-1111-1111-111111111111@second.invalid:443#FI%20Two")
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer tlsSrv.Close()
+	cert := filepath.Join(dir, "cert")
+	os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw}), 0600)
+	t.Setenv("SSL_CERT_FILE", cert)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" || r.Host != strings.TrimPrefix(tlsSrv.URL, "https://") {
+			w.WriteHeader(403)
+			return
+		}
+		upstream, e := net.DialTimeout("tcp", r.Host, time.Second)
+		if e != nil {
+			w.WriteHeader(502)
+			return
+		}
+		client, _, e := w.(http.Hijacker).Hijack()
+		if e != nil {
+			upstream.Close()
+			return
+		}
+		fmt.Fprint(client, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go func() { defer upstream.Close(); defer client.Close(); io.Copy(upstream, client) }()
+		io.Copy(client, upstream)
+		client.Close()
+		upstream.Close()
+	}))
+	defer proxy.Close()
+	c := defaults()
+	c.Runtime = dir
+	c.WAN = "lo"
+	c.LAN = "fixture-missing-lan"
+	c.RouterDNS = "127.0.0.1"
+	c.Subscription = tlsSrv.URL + "/sub"
+	c.HealthURL = tlsSrv.URL + "/health"
+	c.CheckSeconds = 5
+	c.DomainSeconds = 1
+	c.ProbePort = proxy.Listener.Addr().(*net.TCPAddr).Port
+	c.Xray = filepath.Join(dir, "fake-xray")
+	c.NDMC = "/nonexistent"
+	if e := os.WriteFile(c.Xray, []byte("#!/bin/sh\necho $$ > "+filepath.Join(dir, "child.pid")+"\nexec sleep 3600\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("VWARD_CONFIG", filepath.Join(dir, "config.json"))
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	t.Setenv("AUDIT_CONTROL_TCP", addr)
+	done := make(chan error, 1)
+	go func() { done <- run(c) }()
+	command := func(s string) (string, error) {
+		x, e := net.DialTimeout("tcp", addr, time.Second)
+		if e != nil {
+			return "", e
+		}
+		defer x.Close()
+		x.SetDeadline(time.Now().Add(time.Second))
+		fmt.Fprintln(x, s)
+		a, e := bufio.NewReader(x).ReadString('\n')
+		return strings.TrimSpace(a), e
+	}
+	defer func() {
+		command("stop")
+		select {
+		case e := <-done:
+			if e != nil {
+				t.Error(e)
+			}
+		case <-time.After(7 * time.Second):
+			t.Error("run stop timeout")
+		}
+	}()
+	var status string
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		status, _ = command("status")
+		if strings.Contains(status, "VPN=true") {
+			break
+		}
+	}
+	if !strings.Contains(status, "VPN=true") {
+		t.Fatalf("fixture did not become healthy: %s", status)
+	}
+	b, e := os.ReadFile(filepath.Join(dir, "child.pid"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var pid int
+	fmt.Sscanf(string(b), "%d", &pid)
+	if pid < 2 {
+		t.Fatal("invalid pid")
+	}
+	if e = syscall.Kill(pid, syscall.SIGKILL); e != nil {
+		t.Fatal(e)
+	}
+	for end := time.Now().Add(time.Second); time.Now().Before(end) && syscall.Kill(pid, 0) != syscall.ESRCH; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if syscall.Kill(pid, 0) != syscall.ESRCH {
+		t.Fatal("child still exists")
+	}
+	status, e = command("status")
+	if e != nil {
+		t.Fatal(e)
+	}
+	fmt.Printf("AFTER_CONFIRMED_CHILD_DEATH pid=%d status=%q\n", pid, status)
+	if strings.Contains(status, "VPN=true") {
+		t.Fatal("false cached healthy status after confirmed Xray exit")
+	}
+	// Same-country recovery is performed once by the existing health ticker,
+	// not an unbounded immediate restart loop.
+	for end := time.Now().Add(13 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		status, _ = command("status")
+		if strings.Contains(status, "VPN=true") && strings.Contains(status, "FI Two") {
+			break
+		}
+	}
+	if !strings.Contains(status, "FI Two") || !strings.Contains(status, "VPN=true") {
+		t.Fatalf("did not recover via second FI node: %s", status)
+	}
+	b, e = os.ReadFile(filepath.Join(dir, "child.pid"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var second int
+	fmt.Sscanf(string(b), "%d", &second)
+	if second <= 1 || second == pid {
+		t.Fatalf("invalid second PID %d", second)
+	}
+	if e = syscall.Kill(second, syscall.SIGKILL); e != nil {
+		t.Fatal(e)
+	}
+	for end := time.Now().Add(time.Second); time.Now().Before(end) && syscall.Kill(second, 0) != syscall.ESRCH; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	status, e = command("status")
+	if e != nil || strings.Contains(status, "VPN=true") || syscall.Kill(second, 0) != syscall.ESRCH {
+		t.Fatalf("second exit not invalidated: %s %v", status, e)
+	}
+	fmt.Printf("SAME_COUNTRY_RECOVERY and SECOND_CRASH pid=%d status=%q\n", second, status)
+	_ = context.Background()
+}

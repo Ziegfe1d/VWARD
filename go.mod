@@ -28,3 +28,5 @@ require (
 	golang.org/x/tools v0.37.0 // indirect
 	gonum.org/v1/gonum v0.16.0 // indirect
 )
+
+replace github.com/AdguardTeam/dnsproxy => ./third_party/dnsproxy

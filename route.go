@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 type routeSnapshot struct {
@@ -83,7 +84,10 @@ func safeGroup(g string) bool {
 	return true
 }
 func nativeCommand(ctx context.Context, ndmc, cmd string) (string, error) {
-	b, e := exec.CommandContext(ctx, ndmc, "-c", cmd).CombinedOutput()
+	command := exec.CommandContext(ctx, ndmc, "-c", cmd)
+	// Bound pipe draining even if a subprocess inherits ndmc’s stdout/stderr.
+	command.WaitDelay = 100 * time.Millisecond
+	b, e := command.CombinedOutput()
 	s := string(b)
 	lower := strings.ToLower(s)
 	if e != nil || strings.Contains(lower, "error:") || strings.Contains(lower, "error[") || strings.Contains(lower, "core::configurator: not found") {

@@ -1,0 +1,95 @@
+--- a/upstream/doh.go
++++ b/upstream/doh.go
+@@ -32,7 +32,7 @@
+ 
+ 	// transportDefaultIdleConnTimeout is the default timeout for idle
+ 	// connections in HTTP transport.
+-	transportDefaultIdleConnTimeout = 5 * time.Minute
++	transportDefaultIdleConnTimeout = 30 * time.Second
+ 
+ 	// dohMaxConnsPerHost controls the maximum number of connections for
+ 	// each host.  Note, that setting it to 1 may cause issues with Go's http
+@@ -177,7 +177,7 @@
+ 	// the case when the connection was closed (due to inactivity for example)
+ 	// AND the server refuses to open a 0-RTT connection.
+ 	for i := 0; isCached && p.shouldRetry(err) && i < 2; i++ {
+-		client, err = p.resetClient(err)
++		client, err = p.resetClient(client, err)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to reset http client: %w", err)
+ 		}
+@@ -187,7 +187,7 @@
+ 
+ 	if err != nil {
+ 		// If the request failed anyway, make sure we don't use this client.
+-		_, resErr := p.resetClient(err)
++		_, resErr := p.resetClient(client, err)
+ 
+ 		return nil, errors.WithDeferred(err, resErr)
+ 	}
+@@ -215,8 +215,8 @@
+ func (p *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
+ 	if isHTTP3(client) {
+ 		return client.Transport.(io.Closer).Close()
+-	} else if p.transportH2 != nil {
+-		p.transportH2.CloseIdleConnections()
++	} else {
++		client.CloseIdleConnections()
+ 	}
+ 
+ 	return nil
+@@ -224,6 +224,16 @@
+ 
+ // exchangeHTTPS logs the request and its result and calls exchangeHTTPSClient.
+ func (p *dnsOverHTTPS) exchangeHTTPS(client *http.Client, req *dns.Msg) (resp *dns.Msg, err error) {
++	// A concurrent failed exchange may retire client while this request is
++	// still active. Close its idle connections again after the request
++	// returns, since HTTP/2 CloseIdleConnections only closes idle streams.
++	defer func() {
++		p.clientMu.Lock()
++		defer p.clientMu.Unlock()
++		if client != p.client && !isHTTP3(client) {
++			client.CloseIdleConnections()
++		}
++	}()
+ 	n := networkTCP
+ 	if isHTTP3(client) {
+ 		n = networkUDP
+@@ -341,10 +351,16 @@
+ // resetClient triggers re-creation of the *http.Client that is used by this
+ // upstream.  This method accepts the error that caused resetting client as
+ // depending on the error we may also reset the QUIC config.
+-func (p *dnsOverHTTPS) resetClient(resetErr error) (client *http.Client, err error) {
++func (p *dnsOverHTTPS) resetClient(failedClient *http.Client, resetErr error) (client *http.Client, err error) {
+ 	p.clientMu.Lock()
+ 	defer p.clientMu.Unlock()
+ 
++	// Another failed H1/H2 exchange may already have retired this client.
++	// Reuse the replacement rather than dropping its healthy pool.
++	if failedClient != nil && !isHTTP3(failedClient) && p.client != nil && p.client != failedClient {
++		return p.client, nil
++	}
++
+ 	if errors.Is(resetErr, quic.Err0RTTRejected) {
+ 		// Reset the TokenStore only if 0-RTT was rejected.
+ 		p.resetQUICConfig()
+@@ -461,12 +477,13 @@
+ 	}
+ 
+ 	transport := &http.Transport{
+-		TLSClientConfig:    tlsConf,
+-		DisableCompression: true,
+-		DialContext:        dialContext,
+-		IdleConnTimeout:    transportDefaultIdleConnTimeout,
+-		MaxConnsPerHost:    dohMaxConnsPerHost,
+-		MaxIdleConns:       dohMaxIdleConns,
++		TLSClientConfig:     tlsConf,
++		DisableCompression:  true,
++		DialContext:         dialContext,
++		IdleConnTimeout:     transportDefaultIdleConnTimeout,
++		TLSHandshakeTimeout: p.timeout,
++		MaxConnsPerHost:     dohMaxConnsPerHost,
++		MaxIdleConns:        dohMaxIdleConns,
+ 		// Since we have a custom DialContext, we need to use this field to make
+ 		// golang http.Client attempt to use HTTP/2. Otherwise, it would only be
+ 		// used when negotiated on the TLS level.

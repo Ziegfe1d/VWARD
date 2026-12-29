@@ -73,9 +73,13 @@ func downloadSubscription(ctx context.Context, link, wan string) ([]node, error)
 	if r.StatusCode != 200 {
 		return nil, errors.New("подписка недоступна")
 	}
-	b, e := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	const maxSubscriptionBytes = 2 << 20
+	b, e := io.ReadAll(io.LimitReader(r.Body, maxSubscriptionBytes+1))
 	if e != nil {
 		return nil, errors.New("ошибка чтения подписки")
+	}
+	if len(b) > maxSubscriptionBytes {
+		return nil, errors.New("подписка превышает допустимый размер")
 	}
 	return parseSubscription(b)
 }

@@ -310,6 +310,27 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 		post := lookupFQDN(next, src.ID)
 		target := lookupFQDN(next, dest.ID)
 		if !usableAuto(post, base, tun) || post.RouteArgs != src.RouteArgs || slices.Contains(post.Includes, d) || target == nil || autoGuarded(target) || target.RouteArgs != dest.RouteArgs || !slices.Contains(target.Includes, d) || overlapsExcluded(target, d) {
+			// Roll back only our own exact removal, when both group routes and
+			// memberships are otherwise unchanged. A competing policy/route/edit
+			// must HOLD, never overwrite the new native state.
+			if usableAuto(post, base, tun) && post.RouteArgs == src.RouteArgs &&
+				!slices.Contains(post.Includes, d) && !overlapsExcluded(post, d) &&
+				slices.Equal(post.Includes, withoutAutoEntry(src.Includes, d)) && slices.Equal(post.Excludes, src.Excludes) &&
+				target != nil && !autoGuarded(target) && target.RouteArgs == dest.RouteArgs &&
+				!slices.Contains(target.Includes, d) && !overlapsExcluded(target, d) &&
+				slices.Equal(target.Includes, withoutAutoEntry(dest.Includes, d)) && slices.Equal(target.Excludes, dest.Excludes) {
+				if rollback := chooseAuto(next, base, tun, d); rollback.dest == dest.ID && rollback.source == "" {
+					restored, re := mutate("object-group fqdn " + post.ID + " include " + d)
+					if re != nil {
+						return "", fmt.Errorf("перенос Auto не подтверждён; восстановление не проверено: %w", re)
+					}
+					g := lookupFQDN(restored, src.ID)
+					if !usableAuto(g, base, tun) || g.RouteArgs != src.RouteArgs || !slices.Contains(g.Includes, d) || overlapsExcluded(g, d) {
+						return "", errors.New("перенос Auto не подтверждён; исходная запись не восстановлена")
+					}
+					return "", errors.New("перенос Auto не подтверждён; исходная запись восстановлена")
+				}
+			}
 			return "", errors.New("перенос Auto не подтверждён")
 		}
 		changed = true
@@ -323,4 +344,8 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 		book.observe(d, now)
 	}
 	return plan.dest, nil
+}
+
+func withoutAutoEntry(entries []string, d string) []string {
+	return slices.DeleteFunc(slices.Clone(entries), func(v string) bool { return v == d })
 }

@@ -440,6 +440,9 @@ func adsConfigLines(raw string) ([]string, error) {
 		}
 		top := line[0] != ' ' && line[0] != '\t'
 		if top {
+			if dnsScope {
+				return nil, errors.New("незавершённый раздел dns-proxy")
+			}
 			dnsScope = len(a) == 1 && a[0] == "dns-proxy"
 			switch a[0] {
 			case "dns-proxy", "interface", "system", "ip", "object-group", "user", "hostname":
@@ -452,7 +455,7 @@ func adsConfigLines(raw string) ([]string, error) {
 	if e := scan.Err(); e != nil {
 		return nil, e
 	}
-	if !framed || !recognized {
+	if !framed || !recognized || dnsScope {
 		return nil, errors.New("ответ не похож на running-config")
 	}
 	return out, nil

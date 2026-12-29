@@ -21,11 +21,15 @@
       "vward_1_0_8_endian_candidate_bytes": 11403479,
       "vward_1_0_8_endian_candidate_sha256": "94f5e9d661bcd5778ef38d5faca1d5c2e442ffa2f7016bd0dbc7f2bc4df3fd57",
       "url": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-mips32le.zip",
-      "physical_status": "1.0.9 candidate; not yet physically tested",
+      "physical_status": "1.0.10 candidate; not yet physically tested",
       "vward_1_0_9_sha256": "724c8c962ea7b141b365cee1f8dd6b154d3d7d0c4aedc85fbaec3afbc66da4f6",
       "archive_1_0_9_sha256": "55cec0ed7d2fae782909587b77b42d050308ea59b20867146549106b4c26afdd",
       "archive_1_0_9_bytes": 15166566,
-      "archive_1_0_9_parts": 3
+      "archive_1_0_9_parts": 3,
+      "vward_1_0_10_sha256": "f92aac983dd164e404261745455acf68d9561743b72caf37913699bb44f763dc",
+      "archive_1_0_10_sha256": "c093de5baa6d36ebbe8d6ec07b70c39ed2608bd474f36cb96e2d52264734d42e",
+      "archive_1_0_10_bytes": 15170437,
+      "archive_1_0_10_parts": 3
     },
     {
       "id": "mips-softfloat",
@@ -43,11 +47,15 @@
       "vward_1_0_8_endian_candidate_bytes": 11403479,
       "vward_1_0_8_endian_candidate_sha256": "109b6304a7edbed9f0586e3a7667d72d07b8045c3df88f4a14153a81695cfa6c",
       "url": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-mips32.zip",
-      "physical_status": "1.0.9 candidate; not yet physically tested",
+      "physical_status": "1.0.10 candidate; not yet physically tested",
       "vward_1_0_9_sha256": "248eb1663b5ee69b35eb27d7e86dcf019a91350d4439ae6b10e34fe97fa87400",
       "archive_1_0_9_sha256": "46935bb17ec7a175834a7bea39900fedb398289c8739f1d733ec8fd86aba59f8",
       "archive_1_0_9_bytes": 15430216,
-      "archive_1_0_9_parts": 3
+      "archive_1_0_9_parts": 3,
+      "vward_1_0_10_sha256": "dbf450b174f55f4955d6164ec92bac15b83c4b57d07f1ae1ab883c7c3c3ebb9d",
+      "archive_1_0_10_sha256": "0848cca760ab396b5ef25e13079d1e38cc2bbdbbc233f9c046c623cdd4952c67",
+      "archive_1_0_10_bytes": 15434195,
+      "archive_1_0_10_parts": 3
     },
     {
       "id": "arm64",
@@ -65,11 +73,15 @@
       "vward_1_0_8_endian_candidate_bytes": 9699512,
       "vward_1_0_8_endian_candidate_sha256": "83dd4cf8eb019507d8eb05942b37848766aab451a78ebb183cf49060d99d88e8",
       "url": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-arm64-v8a.zip",
-      "physical_status": "1.0.9 candidate; not yet physically tested",
+      "physical_status": "1.0.10 candidate; not yet physically tested",
       "vward_1_0_9_sha256": "3bca5eb468fad5a372ddec4fc084bd218e8d66415db90df7e3c70f1186468e95",
       "archive_1_0_9_sha256": "778ca1cdd4522837b5e665eaa8b52b422f59599f9368a1e6431c36ba90b28f3f",
       "archive_1_0_9_bytes": 16475115,
-      "archive_1_0_9_parts": 3
+      "archive_1_0_9_parts": 3,
+      "vward_1_0_10_sha256": "d8e652b55d2234bafd7a1e80f1ff9794b94f9aa700fbaafaa71ef773562c13f5",
+      "archive_1_0_10_sha256": "4e3eb675932a8bd4bd32d72e5d634d8463271ad1df9c1c622c41900b13d45168",
+      "archive_1_0_10_bytes": 16479128,
+      "archive_1_0_10_parts": 3
     }
   ]
 }
