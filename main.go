@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.14"
+const version = "1.0.15"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -282,28 +282,75 @@ func run(c configuration) error {
 		}
 	}()
 	var vpnGeneration atomic.Uint64
-	workerDone := make(chan struct{})
-	nodes, e := downloadSubscription(ctx, c.Subscription, c.WAN)
-	if e != nil {
-		log.Print("VPN: ", e)
+	var nodes, selected []node
+	// Only network I/O runs off the state-owning OS thread. At most one
+	// subscription/health check is pending; rotations cancel it, and its
+	// generation must still match before its result can change VPN state.
+	type networkResult struct {
+		generation   uint64
+		subscription bool
+		nodes        []node
+		err          error
+		ok           bool
 	}
-	var selected []node
+	results := make(chan networkResult, 1)
+	var pending context.CancelFunc
+	var workerDone chan struct{}
 	var p process
 	defer p.stop()
 	cur := -1
 	healthy := false
-	invalidateVPN := func() { vpnGeneration.Store((vpnGeneration.Load() &^ 1) + 2) }
+	invalidateVPN := func() {
+		vpnGeneration.Store((vpnGeneration.Load() &^ 1) + 2)
+		if pending != nil {
+			pending()
+		}
+	}
 	current := "нет"
 	proxy := fmt.Sprintf("http://127.0.0.1:%d", c.ProbePort)
 	direct := httpClient(c.WAN, "", 5*time.Second)
 	via := httpClient("", proxy, 5*time.Second)
 	// Routing probes, snapshot reads and bounded cleanup never block health or CLI.
 	autoConfig := c
-	go func() {
-		defer close(workerDone)
-		autoDomainLoop(domainCtx, autoConfig, book, domains.ch, vpnGeneration.Load, direct, via, domains.dequeued)
+	startAutoWorker := func() {
+		workerDone = make(chan struct{})
+		go func(done chan struct{}) {
+			defer close(done)
+			autoDomainLoop(domainCtx, autoConfig, book, domains.ch, vpnGeneration.Load, direct, via, domains.dequeued)
+		}(workerDone)
+	}
+	defer func() {
+		domainCancel()
+		<-captureDone
+		if workerDone != nil {
+			<-workerDone
+		}
+		book.flush(time.Now(), true, true)
 	}()
-	defer func() { domainCancel(); <-captureDone; <-workerDone; book.flush(time.Now(), true, true) }()
+	defer func() {
+		if pending != nil {
+			pending()
+			<-results
+		}
+	}()
+	startNetworkCheck := func(subscription bool) {
+		if pending != nil {
+			return
+		}
+		checkCtx, stop := context.WithCancel(ctx)
+		pending = stop
+		generation := vpnGeneration.Load()
+		link, wan, healthURL := c.Subscription, c.WAN, c.HealthURL
+		go func() {
+			r := networkResult{generation: generation, subscription: subscription}
+			if subscription {
+				r.nodes, r.err = downloadSubscription(checkCtx, link, wan)
+			} else {
+				r.ok = probe(checkCtx, via, healthURL, true)
+			}
+			results <- r
+		}()
+	}
 	applyCountry := func() {
 		invalidateVPN()
 		selected = countryNodes(nodes, c.Country)
@@ -312,7 +359,6 @@ func run(c configuration) error {
 		healthy = false
 		p.stop()
 	}
-	applyCountry()
 	next := func() {
 		invalidateVPN()
 		healthy = false
@@ -331,30 +377,25 @@ func run(c configuration) error {
 		}
 		log.Printf("VPN: %s, %s", c.Country, current)
 	}
-	next()
-	healthTick := time.NewTicker(time.Duration(c.CheckSeconds) * time.Second)
+	initial := true
+	startNetworkCheck(true)
+	healthInterval := time.Duration(c.CheckSeconds) * time.Second
+	healthTick := time.NewTicker(healthInterval)
 	defer healthTick.Stop()
 	healthCheck := func() {
-		if len(selected) == 0 {
-			if n, e := downloadSubscription(ctx, c.Subscription, c.WAN); e == nil {
-				nodes = n
-				selected = countryNodes(nodes, c.Country)
-				cur = -1
-				next()
-			}
+		if pending != nil {
 			return
 		}
-		ok := p.alive() && probe(ctx, via, c.HealthURL, true) && p.alive()
-		if ok {
-			if !healthy {
-				log.Printf("VPN: доступен %s", current)
-			}
-			healthy = true
-			vpnGeneration.Store(vpnGeneration.Load() | 1)
-		} else {
+		if len(selected) == 0 {
+			startNetworkCheck(true)
+			return
+		}
+		if !p.alive() {
 			log.Printf("VPN: смена сервера %s", current)
 			next()
+			return
 		}
+		startNetworkCheck(false)
 	}
 	for {
 		// An exited child invalidates cached VPN readiness immediately,
@@ -373,7 +414,54 @@ func run(c configuration) error {
 			invalidateVPN()
 		case <-healthTick.C:
 			healthCheck()
+		case result := <-results:
+			pending()
+			pending = nil
+			if ctx.Err() != nil {
+				return nil
+			}
+			if result.generation != vpnGeneration.Load() {
+				// The old check may have finished at the same instant as a
+				// rotation/cancel. Its success or failure belongs to the old
+				// process, not the current server.
+				continue
+			}
+			if initial {
+				initial = false
+				if result.err != nil {
+					log.Print("VPN: ", result.err)
+				}
+				nodes = result.nodes
+				startAutoWorker()
+				applyCountry()
+				next()
+				// Preserve the original first-check delay after initial launch.
+				healthTick.Reset(healthInterval)
+				continue
+			}
+			if result.subscription {
+				if result.err == nil {
+					nodes = result.nodes
+					selected = countryNodes(nodes, c.Country)
+					cur = -1
+					next()
+				}
+				continue
+			}
+			if result.ok && p.alive() {
+				if !healthy {
+					log.Printf("VPN: доступен %s", current)
+				}
+				healthy = true
+				vpnGeneration.Store(vpnGeneration.Load() | 1)
+			} else {
+				log.Printf("VPN: смена сервера %s", current)
+				next()
+			}
 		case r := <-requests:
+			if ctx.Err() != nil {
+				return nil
+			}
 			select {
 			case <-r.gone:
 				continue
@@ -394,13 +482,25 @@ func run(c configuration) error {
 				}
 				r.reply <- fmt.Sprintf("VWARD %s | страна=%s | сервер=%s | VPN=%t", version, c.Country, current, healthy)
 			case "countries":
+				if len(nodes) == 0 && pending != nil {
+					r.reply <- "Подписка загружается"
+					continue
+				}
 				r.reply <- countryList(nodes)
 			case "next":
+				if len(selected) == 0 && pending != nil {
+					r.reply <- "Подписка загружается"
+					continue
+				}
 				next()
 				r.reply <- "Сервер: " + current
 			case "country":
 				if len(a) != 2 {
 					r.reply <- "Укажите код страны"
+					continue
+				}
+				if len(nodes) == 0 && pending != nil {
+					r.reply <- "Подписка загружается"
 					continue
 				}
 				country := strings.ToUpper(a[1])
@@ -478,7 +578,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ads | uninstall | restore | version")
+		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ads | tunnel check | uninstall | restore | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -511,6 +611,8 @@ func main() {
 		os.Exit(1)
 	}
 	switch cmd {
+	case "tunnel":
+		e = tunnelCheckCLI(c, os.Args[2:])
 	case "uninstall":
 		e = retireCLI(c, os.Args[2:])
 	case "restore":
@@ -532,6 +634,10 @@ func main() {
 		// A busy or unreadable daemon lock is not proof of a stopped process.
 		if waitStopped(c, 0) != nil {
 			e = errors.New("VWARD: состояние неизвестно, управление не отвечает")
+			break
+		}
+		if check := readTunnelCheck(c); check.conflict != "" {
+			e = errors.New("Конфликт туннеля; запуск отменён: " + check.conflict)
 			break
 		}
 		if e = os.MkdirAll(filepath.Dir(c.Log), 0755); e != nil {

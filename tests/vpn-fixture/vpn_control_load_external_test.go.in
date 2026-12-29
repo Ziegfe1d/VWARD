@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func auditFDCount() int { a, _ := os.ReadDir("/proc/self/fd"); return len(a) }
+func TestAuditControlLoadSoak(t *testing.T) {
+	s := os.Getenv("AUDIT_CONTROL_LOAD_SECONDS")
+	if s == "" {
+		t.Skip("optional load: set AUDIT_CONTROL_LOAD_SECONDS")
+	}
+	sec, e := strconv.Atoi(s)
+	if e != nil || sec < 15 || sec > 1800 {
+		t.Fatal("bad duration")
+	}
+	var calls, active, peak, failures, canceled atomic.Int32
+	entered := make(chan struct{})
+	f := auditNetworkRun(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sub" {
+			close(entered)
+			select {
+			case <-time.After(time.Second):
+				fmt.Fprint(w, auditThreeNodes)
+			case <-r.Context().Done():
+			}
+			return
+		}
+		if r.URL.Path != "/health" {
+			w.WriteHeader(404)
+			return
+		}
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := peak.Load(); n > old; old = peak.Load() {
+			if peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		k := calls.Add(1) % 4
+		delay := time.Duration(0)
+		code := 204
+		switch k {
+		case 1:
+			delay = 1800 * time.Millisecond
+		case 2:
+			delay = 2200 * time.Millisecond
+			code = 503
+		case 3:
+			delay = 6 * time.Second
+			code = 503
+		}
+		select {
+		case <-r.Context().Done():
+			canceled.Add(1)
+			return
+		case <-time.After(delay):
+		}
+		if code != 204 {
+			failures.Add(1)
+		}
+		w.WriteHeader(code)
+	})
+	auditWaitEvent(t, entered, "subscription request")
+	beforeFD, beforeG := auditFDCount(), runtime.NumGoroutine()
+	var beforeMem runtime.MemStats
+	runtime.ReadMemStats(&beforeMem)
+	ctx, stop := context.WithTimeout(context.Background(), time.Duration(sec)*time.Second)
+	defer stop()
+	const workers = 4
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var timings []time.Duration
+	var bad atomic.Int32
+	var peakFD, peakG atomic.Int32
+	peakFD.Store(int32(beforeFD))
+	peakG.Store(int32(beforeG))
+	bump := func(v *atomic.Int32, n int32) {
+		for old := v.Load(); n > old; old = v.Load() {
+			if v.CompareAndSwap(old, n) {
+				break
+			}
+		}
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]time.Duration, 0, sec*25)
+			defer func() { mu.Lock(); timings = append(timings, local...); mu.Unlock() }()
+			i := 0
+			for ctx.Err() == nil {
+				cmd := "status"
+				if i%17 == 0 {
+					cmd = "countries"
+				}
+				i++
+				start := time.Now()
+				res, e := f.command(cmd)
+				local = append(local, time.Since(start))
+				if e != nil || (cmd == "status" && !strings.Contains(res, "VPN=")) || (cmd == "countries" && res != "Подписка загружается" && res != "DE:1 FI:2") {
+					bad.Add(1)
+					if bad.Load() < 4 {
+						t.Logf("unexpected %q: %v %q", cmd, e, res)
+					}
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(40 * time.Millisecond):
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(7 * time.Second)
+		defer tick.Stop()
+		i := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				cmd := "next"
+				if i%3 == 1 {
+					cmd = "country DE"
+				} else if i%3 == 2 {
+					cmd = "country FI"
+				}
+				i++
+				res, e := f.command(cmd)
+				if e != nil || !(strings.HasPrefix(res, "Сервер:") || strings.HasPrefix(res, "Страна:")) {
+					bad.Add(1)
+					t.Logf("rotation %q: %q %v", cmd, res, e)
+				}
+			}
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				bump(&peakFD, int32(auditFDCount()))
+				bump(&peakG, int32(runtime.NumGoroutine()))
+			}
+		}
+	}()
+	wg.Wait()
+	f.stop()
+	time.Sleep(250 * time.Millisecond)
+	runtime.GC()
+	var afterMem runtime.MemStats
+	runtime.ReadMemStats(&afterMem)
+	if len(timings) == 0 {
+		t.Fatal("no samples")
+	}
+	sort.Slice(timings, func(i, j int) bool { return timings[i] < timings[j] })
+	quant := func(p float64) time.Duration { return timings[int(float64(len(timings)-1)*p)] }
+	t.Logf("CONTROL_SOAK_SECONDS=%d STATUS_COUNTRIES_SAMPLES=%d ERRORS=%d P50=%v P95=%v P99=%v MAX=%v HEALTH_CALLS=%d HEALTH_FAILURES=%d HEALTH_CANCELLED=%d PEAK_CONCURRENT_HEALTH=%d", sec, len(timings), bad.Load(), quant(.50), quant(.95), quant(.99), timings[len(timings)-1], calls.Load(), failures.Load(), canceled.Load(), peak.Load())
+	t.Logf("FD_BEFORE/PEAK/AFTER=%d/%d/%d GOROUTINES_BEFORE/PEAK/AFTER=%d/%d/%d HEAP_ALLOC_BEFORE/AFTER=%d/%d", beforeFD, peakFD.Load(), auditFDCount(), beforeG, peakG.Load(), runtime.NumGoroutine(), beforeMem.HeapAlloc, afterMem.HeapAlloc)
+	if bad.Load() != 0 || peak.Load() > 1 || calls.Load() < 2 {
+		t.Errorf("load integrity error: bad=%d peak=%d health calls=%d", bad.Load(), peak.Load(), calls.Load())
+	}
+	if quant(.99) > 500*time.Millisecond {
+		t.Errorf("control p99 unexpectedly high: %v", quant(.99))
+	}
+	if fd := auditFDCount(); fd > beforeFD+10 {
+		t.Errorf("FDs did not settle: before=%d after=%d", beforeFD, fd)
+	}
+}

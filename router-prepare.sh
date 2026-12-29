@@ -112,27 +112,90 @@ member(){ printf '%s\n' "$cfg" | awk -v g="$1" -v d="$2" '$1=="!"{a=0;next} /^[^
 ru=$(target RU_Segment); auto=$(target Auto_Domains)
 [ -z "$ru" ] || [ "$ru" = ISP ] || { echo 'RU_Segment имеет другой маршрут; настройки сохранены без изменений.' >&2; exit 1; }
 [ -z "$auto" ] || [ "$auto" = OpkgTun0 ] || { echo 'Auto_Domains имеет другой маршрут; настройки сохранены без изменений.' >&2; exit 1; }
-# Never finish an existing interface by guesswork: it may be user-owned,
-# or be left half-created by an interrupted initial installation.
+# The native interface ID is reserved by VWARD; do not adopt an unrelated
+# interface with that ID/alias.  Also reject explicit IPv4 conflicts before
+# any native write.  Default routes/AllowedIPs 0/0 are not subnet ownership;
+# actual outbound selection is independently checked by setup's WAN discovery.
+valid_tunnel_network(){ printf '%s\n' "$cfg" | awk '
+  function ipnum(s, a,n,i,r) {
+    n=split(s,a,"."); if(n!=4)return -1
+    r=0; for(i=1;i<=4;i++){if(a[i]!~/^[0-9]+$/||a[i]+0>255)return -1;r=r*256+a[i]}
+    return r
+  }
+  function block(mask, m,b,i) {
+    if(mask~/^\/[0-9]+$/&&substr(mask,2)+0<=32){b=1;for(i=substr(mask,2)+0;i<32;i++)b*=2;return b}
+    m=ipnum(mask); if(m<0)return 0
+    b=4294967296-m; if(b<1)return 0
+    while(b>1&&b%2==0)b/=2
+    if(b!=1)return 0
+    return 4294967296-m
+  }
+  function overlap(s,mask,host, a,n,b,p,lo,hi,i) {
+    if(s=="default")return 0
+    if(index(s,"/")>0){n=split(s,a,"/");if(n!=2||a[2]!~/^[0-9]+$/||a[2]+0>32||ipnum(a[1])<0)return 0;b=1;for(i=a[2]+0;i<32;i++)b*=2;s=a[1]}
+    else{b=block(mask);if(!b){if(!host)return 0;b=1}}
+    p=ipnum(s);if(p<0||b==4294967296)return 0
+    lo=p-(p%b);hi=lo+b-1
+    return lo<=base+3&&hi>=base
+  }
+  # The range parser covers explicit VPN pools and reservations.
+  function pool(s,end,n, a,z) {
+    a=ipnum(s);if(a<0)return 0
+    if(end~/^[0-9]+$/&&end+0>0){z=a+end-1}
+    else if(end==""&&n>0){z=a+n-1}
+    else{z=ipnum(end)}
+    if(z<a||z>4294967295)z=a
+    return a<=base+3&&z>=base
+  }
+  BEGIN{base=ipnum("198.18.0.0"); ownNames["opkgtun0"]=1}
+  function routetarget(pos, i) {
+    i=pos+1; if(index($pos,"/")==0&&block($i)>0)i++
+    if(ipnum($i)>=0)i++
+    return name($i)
+  }
+  function name(s){gsub(/^"|"$/,"",s);return tolower(s)}
+  /^!/ {iface=0;own=0;policy=0;server="";dhcppool=0;next}
+  /^[^[:space:]]/ {
+    iface=($1=="interface"&&NF==2)
+    own=(iface&&$2=="OpkgTun0")
+    policy=($1=="ip"&&$2=="policy"&&NF==3)
+    server=($1~/^(sstp-server|vpn-server|oc-server)$/&&NF==1)?$1:""
+    dhcppool=($1=="ip"&&$2=="dhcp"&&$3=="pool"&&NF==4)
+    if($1=="interface"&&name($2)=="opkgtun0") {if(!own||++count>1)bad=1}
+  }
+  iface&&!own&&$1=="rename"&&name($2)=="opkgtun0" {bad=1}
+  own&&$1=="rename"&&NF==2{ownNames[name($2)]=1}
+  iface&&!own&&$1=="ip"&&($2=="address"||$2=="alias")&&overlap($3,$4,0){bad=1}
+  iface&&!own&&$1=="allow-ips"&&overlap($2,$3,0){bad=1}
+  # SSTP default=10; PPTP has model-dependent default <=64 (5.2 CLI guide).
+  server!=""&&$1=="pool-range"&&pool($2,$3,server=="sstp-server"?10:(server=="vpn-server"?64:1)){bad=1}
+  server!=""&&$1=="static-ip"&&overlap($NF,"",1){bad=1}
+  $1~/^(sstp-server|vpn-server|oc-server)$/&&$2=="pool-range"&&pool($3,$4,$1=="sstp-server"?10:($1=="vpn-server"?64:1)){bad=1}
+  $1~/^(sstp-server|vpn-server|oc-server)$/&&$2=="static-ip"&&overlap($NF,"",1){bad=1}
+  $1~/^(l2tp-server|virtual-ip)$/&&$2=="range"&&pool($3,$4,1){bad=1}
+  $1~/^(l2tp-server|virtual-ip)$/&&$2=="static-ip"&&overlap($NF,"",1){bad=1}
+  dhcppool&&$1=="range"&&pool($2,$3,1){bad=1}
+  $1=="ip"&&$2=="route"&&overlap($3,$4,1){targets[++nroute]=routetarget(3)}
+  policy&&$1=="route"&&overlap($2,$3,1){targets[++nroute]=routetarget(2)}
+  $1=="ip"&&$2=="policy"&&$4=="route"&&overlap($5,$6,1){targets[++nroute]=routetarget(5)}
+  END{for(i=1;i<=nroute;i++)if(!ownNames[targets[i]])bad=1;exit bad+0}' ; }
+if ! valid_tunnel_network; then
+  fail 'Имя или подсеть 198.18.0.0/30 туннеля VWARD конфликтует с существующей настройкой; параметры не изменены.'
+fi
+# Existing exact native shape is accepted for legacy VWARD/retry, not an
+# arbitrary custom interface. Upgrade of already-installed VWARD retains its
+# separate configuration path; no native addresses are rewritten here.
 if has 'interface OpkgTun0'; then
-  if ! printf '%s\n' "$cfg" | awk -v own="$newtun" '
-    $1=="!" {a=0;next} /^[^[:space:]]/ {a=($1=="interface"&&$2=="OpkgTun0"&&NF==2); if(a)count++}
-    a&&$1=="description"&&($2=="VWARD"||$2=="\"VWARD\""){desc=1}
-    a&&$1=="ip"&&$2=="address"&&($3=="198.18.0.1"||$3=="198.18.0.1/30"){defaultip=1;if(($3=="198.18.0.1"&&$4=="255.255.255.252"&&NF==4)||($3=="198.18.0.1/30"&&NF==3))mask=1}
-    a&&$1=="security-level"&&$2=="public"&&NF==2{security=1}
+  if ! printf '%s\n' "$cfg" | awk '
+    /^!/ {a=0;next} /^[^[:space:]]/ {a=($1=="interface"&&$2=="OpkgTun0"&&NF==2); if(a)count++}
+    a&&$1=="description"{desc++;if(NF==2&&($2=="VWARD"||$2=="\"VWARD\""))descok=1}
+    a&&$1=="ip"&&$2=="address"{addr++;if(($3=="198.18.0.1"&&$4=="255.255.255.252"&&NF==4)||($3=="198.18.0.1/30"&&NF==3))ipok=1}
+    a&&$1=="security-level"{sec++;if($2=="public"&&NF==2)secok=1}
     a&&$1=="ip"&&$2=="tcp"&&$3=="adjust-mss"&&$4=="pmtu"&&NF==4{mss=1}
     a&&$1=="up"&&NF==1{up=1}
-    END{exit !(count==1&&(!(own||desc||defaultip)||(desc&&defaultip&&mask&&security&&mss&&up)))}'; then
-    fail 'OpkgTun0 похож на незавершённую штатную настройку VWARD; параметры не изменены.'
-  fi
-  if ! printf '%s\n' "$cfg" | awk '
-    $1=="!" {a=0; next}
-    /^[^[:space:]]/ {a=($1=="interface"&&$2=="OpkgTun0"&&NF==2)}
-    a&&$1=="ip"&&$2=="address"&&$3~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/&&$3!~/^0\.0\.0\.0(\/|$)/ {ok=1}
-    a&&$1=="down" {down=1}
-    END{exit !(ok&&!down)}'; then
-    echo 'OpkgTun0 существует, но IPv4/состояние не подтверждены. Настройки не изменены.' >&2
-    exit 1
+    a&&$1=="down"{down=1}
+    END{exit !(count==1&&desc==1&&descok&&addr==1&&ipok&&sec==1&&secok&&mss&&up&&!down)}'; then
+    fail 'OpkgTun0 уже существует с непроверенной конфигурацией VWARD; чужой интерфейс не используется, параметры не изменены.'
   fi
 fi
 if ! has 'interface OpkgTun0'; then

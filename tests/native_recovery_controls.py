@@ -25,8 +25,8 @@ def run(mode):
   state.write_text(json.dumps(s));before=state.read_bytes()
   def call(e):return subprocess.run(['sh',str(D/'router-prepare.sh')],env=e,capture_output=True,text=True)
   r=call(env);calls=log.read_text().splitlines();result=json.loads(state.read_text())
-  if mode in ('nochange','custom'):assert r.returncode==0 and calls==['show running-config'] and state.read_bytes()==before and not pending.exists(),(mode,r.stdout,r.stderr,calls)
-  elif mode in ('startup-denied','unsaved-foreign','legacy-partial','malformed-journal'):
+  if mode=='nochange':assert r.returncode==0 and calls==['show running-config'] and state.read_bytes()==before and not pending.exists(),(mode,r.stdout,r.stderr,calls)
+  elif mode in ('startup-denied','unsaved-foreign','legacy-partial','malformed-journal','custom'):
    assert r.returncode!=0 and state.read_bytes()==before and not any(x.startswith(('interface OpkgTun0','object-group fqdn','dns-proxy','copy running')) for x in calls),(mode,r.stdout,r.stderr,calls)
   elif mode=='foreign-during-write':assert r.returncode!=0 and result['foreign']=='changed.example' and result['saved']==initial and pending.exists() and 'copy running-config startup-config' not in calls
   elif mode=='startup-denied-allowed':assert r.returncode==0 and 'copy running-config startup-config' in calls and not pending.exists() and result['saved']!=initial

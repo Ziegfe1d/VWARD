@@ -114,8 +114,8 @@ func TestAuditControlLatency(t *testing.T) {
 	s, e := command("status")
 	subLatency := time.Since(start)
 	fmt.Printf("STARTUP_SUBSCRIPTION_STATUS_LATENCY=%s status=%q err=%v\n", subLatency, s, e)
-	if e != nil || subLatency < 2*time.Second {
-		t.Fatalf("expected subscription wait: %v %v", subLatency, e)
+	if e != nil || subLatency >= 500*time.Millisecond || !strings.Contains(s, "сервер=нет | VPN=false") {
+		t.Errorf("startup status must be prompt and not claim a server: %v %s %v", subLatency, s, e)
 	}
 	select {
 	case <-healthEntered:
@@ -126,7 +126,7 @@ func TestAuditControlLatency(t *testing.T) {
 	s, e = command("status")
 	healthLatency := time.Since(start)
 	fmt.Printf("STALLED_HEALTH_STATUS_LATENCY=%s status=%q err=%v\n", healthLatency, s, e)
-	if e != nil || healthLatency < 4*time.Second {
-		t.Fatalf("expected health wait: %v %v", healthLatency, e)
+	if e != nil || healthLatency >= 500*time.Millisecond || !strings.Contains(s, "VPN=false") {
+		t.Errorf("stalled probe status must be prompt and false: %v %s %v", healthLatency, s, e)
 	}
 }

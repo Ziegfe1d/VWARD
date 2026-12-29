@@ -9,7 +9,7 @@ with tempfile.TemporaryDirectory() as td:
  cfg=opt/'etc/vward-v1/config.json';cfg.write_text('{"country":"DE","auto_group":"Auto_Domains"}\n');old=cfg.read_bytes()
  def binary(ver, marker):return f'#!/bin/sh\n# {marker}\ncase "$1" in\nversion) echo "VWARD {ver}";;\nstart) echo started;;\nstatus) echo "VWARD {ver} | страна=DE | сервер=fixture | VPN=true";;\nstop) echo stopped;;\nads) echo resumed;;\nesac\n'
  v=opt/'bin/vward';v.write_text(binary('1.0.2','old'));v.chmod(0o755)
- vnew=pkg/'vward-linux';vnew.write_text(binary('1.0.14','new'));vnew.chmod(0o755)
+ vnew=pkg/'vward-linux';vnew.write_text(binary('1.0.15','new'));vnew.chmod(0o755)
  x=opt/'bin/xray';x.write_bytes(b'unchanged-xray');x.chmod(0o755);(pkg/'xray').write_bytes(x.read_bytes());ino=x.stat().st_ino
  init=opt/'etc/init.d/S95vward1';different=b'#!/bin/sh\nexec /opt/bin/vward "$1"\n';init.write_bytes(different);init.chmod(0o755);(pkg/'S95vward1').write_bytes((D/'S95vward1').read_bytes())
  (pkg/'PACKAGE-ID').write_text('mipsle-softfloat\n');(pkg/'hardware-probe.sh').write_text('#!/bin/sh\necho mipsle-softfloat\n')
@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as td:
  assert (init.read_bytes()==(pkg/'S95vward1').read_bytes())==expect_fixed,(r.stdout,r.stderr)
  assert cfg.read_bytes()==old and x.stat().st_ino==ino
  print('Repeat after interruption:', 'GREEN exact init repaired' if expect_fixed else 'RED success despite old init')
- v.write_text(binary('1.0.14','wrong same version bytes'))
+ v.write_text(binary('1.0.15','wrong same version bytes'))
  r=run();assert r.returncode==0 and (v.read_bytes()==vnew.read_bytes())==expect_fixed
  print('Wrong same-version binary:', 'GREEN repaired exact content' if expect_fixed else 'RED success despite mismatched binary')
  if expect_fixed:

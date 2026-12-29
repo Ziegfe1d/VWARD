@@ -1,0 +1,244 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const auditTransferSize = 100 * 1024
+const auditStallSize = 16 * 1024
+
+type auditTransferResult struct {
+	verdict  string
+	received int64
+	elapsed  time.Duration
+	reason   string
+}
+
+// Deliberately test-only comparator. Real network probe in network.go remains
+// byte-identical. Endpoint checks below are a proposal, not production behavior.
+func auditFullTransfer(ctx context.Context, c *http.Client, link string, wantRange bool, digest [32]byte) (result auditTransferResult) {
+	start := time.Now()
+	defer func() { result.elapsed = time.Since(start) }()
+	result.verdict = "UNKNOWN"
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if e != nil {
+		result.reason = e.Error()
+		return
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	if wantRange {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", auditTransferSize-1))
+	}
+	resp, e := c.Do(req)
+	if e != nil {
+		result.reason = e.Error()
+		return
+	}
+	defer resp.Body.Close()
+	wantCode := http.StatusOK
+	if wantRange {
+		wantCode = http.StatusPartialContent
+	}
+	if resp.StatusCode != wantCode {
+		result.reason = fmt.Sprintf("unexpected HTTP %d", resp.StatusCode)
+		return
+	}
+	if enc := resp.Header.Get("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
+		result.reason = "unexpected content encoding"
+		return
+	}
+	if resp.Uncompressed {
+		result.reason = "unexpected decompression"
+		return
+	}
+	if wantRange && resp.Header.Get("Content-Range") != fmt.Sprintf("bytes 0-%d/%d", auditTransferSize-1, 2*auditTransferSize) {
+		result.reason = "unexpected content range"
+		return
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != auditTransferSize {
+		result.reason = "unexpected content length"
+		return
+	}
+	h := sha256.New()
+	n, e := io.CopyBuffer(h, io.LimitReader(resp.Body, auditTransferSize+1), make([]byte, 4096))
+	result.received = n
+	if e != nil {
+		result.verdict = "INCOMPLETE"
+		result.reason = e.Error()
+		return
+	}
+	if n < auditTransferSize {
+		result.verdict = "INCOMPLETE"
+		result.reason = "short body"
+		return
+	}
+	if n > auditTransferSize {
+		result.reason = "oversized body"
+		return
+	}
+	if !bytes.Equal(h.Sum(nil), digest[:]) {
+		result.reason = "digest mismatch"
+		return
+	}
+	result.verdict = "PASS"
+	return
+}
+
+func TestAuditStatusProbeFalseHealthy16KiB(t *testing.T) {
+	payload := make([]byte, auditTransferSize)
+	if _, e := rand.Read(payload); e != nil {
+		t.Fatal(e)
+	}
+	digest := sha256.Sum256(payload)
+	var requests, throughProxy atomic.Int32
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Cache-Control", "no-store")
+		switch r.URL.Path {
+		case "/tiny":
+			w.WriteHeader(204)
+		case "/complete":
+			w.Header().Set("Content-Length", fmt.Sprint(auditTransferSize))
+			w.Write(payload)
+		case "/truncated":
+			w.Header().Set("Content-Length", fmt.Sprint(auditTransferSize))
+			w.Write(payload[:auditStallSize])
+			w.(http.Flusher).Flush()
+		case "/stalled":
+			w.Header().Set("Content-Length", fmt.Sprint(auditTransferSize))
+			w.Write(payload[:auditStallSize])
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		case "/chunk-short":
+			w.Write(payload[:auditStallSize])
+			w.(http.Flusher).Flush()
+		case "/oversized":
+			w.Write(payload)
+			w.(http.Flusher).Flush()
+			w.Write([]byte{1})
+		case "/compressed":
+			w.Header().Set("Content-Encoding", "gzip")
+			g := gzip.NewWriter(w)
+			g.Write(make([]byte, auditTransferSize))
+			g.Close()
+		case "/range-ok", "/wrong-range":
+			if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", auditTransferSize-1) {
+				w.WriteHeader(400)
+				return
+			}
+			rg := fmt.Sprintf("bytes 0-%d/%d", auditTransferSize-1, 2*auditTransferSize)
+			if r.URL.Path == "/wrong-range" {
+				rg = fmt.Sprintf("bytes 1-%d/%d", auditTransferSize, 2*auditTransferSize)
+			}
+			w.Header().Set("Content-Range", rg)
+			w.Header().Set("Content-Length", fmt.Sprint(auditTransferSize))
+			w.WriteHeader(206)
+			w.Write(payload)
+		case "/wrong-digest":
+			changed := append([]byte(nil), payload...)
+			changed[len(changed)-1] ^= 1
+			w.Header().Set("Content-Length", fmt.Sprint(auditTransferSize))
+			w.Write(changed)
+		case "/bad-status":
+			w.WriteHeader(503)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer tlsSrv.Close()
+	cert := filepath.Join(t.TempDir(), "cert.pem")
+	if e := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw}), 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("SSL_CERT_FILE", cert)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" || r.Host != strings.TrimPrefix(tlsSrv.URL, "https://") {
+			w.WriteHeader(403)
+			return
+		}
+		throughProxy.Add(1)
+		backend, e := net.DialTimeout("tcp", r.Host, time.Second)
+		if e != nil {
+			w.WriteHeader(502)
+			return
+		}
+		client, _, e := w.(http.Hijacker).Hijack()
+		if e != nil {
+			backend.Close()
+			return
+		}
+		fmt.Fprint(client, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go func() { defer backend.Close(); defer client.Close(); io.Copy(backend, client) }()
+		io.Copy(client, backend)
+		client.Close()
+		backend.Close()
+	}))
+	defer proxy.Close()
+	// Use the exact VWARD transport and current production probe function.
+	via := httpClient("", proxy.URL, 2*time.Second)
+	for _, tc := range []struct {
+		path       string
+		wantStatus bool
+		wantFull   string
+		wantBytes  int64
+		rangeMode  bool
+		skipStatus bool
+	}{
+		{"/tiny", true, "UNKNOWN", 0, false, false},
+		{"/complete", true, "PASS", auditTransferSize, false, false},
+		{"/truncated", true, "INCOMPLETE", auditStallSize, false, false},
+		{"/stalled", true, "INCOMPLETE", auditStallSize, false, false},
+		{"/chunk-short", true, "INCOMPLETE", auditStallSize, false, false},
+		{"/oversized", true, "UNKNOWN", auditTransferSize + 1, false, false},
+		{"/compressed", true, "UNKNOWN", 0, false, false},
+		{"/range-ok", false, "PASS", auditTransferSize, true, true},
+		{"/wrong-range", false, "UNKNOWN", 0, true, true},
+		{"/wrong-digest", true, "UNKNOWN", auditTransferSize, false, false},
+		{"/bad-status", false, "UNKNOWN", 0, false, false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			old := false
+			oldElapsed := time.Duration(0)
+			if !tc.skipStatus {
+				start := time.Now()
+				old = probe(context.Background(), via, tlsSrv.URL+tc.path, true)
+				oldElapsed = time.Since(start)
+				if old != tc.wantStatus {
+					t.Errorf("status-only result=%v want=%v", old, tc.wantStatus)
+				}
+			}
+			r := auditFullTransfer(context.Background(), via, tlsSrv.URL+tc.path, tc.rangeMode, digest)
+			t.Logf("PATH=%s STATUS_ONLY=%v STATUS_SKIPPED=%v STATUS_TIME=%v FULL=%s BYTES=%d FULL_TIME=%v REASON=%q", tc.path, old, tc.skipStatus, oldElapsed, r.verdict, r.received, r.elapsed, r.reason)
+			if r.verdict != tc.wantFull || r.received != tc.wantBytes {
+				t.Errorf("full result %s/%d want %s/%d", r.verdict, r.received, tc.wantFull, tc.wantBytes)
+			}
+			if tc.path == "/stalled" && r.elapsed < 1500*time.Millisecond {
+				t.Errorf("stalled read did not wait for bounded body timeout: %v", r.elapsed)
+			}
+		})
+	}
+	t.Logf("TLS_REQUESTS=%d CONNECT_PROXY_REQUESTS=%d", requests.Load(), throughProxy.Load())
+	if requests.Load() != 20 || throughProxy.Load() != 20 {
+		t.Error("unexpected proxy/request counts")
+	}
+}

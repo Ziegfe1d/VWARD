@@ -40,16 +40,25 @@ func usableAuto(g *fqdnList, base, tun string) bool {
 	if g == nil || !safeGroup(g.ID) || autoNumber(g.ID, base) == 0 || autoGuarded(g) || !strings.EqualFold(g.Target, tun) || !strings.EqualFold(g.RouteArgs, tun+" auto") {
 		return false
 	}
-	if len(g.Includes)+len(g.Excludes) > nativeListLimit {
+	n := len(g.Includes) + len(g.Excludes)
+	if n > nativeListLimit {
 		return false
 	}
-	// Duplicate or unknown entries are not safe to delete. Native parser rejects malformed rows.
-	seen := map[string]bool{}
-	for _, d := range append(append([]string{}, g.Includes...), g.Excludes...) {
-		if seen[d] {
+	if n < 2 {
+		return true
+	}
+	// Preserve exact duplicate detection across include/exclude and native
+	// serialization order, but use a fixed-size stack copy instead of two
+	// allocated slices and a growing map. Never mutate the readback snapshot.
+	var members [nativeListLimit]string
+	copy(members[:], g.Includes)
+	copy(members[len(g.Includes):], g.Excludes)
+	entries := members[:n]
+	slices.Sort(entries)
+	for i := 1; i < n; i++ {
+		if entries[i-1] == entries[i] {
 			return false
 		}
-		seen[d] = true
 	}
 	return true
 }
@@ -65,11 +74,8 @@ type autoChoice struct {
 	fallback     bool
 }
 
-func chooseAuto(m map[string]*fqdnList, base, tun, d string) autoChoice {
-	if !autoHost(d) || !safeGroup(base) || !safeGroup(tun) {
-		return autoChoice{}
-	}
-	svc := serviceHost(d)
+// Keep service policy selection shared by preflight and final verification.
+func autoServiceTarget(m map[string]*fqdnList, svc, tun, d string) (*fqdnList, bool) {
 	var target *fqdnList
 	matches := 0
 	protected := false
@@ -86,11 +92,22 @@ func chooseAuto(m map[string]*fqdnList, base, tun, d string) autoChoice {
 			target = g
 		}
 		if protected {
-			return autoChoice{}
+			return nil, true
 		}
 		if matches != 1 || target == nil || len(target.Includes)+len(target.Excludes) >= nativeListLimit && !slices.Contains(target.Includes, d) {
 			target = nil
 		}
+	}
+	return target, false
+}
+
+func chooseAuto(m map[string]*fqdnList, base, tun, d string) autoChoice {
+	if !autoHost(d) || !safeGroup(base) || !safeGroup(tun) {
+		return autoChoice{}
+	}
+	target, protected := autoServiceTarget(m, serviceHost(d), tun, d)
+	if protected {
+		return autoChoice{}
 	}
 	source := ""
 	for _, g := range m {
@@ -357,6 +374,13 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 		changed = true
 		m = next
 	}
+	// Native UI changes do not share domains.lock. The final readback must
+	// confirm global membership and exclusion safety, not just the destination.
+	// On a competing change, HOLD: do not persist or grant automatic ownership;
+	// no compensating write is safe without native compare-and-swap.
+	if !autoFinalConfirmed(m, plan, tun, d) {
+		return "", errors.New("конфликт FQDN после изменения; runtime не подтверждён, сохранение отменено")
+	}
 	if e = save(); e != nil {
 		return "", fmt.Errorf("изменения runtime, сохранение не подтверждено: %w", e)
 	}
@@ -372,4 +396,36 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 
 func withoutAutoEntry(entries []string, d string) []string {
 	return slices.DeleteFunc(slices.Clone(entries), func(v string) bool { return v == d })
+}
+
+// autoFinalConfirmed accepts one exact destination entry; any additional
+// ancestor, descendant or equal FQDN, including a non-routed user list,
+// remains a competing policy just as in chooseAuto's admission checks.
+func autoFinalConfirmed(m map[string]*fqdnList, plan autoChoice, tun, d string) bool {
+	target, protected := autoServiceTarget(m, serviceHost(d), tun, d)
+	if protected || plan.fallback && target != nil || !plan.fallback && (target == nil || target.ID != plan.dest) {
+		return false
+	}
+	count := 0
+	for _, g := range m {
+		if overlapsExcluded(g, d) {
+			return false
+		}
+		for _, v := range g.Includes {
+			if !covers(d, v) && !covers(v, d) {
+				continue
+			}
+			if _, ip := nativeItemPrefix(v); ip {
+				continue
+			}
+			if g.ID != plan.dest || d != v || autoGuarded(g) || !strings.EqualFold(g.Target, tun) || len(g.Includes)+len(g.Excludes) > nativeListLimit {
+				return false
+			}
+			count++
+			if count > 1 {
+				return false
+			}
+		}
+	}
+	return count == 1
 }

@@ -66,7 +66,8 @@ func parseSubscription(body []byte) ([]node, error) {
 			continue
 		}
 		n := node{Name: u.Fragment, Country: country(u.Fragment), Host: u.Hostname(), ID: u.User.Username(), Port: p, Q: u.Query()}
-		if _, e = xrayConfig(n, "opkgtun0", "eth3", 17801); e == nil {
+		// Validate the same configuration tree, but serialize only the selected server.
+		if _, e = xrayConfigObject(n, "opkgtun0", "eth3", 17801); e == nil {
 			out = append(out, n)
 		}
 	}
@@ -123,6 +124,16 @@ func xrayPlaintextAllowed(host string) bool {
 }
 
 func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
+	cfg, err := xrayConfigObject(n, tun, wan, port)
+	if err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// The tree consists only of JSON-safe primitive values and maps, including
+// extra decoded by encoding/json. Validation is shared by import and launch.
+func xrayConfigObject(n node, tun, wan string, port int) (map[string]any, error) {
 	q := n.Q
 	typ := q.Get("type")
 	if typ == "" || typ == "raw" {
@@ -229,5 +240,5 @@ func xrayConfig(n node, tun, wan string, port int) ([]byte, error) {
 	}
 	in := []any{map[string]any{"tag": "tun", "port": 0, "protocol": "tun", "settings": map[string]any{"name": tun, "mtu": 1400}}, map[string]any{"tag": "probe", "listen": "127.0.0.1", "port": port, "protocol": "http", "settings": map[string]any{}}}
 	out := map[string]any{"tag": "vpn", "protocol": "vless", "settings": settings, "streamSettings": stream}
-	return json.MarshalIndent(map[string]any{"log": map[string]any{"loglevel": "warning"}, "inbounds": in, "outbounds": []any{out}}, "", "  ")
+	return map[string]any{"log": map[string]any{"loglevel": "warning"}, "inbounds": in, "outbounds": []any{out}}, nil
 }
