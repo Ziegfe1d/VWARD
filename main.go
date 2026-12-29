@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.17"
+const version = "1.0.18"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
@@ -582,7 +582,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ip status/sync | ads | tunnel check | uninstall | restore | version")
+		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ip status/sync/release | ads | tunnel check | uninstall | restore | version")
 		return
 	}
 	cmd := os.Args[1]

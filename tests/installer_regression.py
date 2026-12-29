@@ -28,11 +28,11 @@ for mode in ('absent','false','true','late'):
   fake=root/'bin/vward';counter=p/'counter';counter.write_text('0')
   fake.write_text('''#!/bin/sh
 case "$1" in
- version) echo "VWARD 1.0.17";;
+ version) echo "VWARD 1.0.18";;
  start) echo "Запуск инициирован";;
  status)
   c=$(cat "$COUNTER"); c=$((c+1)); echo "$c" > "$COUNTER"
-  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.17 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.17 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.17 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.17 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
+  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.18 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.18 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.18 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.18 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
 esac
 exit 0
 ''');fake.chmod(0o755)

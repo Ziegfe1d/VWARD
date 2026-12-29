@@ -87,7 +87,12 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 	// It is read-only and restricted to the same one-minute preview window.
 	var snapshot autoPreviewCache
 	var ipTick ipCategoryCadence
-	var ipCache ipCategoryCache
+	var catalog catalogCache
+	type catalogDone struct {
+		result catalogRefreshResult
+		err    error
+	}
+	var catalogJob chan catalogDone
 	preview := func(ctx context.Context) (map[string]*fqdnList, error) {
 		return snapshot.read(ctx, call, time.Now())
 	}
@@ -119,21 +124,36 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 				if refresh.Swap(false) {
 					ipTick.changed(now)
 				}
-				if ipTick.due(now) {
-					q, stop := context.WithTimeout(ctx, 90*time.Second)
-					r, e := runIPCategory(c, q, via, func(ctx context.Context) (ipCategoryFeed, error) { return ipCache.get(ctx, via) }, func() bool { return ctx.Err() == nil && vpnGeneration() == token })
-					stop()
-					if e != nil {
-						log.Print("IP categories: ", e)
-						if e.Error() == "списки заняты" {
+				// A single transient refresh job keeps network downloads outside
+				// the DNS/auto-domain worker and the native writer lock.
+				if catalogJob != nil {
+					select {
+					case done := <-catalogJob:
+						catalogJob = nil
+						if done.err != nil {
+							log.Print("Catalog: ", done.err)
+						}
+						if done.result.changed {
+							for _, line := range done.result.lines {
+								log.Print(line)
+							}
+							snapshot = autoPreviewCache{}
+						}
+						if done.result.more {
 							ipTick.changed(time.Now())
 						}
-					} else if r.active || r.removed > 0 {
-						log.Print(r.String())
+					default:
 					}
-					if ctx.Err() != nil || vpnGeneration() != token {
-						continue
-					}
+				}
+				if catalogJob == nil && ipTick.due(now) {
+					job := make(chan catalogDone, 1)
+					catalogJob = job
+					go func(token uint64) {
+						q, stop := context.WithTimeout(ctx, 150*time.Second)
+						defer stop()
+						r, e := runSelectiveCatalog(q, c, via, &catalog, func() bool { return q.Err() == nil && vpnGeneration() == token }, true, true, true)
+						job <- catalogDone{r, e}
+					}(token)
 				}
 			}
 			// Invalid names and recent duplicates are cheap to discard. Do not
@@ -193,7 +213,7 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 				log.Print("Route: ", e)
 			} else if dest != "" {
 				snapshot.store(lastRead, lastReadAt)
-				if refresh != nil && telegramDomain(d) {
+				if refresh != nil && serviceHost(d) != "" {
 					ipTick.changed(time.Now())
 				}
 				processing := time.Since(started)

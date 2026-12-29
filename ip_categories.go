@@ -35,8 +35,9 @@ var ipCategoryForbidden = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("240.0.0.0/4"),
 }
 
-func validIPCategoryPrefix(p netip.Prefix) bool {
-	if !p.IsValid() || !p.Addr().Is4() || p != p.Masked() || p.Bits() < 16 || !p.Addr().IsGlobalUnicast() {
+func validIPCategoryPrefix(p netip.Prefix) bool { return validCatalogPrefix(p, 16) }
+func validCatalogPrefix(p netip.Prefix, minBits int) bool {
+	if !p.IsValid() || !p.Addr().Is4() || p != p.Masked() || p.Bits() < minBits || !p.Addr().IsGlobalUnicast() {
 		return false
 	}
 	for _, q := range ipCategoryForbidden {
@@ -120,13 +121,12 @@ type ipCategorySnapshot struct {
 	groups    map[string]*fqdnList
 }
 
-func telegramDomain(d string) bool { return serviceHost(d) == "telegram" }
-func telegramDomainOverlap(d string) bool {
-	if telegramDomain(d) {
+func catalogDomainOverlap(d, svc string) bool {
+	if serviceHost(d) == svc {
 		return true
 	}
 	for _, s := range serviceDomains {
-		if s.name == "telegram" {
+		if s.name == svc {
 			for _, root := range strings.Fields(s.roots) {
 				if covers(root, d) {
 					return true
@@ -137,6 +137,9 @@ func telegramDomainOverlap(d string) bool {
 	return false
 }
 func parseIPCategorySnapshot(raw string, c configuration) (ipCategorySnapshot, error) {
+	return parseIPCategorySnapshotFor(raw, c, "telegram")
+}
+func parseIPCategorySnapshotFor(raw string, c configuration, svc string) (ipCategorySnapshot, error) {
 	var s ipCategorySnapshot
 	if !safeGroup(c.NativeTunnel) || c.Tunnel == "" {
 		return s, errors.New("неподтверждённый туннель")
@@ -162,15 +165,15 @@ func parseIPCategorySnapshot(raw string, c configuration) (ipCategorySnapshot, e
 	for _, g := range m {
 		matched, overlap := false, false
 		for _, d := range g.Includes {
-			if telegramDomain(d) {
+			if serviceHost(d) == svc {
 				matched = true
 			}
-			if telegramDomainOverlap(d) {
+			if catalogDomainOverlap(d, svc) {
 				overlap = true
 			}
 		}
 		for _, d := range g.Excludes {
-			if telegramDomainOverlap(d) {
+			if catalogDomainOverlap(d, svc) {
 				blocked = true
 			}
 		}
@@ -193,7 +196,10 @@ func parseIPCategorySnapshot(raw string, c configuration) (ipCategorySnapshot, e
 		}
 	}
 	if blocked || active && other {
-		return s, errors.New("смешанные маршруты/исключения Telegram; IP-категория не изменена")
+		return s, fmt.Errorf("смешанные маршруты/исключения %s; IP-категория не изменена", svc)
+	}
+	if svc != "telegram" && svc != "__none" && active && catalogTarget(m, c, svc) == nil {
+		return s, errors.New("неоднозначный профиль сервиса; IP сохранены")
 	}
 	s.active = active
 	own := 0
@@ -292,6 +298,10 @@ type ipCategoryState struct {
 }
 
 func readIPCategoryState(path, tun string) (ipCategoryState, error) {
+	return readCatalogIPState(path, tun, "telegram")
+}
+func readCatalogIPState(path, tun, svc string) (ipCategoryState, error) {
+	bounds := catalogIPBounds(svc)
 	s := ipCategoryState{Schema: 1, Tunnel: tun}
 	st, e := os.Lstat(path)
 	if os.IsNotExist(e) {
@@ -327,17 +337,27 @@ func readIPCategoryState(path, tun string) (ipCategoryState, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
-	if e = dec.Decode(&s); e != nil || s.Schema != 1 || s.Tunnel != tun || len(s.Owned) > ipCategoryLimit {
+	if e = dec.Decode(&s); e != nil || s.Schema != 1 || s.Tunnel != tun || len(s.Owned) > bounds.limit {
 		return s, errors.New("неверный журнал IP-категорий")
 	}
 	if dec.Decode(new(any)) != io.EOF {
 		return s, errors.New("неверный хвост журнала IP-категорий")
 	}
 	seen := map[netip.Prefix]bool{}
+	var total uint64
 	for _, v := range s.Owned {
 		p, e := netip.ParsePrefix(v)
-		if e != nil || !validIPCategoryPrefix(p) || p.String() != v || seen[p] {
+		if e != nil || !validCatalogPrefix(p, bounds.minBits) || p.String() != v || seen[p] {
 			return s, errors.New("неверная запись владения IP-маршрутом")
+		}
+		for q := range seen {
+			if p.Overlaps(q) {
+				return s, errors.New("пересекающееся владение IP-маршрутами")
+			}
+		}
+		total += uint64(1) << uint(32-p.Bits())
+		if total > bounds.total {
+			return s, errors.New("превышен объём владения IP-маршрутами")
 		}
 		seen[p] = true
 	}
@@ -376,24 +396,32 @@ func writeIPCategoryState(path string, s ipCategoryState) error {
 }
 
 type ipCategoryResult struct {
-	active                              bool
+	active, more                        bool
+	service                             string
 	added, removed, external, owned, v6 int
 }
 
 func (r ipCategoryResult) String() string {
-	if !r.active {
-		return fmt.Sprintf("IP Telegram: active=false removed=%d owned=%d; внешние маршруты сохранены", r.removed, r.owned)
+	name := r.service
+	if name == "" || name == "telegram" {
+		name = "Telegram"
 	}
-	return fmt.Sprintf("IP Telegram: active=%t added=%d removed=%d external=%d owned=%d IPv6_unsupported=%d", r.active, r.added, r.removed, r.external, r.owned, r.v6)
+	if !r.active {
+		return fmt.Sprintf("IP %s: active=false removed=%d owned=%d; внешние маршруты сохранены", name, r.removed, r.owned)
+	}
+	return fmt.Sprintf("IP %s: active=%t added=%d removed=%d external=%d owned=%d IPv6_unsupported=%d more=%t", name, r.active, r.added, r.removed, r.external, r.owned, r.v6, r.more)
 }
 func readIPCategorySnapshot(ctx context.Context, c configuration, call ndmCall) (ipCategorySnapshot, error) {
+	return readIPCategorySnapshotFor(ctx, c, call, "telegram")
+}
+func readIPCategorySnapshotFor(ctx context.Context, c configuration, call ndmCall, svc string) (ipCategorySnapshot, error) {
 	q, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	raw, e := call(q, "show running-config")
 	if e != nil {
 		return ipCategorySnapshot{}, e
 	}
-	return parseIPCategorySnapshot(raw, c)
+	return parseIPCategorySnapshotFor(raw, c, svc)
 }
 func categoryExact(s ipCategorySnapshot, p netip.Prefix) (string, error) {
 	var row string
@@ -443,9 +471,13 @@ func withoutCategoryRow(lines []string, row string) []string {
 	return out
 }
 func syncIPCategory(ctx context.Context, c configuration, path string, call ndmCall, fetch func(context.Context) (ipCategoryFeed, error), permit func() bool, local []netip.Prefix) (ipCategoryResult, error) {
-	var r ipCategoryResult
+	return syncIPCategoryFor(ctx, c, path, call, fetch, permit, local, "telegram", nil)
+}
+func syncIPCategoryFor(ctx context.Context, c configuration, path string, call ndmCall, fetch func(context.Context) (ipCategoryFeed, error), permit func() bool, local []netip.Prefix, svc string, others []netip.Prefix) (ipCategoryResult, error) {
+	r := ipCategoryResult{service: svc}
+	bounds := catalogIPBounds(svc)
 	allowed := func() bool { return ctx.Err() == nil && permit != nil && permit() }
-	s, e := readIPCategoryState(path, c.NativeTunnel)
+	s, e := readCatalogIPState(path, c.NativeTunnel, svc)
 	if e != nil {
 		return r, e
 	}
@@ -455,26 +487,44 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 	if !allowed() {
 		return r, errors.New("VPN/состояние изменилось")
 	}
-	before, e := readIPCategorySnapshot(ctx, c, call)
+	before, e := readIPCategorySnapshotFor(ctx, c, call, svc)
 	if e != nil {
 		return r, e
 	}
 	r.active = before.active
 	var feed ipCategoryFeed
 	if before.active {
+		if fetch == nil {
+			return r, errors.New("источник не подготовлен")
+		}
 		feed, e = fetch(ctx)
 		if e != nil {
 			return r, e
 		}
-		if len(feed.v4) < 3 || len(feed.v4) > ipCategoryLimit {
+		if len(feed.v4) < bounds.minCount || len(feed.v4) > bounds.limit {
 			return r, errors.New("неподтверждённый IP-список")
 		}
 		r.v6 = feed.v6
 	}
 	desired := map[netip.Prefix]bool{}
+	var total uint64
 	for _, p := range feed.v4 {
-		if !validIPCategoryPrefix(p) || desired[p] {
+		if !validCatalogPrefix(p, bounds.minBits) || desired[p] {
 			return r, errors.New("неверный IP-список")
+		}
+		for q := range desired {
+			if p.Overlaps(q) {
+				return r, errors.New("пересекающиеся IP источника")
+			}
+		}
+		for _, q := range others {
+			if p.Overlaps(q) {
+				return r, errors.New("IP принадлежит другой категории")
+			}
+		}
+		total += uint64(1) << uint(32-p.Bits())
+		if total > bounds.total {
+			return r, errors.New("слишком широкий IP-список")
 		}
 		desired[p] = true
 	}
@@ -482,6 +532,11 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 	var add, remove []netip.Prefix
 	for _, v := range s.Owned {
 		p, _ := netip.ParsePrefix(v)
+		for _, q := range others {
+			if p.Overlaps(q) {
+				return r, errors.New("владение IP пересекается с другой категорией")
+			}
+		}
 		row, err := categoryExact(before, p)
 		if err != nil {
 			return r, err
@@ -512,6 +567,29 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 			r.external++
 		}
 	}
+	// Bound startup/config writes; continuation uses the existing worker.
+	if svc != "telegram" {
+		var ownedTotal uint64
+		for p := range owned {
+			ownedTotal += uint64(1) << uint(32-p.Bits())
+		}
+		for _, p := range add {
+			ownedTotal += uint64(1) << uint(32-p.Bits())
+		}
+		if len(owned)+len(add) > bounds.limit || ownedTotal > bounds.total {
+			return r, errors.New("недостаточно места для безопасной замены IP-маршрутов")
+		}
+		const maxBatch = 10
+		if len(add)+len(remove) > maxBatch {
+			r.more = true
+			if len(add) >= maxBatch {
+				add = add[:maxBatch]
+				remove = nil
+			} else {
+				remove = remove[:maxBatch-len(add)]
+			}
+		}
+	}
 	if len(add)+len(remove) == 0 {
 		r.owned = len(owned)
 		if len(owned) != len(s.Owned) {
@@ -525,7 +603,7 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 	if !allowed() {
 		return r, errors.New("VPN/состояние изменилось")
 	}
-	fresh, e := readIPCategorySnapshot(ctx, c, call)
+	fresh, e := readIPCategorySnapshotFor(ctx, c, call, svc)
 	if e != nil || !slices.Equal(before.lines, fresh.lines) {
 		return r, errors.New("конфигурация изменилась до записи")
 	}
@@ -553,7 +631,7 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 		if _, err = call(q, line); err != nil {
 			return err
 		}
-		post, err := readIPCategorySnapshot(ctx, c, call)
+		post, err := readIPCategorySnapshotFor(ctx, c, call, svc)
 		if err != nil {
 			return err
 		}
@@ -588,7 +666,7 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 			return r, e
 		}
 	}
-	fresh, e = readIPCategorySnapshot(ctx, c, call)
+	fresh, e = readIPCategorySnapshotFor(ctx, c, call, svc)
 	if e != nil || !slices.Equal(before.lines, fresh.lines) || !allowed() {
 		return r, errors.New("конфигурация/VPN изменились перед сохранением; журнал сохранён")
 	}
@@ -597,7 +675,7 @@ func syncIPCategory(ctx context.Context, c configuration, path string, call ndmC
 	if _, e = call(q, "system configuration save"); e != nil {
 		return r, e
 	}
-	saved, e := readIPCategorySnapshot(ctx, c, call)
+	saved, e := readIPCategorySnapshotFor(ctx, c, call, svc)
 	if e != nil || !slices.Equal(before.lines, saved.lines) {
 		return r, errors.New("конфигурация изменилась после сохранения; владение не подтверждено")
 	}
@@ -640,25 +718,6 @@ func categoryLocalPrefixes() ([]netip.Prefix, error) {
 	}
 	return out, nil
 }
-func runIPCategory(c configuration, ctx context.Context, client *http.Client, fetch func(context.Context) (ipCategoryFeed, error), permit func() bool) (ipCategoryResult, error) {
-	var r ipCategoryResult
-	lock, e := lockNativeLists(c.Runtime)
-	if e != nil {
-		return r, e
-	}
-	defer lock.Close()
-	if e = retirementGuard(); e != nil {
-		return r, e
-	}
-	local, e := categoryLocalPrefixes()
-	if e != nil {
-		return r, errors.New("локальные IP-адреса не подтверждены")
-	}
-	if fetch == nil {
-		fetch = func(ctx context.Context) (ipCategoryFeed, error) { return fetchTelegramIPCategory(ctx, client) }
-	}
-	return syncIPCategory(ctx, c, filepath.Join(filepath.Dir(configPath()), "ip-owned.json"), func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }, fetch, permit, local)
-}
 
 // Reuses the existing auto worker tick. No extra goroutine, ticker, cron or
 // network calls for ordinary DNS events. The feed cache is ephemeral only.
@@ -682,48 +741,46 @@ func (t *ipCategoryCadence) changed(now time.Time) {
 	}
 }
 
-type ipCategoryCache struct {
-	at   time.Time
-	feed ipCategoryFeed
-}
-
-func (c *ipCategoryCache) get(ctx context.Context, client *http.Client) (ipCategoryFeed, error) {
-	now := time.Now()
-	if !c.at.IsZero() && now.Sub(c.at) >= 0 && now.Sub(c.at) < 24*time.Hour {
-		return c.feed, nil
+func catalogCLIRefresh(c configuration, ip, domains bool) error {
+	ctx, stop := context.WithTimeout(context.Background(), 150*time.Second)
+	defer stop()
+	status, e := request(c, "status")
+	healthy := e == nil && strings.HasSuffix(status, "VPN=true")
+	client := httpClient("", fmt.Sprintf("http://127.0.0.1:%d", c.ProbePort), 5*time.Second)
+	var cache catalogCache
+	permit := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !healthy {
+			return true
+		}
+		v, e := request(c, "status")
+		return e == nil && v == status
 	}
-	f, e := fetchTelegramIPCategory(ctx, client)
-	if e == nil {
-		c.feed = f
-		c.at = now
+	r, e := runSelectiveCatalog(ctx, c, client, &cache, permit, ip, domains, healthy)
+	for _, line := range r.lines {
+		fmt.Println(line)
 	}
-	return f, e
+	if r.more {
+		fmt.Println("Обновление ограничено одной безопасной серией; продолжение при следующей проверке")
+		_, _ = request(c, "ip-refresh")
+	}
+	if e == nil && domains && !r.changed {
+		fmt.Println("Доменные списки: нет безопасных новых записей")
+	}
+	return e
 }
 func ipCategoryCLI(c configuration, args []string) error {
-	if len(args) != 1 || !slices.Contains([]string{"status", "sync", "release"}, args[0]) {
-		return errors.New("vward ip status | sync | release")
+	if len(args) == 1 && args[0] == "sync" {
+		return catalogCLIRefresh(c, true, false)
+	}
+	if len(args) < 1 || len(args) > 2 || (args[0] != "status" && args[0] != "release") || len(args) == 2 && args[0] != "release" {
+		return errors.New("vward ip status | sync | release [service]")
 	}
 	ctx, stop := context.WithTimeout(context.Background(), 90*time.Second)
 	defer stop()
-	path := filepath.Join(filepath.Dir(configPath()), "ip-owned.json")
-	if args[0] == "sync" {
-		status, e := request(c, "status")
-		healthy := e == nil && strings.HasSuffix(status, "VPN=true")
-		client := httpClient("", fmt.Sprintf("http://127.0.0.1:%d", c.ProbePort), 5*time.Second)
-		// If VPN is unavailable, an explicit sync may still remove only
-		// owned routes of a now inactive category. Never add in that state.
-		fetch := func(ctx context.Context) (ipCategoryFeed, error) {
-			if !healthy {
-				return ipCategoryFeed{}, errors.New("VPN не подтверждён; активная IP-категория сохранена")
-			}
-			return fetchTelegramIPCategory(ctx, client)
-		}
-		r, e := runIPCategory(c, ctx, client, fetch, func() bool { return ctx.Err() == nil })
-		if e == nil {
-			fmt.Println(r.String())
-		}
-		return e
-	}
+	dir := filepath.Dir(configPath())
 	lock, e := lockNativeLists(c.Runtime)
 	if e != nil {
 		return e
@@ -732,36 +789,62 @@ func ipCategoryCLI(c configuration, args []string) error {
 	if e = retirementGuard(); e != nil {
 		return e
 	}
-	s, e := readIPCategoryState(path, c.NativeTunnel)
-	if e != nil {
-		return e
-	}
 	if args[0] == "release" {
+		svc := "telegram"
+		if len(args) == 2 {
+			svc = args[1]
+		}
+		if !slices.ContainsFunc(ipCatalogSpecs, func(s ipCatalogSpec) bool { return s.name == svc }) {
+			return errors.New("неизвестная IP-категория")
+		}
+		path := ipCatalogStatePath(dir, svc)
+		s, e := readCatalogIPState(path, c.NativeTunnel, svc)
+		if e != nil {
+			return e
+		}
 		if !s.Pending {
 			return errors.New("нет незавершённой операции; владение сохранено")
 		}
-		// Explicit recovery: abandon uncertain ownership, never remove router routes.
 		if e = writeIPCategoryState(path, ipCategoryState{Schema: 1, Tunnel: c.NativeTunnel}); e != nil {
 			return e
 		}
 		fmt.Println("Журнал IP освобождён; все маршруты Keenetic сохранены как внешние")
 		return nil
 	}
-	snap, e := readIPCategorySnapshot(ctx, c, func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) })
+	call := func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }
+	raw, _, e := readCatalogRaw(ctx, c, call)
 	if e != nil {
 		return e
 	}
-	count := 0
-	for _, str := range s.Owned {
-		p, _ := netip.ParsePrefix(str)
-		row, e := categoryExact(snap, p)
+	var errs []error
+	for _, spec := range ipCatalogSpecs {
+		s, e := readCatalogIPState(ipCatalogStatePath(dir, spec.name), c.NativeTunnel, spec.name)
 		if e != nil {
-			return e
+			errs = append(errs, fmt.Errorf("%s: %w", spec.name, e))
+			continue
 		}
-		if row != "" {
-			count++
+		snap, e := parseIPCategorySnapshotFor(raw, c, spec.name)
+		if e != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", spec.name, e))
+			continue
+		}
+		count := 0
+		valid := true
+		for _, str := range s.Owned {
+			p, _ := netip.ParsePrefix(str)
+			row, e := categoryExact(snap, p)
+			if e != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", spec.name, e))
+				valid = false
+				break
+			}
+			if row != "" {
+				count++
+			}
+		}
+		if valid {
+			fmt.Printf("IP %s: active=%t owned=%d pending=%t; внешние маршруты не удаляются; IPv6 не настроен\n", spec.name, snap.active, count, s.Pending)
 		}
 	}
-	fmt.Printf("IP Telegram: active=%t owned=%d pending=%t; внешние маршруты не удаляются; IPv6 не настроен\n", snap.active, count, s.Pending)
-	return nil
+	return errors.Join(errs...)
 }

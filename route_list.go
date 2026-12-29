@@ -18,7 +18,7 @@ import (
 )
 
 const nativeListLimit = 300
-const listsHelp = "domains list | show ID | create ID NAME [vpn|isp|none] | rename ID NAME | route ID vpn|isp|none | add ID ITEM | remove ID ITEM | exclude ID ITEM | unexclude ID ITEM | move FROM TO ITEM | edit ID OLD NEW | clear ID | delete ID"
+const listsHelp = "domains sync | list | show ID | create ID NAME [vpn|isp|none] | rename ID NAME | route ID vpn|isp|none | add ID ITEM | remove ID ITEM | exclude ID ITEM | unexclude ID ITEM | move FROM TO ITEM | edit ID OLD NEW | clear ID | delete ID"
 
 type fqdnList struct {
 	ID, Description, Target, RouteArgs string
@@ -873,6 +873,9 @@ func manualTouchesAuto(cmd, base string) bool {
 	return false
 }
 func domainsCLI(c configuration, args []string) error {
+	if len(args) == 1 && args[0] == "sync" {
+		return catalogCLIRefresh(c, false, true)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	lock, e := lockNativeLists(c.Runtime)
