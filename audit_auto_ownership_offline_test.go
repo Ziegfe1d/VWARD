@@ -266,7 +266,7 @@ func TestOfflineStalePreviewCannotDropReceipt(t *testing.T) {
 		t.Fatal(e)
 	}
 	// Preview can be cached for a minute, predating the confirmed write.
-	_, e = autoDomainStep(context.Background(), f.command, "Auto_Domains", "OpkgTun0", d, b, func() bool { return true }, func(context.Context, string) bool { return true }, func() (io.Closer, error) { return testAutoLock{}, nil }, func(context.Context, string) (string, error) { return stale, nil })
+	_, e = autoDomainStep(context.Background(), f.command, "Auto_Domains", "OpkgTun0", d, b, func() bool { return true }, func(context.Context, string) bool { return true }, func() (io.Closer, error) { return testAutoLock{}, nil }, func(context.Context) (map[string]*fqdnList, error) { return parseNativeLists(stale) })
 	if e != nil {
 		t.Fatal(e)
 	}

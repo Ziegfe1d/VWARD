@@ -297,7 +297,7 @@ func TestAutoStaleMovePreviewCannotBecomeUnprobedAdd(t *testing.T) {
 	old := autoFixture()
 	old.groups["Auto_Domains"].Includes = []string{"www.youtube.com"}
 	actual := autoFixture()
-	_, e := autoDomainStep(context.Background(), actual.command, "Auto_Domains", "OpkgTun0", "www.youtube.com", nil, func() bool { return true }, func(context.Context, string) bool { t.Fatal("preview was exact migration"); return false }, func() (io.Closer, error) { return testAutoLock{}, nil }, old.command)
+	_, e := autoDomainStep(context.Background(), actual.command, "Auto_Domains", "OpkgTun0", "www.youtube.com", nil, func() bool { return true }, func(context.Context, string) bool { t.Fatal("preview was exact migration"); return false }, func() (io.Closer, error) { return testAutoLock{}, nil }, func(ctx context.Context) (map[string]*fqdnList, error) { return readNativeLists(ctx, old.command) })
 	if e != nil || len(actual.commands) != 1 || hasEntry(actual, "domain-list7", "www.youtube.com") {
 		t.Fatalf("stale move preview became an unprobed add: %v %v", actual.commands, e)
 	}

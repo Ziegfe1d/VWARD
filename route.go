@@ -34,20 +34,30 @@ func parseRoutes(config string) routeSnapshot {
 	return r
 }
 func validHost(h string) bool {
-	if len(h) > 253 || !strings.Contains(h, ".") {
+	return strings.IndexByte(h, '.') >= 0 && validDNSLabels(h)
+}
+
+// Validate ASCII DNS labels without allocating a temporary slice of labels.
+// The caller retains its existing normalization and single-label policy.
+func validDNSLabels(h string) bool {
+	if len(h) == 0 || len(h) > 253 {
 		return false
 	}
-	for _, l := range strings.Split(h, ".") {
-		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
-			return false
-		}
-		for _, c := range l {
-			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+	start := 0
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c == '.' {
+			if i == start || i-start > 63 || h[start] == '-' || h[i-1] == '-' {
 				return false
 			}
+			start = i + 1
+			continue
+		}
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
 		}
 	}
-	return true
+	return start < len(h) && len(h)-start <= 63 && h[start] != '-' && h[len(h)-1] != '-'
 }
 func covers(d, s string) bool { return d == s || strings.HasSuffix(d, "."+s) }
 func eligible(r routeSnapshot, d, auto, tun string) bool {

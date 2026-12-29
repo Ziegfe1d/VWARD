@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -31,16 +30,16 @@ func publishDNSHost(d string, out chan<- string, observe func(string), enqueue .
 	default:
 	}
 }
-func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), preview ...ndmCall) (string, error) {
+func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), preview ...nativeListReader) (string, error) {
 	if !autoHost(d) || !permit() {
 		return "", nil
 	}
 	q, stop := context.WithTimeout(ctx, 5*time.Second)
-	reader := call
+	reader := func(ctx context.Context) (map[string]*fqdnList, error) { return readNativeLists(ctx, call) }
 	if len(preview) > 0 && preview[0] != nil {
 		reader = preview[0]
 	}
-	m, e := readNativeLists(q, reader)
+	m, e := reader(q)
 	stop()
 	if e != nil {
 		return "", e
@@ -83,27 +82,11 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 		return time.Time{}
 	}
 	call := func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }
-	var snapshot string
-	var snapshotAt time.Time
-	// Preserve previous one-minute preliminary cache; authoritative mutation
-	// always reads the real router again under domains.lock.
-	preview := func(ctx context.Context, cmd string) (string, error) {
-		if cmd != "show running-config" {
-			return "", errors.New("неверная команда предпросмотра")
-		}
-		if snapshot != "" && time.Since(snapshotAt) < time.Minute {
-			return snapshot, nil
-		}
-		data, e := call(ctx, cmd)
-		if e == nil {
-			if _, e = parseNativeLists(data); e == nil {
-				snapshot, snapshotAt = data, time.Now()
-			}
-		}
-		if e != nil {
-			snapshot = ""
-		}
-		return data, e
+	// The cached data is parsed list metadata, never a full config string.
+	// It is read-only and restricted to the same one-minute preview window.
+	var snapshot autoPreviewCache
+	preview := func(ctx context.Context) (map[string]*fqdnList, error) {
+		return snapshot.read(ctx, call, time.Now())
 	}
 	for {
 		select {
@@ -178,10 +161,10 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 			started := time.Now()
 			dest, e := autoDomainStep(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) { return lockNativeLists(c.Runtime) }, preview)
 			if e != nil {
-				snapshot = ""
+				snapshot = autoPreviewCache{}
 				log.Print("Route: ", e)
 			} else if dest != "" {
-				snapshot, snapshotAt = lastRead, lastReadAt
+				snapshot.store(lastRead, lastReadAt)
 				processing := time.Since(started)
 				// One existing success log line; record queue versus actual
 				// probe/read/write/save latency without any extra I/O.
@@ -193,6 +176,37 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 			}
 		}
 	}
+}
+
+type nativeListReader func(context.Context) (map[string]*fqdnList, error)
+
+// Only the auto worker owns this cache. Neither preview nor chooseAuto
+// can mutate its groups. No authoritative writer reads it.
+type autoPreviewCache struct {
+	lists map[string]*fqdnList
+	at    time.Time
+}
+
+func (s *autoPreviewCache) read(ctx context.Context, call ndmCall, now time.Time) (map[string]*fqdnList, error) {
+	if s.lists != nil && now.Sub(s.at) >= 0 && now.Sub(s.at) < time.Minute {
+		return s.lists, nil
+	}
+	m, e := readNativeLists(ctx, call)
+	if e != nil {
+		*s = autoPreviewCache{}
+		return nil, e
+	}
+	// Anchor to the start of this read (conservatively no extra TTL).
+	s.lists, s.at = m, now
+	return m, nil
+}
+func (s *autoPreviewCache) store(raw string, at time.Time) {
+	m, e := parseNativeLists(raw)
+	if e != nil || at.IsZero() {
+		*s = autoPreviewCache{}
+		return
+	}
+	s.lists, s.at = m, at
 }
 
 // autoProbeQueue admits at most one pending item per domain. It adds no

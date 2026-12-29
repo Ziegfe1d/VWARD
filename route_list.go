@@ -28,27 +28,35 @@ type fqdnList struct {
 type ndmCall func(context.Context, string) (string, error)
 
 func normalizeListItem(s string) (string, error) {
-	if p, e := netip.ParsePrefix(s); e == nil {
-		return p.Masked().String(), nil
+	// Only actual IP/CIDR candidates need netip parsing. Ordinary DNS
+	// labels need no temporary parser error or split-slice allocation.
+	if strings.IndexByte(s, '/') >= 0 {
+		if p, e := netip.ParsePrefix(s); e == nil {
+			return p.Masked().String(), nil
+		}
 	}
-	if ip, e := netip.ParseAddr(s); e == nil && ip.Zone() == "" {
-		return ip.String(), nil
+	if possibleIPLiteral(s) {
+		if ip, e := netip.ParseAddr(s); e == nil && ip.Zone() == "" {
+			return ip.String(), nil
+		}
 	}
 	s = strings.TrimSuffix(strings.ToLower(s), ".")
-	if len(s) == 0 || len(s) > 253 {
+	if !validDNSLabels(s) {
 		return "", errors.New("неверный домен/IP")
 	}
-	for _, l := range strings.Split(s, ".") {
-		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
-			return "", errors.New("неверный домен/IP")
-		}
-		for _, c := range l {
-			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-				return "", errors.New("неверный домен/IP")
-			}
+	return s, nil
+}
+func possibleIPLiteral(s string) bool {
+	if strings.IndexByte(s, ':') >= 0 {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '.' && (c < '0' || c > '9') {
+			return false
 		}
 	}
-	return s, nil
+	return true
 }
 func labelArgument(s string) (string, error) {
 	if s == "" || len(s) > 240 || strings.ContainsAny(s, "\"\\") {

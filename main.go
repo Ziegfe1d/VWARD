@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.13"
+const version = "1.0.14"
 
 type configuration struct {
 	Subscription  string `json:"subscription"`
