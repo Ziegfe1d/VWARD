@@ -11,20 +11,20 @@ for mode in ('mipsle-softfloat',):
   (source/'hardware-probe.sh').write_bytes(probe); rows=[]
   for ident in IDS:
    pkg=d/ident;pkg.mkdir();(pkg/'PACKAGE-ID').write_text(ident+'\n');(pkg/'install.sh').write_text('#!/bin/sh\necho "$*" > "$MOCK_INSTALLED.args"; cat PACKAGE-ID > "$MOCK_INSTALLED"\n')
-   archive=source/'packages'/f'VWARD_1.0.21-{ident}.tar.gz';
+   archive=source/'packages'/f'VWARD_1.0.22-{ident}.tar.gz';
    with tarfile.open(archive,'w:gz') as f:
     for x in pkg.iterdir():f.add(x,arcname=x.name)
-   b=archive.read_bytes(); archive.unlink(); (source/'packages'/f'VWARD_1.0.21-{ident}.tar.gz.part0').write_bytes(b); rows.append(f'{ident} {sha(b)} {len(b)} 4096 1')
-  manifest=('\n'.join(rows)+'\n').encode(); (source/'packages'/'manifest-1.0.21.tsv').write_bytes(manifest)
-  text=(root/'bootstrap-1.0.21.sh.in').read_text().replace('@PROBE_SHA@',sha(probe)).replace('@MANIFEST_SHA@',sha(manifest)).replace('PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin','PATH='+str(bin)+':/usr/bin:/bin').replace('/opt/',str(opt)+'/').replace('df -Pk /opt','df -Pk '+str(opt))
+   b=archive.read_bytes(); archive.unlink(); (source/'packages'/f'VWARD_1.0.22-{ident}.tar.gz.part0').write_bytes(b); rows.append(f'{ident} {sha(b)} {len(b)} 4096 1')
+  manifest=('\n'.join(rows)+'\n').encode(); (source/'packages'/'manifest-1.0.22.tsv').write_bytes(manifest)
+  text=(root/'bootstrap-1.0.22.sh.in').read_text().replace('@PROBE_SHA@',sha(probe)).replace('@MANIFEST_SHA@',sha(manifest)).replace('PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin','PATH='+str(bin)+':/usr/bin:/bin').replace('/opt/',str(opt)+'/').replace('df -Pk /opt','df -Pk '+str(opt))
   text=text.replace('export LC_ALL=C', 'export LC_ALL=C\nwget(){ '+str(bin/'wget')+' \"$@\"; }\ndf(){ '+str(bin/'df')+' \"$@\"; }')
   script=d/'bootstrap.sh';script.write_text(text)
   wget=bin/'wget';wget.write_text('#!/bin/sh\nprintf "%s\\n" "$3" >> "$MOCK_CALLS"\ncp "$MOCK_SOURCE/${3#https://fixture.invalid/}" "$2"\n');wget.chmod(0o755)
   df=bin/'df';df.write_text('#!/bin/sh\nif [ "$MOCK_LOW" = yes ]; then printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/test 1 1 0 100%% /opt\\n"; else exec /bin/df "$@"; fi\n');df.chmod(0o755)
   if mode=='bad-probe':(source/'hardware-probe.sh').write_bytes(probe+b'#tampered')
-  if mode=='bad-manifest':(source/'packages'/'manifest-1.0.21.tsv').write_bytes(manifest+b'bad\n')
-  if mode=='bad-part':f=source/'packages'/'VWARD_1.0.21-mipsle-softfloat.tar.gz.part0';f.write_bytes(f.read_bytes()[:-1]+b'x')
-  if mode=='wrong-length':f=source/'packages'/'VWARD_1.0.21-mipsle-softfloat.tar.gz.part0';f.write_bytes(f.read_bytes()+b'x')
+  if mode=='bad-manifest':(source/'packages'/'manifest-1.0.22.tsv').write_bytes(manifest+b'bad\n')
+  if mode=='bad-part':f=source/'packages'/'VWARD_1.0.22-mipsle-softfloat.tar.gz.part0';f.write_bytes(f.read_bytes()[:-1]+b'x')
+  if mode=='wrong-length':f=source/'packages'/'VWARD_1.0.22-mipsle-softfloat.tar.gz.part0';f.write_bytes(f.read_bytes()+b'x')
   env=dict(os.environ,MOCK_ID=mode if mode in IDS+('unknown',) else 'mipsle-softfloat',MOCK_CALLS=str(calls),MOCK_SOURCE=str(source),MOCK_LOW='yes' if mode=='low-disk' else 'no',MOCK_INSTALLED=str(d/'installed'))
   shell=[os.environ['VWARD_TEST_BUSYBOX'],'ash'] if os.environ.get('VWARD_TEST_BUSYBOX') else ['sh']
   result=subprocess.run(shell+[str(script),'https://fixture.invalid','--components','ads'],text=True,capture_output=True,env=env)

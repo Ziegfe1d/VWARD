@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Read-only IPv6 feasibility diagnostic using compiled CLI and fake ndmc."""
 import json, os, pathlib, subprocess, sys, tempfile
+# Match the installer: fixture configuration files are private.
+os.umask(0o077)
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 raw='''! $$$ Synthetic metadata
 interface OpkgTun0

@@ -93,7 +93,7 @@ func setConfigFields(updates map[string]string, expectedSubscription ...string) 
 	if e != nil || !st.Mode().IsRegular() {
 		return errors.New("конфигурация не подтверждена")
 	}
-	b, e := os.ReadFile(p)
+	b, e := readPrivateConfig(p)
 	if e != nil {
 		return e
 	}
@@ -130,7 +130,7 @@ func setConfigFields(updates map[string]string, expectedSubscription ...string) 
 	if e != nil {
 		return e
 	}
-	current, e := os.ReadFile(p)
+	current, e := readPrivateConfig(p)
 	if e != nil || !bytes.Equal(b, current) {
 		return errors.New("конфигурация изменилась; прекращено")
 	}

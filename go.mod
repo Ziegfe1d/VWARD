@@ -30,3 +30,5 @@ require (
 )
 
 replace github.com/AdguardTeam/dnsproxy => ./third_party/dnsproxy
+
+replace github.com/AdguardTeam/golibs => ./third_party/golibs

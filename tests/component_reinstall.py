@@ -5,7 +5,7 @@ Go exact archives/recovery/retirement tested separately.
 import pathlib,tempfile,os,subprocess,hashlib
 D=pathlib.Path(__file__).resolve().parents[1]
 SHELL=[os.environ['VWARD_TEST_BUSYBOX'],'ash'] if os.environ.get('VWARD_TEST_BUSYBOX') else ['sh']
-def fixture(mode,choice,fail='',new_mode=None):
+def fixture(mode,choice,fail='',new_mode=None,disabled=()):
  new_mode=new_mode or mode
  with tempfile.TemporaryDirectory() as td:
   p=pathlib.Path(td);opt=p/'opt';pkg=p/'pkg';pkg.mkdir();rt=p/'runtime';rt.mkdir()
@@ -15,11 +15,11 @@ def fixture(mode,choice,fail='',new_mode=None):
   put(pkg/'vward-linux','''#!/bin/sh
 echo "$*" >> "$CALLS"
 case "$1" in
-version) echo "VWARD 1.0.21";;
+version) echo "VWARD 1.0.22";;
 components) cat "${VWARD_CONFIG:-$CFG}";;
 setup) printf "%s\\n" "$3" > "${VWARD_CONFIG:-$CFG}";;
 start) echo started > "$SOCKET";;
-status) echo "VWARD 1.0.21 | fixture | VPN=true";;
+status) echo "VWARD 1.0.22 | fixture | VPN=true";;
 ads) if [ "$2" = on ];then mkdir -p "${ADS%/*}";echo 1 > "$ADS";fi;;
 reinstall) case "$2" in
 inspect) cat "${CFG%/*}/reinstall-ready";;
@@ -43,7 +43,7 @@ esac
   for path,name in [(opt/'bin/vward','vward'),(opt/'etc/init.d/S95vward1','S95vward1'),(opt/'share/vward-v1/hardware-probe.sh','hardware-probe.sh')]:path.rename(retired/name)
   sock.unlink(missing_ok=True);enabled.unlink(missing_ok=True)
   xray=opt/'bin/xray';oldhash=(c.parent/'install-owned').read_text().strip()
-  (c.parent/'reinstall-ready').write_text(f'{mode} 1 {int(mode!="ads")} {int(mode!="vpn")} {oldhash}\n')
+  (c.parent/'reinstall-ready').write_text(f'{mode} 1 {int(mode!="ads" and "vpn" not in disabled)} {int(mode!="vpn" and "ads" not in disabled)} {oldhash}\n')
   (c.parent/'private-data').write_text('private-reserve')
   # User-only IoT rules belong to private retained ADS configuration.
   iot=c.parent/'ads/iot.rules'
@@ -67,10 +67,10 @@ esac
     else:assert not iot.exists()
    assert c.read_text().strip()==new_mode and (c.parent/'install-owned').exists()
    assert not (c.parent/'retired').exists()
-   assert sock.exists()==(new_mode!='ads') and enabled.exists()==(new_mode!='vpn')
+   assert sock.exists()==(new_mode!='ads' and (choice!='restore' or 'vpn' not in disabled)) and enabled.exists()==(new_mode!='vpn' and (choice!='restore' or 'ads' not in disabled))
    assert xray.exists()==(mode!='ads' or new_mode!='ads')
    assert ('setup' in calls.read_text())==(choice=='fresh')
-  print('REINSTALL',mode,'to',new_mode,choice,fail or 'normal','PASS')
+  print('REINSTALL',mode,'to',new_mode,choice,fail or 'normal',disabled,'PASS')
 for mode in ('vpn','ads','all'):
  for choice in ('fresh','restore','cancel'):fixture(mode,choice)
 fixture('all','restore','changed-net')
@@ -79,4 +79,7 @@ fixture('ads','fresh','prearchive')
 for old in ('ads','vpn','all'):
  for new in ('ads','vpn','all'):
   if old!=new:fixture(old,'fresh',new_mode=new)
-print('REINSTALL_SHELL 18/18')
+# A retired installation must restore previously disabled components as disabled.
+for mode,disabled in [('vpn',('vpn',)),('ads',('ads',)),('all',('vpn',)),('all',('ads',)),('all',('vpn','ads'))]:
+ fixture(mode,'restore',disabled=disabled)
+print('REINSTALL_SHELL 23/23')

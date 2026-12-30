@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -108,7 +109,7 @@ func probeHealthService(ctx context.Context, c *http.Client, name string) servic
 	if e != nil {
 		var op *net.OpError
 		var ne net.Error
-		if errors.Is(e, context.DeadlineExceeded) || errors.As(e, &op) || (errors.As(e, &ne) && ne.Timeout()) {
+		if errors.Is(e, context.DeadlineExceeded) || errors.Is(e, io.EOF) || errors.Is(e, io.ErrUnexpectedEOF) || errors.As(e, &op) || (errors.As(e, &ne) && ne.Timeout()) {
 			return serviceTransportFailure
 		}
 		return serviceUnknown

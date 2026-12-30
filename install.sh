@@ -1,5 +1,5 @@
 #!/bin/sh
-# VWARD 1.0.21: новая установка или обновление только нового поколения.
+# VWARD 1.0.22: новая установка или обновление только нового поколения.
 set -e
 export PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 umask 077
@@ -54,6 +54,13 @@ stage=
 cleanup(){ [ -z "$stage" ] || rm -rf "$stage"; rmdir "$L" 2>/dev/null || :; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+# Never traverse a foreign alias in the managed VWARD directories.
+# /opt itself may legitimately be mounted/linked by Entware.
+for managed in /opt/etc/vward-v1 /opt/share/vward-v1; do
+  if [ -L "$managed" ] || { [ -e "$managed" ] && [ ! -d "$managed" ]; }; then
+    echo 'Неподтверждённый каталог VWARD; установка отменена.' >&2; exit 1
+  fi
+done
 U=/opt/etc/vward-v1/upgrade.pending
 if [ -e "$U" ] || [ -L "$U" ]; then
   echo 'Незавершённое обновление: журнал upgrade.pending сохранён; сначала проверьте резерв и рабочее состояние.' >&2; exit 1
@@ -102,6 +109,18 @@ EOF
 else
   [ -z "$reinstall" ] || { echo 'Нет подтверждённого резерва для переустановки.' >&2;exit 1; }
 fi
+# Retired state is inspected separately and is archived rather than modified.
+check_ads_paths(){
+  A=${C%/*}/ads
+  if [ -L "$A" ] || { [ -e "$A" ] && [ ! -d "$A" ]; }; then
+    echo 'Неподтверждённый каталог ADS; установка отменена.' >&2; return 1
+  fi
+  for name in pro.txt custom.rules honor.rules iot.rules enabled engine-owned; do
+    if [ -L "$A/$name" ] || { [ -e "$A/$name" ] && [ ! -f "$A/$name" ]; }; then
+      echo 'Неподтверждённый файл ADS; установка отменена.' >&2; return 1
+    fi
+  done
+}
 P=/opt/etc/vward-v1/install.pending
 O=/opt/etc/vward-v1/install-owned
 has_vpn(){ [ "$mode" != ads ]; }
@@ -132,7 +151,7 @@ start(){
   "$V" version || return 1
   "$V" start || return 1
   sleep 35
-  wait_vpn 'VWARD 1.0.21'
+  wait_vpn 'VWARD 1.0.22'
 }
 wait_socket_down(){
   for i in 1 2 3 4 5; do [ ! -S /tmp/vward1/control.sock ] && break; sleep 1; done
@@ -197,15 +216,16 @@ rollback_upgrade(){
 }
 if [ -x "$V" ] && [ -s "$C" ] && [ -x "$I" ] && [ ! -e "$P" ]; then
   old=$($V version)
-  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16'|'VWARD 1.0.17'|'VWARD 1.0.18'|'VWARD 1.0.19'|'VWARD 1.0.20'|'VWARD 1.0.21') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
+  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16'|'VWARD 1.0.17'|'VWARD 1.0.18'|'VWARD 1.0.19'|'VWARD 1.0.20'|'VWARD 1.0.21'|'VWARD 1.0.22') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
   mode=$(./vward-linux components) || exit 1
   case "$mode" in all|vpn|ads) ;; *) echo 'Набор установленных компонентов не подтверждён.' >&2; exit 1;; esac
   [ -z "$selection" ] || [ "$selection" = "$mode" ] || { echo 'Изменение набора компонентов при обновлении отменено; сначала проверьте отдельную установку/удаление.' >&2; exit 1; }
+  if has_ads; then check_ads_paths || exit 1; fi
   if has_vpn; then
     [ -x "$X" ] && [ ! -L "$X" ] && [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ] || { echo 'Xray отличается; обновление отменено'; exit 1; }
   fi
   new=$(./vward-linux version)
-  [ "$new" = 'VWARD 1.0.21' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
+  [ "$new" = 'VWARD 1.0.22' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
   # Old stock or exact new file only: user-custom init/probe is not ours to overwrite.
   if ! cmp -s "$I" S95vward1 && [ "$(sha256sum "$I" | cut -d ' ' -f1)" != c67d838ff6149dfcf47716df5b8bd386f5885c513bab7f6d4d2a65c201890d2e ]; then
     echo 'Штатный файл запуска изменён; обновление отменено.' >&2;exit 1
@@ -301,6 +321,15 @@ else
     exec 3>&-
   fi
   mode=$selection
+fi
+if has_ads && [ "$retired" = 0 ]; then
+  check_ads_paths || exit 1
+  if [ ! -e "$P" ]; then
+    # No receipt/config/binary exists to establish ownership of prior ADS files.
+    for name in pro.txt custom.rules honor.rules iot.rules enabled engine-owned; do
+      [ ! -e "$A/$name" ] || { echo 'Обнаружены ранее существовавшие файлы ADS; требуется проверка.' >&2; exit 1; }
+    done
+  fi
 fi
 if has_vpn; then
   if [ -e "$X" ] || [ -L "$X" ]; then

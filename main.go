@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const version = "1.0.21"
+const version = "1.0.22"
 
 type configuration struct {
 	Components         string `json:"components,omitempty"`
@@ -58,7 +58,7 @@ func configPath() string {
 }
 func loadConfig() (configuration, error) {
 	c := defaults()
-	b, e := os.ReadFile(configPath())
+	b, e := readPrivateConfig(configPath())
 	if e != nil {
 		return c, e
 	}
@@ -106,11 +106,24 @@ func saveConfig(c configuration) error {
 }
 func socketPath(c configuration) string { return filepath.Join(c.Runtime, "control.sock") }
 func request(c configuration, command string) (string, error) {
+	if e := privateRuntime(c.Runtime, false); e != nil {
+		return "", e
+	}
+	st, e := os.Lstat(socketPath(c))
+	if e != nil {
+		return "", e
+	}
+	if st.Mode()&os.ModeSocket == 0 || !privateRuntimeOwner(st) {
+		return "", errors.New("небезопасный сокет VWARD")
+	}
 	x, e := net.DialTimeout("unix", socketPath(c), time.Second)
 	if e != nil {
 		return "", e
 	}
 	defer x.Close()
+	if u, ok := x.(*net.UnixConn); !ok || !sameRuntimePeer(u) {
+		return "", errors.New("неподтверждённый процесс VWARD")
+	}
 	x.SetDeadline(time.Now().Add(20 * time.Second))
 	fmt.Fprintln(x, command)
 	s, e := bufio.NewReader(x).ReadString('\n')
@@ -121,8 +134,14 @@ func request(c configuration, command string) (string, error) {
 // Wait for its actual lock release before permitting an immediate restart.
 func waitStopped(c configuration, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	if e := privateRuntime(c.Runtime, false); e != nil {
+		if os.IsNotExist(e) {
+			return nil
+		}
+		return e
+	}
 	for {
-		lock, e := os.Open(filepath.Join(c.Runtime, "daemon.lock"))
+		lock, e := runtimeFile(filepath.Join(c.Runtime, "daemon.lock"), os.O_RDONLY)
 		if os.IsNotExist(e) {
 			return nil
 		}
@@ -187,7 +206,7 @@ func (p *process) launch(c configuration, n node) error {
 		return e
 	}
 	f := filepath.Join(c.Runtime, "xray.json")
-	if e = os.WriteFile(f, b, 0600); e != nil {
+	if e = runtimeWrite(f, b); e != nil {
 		return e
 	}
 	p.cmd = exec.Command(c.Xray, "run", "-c", f)
@@ -230,6 +249,10 @@ func control(ctx context.Context, l net.Listener, q chan<- req) {
 		if e != nil {
 			return
 		}
+		if u, ok := c.(*net.UnixConn); ok && !sameRuntimePeer(u) {
+			c.Close()
+			continue
+		}
 		c.SetDeadline(time.Now().Add(20 * time.Second))
 		reader := bufio.NewReader(c)
 		line, e := reader.ReadString('\n')
@@ -265,10 +288,10 @@ func run(c configuration) error {
 	defer runtime.UnlockOSThread()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	if e := os.MkdirAll(c.Runtime, 0700); e != nil {
+	if e := privateRuntime(c.Runtime, true); e != nil {
 		return e
 	}
-	lock, e := os.OpenFile(filepath.Join(c.Runtime, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, e := runtimeFile(filepath.Join(c.Runtime, "daemon.lock"), os.O_CREATE|os.O_RDWR)
 	if e != nil {
 		return e
 	}
@@ -286,7 +309,9 @@ func run(c configuration) error {
 	}
 	defer l.Close()
 	defer os.Remove(socketPath(c))
-	_ = os.Chmod(socketPath(c), 0600)
+	if e = os.Chmod(socketPath(c), 0600); e != nil {
+		return e
+	}
 	requests := make(chan req)
 	go control(ctx, l, requests)
 	domains := newAutoProbeQueue(128)
@@ -684,7 +709,7 @@ func setup(mode string) error {
 	if !validComponentMode(mode) {
 		return errors.New("неизвестный набор компонентов")
 	}
-	if _, e := os.Stat(configPath()); e == nil {
+	if _, e := os.Lstat(configPath()); e == nil {
 		return errors.New("config.json уже существует")
 	} else if !os.IsNotExist(e) {
 		return e
@@ -709,7 +734,7 @@ func setup(mode string) error {
 			return e
 		}
 	}
-	if e := os.MkdirAll(filepath.Dir(configPath()), 0700); e != nil {
+	if e := privateRuntime(filepath.Dir(configPath()), true); e != nil {
 		return e
 	}
 	if e := saveConfig(c); e != nil {

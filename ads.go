@@ -277,10 +277,10 @@ func adsListsAt(c configuration, home string) error {
 	return adsDownload(c, filepath.Join(home, tier.Name+".txt"), tier)
 }
 func adsRun(c configuration, profiles []adsProfile) error {
-	if e := os.MkdirAll(adsRuntime, 0700); e != nil {
+	if e := privateRuntime(adsRuntime, true); e != nil {
 		return e
 	}
-	lock, e := os.OpenFile(filepath.Join(adsRuntime, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, e := runtimeFile(filepath.Join(adsRuntime, "lock"), os.O_CREATE|os.O_RDWR)
 	if e != nil {
 		return e
 	}
@@ -352,7 +352,7 @@ func adsRun(c configuration, profiles []adsProfile) error {
 		servers = append(servers, srv)
 	}
 	pidfile := filepath.Join(adsRuntime, "pid")
-	if e = os.WriteFile(pidfile, []byte(strconv.Itoa(os.Getpid())), 0600); e != nil {
+	if e = runtimeWrite(pidfile, []byte(strconv.Itoa(os.Getpid()))); e != nil {
 		return e
 	}
 	defer os.Remove(pidfile)
@@ -398,8 +398,14 @@ func adsAllReady(c configuration) bool {
 	return e == nil && adsReady(c, ps, true)
 }
 func adsWaitStopped() error {
+	if e := privateRuntime(adsRuntime, false); e != nil {
+		if os.IsNotExist(e) {
+			return nil
+		}
+		return e
+	}
 	for i := 0; i < 15; i++ {
-		f, e := os.OpenFile(filepath.Join(adsRuntime, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+		f, e := runtimeFile(filepath.Join(adsRuntime, "lock"), os.O_CREATE|os.O_RDWR)
 		if e == nil {
 			e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 			f.Close()
@@ -450,7 +456,7 @@ func adsSameExecutable(pid int) bool {
 	return e == nil && os.SameFile(a, b)
 }
 func adsRuntimeSelected(profiles []adsProfile) bool {
-	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
+	b, e := readRuntimePID(adsRuntime)
 	if e != nil {
 		return false
 	}
@@ -532,7 +538,7 @@ func adsStartWith(c configuration, profiles []adsProfile, force ...bool) error {
 	}
 	base = nil
 	debug.FreeOSMemory()
-	if e = os.MkdirAll(adsRuntime, 0700); e != nil {
+	if e = privateRuntime(adsRuntime, true); e != nil {
 		return e
 	}
 	old := []adsProfile{}
@@ -569,9 +575,12 @@ func adsStart(c configuration) error {
 	return adsStartWith(c, ps)
 }
 func adsStop() error {
-	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
+	b, e := readRuntimePID(adsRuntime)
 	if e != nil {
-		return nil
+		if os.IsNotExist(e) {
+			return nil
+		}
+		return e
 	}
 	pid, e := strconv.Atoi(string(b))
 	if e != nil || pid < 2 {
@@ -756,7 +765,7 @@ func adsPortReferenced(st adsNativeState, lan string, p adsProfile) bool {
 // Check only a declared VWARD ADS runtime (including the old executable
 // during upgrade). No polling and no access on the DNS request path.
 func adsPreviouslyRunsType(p adsProfile) bool {
-	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
+	b, e := readRuntimePID(adsRuntime)
 	if e != nil {
 		return false
 	}
@@ -1263,10 +1272,10 @@ func adsProfileRemove(c configuration, kind string) error {
 	return nil
 }
 func adsCLILock() (*os.File, error) {
-	if e := os.MkdirAll(adsRuntime, 0700); e != nil {
+	if e := privateRuntime(adsRuntime, true); e != nil {
 		return nil, e
 	}
-	f, e := os.OpenFile(filepath.Join(adsRuntime, "cli.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, e := runtimeFile(filepath.Join(adsRuntime, "cli.lock"), os.O_CREATE|os.O_RDWR)
 	if e != nil {
 		return nil, e
 	}

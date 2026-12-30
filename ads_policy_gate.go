@@ -29,8 +29,27 @@ func adsPolicyConsensus(base *dnsfilter.Policy, extras []*dnsfilter.Policy, loca
 	if len(extras) == 0 || !dnsfilter.ValidName(d) {
 		return false
 	}
+	// These policies and protected zones are common to every profile. Evaluate
+	// them once; only the per-profile allow/block decisions vary.
+	if local.AllowsQuery(d) {
+		return false
+	}
+	if local.BlocksQuery(d) {
+		return true
+	}
+	var baseBlocks bool
+	if adsProtected(d) {
+		baseBlocks = adsKnownTelemetry(d) && base.BlocksQuery(d)
+		// For protected non-HONOR names without known telemetry, no extra
+		// profile can block, regardless of its individual rules.
+		if !baseBlocks && !covers(d, "hihonor.com") && !covers(d, "honor.com") {
+			return false
+		}
+	} else {
+		baseBlocks = base.BlocksQuery(d)
+	}
 	for _, extra := range extras {
-		if !adsBlockedWithCustom(base, extra, local, d, nil) {
+		if extra.AllowsQuery(d) || (!baseBlocks && !extra.BlocksQuery(d)) {
 			return false
 		}
 	}

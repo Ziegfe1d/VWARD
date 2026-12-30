@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stand-only CLI: no real ndmc or upstream access."""
 import json, os, pathlib, subprocess, sys, tempfile
+# Match the installer: fixture configuration files are private.
+os.umask(0o077)
 binary=[str(pathlib.Path(sys.argv[1]).resolve())]
 if len(sys.argv)>2: binary.insert(0,str(pathlib.Path(sys.argv[2]).resolve()))
 raw='''! $$$ Synthetic metadata

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import os, ssl, subprocess, tempfile, time, threading, json, pathlib, sys, http.server
+# Match the installer: fixture configuration files are private.
+os.umask(0o077)
 binary=sys.argv[1]
 # Local-only fixture, no real VPN/NDMC. CLI and daemon lifecycle only.
 with tempfile.TemporaryDirectory(prefix='vward1-smoke-') as td:

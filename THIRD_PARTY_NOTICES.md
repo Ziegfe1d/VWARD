@@ -2,9 +2,11 @@
 
 Этот документ описывает сторонние компоненты, а не лицензию собственного кода VWARD. Полные исходные тексты лицензий и уведомлений находятся в [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). Они должны сопровождать **каждый бинарный пакет**, включая архивы для всех архитектур. Существующие XRAY-LICENSE, ADGUARD-DNSPROXY-LICENSE, MIEKG-DNS-LICENSE сохраняются.
 
+Локальная копия golibs v0.34.1 содержит защитную проверку границ из официального уведомления GHSA-8xv2-p3c9-j63f; [происхождение и хеши](third_party/README.md). Лицензия модуля не изменена.
+
 ## Состав и проверка
 
-Состав получен командой `go version -m` из фактических Linux MIPSLE/MIPS/ARM64 сборок VWARD 1.0.21 и отдельно поставляемого Xray v26.12.22; набор версий одинаков на трёх архитектурах. 17 модулей VWARD, 44 Xray, 60 уникальных пар модуль/версия. Контрольные суммы h1 сверены с go.sum VWARD и [go.sum Xray v26.12.22](https://github.com/XTLS/Xray-core/blob/v26.12.22/go.sum). Для локальной замены dnsproxy применяется исходная контрольная сумма upstream и контрольные суммы изменения. Строки ниже указывают лицензии модулей, а не утверждают, что каждый подпакет из ZIP скомпилирован. Полные тексты получены из точных версий модулей, включая вложенные LICENSE, COPYRIGHT, NOTICE, PATENTS; речь не об официальной сертификации.
+Состав получен командой `go version -m` из фактических Linux MIPSLE/MIPS/ARM64 сборок VWARD 1.0.22 и отдельно поставляемого Xray v26.12.22; набор версий одинаков на трёх архитектурах. 17 модулей VWARD, 44 Xray, 60 уникальных пар модуль/версия. Контрольные суммы h1 сверены с go.sum VWARD и [go.sum Xray v26.12.22](https://github.com/XTLS/Xray-core/blob/v26.12.22/go.sum). Для локальной замены dnsproxy применяется исходная контрольная сумма upstream и контрольные суммы изменения. Строки ниже указывают лицензии модулей, а не утверждают, что каждый подпакет из ZIP скомпилирован. Полные тексты получены из точных версий модулей, включая вложенные LICENSE, COPYRIGHT, NOTICE, PATENTS; речь не об официальной сертификации.
 
 ### VWARD ADS: AdGuardTeam/dnsproxy
 
@@ -34,7 +36,7 @@ Go 1.27.5: [исходники и лицензия](https://github.com/golang/go
 | Модуль / исходный архив | Версия | Бинарник | Лицензия по upstream |
 |---|---|---|---|
 | [github.com/AdguardTeam/dnsproxy](https://proxy.golang.org/github.com/!adguard!team/dnsproxy/@v/v0.76.2.zip) | `v0.76.2` | VWARD | Apache-2.0 |
-| [github.com/AdguardTeam/golibs](https://proxy.golang.org/github.com/!adguard!team/golibs/@v/v0.34.1.zip) | `v0.34.1` | VWARD | Unlicense |
+| [github.com/AdguardTeam/golibs](https://proxy.golang.org/github.com/!adguard!team/golibs/@v/v0.34.1.zip) | `v0.34.1` (локальная защитная правка) | VWARD | Unlicense |
 | [github.com/ameshkov/dnscrypt/v2](https://proxy.golang.org/github.com/ameshkov/dnscrypt/v2/@v/v2.4.0.zip) | `v2.4.0` | VWARD | Unlicense |
 | [github.com/ameshkov/dnsstamps](https://proxy.golang.org/github.com/ameshkov/dnsstamps/@v/v1.0.3.zip) | `v1.0.3` | VWARD | Unlicense |
 | [github.com/apernet/quic-go](https://proxy.golang.org/github.com/apernet/quic-go/@v/v0.65.1-0.20261109005002-2895f039137a.zip) | `v0.65.1-0.20261109005002-2895f039137a` | Xray | MIT |

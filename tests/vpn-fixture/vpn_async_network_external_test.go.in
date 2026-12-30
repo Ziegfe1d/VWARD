@@ -93,6 +93,9 @@ func auditNetworkRun(t *testing.T, handler func(http.ResponseWriter, *http.Reque
 		t.Fatal(e)
 	}
 	t.Setenv("VWARD_CONFIG", filepath.Join(dir, "config.json"))
+	if e := saveConfig(c); e != nil {
+		t.Fatal(e)
+	}
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -206,11 +209,16 @@ func TestAuditStopDuringInitialSubscription(t *testing.T) {
 		w.WriteHeader(204)
 	})
 	auditWaitEvent(t, entered, "initial subscription request")
+	cfgPath := filepath.Join(f.dir, "config.json")
+	before, e := os.ReadFile(cfgPath)
+	if e != nil {
+		t.Fatal(e)
+	}
 	f.prompt("status", "сервер=нет | VPN=false")
 	f.prompt("countries", "Подписка загружается")
 	f.prompt("country DE", "Подписка загружается")
 	f.prompt("next", "Подписка загружается")
-	if _, err := os.Stat(filepath.Join(f.dir, "config.json")); !os.IsNotExist(err) {
+	if after, err := os.ReadFile(cfgPath); err != nil || string(before) != string(after) {
 		t.Fatalf("pending country command mutated config: %v", err)
 	}
 	f.stop()
@@ -471,4 +479,27 @@ func TestAuditStopJoinsCheckResultPending(t *testing.T) {
 		}
 		t.Log("STOP_JOINED_PENDING_RESULT")
 	})
+}
+
+// A daemon retaining an old in-memory subscription must not silently recreate
+// a missing configuration while executing a country change.
+func TestAuditCountryRejectsMissingConfig(t *testing.T) {
+	f := auditNetworkRun(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sub" {
+			fmt.Fprint(w, auditThreeNodes)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	f.waitStatus("сервер=FI One", "VPN=true")
+	p := filepath.Join(f.dir, "config.json")
+	if e := os.Remove(p); e != nil {
+		t.Fatal(e)
+	}
+	f.prompt("country DE", "Не удалось сохранить конфигурацию")
+	f.prompt("status", "страна=FI | сервер=FI One | VPN=true")
+	if _, e := os.Stat(p); !os.IsNotExist(e) {
+		t.Fatalf("missing config recreated: %v", e)
+	}
+	f.stop()
 }

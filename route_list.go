@@ -870,10 +870,10 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 // A single lock shared by CLI edits and the existing auto-append. The daemon
 // takes it non-blocking, so a bulk edit cannot suspend VPN health checks.
 func lockNativeLists(runtime string) (*os.File, error) {
-	if e := os.MkdirAll(runtime, 0700); e != nil {
+	if e := privateRuntime(runtime, true); e != nil {
 		return nil, e
 	}
-	f, e := os.OpenFile(filepath.Join(runtime, "domains.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, e := runtimeFile(filepath.Join(runtime, "domains.lock"), os.O_CREATE|os.O_RDWR)
 	if e != nil {
 		return nil, e
 	}

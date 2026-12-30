@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import json,os,pathlib,subprocess,sys,tempfile,time
+# Match the installer: fixture configuration files are private.
+os.umask(0o077)
 binary=pathlib.Path(sys.argv[1]).resolve(); baseline=len(sys.argv)>2 and sys.argv[2]=='baseline'
 base='''!
 interface OpkgTun0

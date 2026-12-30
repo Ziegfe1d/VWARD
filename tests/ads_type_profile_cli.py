@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Actual binary CLI with isolated, read-only mocked Keenetic. No listeners or router writes."""
 import json,os,pathlib,subprocess,sys,tempfile
+# Match the installer: fixture configuration files are private.
+os.umask(0o077)
 binary=str(pathlib.Path(sys.argv[1]).resolve());prefix=sys.argv[2:]
 with tempfile.TemporaryDirectory() as td:
  p=pathlib.Path(td);cfg=p/'config.json';ndm=p/'ndmc';native=p/'native';calls=p/'calls'
@@ -20,7 +22,7 @@ with tempfile.TemporaryDirectory() as td:
   count+=1;print(' '.join(args),'PASS',r.returncode)
   return r.stdout
  out=run(['ads','profile','list'],0,'tv | тип устройства | порт 15358 | совпадает по настройке, владение неизвестно')
- for x in ('base | универсальный | порт 15353','mobile | тип устройства | порт 15359','iot | тип устройства, правила BASE | порт 15360','honor | legacy (совместимость) | порт 15354','tcl | legacy (совместимость) | порт 15355','samsung | legacy (совместимость) | порт 15356','lg | legacy (совместимость) | порт 15357','Штатных DNS-профилей Keenetic: 4/8'):
+ for x in ('base | универсальный | порт 15353','mobile | тип устройства | порт 15359','iot | тип устройства, BASE + локальные точные правила | порт 15360','honor | legacy (совместимость) | порт 15354','tcl | legacy (совместимость) | порт 15355','samsung | legacy (совместимость) | порт 15356','lg | legacy (совместимость) | порт 15357','Штатных DNS-профилей Keenetic: 4/8'):
   assert x in out,x
  assert '02:00:00:00:00:01' not in out
  run(['ads','profile','tv'],1,'владение профилем типа ADS не подтверждено')

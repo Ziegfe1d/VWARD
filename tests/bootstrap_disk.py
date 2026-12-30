@@ -11,14 +11,14 @@ with tempfile.TemporaryDirectory() as td:
  (pkg/'PACKAGE-ID').write_text('mipsle-softfloat\n')
  (pkg/'payload').write_bytes(b'A'*1024*1024)
  (pkg/'install.sh').write_text('#!/bin/sh\nif [ -e vward.tar.gz ]; then echo archive-present > "$RESULT"; else echo archive-removed > "$RESULT"; fi\n')
- archive=remote/'packages'/'VWARD_1.0.21-mipsle-softfloat.tar.gz.part0'
+ archive=remote/'packages'/'VWARD_1.0.22-mipsle-softfloat.tar.gz.part0'
  with tarfile.open(archive,'w:gz') as f:
   for x in pkg.iterdir():f.add(x,arcname=x.name)
  a=archive.read_bytes();u=sum(x.stat().st_size for x in pkg.iterdir())
- manifest=f'mipsle-softfloat {sha(a)} {len(a)} {u} 1\n'.encode();(remote/'packages'/'manifest-1.0.21.tsv').write_bytes(manifest)
+ manifest=f'mipsle-softfloat {sha(a)} {len(a)} {u} 1\n'.encode();(remote/'packages'/'manifest-1.0.22.tsv').write_bytes(manifest)
  oldneed=(max(len(a)*2,len(a)+u)+1023)//1024+128; newneed=(max(len(a)*2,len(a)+u,u*2)+1023)//1024+128
  assert oldneed<newneed
- source=(D/'bootstrap-1.0.21.sh.in').read_text().replace('@PROBE_SHA@',sha(probe)).replace('@MANIFEST_SHA@',sha(manifest)).replace('/opt/',str(opt)+'/').replace('df -Pk /opt','df -Pk '+str(opt)).replace('export LC_ALL=C','export LC_ALL=C\nwget(){ cp "$MOCK_SOURCE/${3#https://fixture.invalid/}" "$2"; }\ndf(){ printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/test 999999 1 %s 1%% /opt\\n" "$MOCK_FREE"; }')
+ source=(D/'bootstrap-1.0.22.sh.in').read_text().replace('@PROBE_SHA@',sha(probe)).replace('@MANIFEST_SHA@',sha(manifest)).replace('/opt/',str(opt)+'/').replace('df -Pk /opt','df -Pk '+str(opt)).replace('export LC_ALL=C','export LC_ALL=C\nwget(){ cp "$MOCK_SOURCE/${3#https://fixture.invalid/}" "$2"; }\ndf(){ printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/test 999999 1 %s 1%% /opt\\n" "$MOCK_FREE"; }')
  script=d/'bootstrap.sh';script.write_text(source)
  def run(free):
   result=d/'result'; result.unlink(missing_ok=True)

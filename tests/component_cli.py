@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Actual compiled CLI capability gates; no real NDM or network mutations."""
 import pathlib,subprocess,tempfile,os,json,sys
+# Match the installer: fixture configuration files are private.
+os.umask(0o077)
 binary=pathlib.Path(sys.argv[1]).resolve();prefix=sys.argv[2:]
 with tempfile.TemporaryDirectory() as d:
  p=pathlib.Path(d);n=p/'ndmc';log=p/'native';c=p/'config.json'

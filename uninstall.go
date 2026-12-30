@@ -187,14 +187,10 @@ func retirementNativeSafeMode(raw, tunnel string, vpn, ads bool) error {
 }
 
 func retirementLock(path string) (*os.File, error) {
-	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+	if e := privateRuntime(filepath.Dir(path), true); e != nil {
 		return nil, e
 	}
-	st, e := os.Lstat(filepath.Dir(path))
-	if e != nil || !st.IsDir() {
-		return nil, errors.New("неподтверждённый каталог блокировки")
-	}
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	f, e := runtimeFile(path, os.O_CREATE|os.O_RDWR)
 	if e != nil {
 		return nil, e
 	}
