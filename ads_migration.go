@@ -23,17 +23,18 @@ type adsMigrationPlan struct {
 	create, retire []adsProfile
 	moves          []adsMigrationMove
 	holds          []string
+	intercept      map[string]bool
 }
 
 func adsMigrationExact(lines []string, st adsNativeState, p adsProfile, lan string, own adsOwnership) bool {
-	return adsProfileMatches(st, p, lan) && adsTypeOwned(lines, p, own) && !st.profiles[p.name].interceptEnabled
+	return adsProfileMatches(st, p, lan) && adsTypeOwned(lines, p, own)
 }
 func planADSMigration(lines []string, lan string, own adsOwnership, honorCustom bool) (adsMigrationPlan, error) {
 	return planADSMigrationSelected(lines, lan, own, honorCustom, nil)
 }
 
 func planADSMigrationSelected(lines []string, lan string, own adsOwnership, honorCustom bool, selected []string) (adsMigrationPlan, error) {
-	var plan adsMigrationPlan
+	plan := adsMigrationPlan{intercept: map[string]bool{}}
 	st := adsReadState(lines)
 	if st.engine != "public" || !adsProfileMatches(st, adsProfiles[0], lan) {
 		return plan, errors.New("ADS не подтверждён")
@@ -59,6 +60,15 @@ func planADSMigrationSelected(lines []string, lan string, own adsOwnership, hono
 		dest, _ := adsProfileByKind(kind)
 		if adsExisting(st, dest) && !adsMigrationExact(lines, st, dest, lan, own) {
 			hold(p, "целевой профиль не подтверждён")
+			continue
+		}
+		intercept := st.profiles[p.name].interceptEnabled
+		if d, exists := st.profiles[dest.name]; exists && d.interceptEnabled != intercept {
+			hold(p, "целевой профиль имеет другой режим перехвата DNS")
+			continue
+		}
+		if previous, exists := plan.intercept[dest.name]; exists && previous != intercept {
+			hold(p, "несовместимые режимы перехвата DNS объединяемых профилей")
 			continue
 		}
 		if _, _, e := adsPlanSelected(lines, lan, dest, false); e != nil {
@@ -107,6 +117,7 @@ func planADSMigrationSelected(lines []string, lan string, own adsOwnership, hono
 			}
 			plan.create = append(plan.create, dest)
 			targets[dest.name] = true
+			plan.intercept[dest.name] = intercept
 		}
 		if len(plan.moves)+len(moves) > 256 {
 			return adsMigrationPlan{}, errors.New("слишком много назначений; миграция отложена")
@@ -289,7 +300,7 @@ func adsMigrationLegacyWith(c configuration, apply bool, home string, start func
 			if label == "HONOR" {
 				dest = "MOBILE"
 			}
-			fmt.Printf("%s → %s: назначений %d; старый профиль будет удалён после проверки нового.\n", label, dest, n)
+			fmt.Printf("%s → %s: назначений %d; режим перехвата DNS сохраняется; старый профиль будет удалён после проверки нового.\n", label, dest, n)
 		}
 		if !apply {
 			fmt.Printf("Токен: %s\n", digest)
@@ -387,13 +398,17 @@ func adsMigrationLegacyWith(c configuration, apply bool, home string, start func
 			if e != nil {
 				return e
 			}
+			if plan.intercept[p.name] {
+				cmds = append(cmds, "dns-proxy filter profile "+p.name+" intercept enable")
+			}
 			for _, cmd := range cmds {
 				if e = call(cmd); e != nil {
 					return e
 				}
 			}
 			current, e := read()
-			if e != nil || !adsProfileMatches(adsReadState(current), p, c.RouterDNS) || !adsMigrationCompare(lines, adsMigrationWithout(current, p)) {
+			currentState := adsReadState(current)
+			if e != nil || !adsProfileMatches(currentState, p, c.RouterDNS) || currentState.profiles[p.name].interceptEnabled != plan.intercept[p.name] || !adsMigrationCompare(lines, adsMigrationWithout(current, p)) {
 				return errors.New("создание профиля не подтверждено; назначения сохранены")
 			}
 			own.Profiles[p.name] = adsProfileRows(current, p.name)
@@ -510,14 +525,21 @@ func adsLegacyConsentPlan(raw string, lines []string, lan string, own adsOwnersh
 	}
 	for _, l := range labels {
 		p, _ := adsProfileByKind(strings.ToLower(l))
-		if !adsProfileMatches(st, p, lan) || st.profiles[p.name].interceptEnabled {
+		if !adsProfileMatches(st, p, lan) {
 			return fail(l, "нет точного стандартного профиля")
 		}
 		if l == "HONOR" && custom {
 			return fail(l, "есть локальный honor.rules")
 		}
 		rows := adsProfileRows(lines, p.name)
-		if len(rows) < 2 || len(rows) > 3 || (len(rows) == 3 && !slices.Contains(rows, "filter profile "+p.name)) {
+		expected := 2
+		if st.profiles[p.name].interceptEnabled {
+			expected++
+		}
+		if slices.Contains(rows, "filter profile "+p.name) {
+			expected++
+		}
+		if len(rows) != expected {
 			return fail(l, "нестандартные строки профиля")
 		}
 		for _, row := range own.Assignments {

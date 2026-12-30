@@ -15,11 +15,11 @@ def fixture(mode,choice,fail='',new_mode=None,disabled=()):
   put(pkg/'vward-linux','''#!/bin/sh
 echo "$*" >> "$CALLS"
 case "$1" in
-version) echo "VWARD 1.0.23";;
+version) echo "VWARD 1.0.24";;
 components) cat "${VWARD_CONFIG:-$CFG}";;
 setup) printf "%s\\n" "$3" > "${VWARD_CONFIG:-$CFG}";;
 start) echo started > "$SOCKET";;
-status) echo "VWARD 1.0.23 | fixture | VPN=true";;
+status) echo "VWARD 1.0.24 | fixture | VPN=true";;
 ads) if [ "$2" = on ];then mkdir -p "${ADS%/*}";echo 1 > "$ADS";fi;;
 reinstall) case "$2" in
 inspect) cat "${CFG%/*}/reinstall-ready";;

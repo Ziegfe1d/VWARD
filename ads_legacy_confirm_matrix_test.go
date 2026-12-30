@@ -11,7 +11,7 @@ import (
 )
 
 func TestLegacyConfirmationMatrix(t *testing.T) {
-	for _, mode := range []string{"only-honor", "both", "stale-config", "stale-ownership", "listener-ownership-change", "listener-custom-change", "unsaved-config", "wrong-token", "wrong-scope", "custom-rule", "foreign-reference", "modified-source", "foreign-target", "full", "no-assignment", "repeat"} {
+	for _, mode := range []string{"only-honor", "both", "stale-config", "stale-ownership", "listener-ownership-change", "listener-custom-change", "unsaved-config", "wrong-token", "wrong-scope", "custom-rule", "foreign-reference", "modified-source", "foreign-target", "full", "no-assignment", "repeat", "intercept-both", "intercept-no-assignments", "intercept-missing-readback", "intercept-conflict-target"} {
 		t.Run(mode, func(t *testing.T) {
 			raw := "!\nsystem\n!\ndns-proxy\n filter engine public\n"
 			for _, p := range adsProfiles[:3] {
@@ -20,13 +20,25 @@ func TestLegacyConfirmationMatrix(t *testing.T) {
 			}
 			a := "filter assign host profile 00:11:22:33:44:55 VWARD_ADS_HONOR"
 			b := "filter assign host profile 00:11:22:33:44:66 VWARD_ADS_TCL"
-			if mode != "no-assignment" {
+			if mode != "no-assignment" && mode != "intercept-no-assignments" {
 				raw += " " + a + "\n"
 			}
-			raw += " " + b + "\n"
+			if mode != "intercept-no-assignments" {
+				raw += " " + b + "\n"
+			}
 			outside := "object-group fqdn Unrelated\n include unrelated.example\n!\n"
 			foreign := " filter profile Foreign description unrelated\n filter profile Foreign dns53 upstream 192.0.2.1:53\n filter assign host profile 00:11:22:33:44:77 Foreign\n"
 			raw += foreign
+			if strings.HasPrefix(mode, "intercept-") {
+				raw += " filter profile VWARD_ADS intercept enable\n filter assign interface profile Home VWARD_ADS\n"
+				raw = strings.ReplaceAll(raw, "description VWARD ADS HONOR", "description \"VWARD ADS HONOR\"")
+				raw = strings.ReplaceAll(raw, "description VWARD ADS TCL", "description \"VWARD ADS TCL\"")
+				raw = strings.Replace(raw, " filter profile VWARD_ADS_HONOR dns53 upstream 192.168.9.1:15354\n", " filter profile VWARD_ADS_HONOR dns53 upstream 192.168.9.1:15354\n filter profile VWARD_ADS_HONOR intercept enable\n", 1)
+				raw = strings.Replace(raw, " filter profile VWARD_ADS_TCL dns53 upstream 192.168.9.1:15355\n", " filter profile VWARD_ADS_TCL dns53 upstream 192.168.9.1:15355\n filter profile VWARD_ADS_TCL intercept enable\n", 1)
+				if mode == "intercept-conflict-target" {
+					raw += " filter profile VWARD_ADS_MOBILE description VWARD ADS MOBILE\n filter profile VWARD_ADS_MOBILE dns53 upstream 192.168.9.1:15359\n"
+				}
+			}
 			switch mode {
 			case "modified-source":
 				raw = strings.Replace(raw, "description VWARD ADS HONOR", "description Changed", 1)
@@ -53,6 +65,9 @@ func TestLegacyConfirmationMatrix(t *testing.T) {
  p.write_text(raw)
  print("confirmed");sys.exit(0)
 out=[];scope="";drop=False`, 1)
+			if mode == "intercept-missing-readback" {
+				mock = strings.Replace(mock, "a=row.split()", "a=row.split()\n if a[1]==\"profile\" and len(a)==5 and a[3]==\"intercept\":sys.exit(0)", 1)
+			}
 			if e := os.WriteFile(c.NDMC, []byte(mock), 0700); e != nil {
 				t.Fatal(e)
 			}
@@ -66,7 +81,7 @@ out=[];scope="";drop=False`, 1)
 				}
 			}
 			labels := []string{"HONOR"}
-			if mode == "both" || mode == "repeat" {
+			if mode == "both" || mode == "repeat" || mode == "intercept-both" || mode == "intercept-no-assignments" || mode == "intercept-missing-readback" {
 				labels = append(labels, "TCL")
 			}
 			starts := 0
@@ -104,7 +119,7 @@ out=[];scope="";drop=False`, 1)
 				t.Fatal("preview created receipt", e)
 			}
 			tokenMatch := regexp.MustCompile(`Токен:\s*([0-9a-f]{64})`).FindStringSubmatch(out)
-			hold := mode == "custom-rule" || mode == "foreign-reference" || mode == "modified-source" || mode == "foreign-target" || mode == "full"
+			hold := mode == "intercept-conflict-target" || mode == "custom-rule" || mode == "foreign-reference" || mode == "modified-source" || mode == "foreign-target" || mode == "full"
 			if hold && len(tokenMatch) == 0 {
 				return
 			}
@@ -159,8 +174,24 @@ out=[];scope="";drop=False`, 1)
 				}
 				return
 			}
+			if mode == "intercept-missing-readback" {
+				if e == nil || !strings.Contains(got, a) || !strings.Contains(got, b) {
+					t.Fatal("missing intercept readback must retain assignments", e, got)
+				}
+				return
+			}
 			if e != nil {
 				t.Fatal(e)
+			}
+			if mode == "intercept-both" || mode == "intercept-no-assignments" {
+				if !strings.Contains(got, "filter assign interface profile Home VWARD_ADS") {
+					t.Fatal("base assignment lost")
+				}
+				for _, n := range []string{"VWARD_ADS", "VWARD_ADS_MOBILE", "VWARD_ADS_TV"} {
+					if !strings.Contains(got, "filter profile "+n+" intercept enable") {
+						t.Fatal("intercept lost", n, got)
+					}
+				}
 			}
 			stored, _ := os.ReadFile(os.Getenv("RETIRE_SAVED"))
 			if string(stored) != got {
@@ -172,11 +203,11 @@ out=[];scope="";drop=False`, 1)
 			if strings.Contains(got, "filter profile VWARD_ADS_HONOR ") {
 				t.Fatal("legacy profile retained", got)
 			}
-			if mode != "no-assignment" && !strings.Contains(got, "00:11:22:33:44:55 VWARD_ADS_MOBILE") {
+			if mode != "no-assignment" && mode != "intercept-no-assignments" && !strings.Contains(got, "00:11:22:33:44:55 VWARD_ADS_MOBILE") {
 				t.Fatal("assignment not migrated", got)
 			}
-			if mode == "both" || mode == "repeat" {
-				if !strings.Contains(got, "00:11:22:33:44:66 VWARD_ADS_TV") || strings.Contains(got, "filter profile VWARD_ADS_TCL ") {
+			if mode == "both" || mode == "repeat" || mode == "intercept-both" || mode == "intercept-no-assignments" || mode == "intercept-missing-readback" {
+				if (mode != "intercept-no-assignments" && !strings.Contains(got, "00:11:22:33:44:66 VWARD_ADS_TV")) || strings.Contains(got, "filter profile VWARD_ADS_TCL ") {
 					t.Fatal("TV migration failed", got)
 				}
 			} else if !strings.Contains(got, b) {
