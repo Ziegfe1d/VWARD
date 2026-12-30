@@ -1,3 +1,4 @@
+// Modified by VWARD (see third_party/README.md and dnsproxy-vward.patch).
 package upstream
 
 import (

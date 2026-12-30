@@ -821,11 +821,14 @@ func catalogCLIRefresh(c configuration, ip, domains bool) error {
 	return e
 }
 func ipCategoryCLI(c configuration, args []string) error {
+	if len(args) == 1 && args[0] == "ipv6-check" {
+		return ipv6CheckCLI(c)
+	}
 	if len(args) == 1 && args[0] == "sync" {
 		return catalogCLIRefresh(c, true, false)
 	}
 	if len(args) < 1 || len(args) > 2 || (args[0] != "status" && args[0] != "release") || len(args) == 2 && args[0] != "release" {
-		return errors.New("vward ip status | sync | release [service]")
+		return errors.New("vward ip status | sync | release [service] | ipv6-check")
 	}
 	ctx, stop := context.WithTimeout(context.Background(), 90*time.Second)
 	defer stop()
@@ -892,7 +895,7 @@ func ipCategoryCLI(c configuration, args []string) error {
 			}
 		}
 		if valid {
-			fmt.Printf("IP %s: active=%t owned=%d pending=%t; внешние маршруты не удаляются; IPv6 не настроен\n", spec.name, active, count, s.Pending)
+			fmt.Printf("IP %s: active=%t owned=%d pending=%t; внешние маршруты не удаляются; IPv6-категории VWARD не настроены\n", spec.name, active, count, s.Pending)
 		}
 	}
 	return errors.Join(errs...)

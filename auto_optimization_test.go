@@ -22,6 +22,9 @@ type autoOptTransport func(*http.Request) (*http.Response, error)
 func (f autoOptTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func autoOptLoopFixture(t *testing.T, input []string, pending ...bool) (string, func()) {
+	return autoOptLoopFixturePrepared(t, input, nil, pending...)
+}
+func autoOptLoopFixturePrepared(t *testing.T, input []string, prepare func(string), pending ...bool) (string, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("VWARD_CONFIG", filepath.Join(dir, "config.json"))
@@ -45,6 +48,9 @@ esac
 	path := filepath.Join(dir, "ndmc")
 	if e := os.WriteFile(path, []byte(script), 0700); e != nil {
 		t.Fatal(e)
+	}
+	if prepare != nil {
+		prepare(dir)
 	}
 	c := defaults()
 	c.NDMC = path
@@ -357,10 +363,11 @@ func TestOptAutoCaptureBurstRealWorkerTiming(t *testing.T) {
 // worker transaction. The stale preview is also invalidated, but writes
 // remain held until the operator explicitly reviews/releases the receipt.
 func TestOptAutoSaveErrorInvalidatesPreview(t *testing.T) {
-	dir, stop := autoOptLoopFixture(t, []string{"first.example.net", "next.example.net"})
-	if e := os.WriteFile(filepath.Join(dir, "fail-save-once"), nil, 0600); e != nil {
-		t.Fatal(e)
-	}
+	dir, stop := autoOptLoopFixturePrepared(t, []string{"first.example.net", "next.example.net"}, func(dir string) {
+		if e := os.WriteFile(filepath.Join(dir, "fail-save-once"), nil, 0600); e != nil {
+			t.Fatal(e)
+		}
+	})
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) && strings.Count(optRead(t, dir, "commands"), "system configuration save\n") == 0 {
 		time.Sleep(20 * time.Millisecond)

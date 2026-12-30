@@ -32,9 +32,12 @@ func publishDNSHost(d string, out chan<- string, observe func(string), enqueue .
 	}
 }
 func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), preview ...nativeListReader) (string, error) {
-	return autoDomainStepTxn(ctx, call, base, tun, d, book, permit, needsVPN, lock, nil, preview...)
+	return autoDomainStepTxn(ctx, call, base, tun, d, book, permit, needsVPN, lock, nil, nil, preview...)
 }
-func autoDomainStepTxn(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), txn *nativeListTxn, preview ...nativeListReader) (string, error) {
+func autoDomainStepTxn(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), txn *nativeListTxn, verified *map[string]*fqdnList, preview ...nativeListReader) (string, error) {
+	if verified != nil {
+		*verified = nil
+	}
 	if !autoHost(d) || !permit() {
 		return "", nil
 	}
@@ -75,17 +78,28 @@ func autoDomainStepTxn(ctx context.Context, call ndmCall, base, tun, d string, b
 		underlying := call
 		call = func(ctx context.Context, cmd string) (string, error) { return txn.call(ctx, cmd, underlying) }
 	}
-	dest, e := applyAutoDomain(q, call, base, tun, d, book, time.Now(), permit, choice)
+	dest, e := applyAutoDomainReadback(q, call, base, tun, d, book, time.Now(), permit, verified, choice)
 	if txn != nil {
 		if e = txn.finish(e); e != nil {
+			if verified != nil {
+				*verified = nil
+			}
 			return "", e
 		}
 	}
 	return dest, e
 }
 func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, domains <-chan string, vpnGeneration func() uint64, direct, via *http.Client, refresh *atomic.Bool, dequeue ...func(string) time.Time) {
-	tick := time.NewTicker(time.Duration(c.DomainSeconds) * time.Second)
+	interval := time.Duration(c.DomainSeconds) * time.Second
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
+	// The existing worker can receive the first domain immediately after
+	// idle, but subsequent candidate batches still start no faster than the
+	// configured interval. One reusable timer only; no extra worker or probe.
+	cooldown := time.NewTimer(interval)
+	cooldown.Stop()
+	defer cooldown.Stop()
+	var nextCandidate time.Time
 	flush := time.NewTicker(time.Hour)
 	defer flush.Stop()
 	seen := map[string]time.Time{}
@@ -110,11 +124,25 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 		return snapshot.read(ctx, call, time.Now())
 	}
 	for {
+		var input <-chan string
+		var resume <-chan time.Time
+		if vpnGeneration()&1 != 0 {
+			if wait := time.Until(nextCandidate); wait > 0 {
+				cooldown.Reset(wait)
+				resume = cooldown.C
+			} else {
+				input = domains
+			}
+		}
+		var first string
 		select {
 		case <-ctx.Done():
 			return
 		case <-flush.C:
 			book.flush(time.Now(), false, false)
+			continue
+		case <-resume:
+			continue
 		case <-tick.C:
 			token := vpnGeneration()
 			if token&1 == 0 {
@@ -169,84 +197,105 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 					}(token)
 				}
 			}
-			// Invalid names and recent duplicates are cheap to discard. Do not
-			// spend a whole probe interval on each one, but bound work to the
-			// queue capacity plus one so a busy capture cannot starve cancel/flush.
-			d := ""
-			var queuedAt time.Time
-			for i := 0; i < cap(domains)+1 && ctx.Err() == nil; i++ {
+			continue
+		case candidate, ok := <-input:
+			if !ok {
+				return
+			}
+			first = candidate
+		}
+		// Charge the bounded dequeue batch, even when all entries are cheap
+		// duplicates or blocked by ADS. Continuous DNS traffic cannot turn the
+		// immediate-idle wake into an unthrottled loop.
+		nextCandidate = time.Now().Add(interval)
+		token := vpnGeneration()
+		if token&1 == 0 || ctx.Err() != nil {
+			release(first)
+			continue
+		}
+		// The first candidate has already been received by select. Drain only
+		// bounded cheap entries as before, and keep the original FIFO order.
+		d := ""
+		var queuedAt time.Time
+		candidate := first
+	drain:
+		for i := 0; i < cap(domains)+1; i++ {
+			if i > 0 {
+				if ctx.Err() != nil {
+					break
+				}
 				select {
-				case candidate, ok := <-domains:
+				case more, ok := <-domains:
 					if !ok {
 						return
 					}
-					stamp := release(candidate)
-					if !autoHost(candidate) {
-						continue
-					}
-					if t, ok := seen[candidate]; ok && time.Since(t) < 10*time.Minute {
-						continue
-					}
-					d, queuedAt = candidate, stamp
+					candidate = more
 				default:
-					break
+					break drain
 				}
-				break
 			}
-			if d == "" || ctx.Err() != nil {
+			stamp := release(candidate)
+			if !autoHost(candidate) {
 				continue
 			}
-			if len(seen) >= 1024 {
-				seen = map[string]time.Time{}
+			if t, ok := seen[candidate]; ok && time.Since(t) < 10*time.Minute {
+				continue
 			}
-			seen[d] = time.Now()
-			permit := func() bool { return ctx.Err() == nil && vpnGeneration() == token }
-			probeVPN := func(ctx context.Context, d string) bool {
-				if !permit() || probe(ctx, direct, "https://"+d+"/", false) || !permit() {
-					return false
-				}
-				return probe(ctx, via, "https://"+d+"/", false) && permit()
+			d, queuedAt = candidate, stamp
+			break
+		}
+		if d == "" || ctx.Err() != nil {
+			continue
+		}
+		if !markAutoCandidate(ctx, c, d, seen, queryADSPolicy) {
+			continue
+		}
+		permit := func() bool { return ctx.Err() == nil && vpnGeneration() == token }
+		probeVPN := func(ctx context.Context, d string) bool {
+			if !permit() || probe(ctx, direct, "https://"+d+"/", false) || !permit() {
+				return false
 			}
-			// Keep the last authoritative readback only for the next preliminary
-			// decision after a successful save. Every writer still reads the
-			// actual router under domains.lock, before and after mutation.
-			var lastRead string
-			var lastReadAt time.Time
-			authoritative := func(ctx context.Context, cmd string) (string, error) {
-				data, e := call(ctx, cmd)
-				if cmd == "show running-config" && e == nil {
-					lastRead, lastReadAt = data, time.Now()
-				}
-				return data, e
+			return probe(ctx, via, "https://"+d+"/", false) && permit()
+		}
+		// Keep the last authoritative readback only for the next preliminary
+		// decision after a successful save. Every writer still reads the
+		// actual router under domains.lock, before and after mutation.
+		var verified map[string]*fqdnList
+		var lastReadAt time.Time
+		authoritative := func(ctx context.Context, cmd string) (string, error) {
+			data, e := call(ctx, cmd)
+			if cmd == "show running-config" && e == nil {
+				lastReadAt = time.Now()
 			}
-			started := time.Now()
-			dest, e := autoDomainStepTxn(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) {
-				l, e := lockNativeLists(c.Runtime)
-				if e != nil {
-					return nil, e
-				}
-				if e = catalogMutationGuard(c); e != nil {
-					l.Close()
-					return nil, e
-				}
-				return l, nil
-			}, &nativeListTxn{origin: "native-auto"}, preview)
+			return data, e
+		}
+		started := time.Now()
+		dest, e := autoDomainStepTxn(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) {
+			l, e := lockNativeLists(c.Runtime)
 			if e != nil {
-				snapshot = autoPreviewCache{}
-				log.Print("Route: ", e)
-			} else if dest != "" {
-				snapshot.store(lastRead, lastReadAt)
-				if refresh != nil && serviceHost(d) != "" {
-					ipTick.changed(time.Now())
-				}
-				processing := time.Since(started)
-				// One existing success log line; record queue versus actual
-				// probe/read/write/save latency without any extra I/O.
-				if queuedAt.IsZero() {
-					log.Printf("Domains: %s -> %s processing_ms=%d", d, dest, processing.Milliseconds())
-				} else {
-					log.Printf("Domains: %s -> %s queue_ms=%d processing_ms=%d", d, dest, started.Sub(queuedAt).Milliseconds(), processing.Milliseconds())
-				}
+				return nil, e
+			}
+			if e = catalogMutationGuard(c); e != nil {
+				l.Close()
+				return nil, e
+			}
+			return l, nil
+		}, &nativeListTxn{origin: "native-auto"}, &verified, preview)
+		if e != nil {
+			snapshot = autoPreviewCache{}
+			log.Print("Route: ", e)
+		} else if dest != "" {
+			snapshot.storeParsed(verified, lastReadAt)
+			if refresh != nil && serviceHost(d) != "" {
+				ipTick.changed(time.Now())
+			}
+			processing := time.Since(started)
+			// One existing success log line; record queue versus actual
+			// probe/read/write/save latency without any extra I/O.
+			if queuedAt.IsZero() {
+				log.Printf("Domains: %s -> %s processing_ms=%d", d, dest, processing.Milliseconds())
+			} else {
+				log.Printf("Domains: %s -> %s queue_ms=%d processing_ms=%d", d, dest, started.Sub(queuedAt).Milliseconds(), processing.Milliseconds())
 			}
 		}
 	}
@@ -277,6 +326,16 @@ func (s *autoPreviewCache) read(ctx context.Context, call ndmCall, now time.Time
 func (s *autoPreviewCache) store(raw string, at time.Time) {
 	m, e := parseNativeLists(raw)
 	if e != nil || at.IsZero() {
+		*s = autoPreviewCache{}
+		return
+	}
+	s.storeParsed(m, at)
+}
+
+// Reuse the already validated map. Never mutate it or use as authority for
+// native writes; its age is anchored to the exact original native read.
+func (s *autoPreviewCache) storeParsed(m map[string]*fqdnList, at time.Time) {
+	if m == nil || at.IsZero() {
 		*s = autoPreviewCache{}
 		return
 	}

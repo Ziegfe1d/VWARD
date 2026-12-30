@@ -148,8 +148,8 @@ func retirementNativeSafeMode(raw, tunnel string, vpn, ads bool) error {
 		if ads && (strings.Contains(lower, "vward_ads") || strings.Contains(lower, "vward ads")) {
 			return errors.New("штатная конфигурация ещё содержит ADS")
 		}
-		for _, port := range []string{"15353", "15354", "15355", "15356", "15357"} {
-			if ads && strings.Contains(lower, port) {
+		for _, profile := range adsProfiles {
+			if ads && strings.Contains(lower, strconv.Itoa(profile.port)) {
 				return errors.New("возможна зависимость от порта ADS")
 			}
 		}

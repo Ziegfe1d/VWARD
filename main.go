@@ -20,12 +20,13 @@ import (
 	"time"
 )
 
-const version = "1.0.20"
+const version = "1.0.21"
 
 type configuration struct {
 	Components         string `json:"components,omitempty"`
 	Subscription       string `json:"subscription"`
 	Country            string `json:"country"`
+	ServerPreference   string `json:"server_preference,omitempty"`
 	WAN                string `json:"wan"`
 	LAN                string `json:"lan"`
 	RouterDNS          string `json:"router_dns"`
@@ -43,6 +44,7 @@ type configuration struct {
 	AutoServer         bool   `json:"auto_server"`
 	AutoCountry        bool   `json:"auto_country"`
 	MaxHealthLatencyMS int    `json:"max_health_latency_ms"`
+	HealthServices     string `json:"health_services,omitempty"`
 }
 
 func defaults() configuration {
@@ -68,7 +70,13 @@ func loadConfig() (configuration, error) {
 		return c, e
 	}
 	if c.hasVPN() {
+		if !validServerPreference(c.ServerPreference) {
+			return c, errors.New("неверное предпочтение VPN-сервера")
+		}
 		if e = validateFailover(c); e != nil {
+			return c, e
+		}
+		if e = validateServiceHealthConfig(c); e != nil {
 			return c, e
 		}
 	}
@@ -295,17 +303,23 @@ func run(c configuration) error {
 	var vpnGeneration atomic.Uint64
 	var ipRefresh atomic.Bool
 	var nodes []node
+	var catalog serverCatalog
 	selection := newFailoverState(nil, c)
+	serviceMonitor := newServiceHealthMonitor(c.HealthServices)
+	var serviceEpoch uint64
 	// Only network I/O runs off the state-owning OS thread. At most one
 	// subscription/health check is pending; rotations cancel it, and its
 	// generation must still match before its result can change VPN state.
 	type networkResult struct {
-		generation   uint64
-		subscription bool
-		nodes        []node
-		err          error
-		ok           bool
-		elapsed      time.Duration
+		generation    uint64
+		subscription  bool
+		nodes         []node
+		err           error
+		ok            bool
+		elapsed       time.Duration
+		serviceName   string
+		serviceResult serviceHealthOutcome
+		serviceEpoch  uint64
 	}
 	results := make(chan networkResult, 1)
 	var pending context.CancelFunc
@@ -354,6 +368,10 @@ func run(c configuration) error {
 		pending = stop
 		generation := vpnGeneration.Load()
 		link, wan, healthURL := c.Subscription, c.WAN, c.HealthURL
+		serviceName, epoch := "", serviceEpoch
+		if !subscription {
+			serviceName = serviceMonitor.next()
+		}
 		go func() {
 			r := networkResult{generation: generation, subscription: subscription}
 			if subscription {
@@ -362,6 +380,10 @@ func run(c configuration) error {
 				started := time.Now()
 				r.ok = probe(checkCtx, via, healthURL, true)
 				r.elapsed = time.Since(started)
+				if r.ok && serviceName != "" {
+					r.serviceName, r.serviceEpoch = serviceName, epoch
+					r.serviceResult = probeHealthService(checkCtx, via, serviceName)
+				}
 			}
 			results <- r
 		}()
@@ -369,21 +391,20 @@ func run(c configuration) error {
 	applyCountry := func() {
 		invalidateVPN()
 		selection = newFailoverState(nodes, c)
+		serviceMonitor.reset()
 		current = "нет"
 		healthy = false
 		p.stop()
 	}
 	launch := func() {
+		serviceMonitor.resetSamples()
 		invalidateVPN()
 		healthy = false
 		n, ok := selection.current()
 		if !ok {
 			return
 		}
-		current = n.Name
-		if current == "" {
-			current = n.Host
-		}
+		current = safeServerLabel(n)
 		if e := p.launch(c, n); e != nil {
 			log.Print("VPN: запуск Xray не удался: ", e)
 			return
@@ -458,6 +479,7 @@ func run(c configuration) error {
 					log.Print("VPN: ", result.err)
 				}
 				nodes = result.nodes
+				catalog = newServerCatalog(nodes)
 				startAutoWorker()
 				applyCountry()
 				launch()
@@ -468,6 +490,7 @@ func run(c configuration) error {
 			if result.subscription {
 				if result.err == nil {
 					nodes = result.nodes
+					catalog = newServerCatalog(nodes)
 					applyCountry()
 					launch()
 				}
@@ -480,6 +503,11 @@ func run(c configuration) error {
 					fail(false)
 					continue
 				}
+				if result.serviceEpoch == serviceEpoch && serviceMonitor.record(&selection, result.serviceName, result.serviceResult) {
+					log.Printf("VPN: повторные транспортные отказы HTTPS сервиса %s; смена сервера", result.serviceName)
+					launch()
+					continue
+				}
 				if selection.slow == 0 {
 					selection.healthyNode()
 				}
@@ -489,6 +517,7 @@ func run(c configuration) error {
 				healthy = true
 				vpnGeneration.Store(vpnGeneration.Load() | 1)
 			} else {
+				serviceMonitor.resetSamples()
 				fail(!alive)
 			}
 		case r := <-requests:
@@ -521,12 +550,87 @@ func run(c configuration) error {
 			case "ip-refresh":
 				ipRefresh.Store(true)
 				r.reply <- "IP refresh queued"
+			case "health-services":
+				if len(a) == 1 {
+					r.reply <- serviceMonitor.description()
+					continue
+				}
+				value, err := serviceHealthArgument(a[1:])
+				if err != nil {
+					r.reply <- "HEALTH-ERROR " + err.Error()
+					continue
+				}
+				if value != "" && !c.AutoServer {
+					r.reply <- "HEALTH-ERROR Проверка сервисов требует автоматической смены серверов"
+					continue
+				}
+				if value != c.HealthServices {
+					if err := setConfigField("health_services", value); err != nil {
+						r.reply <- "HEALTH-ERROR Не удалось сохранить конфигурацию"
+						continue
+					}
+					c.HealthServices = value
+					serviceMonitor = newServiceHealthMonitor(value)
+					serviceEpoch++ // discard old optional results without affecting general readiness
+				}
+				r.reply <- serviceMonitor.description()
 			case "countries":
 				if len(nodes) == 0 && pending != nil {
 					r.reply <- "Подписка загружается"
 					continue
 				}
 				r.reply <- countryList(nodes)
+			case "servers":
+				if len(nodes) == 0 && pending != nil {
+					r.reply <- "SERVER-ERROR Подписка загружается"
+					continue
+				}
+				code, page, e := parseServerListArgs(a[1:])
+				if e == nil {
+					active, _ := selection.current()
+					var p serverPage
+					p, e = catalog.list(code, page, active)
+					if e == nil {
+						r.reply <- serverListReply(p)
+						continue
+					}
+				}
+				r.reply <- "SERVER-ERROR " + e.Error()
+			case "server":
+				if len(nodes) == 0 && pending != nil {
+					r.reply <- "SERVER-ERROR Подписка загружается"
+					continue
+				}
+				var args []string
+				if e := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(r.command, "server"))), &args); e != nil {
+					r.reply <- "SERVER-ERROR vward server НОМЕР@РЕВИЗИЯ | [СТРАНА] ИМЯ"
+					continue
+				}
+				n, e := catalog.selectServer(args)
+				if e != nil {
+					r.reply <- "SERVER-ERROR " + e.Error()
+					continue
+				}
+				preference := serverFingerprint(n)
+				changedPreference := preference != c.ServerPreference || n.Country != c.Country
+				if changedPreference {
+					if e := setConfigVPNPreference(n.Country, preference, c.Subscription); e != nil {
+						r.reply <- "SERVER-ERROR Не удалось сохранить конфигурацию"
+						continue
+					}
+					c.Country, c.ServerPreference = n.Country, preference
+				}
+				if active, ok := selection.current(); !ok || serverFingerprint(active) != preference {
+					applyCountry()
+					launch()
+				} else if changedPreference {
+					// Already active (e.g. fallback). Update failure ordering
+					// to the explicit preference without another restart.
+					selection = newFailoverState(nodes, c)
+					serviceMonitor.reset()
+					serviceEpoch++
+				}
+				r.reply <- "Сервер: " + safeServerLabel(n)
 			case "next":
 				if _, ok := selection.current(); !ok && pending != nil {
 					r.reply <- "Подписка загружается"
@@ -549,14 +653,12 @@ func run(c configuration) error {
 					r.reply <- "Страна не найдена"
 					continue
 				}
-				if country != c.Country {
-					old := c.Country
-					c.Country = country
-					if e := setConfigCountry(c.Country); e != nil {
-						c.Country = old
+				if country != c.Country || c.ServerPreference != "" {
+					if e := setConfigCountry(country); e != nil {
 						r.reply <- "Не удалось сохранить конфигурацию"
 						continue
 					}
+					c.Country, c.ServerPreference = country, ""
 					applyCountry()
 					launch()
 				} else if n, ok := selection.current(); !ok || n.Country != country {
@@ -601,7 +703,7 @@ func setup(mode string) error {
 		if e != nil {
 			return e
 		}
-		c.Subscription, c.Country = a.Subscription, a.Country
+		c.Subscription, c.Country, c.ServerPreference = a.Subscription, a.Country, a.ServerPreference
 		c.AutoServer, c.AutoCountry, c.MaxHealthLatencyMS = a.AutoServer, a.AutoCountry, a.MaxHealthLatencyMS
 		if e := validateFailover(c); e != nil {
 			return e
@@ -618,7 +720,7 @@ func setup(mode string) error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | components | info | start | stop | status | countries | country FI | next | domains | ip status/sync/release | ads | tunnel check | uninstall | restore | version")
+		fmt.Println("VWARD " + version + ": setup | components | info | start | stop | status | countries | country FI | servers [FI] | server НОМЕР@РЕВИЗИЯ | next | health-services | domains | ip status/sync/release/ipv6-check | ads | tunnel check | uninstall | restore | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -670,7 +772,7 @@ func main() {
 	}
 	if !c.hasVPN() {
 		switch cmd {
-		case "start", "run", "stop", "countries", "country", "next", "domains", "ip", "tunnel":
+		case "start", "run", "stop", "countries", "country", "servers", "server", "next", "health-services", "domains", "ip", "tunnel":
 			fmt.Fprintln(os.Stderr, "VWARD VPN не установлен")
 			os.Exit(1)
 		case "status":
@@ -742,8 +844,23 @@ func main() {
 			_ = p.Process.Release()
 			fmt.Println("Запуск VWARD инициирован. Состояние: vward status")
 		}
-	case "stop", "status", "countries", "country", "next":
-		s, er := request(c, strings.Join(os.Args[1:], " "))
+	case "stop", "status", "countries", "country", "next", "health-services", "servers", "server":
+		if cmd == "health-services" && len(os.Args) > 2 {
+			var value string
+			if value, e = serviceHealthArgument(os.Args[2:]); e != nil {
+				break
+			}
+			if value != "" && !c.AutoServer {
+				e = errors.New("проверка сервисов требует автоматической смены серверов")
+				break
+			}
+		}
+		command := strings.Join(os.Args[1:], " ")
+		if cmd == "server" {
+			b, _ := json.Marshal(os.Args[2:])
+			command = "server " + string(b)
+		}
+		s, er := request(c, command)
 		if er != nil {
 			if (cmd == "status" || cmd == "stop") && waitStopped(c, 0) == nil {
 				fmt.Println("VWARD не запущен")
@@ -757,6 +874,18 @@ func main() {
 		} else {
 			if cmd == "stop" {
 				e = waitStopped(c, 6*time.Second)
+				if e != nil {
+					break
+				}
+			}
+			if cmd == "health-services" {
+				s, e = serviceHealthCLIResult(s)
+				if e != nil {
+					break
+				}
+			}
+			if cmd == "servers" || cmd == "server" {
+				s, e = serverCLIResult(s)
 				if e != nil {
 					break
 				}

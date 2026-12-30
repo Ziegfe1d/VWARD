@@ -14,5 +14,7 @@
   "domain_seconds": 5,
   "auto_server": true,
   "auto_country": false,
-  "max_health_latency_ms": 0
+  "max_health_latency_ms": 0,
+  "health_services": "",
+  "server_preference": ""
 }

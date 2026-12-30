@@ -9,11 +9,11 @@ for mode,want in cases.items():
   binary='''#!/bin/sh
  echo "$*" >> "$CALLS"
  case "$1" in
- version) echo "VWARD 1.0.20";;
+ version) echo "VWARD 1.0.21";;
  components) echo all;;
  setup) [ "$MODE" != setup-failure ] || exit 98; printf '%s\\n' '{"country":"DE"}' > "${VWARD_CONFIG:-$CFG}";;
  start) echo started;;
- status) if [ "$MODE" = status-failure ]; then echo not-running; else echo "VWARD 1.0.20 | country=DE | server=fixture | VPN=true";fi;;
+ status) if [ "$MODE" = status-failure ]; then echo not-running; else echo "VWARD 1.0.21 | country=DE | server=fixture | VPN=true";fi;;
  ads) echo resumed;;
  esac
  '''
@@ -23,7 +23,7 @@ for mode,want in cases.items():
   (pkg/'router-prepare.sh').write_text('#!/bin/sh\necho prepare >> "$CALLS"\n[ "$MODE" != prepare-failure ]\n')
   (pkg/'SHA256SUMS').write_text(''.join(hashlib.sha256((pkg/n).read_bytes()).hexdigest()+'  '+n+'\n' for n in ('vward-linux','xray','hardware-probe.sh','PACKAGE-ID','S95vward1','router-prepare.sh')))
   if mode=='bad-package':(pkg/'vward-linux').write_text(binary+'# tampered')
-  if mode in ('preexisting-matching-vward','preexisting-vward-and-xray','partial-with-config','foreign-vward'):v.write_text(binary if mode!='foreign-vward' else binary.replace('1.0.20','2.0.0'));v.chmod(0o755)
+  if mode in ('preexisting-matching-vward','preexisting-vward-and-xray','partial-with-config','foreign-vward'):v.write_text(binary if mode!='foreign-vward' else binary.replace('1.0.21','2.0.0'));v.chmod(0o755)
   if mode in ('preexisting-vward-and-xray','partial-with-config','foreign-xray','solo-identical-xray'):x.write_bytes(b'wrong-xray' if mode=='foreign-xray' else b'exact-xray');x.chmod(0o755)
   if mode=='partial-with-config':c.parent.mkdir();c.write_text('{"country":"CUSTOM"}')
   if mode=='retired-marker':

@@ -212,10 +212,10 @@ func TestADS111RealDNS(t *testing.T) {
 		addr = append(addr, a)
 		counters = append(counters, cnt)
 	}
-	// Independently asserted vendor exception and HONOR-specific block.
+	// Independently assert the APM block in both compatible device profiles.
 	for i, x := range extras {
 		honor := adsBlocked(b, x, "apm.yun.hihonor.com", nil)
-		if honor != (i == 1) {
+		if honor != (adsProfiles[i].label == "HONOR" || adsProfiles[i].label == "MOBILE") {
 			t.Fatalf("HONOR filter leak %d: %v", i, honor)
 		}
 		if adsBlocked(b, x, "www.youtube.com", nil) {
@@ -287,8 +287,12 @@ func TestADS111RealDNS(t *testing.T) {
 				}
 			}
 		}
-		wg.Wait()
-		close(queue)
+		// Drain concurrently with workers: with 8 profiles the final soak
+		// produces 88 measurements, more than the old 80-item buffer.
+		go func() {
+			wg.Wait()
+			close(queue)
+		}()
 		for v := range queue {
 			total++
 			counts[v.kind]++

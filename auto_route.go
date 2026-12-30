@@ -144,6 +144,15 @@ func chooseAuto(m map[string]*fqdnList, base, tun, d string) autoChoice {
 	return autoChoice{fallback: true}
 }
 func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, now time.Time, permit func() bool, expectedMove ...autoChoice) (string, error) {
+	return applyAutoDomainReadback(ctx, call, base, tun, d, book, now, permit, nil, expectedMove...)
+}
+
+// Publish only confirmed parsed readback, not a preliminary snapshot. The
+// caller still owns nativeListTxn.finish and must discard output on error.
+func applyAutoDomainReadback(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, now time.Time, permit func() bool, verified *map[string]*fqdnList, expectedMove ...autoChoice) (string, error) {
+	if verified != nil {
+		*verified = nil
+	}
 	d = strings.TrimSuffix(strings.ToLower(d), ".")
 	if !autoHost(d) || !safeGroup(base) || !safeGroup(tun) || permit == nil || !permit() {
 		return "", nil
@@ -397,6 +406,9 @@ func applyAutoDomain(ctx context.Context, call ndmCall, base, tun, d string, boo
 			book.record(plan.dest, d, now)
 		}
 		book.observe(d, now)
+	}
+	if verified != nil {
+		*verified = m
 	}
 	return plan.dest, nil
 }

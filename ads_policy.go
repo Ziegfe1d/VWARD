@@ -88,3 +88,14 @@ block suffix events.cid.samba.tv
 block suffix platform.cid.samba.tv
 block suffix preferences.cid.samba.tv
 `
+
+// Generic TV type: only exact Samba ACR endpoints from the existing pinned
+// TV Standard fixture, not the broad Samsung/LG vendor blocklists. Preserve
+// the two exact documented never-block exceptions for this device type.
+const adsTVTypeRules = `block exact api.cid.samba.tv
+block exact events.cid.samba.tv
+block exact platform.cid.samba.tv
+block exact preferences.cid.samba.tv
+allow exact acr0.samsungcloudsolution.com
+allow exact aic.cdpbeacon.lgtvcommon.com
+`

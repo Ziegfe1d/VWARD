@@ -79,7 +79,7 @@ func readADSOwnership() (adsOwnership, error) {
 	if e = dec.Decode(&own); e != nil {
 		return own, e
 	}
-	if dec.Decode(new(any)) != io.EOF || own.Schema != 1 || len(own.Profiles) > 5 || len(own.Assignments) > 256 {
+	if dec.Decode(new(any)) != io.EOF || own.Schema != 1 || len(own.Profiles) > adsNativeProfileLimit || len(own.Assignments) > 256 {
 		return own, errors.New("неверный журнал владения ADS")
 	}
 	if own.Profiles == nil {

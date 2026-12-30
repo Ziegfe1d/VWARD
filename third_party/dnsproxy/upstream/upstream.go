@@ -1,3 +1,4 @@
+// Modified by VWARD (see third_party/README.md and dnsproxy-vward.patch).
 // Package upstream implements DNS clients for all known DNS encryption
 // protocols.
 package upstream

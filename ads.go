@@ -38,7 +38,19 @@ var adsProfiles = []adsProfile{
 	{"VWARD_ADS", "BASE", 15353}, {"VWARD_ADS_HONOR", "HONOR", 15354},
 	{"VWARD_ADS_TCL", "TCL", 15355}, {"VWARD_ADS_SAMSUNG", "SAMSUNG", 15356},
 	{"VWARD_ADS_LG", "LG", 15357},
+	{"VWARD_ADS_TV", "TV", 15358},
+	{"VWARD_ADS_MOBILE", "MOBILE", 15359},
+	{"VWARD_ADS_IOT", "IOT", 15360},
 }
+
+const adsNativeProfileLimit = 8
+
+func adsNewType(p adsProfile) bool { return p.label == "TV" || p.label == "MOBILE" || p.label == "IOT" }
+func adsLegacyVendor(p adsProfile) bool {
+	return p.label == "HONOR" || p.label == "TCL" || p.label == "SAMSUNG" || p.label == "LG"
+}
+
+const adsProfileKinds = "base|tv|mobile|iot|honor|tcl|samsung|lg"
 
 func adsProfileByKind(kind string) (adsProfile, bool) {
 	for _, p := range adsProfiles {
@@ -57,12 +69,19 @@ func adsContains(ps []adsProfile, p adsProfile) bool {
 	return false
 }
 func adsExtra(p adsProfile, base *dnsfilter.Policy) (*dnsfilter.Policy, error) {
+	return adsExtraAt(p, base, adsHome)
+}
+func adsExtraAt(p adsProfile, base *dnsfilter.Policy, home string) (*dnsfilter.Policy, error) {
 	var raw string
+	var reader io.Reader
 	switch p.label {
 	case "HONOR":
 		raw = adsHonorRules
-		if b, e := os.ReadFile(filepath.Join(adsHome, "honor.rules")); e == nil {
-			raw += "\n" + string(b)
+		if f, e := os.Open(filepath.Join(home, "honor.rules")); e == nil {
+			defer f.Close()
+			// Parse already bounds bytes and token length. Stream the optional
+			// legacy file instead of allocating it in full before validation.
+			reader = io.MultiReader(strings.NewReader(raw+"\n"), f)
 		} else if !os.IsNotExist(e) {
 			return nil, e
 		}
@@ -72,8 +91,26 @@ func adsExtra(p adsProfile, base *dnsfilter.Policy) (*dnsfilter.Policy, error) {
 		raw = adsSamsungRules
 	case "LG":
 		raw = adsLGRules
+	case "TV":
+		raw = adsTVTypeRules
+	case "MOBILE":
+		raw = adsHonorRules // already verified exact telemetry; not honor.rules.
+	case "IOT":
+		// No guessed vendor telemetry. A private, opt-in exact rules file
+		// applies to this profile only, never to the shared BASE policy.
+		x, e := adsLoadIoTRules(filepath.Join(home, "iot.rules"))
+		if e != nil {
+			return nil, e
+		}
+		if x != nil {
+			x.PruneCovered(base)
+		}
+		return x, nil
 	}
-	x, e := dnsfilter.Parse(strings.NewReader(raw))
+	if reader == nil {
+		reader = strings.NewReader(raw)
+	}
+	x, e := dnsfilter.Parse(reader)
 	if e != nil {
 		return nil, e
 	}
@@ -92,9 +129,39 @@ func adsLoadCustom(path string) (*dnsfilter.Policy, error) {
 		return nil, e
 	}
 	defer f.Close()
-	b, e := io.ReadAll(io.LimitReader(f, 65537))
+	return adsParseExactRules(f, "custom.rules", false)
+}
+
+// The IoT file is intentionally local-only. Reject symlinks, non-regular
+// files, insecure mode and ownership before reading any potentially
+// sensitive device hostnames. O_NONBLOCK prevents waiting on a FIFO.
+func adsLoadIoTRules(path string) (*dnsfilter.Policy, error) {
+	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if os.IsNotExist(e) {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, fmt.Errorf("iot.rules: неверный файл: %w", e)
+	}
+	defer f.Close()
+	st, e := f.Stat()
+	if e != nil {
+		return nil, e
+	}
+	owner, ok := st.Sys().(*syscall.Stat_t)
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0600 || st.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || !ok || owner.Uid != uint32(os.Geteuid()) {
+		return nil, errors.New("iot.rules: обычный собственный файл с правами 0600")
+	}
+	if st.Size() > 65536 {
+		return nil, errors.New("некорректный размер iot.rules")
+	}
+	return adsParseExactRules(f, "iot.rules", true)
+}
+
+func adsParseExactRules(r io.Reader, file string, protected bool) (*dnsfilter.Policy, error) {
+	b, e := io.ReadAll(io.LimitReader(r, 65537))
 	if e != nil || len(b) > 65536 {
-		return nil, errors.New("некорректный размер custom.rules")
+		return nil, fmt.Errorf("некорректный размер %s", file)
 	}
 	count := 0
 	for _, line := range strings.Split(string(b), "\n") {
@@ -104,7 +171,19 @@ func adsLoadCustom(path string) (*dnsfilter.Policy, error) {
 		}
 		count++
 		if count > 512 || len(a) != 3 || a[1] != "exact" {
-			return nil, errors.New("custom.rules: только до 512 точных правил")
+			return nil, fmt.Errorf("%s: только до 512 точных правил", file)
+		}
+		if protected {
+			name := dnsfilter.NormalizeName(a[2])
+			if a[0] == "block" && (adsProtected(name) || name == "yandex.ru") {
+				return nil, errors.New("iot.rules: блокировка защищённого сервисного имени запрещена")
+			}
+			// Keep the fixed positive blocking probe stable. User exceptions
+			// still remain possible for other exact names, and the historical
+			// all-profile custom.rules contract is not altered by this check.
+			if a[0] == "allow" && name == "googleads.g.doubleclick.net" {
+				return nil, errors.New("iot.rules: контрольное имя DNS-теста изменять нельзя")
+			}
 		}
 	}
 	return dnsfilter.Parse(strings.NewReader(string(b)))
@@ -232,11 +311,19 @@ func adsRun(c configuration, profiles []adsProfile) error {
 			stop()
 		}
 	}()
+	policyGroup := &adsPolicyGroup{base: base, local: local}
+	// Load the complete selected policy set before any listener starts.
+	// The local policy control remains unavailable until all start.
 	for _, pr := range profiles {
 		extra, e := adsExtra(pr, base)
 		if e != nil {
 			return e
 		}
+		policyGroup.extras = append(policyGroup.extras, extra)
+	}
+	defer policyGroup.ready.Store(false)
+	for i, pr := range profiles {
+		extra := policyGroup.extras[i]
 		up, e := adsUpstreams()
 		if e != nil {
 			return e
@@ -245,7 +332,11 @@ func adsRun(c configuration, profiles []adsProfile) error {
 		if e != nil || !lan.Is4() || lan.IsLoopback() || lan.IsUnspecified() {
 			return errors.New("неверный LAN DNS адрес роутера")
 		}
-		srv, e := newADSProxy(lan, pr.port, adsHealthTier(pr), base, extra, &adsCounters{}, up, local)
+		var gate func(string) bool
+		if pr.label == "BASE" {
+			gate = policyGroup.blocked
+		}
+		srv, e := newADSProxyWithPolicyGate(lan, pr.port, adsHealthTier(pr), base, extra, &adsCounters{}, up, gate, local)
 		if e != nil {
 			for _, u := range up {
 				_ = u.Close()
@@ -265,6 +356,7 @@ func adsRun(c configuration, profiles []adsProfile) error {
 		return e
 	}
 	defer os.Remove(pidfile)
+	policyGroup.ready.Store(true)
 	fmt.Printf("VWARD ADS: %s %d domains (%d HONOR entries moved out), %d selected profiles\n", tier.Name, num-vendorRemoved, vendorRemoved, len(profiles))
 	<-ctx.Done()
 	return nil
@@ -272,10 +364,30 @@ func adsRun(c configuration, profiles []adsProfile) error {
 func adsHealthTier(p adsProfile) string {
 	return adsBase.Name + "/" + p.label + "/profile-v2/v" + version
 }
+func adsHealthMatches(p adsProfile, s string, current bool) bool {
+	if strings.HasPrefix(s, adsHealthTier(p)+" ") {
+		return true
+	}
+	if current {
+		return false
+	}
+	// Keep readiness compatibility with earlier legacy ADS releases. New
+	// types did not exist then and must advertise a VWARD type identity.
+	if !adsNewType(p) {
+		return true
+	}
+	for _, tier := range []string{"pro"} {
+		prefix := tier + "/" + p.label + "/profile-v2"
+		if strings.HasPrefix(s, prefix+" ") || strings.HasPrefix(s, prefix+"/v") {
+			return true
+		}
+	}
+	return false
+}
 func adsReady(c configuration, profiles []adsProfile, current bool) bool {
 	for _, p := range profiles {
 		s, e := adsCheckAt(c.RouterDNS, p.port)
-		if e != nil || current && !strings.HasPrefix(s, adsHealthTier(p)+" ") {
+		if e != nil || !adsHealthMatches(p, s, current) {
 			return false
 		}
 	}
@@ -477,7 +589,7 @@ func adsStop() error {
 }
 func adsStatus() {
 	for _, p := range adsProfiles {
-		if s, e := adsCheck(p.port); e == nil {
+		if s, e := adsCheck(p.port); e == nil && adsHealthMatches(p, s, false) {
 			fmt.Printf("VWARD ADS %s: %s\n", p.label, s)
 		} else {
 			fmt.Printf("VWARD ADS %s: выкл\n", p.label)
@@ -620,21 +732,87 @@ func adsExisting(st adsNativeState, p adsProfile) bool {
 	}
 	return false
 }
-func adsRequiredFrom(lines []string, lan string) ([]adsProfile, error) {
+func adsTypeOwned(lines []string, p adsProfile, own adsOwnership) bool {
+	rows, ok := own.Profiles[p.name]
+	return ok && len(rows) > 0 && slices.Equal(rows, adsProfileRows(lines, p.name))
+}
+
+// Legacy profiles predate the ownership receipt and remain compatible.
+// New type profiles require exact receipts; never infer ancestry from names.
+func adsUpstreamUsesPort(u, lan string, p adsProfile) bool {
+	return u == fmt.Sprintf("dns53 %s:%d", lan, p.port) || u == fmt.Sprintf("dns53 127.0.0.1:%d", p.port)
+}
+func adsPortReferenced(st adsNativeState, lan string, p adsProfile) bool {
+	for _, profile := range st.profiles {
+		for _, u := range profile.upstreams {
+			if adsUpstreamUsesPort(u, lan, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Check only a declared VWARD ADS runtime (including the old executable
+// during upgrade). No polling and no access on the DNS request path.
+func adsPreviouslyRunsType(p adsProfile) bool {
+	b, e := os.ReadFile(filepath.Join(adsRuntime, "pid"))
+	if e != nil {
+		return false
+	}
+	pid, e := strconv.Atoi(strings.TrimSpace(string(b)))
+	if e != nil || pid < 2 {
+		return false
+	}
+	b, e = os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if e != nil {
+		return false
+	}
+	a := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+	return len(a) >= 4 && filepath.Base(a[0]) == "vward" && a[1] == "ads" && a[2] == "run" && slices.Contains(a[3:], p.label)
+}
+func adsTypeOwnership(lines []string, lan string) (adsOwnership, error) {
+	st := adsReadState(lines)
+	need := false
+	for _, p := range adsProfiles {
+		if adsNewType(p) && (adsExisting(st, p) || adsPortReferenced(st, lan, p)) {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return adsOwnership{}, nil
+	}
+	own, e := readADSOwnership()
+	if e != nil {
+		return own, e
+	}
+	for _, p := range adsProfiles {
+		if adsNewType(p) && adsPortReferenced(st, lan, p) && adsPreviouslyRunsType(p) && !adsTypeOwned(lines, p, own) {
+			return own, errors.New("работающий профиль типа ADS имеет неподтверждённую зависимость; перезапуск отменён")
+		}
+	}
+	return own, nil
+}
+func adsRequiredFrom(lines []string, lan string, ownership ...adsOwnership) ([]adsProfile, error) {
 	st := adsReadState(lines)
 	ps := []adsProfile{adsProfiles[0]}
+	wasOwned := func(p adsProfile) bool { return len(ownership) == 1 && len(ownership[0].Profiles[p.name]) > 0 }
 	for _, p := range adsProfiles {
 		if adsProfileMatches(st, p, lan) {
+			if adsNewType(p) && (len(ownership) != 1 || !adsTypeOwned(lines, p, ownership[0])) {
+				return nil, errors.New("владение профилем типа ADS не подтверждено; настройки сохранены")
+			}
 			if !adsContains(ps, p) {
 				ps = append(ps, p)
 			}
-		} else if adsExisting(st, p) {
+		} else if adsExisting(st, p) && (!adsNewType(p) || wasOwned(p)) {
 			for name, x := range st.profiles {
 				if !strings.EqualFold(name, p.name) {
 					continue
 				}
 				for _, u := range x.upstreams {
-					if u == fmt.Sprintf("dns53 %s:%d", lan, p.port) {
+					if adsUpstreamUsesPort(u, lan, p) {
 						return nil, errors.New("неподтверждённый профиль использует локальный ADS")
 					}
 				}
@@ -646,7 +824,7 @@ func adsRequiredFrom(lines []string, lan string) ([]adsProfile, error) {
 	for name, x := range st.profiles {
 		for _, u := range x.upstreams {
 			for _, p := range adsProfiles {
-				if u == fmt.Sprintf("dns53 %s:%d", lan, p.port) && name != p.name {
+				if adsUpstreamUsesPort(u, lan, p) && name != p.name && (!adsNewType(p) || adsContains(ps, p) || wasOwned(p)) {
 					return nil, errors.New("сторонний DNS-профиль использует локальный ADS")
 				}
 			}
@@ -659,7 +837,11 @@ func adsRequired(c configuration) ([]adsProfile, error) {
 	if e != nil {
 		return nil, e
 	}
-	return adsRequiredFrom(lines, c.RouterDNS)
+	own, e := adsTypeOwnership(lines, c.RouterDNS)
+	if e != nil {
+		return nil, e
+	}
+	return adsRequiredFrom(lines, c.RouterDNS, own)
 }
 func adsPlanSelected(lines []string, routerDNS string, requested adsProfile, home bool) (commands []string, ownEngine bool, err error) {
 	ip, e := netip.ParseAddr(routerDNS)
@@ -670,12 +852,25 @@ func adsPlanSelected(lines []string, routerDNS string, requested adsProfile, hom
 	if st.engine != "" && st.engine != "public" {
 		return nil, false, errors.New("уже работает другой DNS-фильтр; его настройки не изменены")
 	}
+	// Explicit creation must not claim a future port already referenced by a
+	// foreign native profile, even when it currently has no local listener.
+	if adsNewType(requested) {
+		for name, profile := range st.profiles {
+			if name != requested.name {
+				for _, u := range profile.upstreams {
+					if adsUpstreamUsesPort(u, routerDNS, requested) {
+						return nil, false, errors.New("сторонний DNS-профиль использует порт выбранного типа; настройки сохранены")
+					}
+				}
+			}
+		}
+	}
 	if adsExisting(st, requested) {
 		if !adsProfileMatches(st, requested, routerDNS) {
 			return nil, false, errors.New("имя DNS-профиля занято")
 		}
 	} else {
-		if len(st.profiles) >= 8 {
+		if len(st.profiles) >= adsNativeProfileLimit {
 			return nil, false, errors.New("недостаточно свободных профилей DNS Keenetic")
 		}
 		commands = append(commands, "dns-proxy filter profile "+requested.name, "dns-proxy filter profile "+requested.name+" description \"VWARD ADS "+requested.label+"\"",
@@ -693,19 +888,19 @@ func adsPlanSelected(lines []string, routerDNS string, requested adsProfile, hom
 func adsPlanOn(lines []string, routerDNS string) ([]string, bool, error) {
 	return adsPlanSelected(lines, routerDNS, adsProfiles[0], true)
 }
-func adsInstallCheckFrom(lines []string, lan string, fresh bool) error {
+func adsInstallCheckFrom(lines []string, lan string, fresh bool, ownership ...adsOwnership) error {
 	if _, _, e := adsPlanOn(lines, lan); e != nil {
 		return e
 	}
 	st := adsReadState(lines)
 	if fresh {
 		for _, p := range adsProfiles {
-			if adsExisting(st, p) {
+			if adsExisting(st, p) && (!adsNewType(p) || adsProfileMatches(st, p, lan)) {
 				return errors.New("существующий DNS-профиль VWARD не принадлежит новой установке")
 			}
 		}
 	}
-	_, e := adsRequiredFrom(lines, lan)
+	_, e := adsRequiredFrom(lines, lan, ownership...)
 	return e
 }
 func adsInstallCheck(c configuration, fresh bool) error {
@@ -713,7 +908,11 @@ func adsInstallCheck(c configuration, fresh bool) error {
 	if e != nil {
 		return e
 	}
-	if e = adsInstallCheckFrom(lines, c.RouterDNS, fresh); e != nil {
+	own, e := adsTypeOwnership(lines, c.RouterDNS)
+	if e != nil {
+		return e
+	}
+	if e = adsInstallCheckFrom(lines, c.RouterDNS, fresh, own); e != nil {
 		return e
 	}
 	if fresh {
@@ -721,7 +920,7 @@ func adsInstallCheck(c configuration, fresh bool) error {
 			return e
 		}
 	}
-	ps, e := adsRequiredFrom(lines, c.RouterDNS)
+	ps, e := adsRequiredFrom(lines, c.RouterDNS, own)
 	if e != nil {
 		return e
 	}
@@ -765,6 +964,9 @@ func adsNativeOnMode(c configuration, during bool) error {
 	if during {
 		for _, p := range adsProfiles {
 			stored, ok := own.Profiles[p.name]
+			if adsNewType(p) && !adsProfileMatches(prior, p, c.RouterDNS) && !ok {
+				continue
+			}
 			if adsExisting(prior, p) && (!ok || !slices.Equal(stored, adsProfileRows(lines, p.name))) {
 				return errors.New("профиль ADS появился без подтверждения владения")
 			}
@@ -900,7 +1102,7 @@ func adsNativeOffWith(c configuration, verifyDNS func(configuration) error) erro
 func adsProfileCreate(c configuration, kind string) error {
 	p, ok := adsProfileByKind(kind)
 	if !ok {
-		return errors.New("профиль base|honor|tcl|samsung|lg")
+		return errors.New("профиль " + adsProfileKinds)
 	}
 	lines, e := adsConfig(c)
 	if e != nil {
@@ -914,12 +1116,21 @@ func adsProfileCreate(c configuration, kind string) error {
 	if e != nil {
 		return e
 	}
-	ps, e := adsRequiredFrom(lines, c.RouterDNS)
+	typeOwn, e := adsTypeOwnership(lines, c.RouterDNS)
+	if e != nil {
+		return e
+	}
+	ps, e := adsRequiredFrom(lines, c.RouterDNS, typeOwn)
 	if e != nil {
 		return e
 	}
 	if !adsContains(ps, p) {
 		ps = append(ps, p)
+	}
+	// Do not restart a working ADS to create an optional profile while a
+	// previously interrupted native write is already on HOLD.
+	if e = catalogMutationGuard(c); e != nil {
+		return e
 	}
 	if e = adsStartWith(c, ps); e != nil {
 		return e
@@ -980,6 +1191,15 @@ func adsPlanRemove(lines []string, lan string, p adsProfile) (string, error) {
 	for _, a := range st.assignments {
 		if strings.EqualFold(a[5], p.name) {
 			return "", errors.New("профиль назначен устройству или сегменту; сначала смените назначение")
+		}
+	}
+	for name, x := range st.profiles {
+		if name != p.name {
+			for _, u := range x.upstreams {
+				if adsUpstreamUsesPort(u, lan, p) {
+					return "", errors.New("сторонний DNS-профиль использует этот слушатель; удаление отменено")
+				}
+			}
 		}
 	}
 	return "dns-proxy no filter profile " + p.name, nil
@@ -1056,7 +1276,69 @@ func adsCLILock() (*os.File, error) {
 	}
 	return f, nil
 }
+func adsListProfiles(c configuration) error {
+	lines, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	st := adsReadState(lines)
+	own, _ := adsTypeOwnership(lines, c.RouterDNS)
+	fmt.Printf("Штатных DNS-профилей Keenetic: %d/%d\n", len(st.profiles), adsNativeProfileLimit)
+	ps := []adsProfile{adsProfiles[0]}
+	for _, p := range adsProfiles {
+		if adsNewType(p) {
+			ps = append(ps, p)
+		}
+	}
+	for _, p := range adsProfiles {
+		if adsLegacyVendor(p) {
+			ps = append(ps, p)
+		}
+	}
+	for _, p := range ps {
+		kind := "тип устройства"
+		if adsLegacyVendor(p) {
+			kind = "legacy (совместимость)"
+		}
+		if p.label == "BASE" {
+			kind = "универсальный"
+		}
+		if p.label == "IOT" {
+			kind = "тип устройства, BASE + локальные точные правила"
+		}
+		state := "не создан"
+		if adsExisting(st, p) {
+			state = "имя занято/не подтверждено"
+			if adsProfileMatches(st, p, c.RouterDNS) {
+				state = "профиль настроен"
+				if adsNewType(p) && !adsTypeOwned(lines, p, own) {
+					state = "совпадает по настройке, владение неизвестно"
+				}
+			}
+		}
+		fmt.Printf("%s | %s | порт %d | %s\n", strings.ToLower(p.label), kind, p.port, state)
+	}
+	return nil
+}
 func adsCLI(c configuration, args []string) error {
+	if len(args) > 0 && args[0] == "iot-rules" {
+		if len(args) != 2 || args[1] != "check" {
+			return errors.New("vward ads iot-rules check")
+		}
+		x, e := adsLoadIoTRules(filepath.Join(filepath.Dir(configPath()), "ads", "iot.rules"))
+		if e != nil {
+			return e
+		}
+		if x == nil {
+			fmt.Println("IOT: iot.rules отсутствует; действуют только правила BASE")
+		} else {
+			fmt.Println("IOT: iot.rules проверен; для применения нужен ads reload")
+		}
+		return nil
+	}
+	if len(args) == 2 && args[0] == "profile" && args[1] == "list" {
+		return adsListProfiles(c)
+	}
 	if len(args) == 0 || args[0] == "status" {
 		adsStatus()
 		adsNativeStatus(c)
@@ -1082,6 +1364,10 @@ func adsCLI(c configuration, args []string) error {
 			}
 		}
 		if _, e := adsLoadCustom(filepath.Join(home, "custom.rules")); e != nil {
+			return e
+		}
+		// Validate any staged IoT file before moving retained settings.
+		if _, e := adsLoadIoTRules(filepath.Join(home, "iot.rules")); e != nil {
 			return e
 		}
 		return adsListsAt(c, home)
@@ -1155,6 +1441,11 @@ func adsCLI(c configuration, args []string) error {
 		if _, e := adsLoadCustom(filepath.Join(adsHome, "custom.rules")); e != nil {
 			return e
 		}
+		// Upgrade preflight: validate private optional IoT rules before
+		// stopping/replacing a working installation. No runtime watcher.
+		if _, e := adsLoadIoTRules(filepath.Join(adsHome, "iot.rules")); e != nil {
+			return e
+		}
 		return adsLists(c)
 	case "prepare":
 		if e := adsStart(c); e != nil {
@@ -1196,6 +1487,11 @@ func adsCLI(c configuration, args []string) error {
 		adsStatus()
 		adsNativeStatus(c)
 		return nil
+	case "migrate":
+		if len(args) != 2 || (args[1] != "--check" && args[1] != "--apply") {
+			return errors.New("vward ads migrate --check|--apply")
+		}
+		return adsMigration(c, args[1] == "--apply")
 	case "reload":
 		if _, e := os.Stat(enabled); e != nil {
 			return errors.New("ADS не включён")
@@ -1242,16 +1538,16 @@ func adsCLI(c configuration, args []string) error {
 			return adsProfileRemove(c, args[2])
 		}
 		if len(args) != 2 {
-			return errors.New("vward ads profile base|honor|tcl|samsung|lg")
+			return errors.New("vward ads profile list|" + adsProfileKinds)
 		}
 		return adsProfileCreate(c, args[1])
 	case "device":
 		if len(args) != 3 {
-			return errors.New("vward ads device MAC base|honor|tcl|samsung|lg")
+			return errors.New("vward ads device MAC " + adsProfileKinds)
 		}
 		return adsDevice(c, args[1], args[2])
 	default:
-		return errors.New("vward ads on|off|prepare|reload|test|status|profile KIND|device MAC base|honor|tcl|samsung|lg")
+		return errors.New("vward ads on|off|prepare|reload|test|status|iot-rules check|migrate --check|--apply|profile list|KIND|device MAC " + adsProfileKinds)
 	}
 }
 
@@ -1263,7 +1559,7 @@ func adsDevice(c configuration, mac, kind string) error {
 	mac = strings.ToLower(m.String())
 	p, ok := adsProfileByKind(kind)
 	if !ok {
-		return errors.New("профиль base|honor|tcl|samsung|lg")
+		return errors.New("профиль " + adsProfileKinds)
 	}
 	lines, e := adsConfig(c)
 	if e != nil {
@@ -1368,39 +1664,49 @@ func adsNativeStatus(c configuration) {
 		return
 	}
 	n := 0
+	own, _ := adsTypeOwnership(lines, c.RouterDNS)
+	st := adsReadState(lines)
 	for _, l := range lines {
 		a := strings.Fields(l)
 		if len(a) >= 6 && a[0] == "filter" && a[1] == "assign" {
 			for _, p := range adsProfiles {
-				if a[5] == p.name && adsProfileMatches(adsReadState(lines), p, c.RouterDNS) {
+				if a[5] == p.name && adsProfileMatches(st, p, c.RouterDNS) && (!adsNewType(p) || adsTypeOwned(lines, p, own)) {
 					n++
 				}
 			}
 		}
 	}
 	fmt.Printf("Назначения VWARD ADS в Keenetic: %d\n", n)
+	for _, p := range adsProfiles {
+		if adsNewType(p) && adsProfileMatches(st, p, c.RouterDNS) && !adsTypeOwned(lines, p, own) {
+			fmt.Printf("Внимание: владение профилем %s не подтверждено; назначения сохранены.\n", p.label)
+		}
+	}
 	if n == 0 {
 		fmt.Println("Внимание: ни одному устройству или сегменту не назначен VWARD ADS. Выберите профиль в настройках Keenetic; чужие назначения сохранены.")
 	}
 }
 func adsTest(c configuration) error {
-	failed := false
 	ps, e := adsRequired(c)
 	if e != nil {
 		return e
 	}
+	return adsTestProfiles(c, ps)
+}
+func adsTestProfiles(c configuration, ps []adsProfile) error {
+	failed := false
 	for _, p := range ps {
 		cases := []struct {
 			name  string
 			block bool
 		}{{"www.youtube.com.", false}, {"yandex.ru.", false}, {"googleads.g.doubleclick.net.", true}}
-		if p.label == "HONOR" {
+		if p.label == "HONOR" || p.label == "MOBILE" {
 			cases = append(cases, struct {
 				name  string
 				block bool
 			}{"apm.yun.hihonor.com.", true})
 		}
-		if p.label == "TCL" {
+		if p.label == "TCL" || p.label == "TV" {
 			cases = append(cases, struct {
 				name  string
 				block bool

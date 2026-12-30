@@ -37,9 +37,53 @@ func country(name string) string {
 		}
 		return f
 	}
-	m := map[string]string{"FINLAND": "FI", "ФИНЛЯНДИЯ": "FI", "GERMANY": "DE", "ГЕРМАНИЯ": "DE", "NETHERLANDS": "NL", "НИДЕРЛАНДЫ": "NL", "SWEDEN": "SE", "ШВЕЦИЯ": "SE", "FRANCE": "FR", "ФРАНЦИЯ": "FR", "UNITED": "", "NORWAY": "NO", "НОРВЕГИЯ": "NO", "POLAND": "PL", "ПОЛЬША": "PL", "ESTONIA": "EE", "ЭСТОНИЯ": "EE", "LATVIA": "LV", "ЛАТВИЯ": "LV", "LITHUANIA": "LT", "ЛИТВА": "LT", "США": "US", "ВЕЛИКОБРИТАНИЯ": "GB", "АНГЛИЯ": "GB"}
-	return m[f]
+	// Exact first-word country names and explicit multiword prefixes. The
+	// subscription label, not a city, network address or guess, is the source.
+	if len(fields) >= 2 {
+		second := strings.ToUpper(fields[1])
+		switch f + " " + second {
+		case "UNITED STATES", "СОЕДИНЕННЫЕ ШТАТЫ", "СОЕДИНЁННЫЕ ШТАТЫ":
+			return "US"
+		case "UNITED KINGDOM", "СОЕДИНЕННОЕ КОРОЛЕВСТВО", "СОЕДИНЁННОЕ КОРОЛЕВСТВО":
+			return "GB"
+		case "RUSSIAN FEDERATION", "РОССИЙСКАЯ ФЕДЕРАЦИЯ":
+			return "RU"
+		case "HONG KONG":
+			return "HK"
+		case "SOUTH KOREA", "ЮЖНАЯ КОРЕЯ":
+			return "KR"
+		}
+		if len(fields) >= 3 && f == "UNITED" && second == "ARAB" && strings.EqualFold(fields[2], "Emirates") {
+			return "AE"
+		}
+	}
+	return countryNameCodes[f]
 }
+
+// Only explicit names for the existing recognized country codes; no new
+// dependencies or router-specific data. Keep unknown labels unknown.
+var countryNameCodes = map[string]string{
+	"FINLAND": "FI", "ФИНЛЯНДИЯ": "FI", "GERMANY": "DE", "ГЕРМАНИЯ": "DE",
+	"NETHERLANDS": "NL", "НИДЕРЛАНДЫ": "NL", "SWEDEN": "SE", "ШВЕЦИЯ": "SE",
+	"FRANCE": "FR", "ФРАНЦИЯ": "FR", "NORWAY": "NO", "НОРВЕГИЯ": "NO",
+	"POLAND": "PL", "ПОЛЬША": "PL", "ESTONIA": "EE", "ЭСТОНИЯ": "EE",
+	"LATVIA": "LV", "ЛАТВИЯ": "LV", "LITHUANIA": "LT", "ЛИТВА": "LT",
+	"США": "US", "ВЕЛИКОБРИТАНИЯ": "GB", "АНГЛИЯ": "GB", "BRITAIN": "GB", "ENGLAND": "GB",
+	"RUSSIA": "RU", "РОССИЯ": "RU", "DENMARK": "DK", "ДАНИЯ": "DK",
+	"AUSTRIA": "AT", "АВСТРИЯ": "AT", "SWITZERLAND": "CH", "ШВЕЙЦАРИЯ": "CH",
+	"JAPAN": "JP", "ЯПОНИЯ": "JP", "TURKEY": "TR", "TÜRKİYE": "TR", "ТУРЦИЯ": "TR",
+	"CANADA": "CA", "КАНАДА": "CA", "SINGAPORE": "SG", "СИНГАПУР": "SG", "ГОНКОНГ": "HK",
+	"KAZAKHSTAN": "KZ", "КАЗАХСТАН": "KZ", "CZECHIA": "CZ", "ЧЕХИЯ": "CZ",
+	"ITALY": "IT", "ИТАЛИЯ": "IT", "SPAIN": "ES", "ИСПАНИЯ": "ES",
+	"PORTUGAL": "PT", "ПОРТУГАЛИЯ": "PT", "IRELAND": "IE", "ИРЛАНДИЯ": "IE",
+	"BELGIUM": "BE", "БЕЛЬГИЯ": "BE", "UKRAINE": "UA", "УКРАИНА": "UA",
+	"AUSTRALIA": "AU", "АВСТРАЛИЯ": "AU", "BRAZIL": "BR", "БРАЗИЛИЯ": "BR",
+	"INDIA": "IN", "ИНДИЯ": "IN", "ROMANIA": "RO", "РУМЫНИЯ": "RO",
+	"BULGARIA": "BG", "БОЛГАРИЯ": "BG", "HUNGARY": "HU", "ВЕНГРИЯ": "HU",
+	"SLOVAKIA": "SK", "СЛОВАКИЯ": "SK", "GREECE": "GR", "ГРЕЦИЯ": "GR",
+	"ISRAEL": "IL", "ИЗРАИЛЬ": "IL", "UAE": "AE", "ОАЭ": "AE",
+}
+
 func parseSubscription(body []byte) ([]node, error) {
 	text := strings.TrimSpace(string(body))
 	if !strings.Contains(text, "vless://") {

@@ -71,12 +71,18 @@ func setComponentMode(mode string) error {
 	return setConfigField("components", mode)
 }
 func setConfigCountry(country string) error {
-	if len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z' {
-		return errors.New("неверный код страны")
+	return setConfigVPNPreference(country, "")
+}
+func setConfigVPNPreference(country, preference string, expectedSubscription ...string) error {
+	if !validServerCountry(country) || !validServerPreference(preference) {
+		return errors.New("неверная страна или сервер")
 	}
-	return setConfigField("country", country)
+	return setConfigFields(map[string]string{"country": country, "server_preference": preference}, expectedSubscription...)
 }
 func setConfigField(key, value string) error {
+	return setConfigFields(map[string]string{key: value})
+}
+func setConfigFields(updates map[string]string, expectedSubscription ...string) error {
 	p := configPath()
 	lock, e := retirementLock(filepath.Join(filepath.Dir(p), "config.lock"))
 	if e != nil {
@@ -95,7 +101,15 @@ func setConfigField(key, value string) error {
 	if e = json.Unmarshal(b, &fields); e != nil || fields == nil {
 		return errors.New("конфигурация не подтверждена")
 	}
-	fields[key], _ = json.Marshal(value)
+	if len(expectedSubscription) == 1 {
+		var link string
+		if json.Unmarshal(fields["subscription"], &link) != nil || link != expectedSubscription[0] {
+			return errors.New("подписка изменилась; перезапустите VWARD")
+		}
+	}
+	for key, value := range updates {
+		fields[key], _ = json.Marshal(value)
+	}
 	out, e := json.MarshalIndent(fields, "", "  ")
 	if e != nil {
 		return e

@@ -1,5 +1,5 @@
 #!/bin/sh
-# VWARD 1.0.20: новая установка или обновление только нового поколения.
+# VWARD 1.0.21: новая установка или обновление только нового поколения.
 set -e
 export PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 umask 077
@@ -103,6 +103,7 @@ else
   [ -z "$reinstall" ] || { echo 'Нет подтверждённого резерва для переустановки.' >&2;exit 1; }
 fi
 P=/opt/etc/vward-v1/install.pending
+O=/opt/etc/vward-v1/install-owned
 has_vpn(){ [ "$mode" != ads ]; }
 has_ads(){ [ "$mode" != vpn ]; }
 if [ -L "$V" ] || [ -L "$C" ] || [ -L "$I" ] || [ -L "$H" ] || [ -L "$P" ]; then
@@ -131,7 +132,7 @@ start(){
   "$V" version || return 1
   "$V" start || return 1
   sleep 35
-  wait_vpn 'VWARD 1.0.20'
+  wait_vpn 'VWARD 1.0.21'
 }
 wait_socket_down(){
   for i in 1 2 3 4 5; do [ ! -S /tmp/vward1/control.sock ] && break; sleep 1; done
@@ -196,7 +197,7 @@ rollback_upgrade(){
 }
 if [ -x "$V" ] && [ -s "$C" ] && [ -x "$I" ] && [ ! -e "$P" ]; then
   old=$($V version)
-  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16'|'VWARD 1.0.17'|'VWARD 1.0.18'|'VWARD 1.0.19'|'VWARD 1.0.20') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
+  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16'|'VWARD 1.0.17'|'VWARD 1.0.18'|'VWARD 1.0.19'|'VWARD 1.0.20'|'VWARD 1.0.21') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
   mode=$(./vward-linux components) || exit 1
   case "$mode" in all|vpn|ads) ;; *) echo 'Набор установленных компонентов не подтверждён.' >&2; exit 1;; esac
   [ -z "$selection" ] || [ "$selection" = "$mode" ] || { echo 'Изменение набора компонентов при обновлении отменено; сначала проверьте отдельную установку/удаление.' >&2; exit 1; }
@@ -204,7 +205,7 @@ if [ -x "$V" ] && [ -s "$C" ] && [ -x "$I" ] && [ ! -e "$P" ]; then
     [ -x "$X" ] && [ ! -L "$X" ] && [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ] || { echo 'Xray отличается; обновление отменено'; exit 1; }
   fi
   new=$(./vward-linux version)
-  [ "$new" = 'VWARD 1.0.20' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
+  [ "$new" = 'VWARD 1.0.21' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
   # Old stock or exact new file only: user-custom init/probe is not ours to overwrite.
   if ! cmp -s "$I" S95vward1 && [ "$(sha256sum "$I" | cut -d ' ' -f1)" != c67d838ff6149dfcf47716df5b8bd386f5885c513bab7f6d4d2a65c201890d2e ]; then
     echo 'Штатный файл запуска изменён; обновление отменено.' >&2;exit 1
@@ -269,6 +270,14 @@ if [ -x "$V" ] && [ -s "$C" ] && [ -x "$I" ] && [ ! -e "$P" ]; then
       exit 1
     fi
   fi
+  # Native ADS migration occurs only after successful binary upgrade and
+  # release of upgrade.pending. Never downgrade binaries after new native
+  # assignments might exist. Interrupted native changes keep native HOLD.
+  if has_ads && [ "$was_ads" = 1 ]; then
+    if ! "$V" ads migrate --apply; then
+      echo 'Обновление файлов завершено; миграция ADS не подтверждена. Проверьте vward ads pending и vward ads migrate --check.' >&2
+    fi
+  fi
   echo 'Конфигурация, Xray и настройки роутера сохранены.'
   exit
 fi
@@ -298,6 +307,21 @@ if has_vpn; then
     [ -x "$X" ] && [ ! -L "$X" ] && { [ -e "$P" ] || { [ "$retired" = 1 ] && [ "$prior_xray" = "$(sha256sum "$X" | cut -d ' ' -f1)" ]; }; } && cmp -s "$X" xray || { echo 'Существующий Xray: установка VPN отменена.' >&2;exit 1; }
   fi
 fi
+# The successful-install receipt must survive an interrupted first install.
+# Only an exact pending retry may reuse a receipt written before interruption.
+# An unrelated existing receipt is never overwritten or adopted.
+receipt_expected=$prior_xray
+if has_vpn;then
+  # SHA256SUMS already verified above; do not read the package binary again.
+  receipt_expected=$(awk '$2=="xray"{n++;v=$1} END{if(n==1)print v;else exit 1}' SHA256SUMS) || exit 1
+  [ "${#receipt_expected}" = 64 ] || exit 1
+fi
+receipt_matches(){
+  [ ! -L "$O" ] && [ -f "$O" ] && [ "$(ls -ld "$O" | cut -c1-10)" = "-rw-------" ] && printf '%s\n' "$receipt_expected" | cmp -s - "$O"
+}
+if [ "$retired" = 0 ] && { [ -e "$O" ] || [ -L "$O" ]; };then
+  [ -e "$P" ] && receipt_matches || { echo 'Журнал владения установки не подтверждён; требуется проверка.' >&2;exit 1; }
+fi
 stage=$(mktemp -d .vward-stage.XXXXXX)
 fresh=1
 if [ -e "$P" ]; then
@@ -309,7 +333,7 @@ elif [ "$reinstall" = restore ];then
   if has_ads;then
     [ ! -L "${C%/*}/ads" ] || exit 1
     mkdir -p "$stage/ads"
-    for name in custom.rules honor.rules pro.txt;do
+    for name in custom.rules honor.rules iot.rules pro.txt;do
       src="${C%/*}/ads/$name"
       if [ -e "$src" ] || [ -L "$src" ];then
         [ ! -L "$src" ] && [ -f "$src" ] || exit 1
@@ -345,7 +369,7 @@ if [ ! -e "$P" ]; then
 fi
 if has_ads && [ -d "$stage/ads" ];then
   mkdir -p "${C%/*}/ads"
-  for name in pro.txt custom.rules honor.rules;do
+  for name in pro.txt custom.rules honor.rules iot.rules;do
     src="$stage/ads/$name"
     if [ -f "$src" ];then cp "$src" "${C%/*}/ads/$name";chmod 600 "${C%/*}/ads/$name";fi
   done
@@ -358,10 +382,16 @@ failed=0
 if has_vpn && [ "$want_vpn" = 1 ]; then start || failed=1;fi
 if has_ads && [ "$want_ads" = 1 ]; then "$V" ads on --install || failed=1;fi
 [ "$failed" = 0 ] || { echo 'Установка не подтверждена; журнал сохранён.' >&2;exit 1; }
-if [ "$fresh" = 1 ];then
-  if has_vpn;then prior_xray=$(sha256sum "$X" | cut -d ' ' -f1);fi
-  (set -C;printf '%s\n' "$prior_xray" > "${C%/*}/install-owned") || exit 1
-  sync
+# A successful retry must record provenance before clearing install.pending.
+# If a prior retry already wrote the receipt, validate and preserve it.
+if has_vpn;then
+  [ ! -L "$X" ] && [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$receipt_expected" ] || exit 1
 fi
+if [ -e "$O" ] || [ -L "$O" ];then
+  receipt_matches || { echo 'Журнал владения установки не подтверждён; требуется проверка.' >&2;exit 1; }
+else
+  (set -C;printf '%s\n' "$receipt_expected" > "$O") || exit 1
+fi
+sync
 rm -f "$P"
 if [ "$retired" = 1 ];then ./vward-linux reinstall finish;fi

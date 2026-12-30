@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -34,7 +35,26 @@ type failoverState struct {
 func newFailoverState(nodes []node, c configuration) failoverState {
 	preferred := strings.ToUpper(c.Country)
 	s := failoverState{preferred: preferred, autoServer: c.AutoServer, maxLatency: time.Duration(c.MaxHealthLatencyMS) * time.Millisecond, index: -1}
+	// Keep legacy country/next ordering unchanged for installations that
+	// have not selected an exact server. A new exact preference skips
+	// byte-equivalent profiles, which cannot be distinct fallback paths.
+	if c.ServerPreference != "" {
+		nodes = uniqueServers(nodes)
+	}
 	s.candidates = countryNodes(nodes, preferred)
+	// Move only the verified exact preference to the beginning. An absent
+	// preference is not reassigned to an index/name after subscription refresh.
+	if c.ServerPreference != "" {
+		for i, n := range s.candidates {
+			if serverFingerprint(n) == c.ServerPreference {
+				// Rotate rather than sort: next keeps subscription order.
+				slices.Reverse(s.candidates[:i])
+				slices.Reverse(s.candidates[i:])
+				slices.Reverse(s.candidates)
+				break
+			}
+		}
+	}
 	if c.AutoServer && c.AutoCountry {
 		var other []node
 		for _, n := range nodes {

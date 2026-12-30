@@ -76,6 +76,34 @@ func adsBlockedWithCustom(base, extra, local *dnsfilter.Policy, name string, ans
 	return adsBlocked(base, extra, name, answer)
 }
 
+// After a query has passed the immutable local policies, only an alias can
+// change its verdict. Avoid traversing those policies again for ordinary
+// A/AAAA/TXT and HTTPS service-mode replies, including cache hits.
+func adsAnswerNeedsPolicy(r *dns.Msg) bool {
+	if r == nil || r.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	var typ uint16
+	if len(r.Question) == 1 {
+		typ = r.Question[0].Qtype
+	}
+	for _, rr := range r.Answer {
+		switch v := rr.(type) {
+		case *dns.CNAME:
+			return true
+		case *dns.SVCB:
+			if typ == dns.TypeSVCB && v.Priority == 0 {
+				return true
+			}
+		case *dns.HTTPS:
+			if typ == dns.TypeHTTPS && v.Priority == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func adsReply(q *dns.Msg, rcode int) *dns.Msg {
 	r := new(dns.Msg).SetRcode(q, rcode)
 	r.RecursionAvailable = true
@@ -105,6 +133,10 @@ func (u adsPrimary) Exchange(q *dns.Msg) (*dns.Msg, error) {
 }
 
 func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.Policy, cnt *adsCounters, servers []upstream.Upstream, custom ...*dnsfilter.Policy) (*proxy.Proxy, error) {
+	return newADSProxyWithPolicyGate(lan, port, tier, base, extra, cnt, servers, nil, custom...)
+}
+
+func newADSProxyWithPolicyGate(lan netip.Addr, port int, tier string, base, extra *dnsfilter.Policy, cnt *adsCounters, servers []upstream.Upstream, gate func(string) bool, custom ...*dnsfilter.Policy) (*proxy.Proxy, error) {
 	if !lan.Is4() || lan.IsUnspecified() {
 		return nil, fmt.Errorf("invalid ADS listen address")
 	}
@@ -139,6 +171,10 @@ func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.P
 				return nil
 			}
 			name := strings.ToLower(q.Question[0].Name)
+			if name == adsPolicyName {
+				r.Res = adsPolicyReply(q, r.Addr.Addr(), gate)
+				return nil
+			}
 			if name == adsHealthName && q.Question[0].Qtype == dns.TypeTXT {
 				r.Res = new(dns.Msg).SetReply(q)
 				r.Res.Answer = []dns.RR{&dns.TXT{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0}, Txt: []string{fmt.Sprintf("%s queries=%d blocked=%d", tier, cnt.queries.Load(), cnt.blocked.Load())}}}
@@ -151,7 +187,7 @@ func newADSProxy(lan netip.Addr, port int, tier string, base, extra *dnsfilter.P
 				return nil
 			}
 			e := p.Resolve(r)
-			if e == nil && adsBlockedWithCustom(base, extra, local, name, r.Res) {
+			if e == nil && adsAnswerNeedsPolicy(r.Res) && adsBlockedWithCustom(base, extra, local, name, r.Res) {
 				cnt.blocked.Add(1)
 				r.Res = adsReply(q, dns.RcodeNameError)
 			}

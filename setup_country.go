@@ -133,16 +133,21 @@ func measureSetupCountries(ctx context.Context, rows []setupCountryRow, probe fu
 }
 
 func chooseSetupCountry(ctx context.Context, in *bufio.Reader, out io.Writer, nodes []node, preferred string, probe func(context.Context, node) (time.Duration, error)) (string, error) {
+	country, _, e := chooseSetupServer(ctx, in, out, nodes, preferred, probe)
+	return country, e
+}
+
+func chooseSetupServer(ctx context.Context, in *bufio.Reader, out io.Writer, nodes []node, preferred string, probe func(context.Context, node) (time.Duration, error)) (string, string, error) {
 	rows, unknown := setupCountryRows(nodes)
 	if len(rows) == 0 {
-		return "", errors.New("в подписке не определена ни одна страна; конфигурация не создана")
+		return "", "", errors.New("в подписке не определена ни одна страна; конфигурация не создана")
 	}
 	if probe != nil {
 		fmt.Fprintln(out, "Проверяем TCP-задержку выборочно (до 24 адресов, до 8 секунд)…")
 		measureSetupCountries(ctx, rows, probe)
 	}
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return "", "", ctx.Err()
 	}
 	def := rows[0].code
 	for _, r := range rows {
@@ -167,25 +172,56 @@ func chooseSetupCountry(ctx context.Context, in *bufio.Reader, out io.Writer, no
 		fmt.Fprintf(out, "У %d профилей страна не определена; в выбор не включены.\n", unknown)
 	}
 	fmt.Fprintln(out, "TCP-замер не подтверждает работу VPN. 0 — отмена.")
+	fmt.Fprintln(out, "Для выбора конкретного сервера введите код с ? (например DE?), затем код:номер.")
 	for {
 		fmt.Fprintf(out, "Выберите номер или код страны [%s]: ", def)
 		line, e := in.ReadString('\n')
 		if e != nil {
-			return "", errors.New("настройка страны прервана")
+			return "", "", errors.New("настройка страны прервана")
 		}
 		s := strings.ToUpper(strings.TrimSpace(line))
 		if s == "" {
-			return def, nil
+			return def, "", nil
 		}
 		if s == "0" {
-			return "", errors.New("установка отменена")
+			return "", "", errors.New("установка отменена")
 		}
 		if n, e := strconv.Atoi(s); e == nil && n > 0 && n <= len(rows) {
-			return rows[n-1].code, nil
+			return rows[n-1].code, "", nil
+		}
+		if code, ok := strings.CutSuffix(s, "?"); ok {
+			for _, r := range rows {
+				if code != r.code {
+					continue
+				}
+				for i, n := range uniqueServers(r.nodes) {
+					if i >= serverPageSize {
+						fmt.Fprintln(out, "Остальные серверы доступны после установки через vward servers.")
+						break
+					}
+					fmt.Fprintf(out, "%s:%d — %s\n", code, i+1, safeServerLabel(n))
+				}
+			}
+			continue
+		}
+		if code, index, ok := strings.Cut(s, ":"); ok {
+			i, e := strconv.Atoi(index)
+			if e == nil && i > 0 && i <= serverPageSize {
+				for _, r := range rows {
+					if code == r.code {
+						servers := uniqueServers(r.nodes)
+						if i <= len(servers) {
+							return code, serverFingerprint(servers[i-1]), nil
+						}
+					}
+				}
+			}
+			fmt.Fprintln(out, "Сервер не найден; запросите список через код с ?.")
+			continue
 		}
 		for _, r := range rows {
 			if s == r.code {
-				return s, nil
+				return s, "", nil
 			}
 		}
 		fmt.Fprintln(out, "Страна не найдена в подписке; выберите из списка.")
@@ -317,7 +353,7 @@ func askSetupFailover(in *bufio.Reader, out io.Writer) (setupFailoverAnswers, er
 }
 
 type setupVPNAnswers struct {
-	Subscription, Country string
+	Subscription, Country, ServerPreference string
 	setupFailoverAnswers
 }
 
@@ -340,7 +376,7 @@ func readSetupVPN(ctx context.Context, in *bufio.Reader, out io.Writer, wan, pre
 	if e != nil {
 		return a, fmt.Errorf("подписка: %w; конфигурация не создана", e)
 	}
-	a.Country, e = chooseSetupCountry(ctx, in, out, nodes, preferred, probe)
+	a.Country, a.ServerPreference, e = chooseSetupServer(ctx, in, out, nodes, preferred, probe)
 	if e != nil {
 		return a, e
 	}
