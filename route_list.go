@@ -253,11 +253,16 @@ func nativeScope(g *fqdnList) string {
 	return " | " + strings.Join(parts, "; ")
 }
 func readNativeLists(ctx context.Context, call ndmCall) (map[string]*fqdnList, error) {
+	m, _, e := readNativeListsMeasured(ctx, call)
+	return m, e
+}
+func readNativeListsMeasured(ctx context.Context, call ndmCall) (map[string]*fqdnList, int, error) {
 	r, e := call(ctx, "show running-config")
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
-	return parseNativeLists(r)
+	m, e := parseNativeLists(r)
+	return m, len(r), e
 }
 func lookupFQDN(m map[string]*fqdnList, id string) *fqdnList {
 	for k, g := range m {
@@ -378,7 +383,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 	if !slices.Contains(arity[cmd], len(args)) {
 		return "", errors.New(listsHelp)
 	}
-	m, e := readNativeLists(ctx, call)
+	m, rawBytes, e := readNativeListsMeasured(ctx, call)
 	if e != nil {
 		return "", e
 	}
@@ -458,6 +463,9 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 					return "", errors.New("активность/порядок DNS-маршрутов не подтверждены; маршруты не изменены")
 				}
 			}
+		}
+		if e = nativeGrowthAllowed(rawBytes); e != nil {
+			return "", e
 		}
 		if e = apply("object-group fqdn " + id); e != nil {
 			return "", e
@@ -553,6 +561,11 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		if g.Description == args[2] {
 			return "Без изменений", nil
 		}
+		if len(args[2]) > len(g.Description) {
+			if e = nativeGrowthAllowed(rawBytes); e != nil {
+				return "", e
+			}
+		}
 		if e = apply("object-group fqdn " + id + " description " + label); e != nil {
 			return "", e
 		}
@@ -587,6 +600,11 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 				opts += " reject"
 			}
 			expected = target + opts
+			if len(expected) > len(g.RouteArgs) {
+				if e = nativeGrowthAllowed(rawBytes); e != nil {
+					return "", e
+				}
+			}
 			if e = apply("dns-proxy route object-group " + id + " " + expected); e != nil {
 				return "", e
 			}
@@ -603,6 +621,11 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		item, e := normalizeListItem(args[2])
 		if e != nil {
 			return "", e
+		}
+		if cmd == "add" && !slices.Contains(g.Includes, item) || cmd == "exclude" && !slices.Contains(g.Excludes, item) {
+			if e = nativeGrowthAllowed(rawBytes); e != nil {
+				return "", e
+			}
 		}
 		if e = setItem(g, item, cmd == "exclude" || cmd == "unexclude", cmd == "add" || cmd == "exclude"); e != nil {
 			return "", e
@@ -639,6 +662,11 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 		}
 		if overlapsExcluded(dest, next) {
 			return "", errors.New("запись пересекается с исключением целевого списка")
+		}
+		if !slices.Contains(dest.Includes, next) {
+			if e = nativeGrowthAllowed(rawBytes); e != nil {
+				return "", e
+			}
 		}
 		if g.ID == dest.ID && !slices.Contains(dest.Includes, next) && len(g.Includes)+len(g.Excludes) >= nativeListLimit {
 			// At capacity, only the exact old entry may be temporarily removed.
@@ -890,17 +918,17 @@ func domainsCLI(c configuration, args []string) error {
 		return catalogPendingCLI(args[0] == "release")
 	}
 	if len(args) > 0 && (args[0] == "list" || args[0] == "show") {
-		if e := catalogPendingGuard(); e != nil {
+		if e := catalogMutationGuard(c); e != nil {
 			fmt.Fprintln(os.Stderr, e)
 		}
 	}
 	if len(args) > 0 && args[0] != "list" && args[0] != "show" && args[0] != "help" {
-		if e = catalogPendingGuard(); e != nil {
+		if e = catalogMutationGuard(c); e != nil {
 			return e
 		}
 	}
 	epochRotated := false
-	saved := false
+	txn := nativeListTxn{origin: "native-manual"}
 	s, e := manageLists(ctx, func(ctx context.Context, cmd string) (string, error) {
 		if !epochRotated && manualTouchesAuto(cmd, c.AutoGroup) {
 			if e := rotateManualEpoch(filepath.Join(filepath.Dir(configPath()), "auto-seen.json")); e != nil {
@@ -908,15 +936,12 @@ func domainsCLI(c configuration, args []string) error {
 			}
 			epochRotated = true
 		}
-		out, er := nativeCommand(ctx, c.NDMC, cmd)
-		if er == nil && cmd == "system configuration save" {
-			saved = true
-		}
-		return out, er
+		return txn.call(ctx, cmd, func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) })
 	}, c.NativeTunnel, args)
+	e = txn.finish(e)
 	if e == nil {
 		fmt.Println(s)
-		if saved {
+		if txn.saved {
 			_ = lock.Close()
 			// The auto worker already observes native state periodically.
 			// A successful CLI change asks it to check earlier, without

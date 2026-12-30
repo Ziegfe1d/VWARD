@@ -28,11 +28,12 @@ for mode in ('absent','false','true','late'):
   fake=root/'bin/vward';counter=p/'counter';counter.write_text('0')
   fake.write_text('''#!/bin/sh
 case "$1" in
- version) echo "VWARD 1.0.19";;
+ version) echo "VWARD 1.0.20";;
+ components) echo all;;
  start) echo "Запуск инициирован";;
  status)
   c=$(cat "$COUNTER"); c=$((c+1)); echo "$c" > "$COUNTER"
-  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.19 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.19 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.19 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.19 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
+  case "$MODE" in absent) echo "VWARD не запущен";; false) echo "VWARD 1.0.20 | страна=FI | сервер=FI | VPN=false";; true) echo "VWARD 1.0.20 | страна=FI | сервер=FI | VPN=true";; late) if [ "$c" -gt 2 ]; then echo "VWARD 1.0.20 | страна=FI | сервер=FI | VPN=true"; else echo "VWARD 1.0.20 | страна=FI | сервер=FI | VPN=false"; fi;; esac;;
 esac
 exit 0
 ''');fake.chmod(0o755)
@@ -42,11 +43,12 @@ exit 0
   (pkg/'PACKAGE-ID').write_text('mipsle-softfloat\n');(pkg/'hardware-probe.sh').write_text('#!/bin/sh\necho mipsle-softfloat\n')
   (pkg/'SHA256SUMS').write_text(''.join(hashlib.sha256((pkg/n).read_bytes()).hexdigest()+'  '+n+'\n' for n in ('vward-linux','xray','hardware-probe.sh','PACKAGE-ID')))
   script=(D/'install.sh').read_text().replace('/opt/',str(root)+'/').replace('[ "$(id -u)" = 0 ]','[ 1 = 1 ]').replace('sleep 35','sleep 0').replace('sleep 5','sleep 0')
+  script=script.replace('c67d838ff6149dfcf47716df5b8bd386f5885c513bab7f6d4d2a65c201890d2e',hashlib.sha256((root/'etc/init.d/S95vward1').read_bytes()).hexdigest())
   (pkg/'install.sh').write_text(script)
   env=dict(os.environ,COUNTER=str(counter),MODE=mode);r=subprocess.run(['sh',str(pkg/'install.sh')],env=env,capture_output=True,text=True)
   if fixed:
-   assert r.returncode==(0 if mode in ('true','late') else 1),(mode,r.returncode,r.stderr,r.stdout)
-   if mode=='absent':assert 'Запуск VWARD не подтверждён' in r.stderr
+   assert r.returncode==(0 if mode in ('absent','true','late') else 1),(mode,r.returncode,r.stderr,r.stdout)
+   if mode=='absent':assert counter.read_text().strip()=='1' # intentionally stopped stays stopped
    if mode=='false':assert 'VWARD запущен, VPN не подтверждён' in r.stderr
    if mode=='late':assert int(counter.read_text())==3
   else:assert r.returncode==0

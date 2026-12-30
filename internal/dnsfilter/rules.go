@@ -213,7 +213,9 @@ func (p *Policy) AllowsQuery(name string) bool { return p.decision(name) == allo
 func ParseDomains(r io.Reader, max, min int) (*Policy, int, error) {
 	p := &Policy{exact: make(map[string]int), suffix: make(map[string]int)}
 	limit := &io.LimitedReader{R: r, N: MaxRuleBytes + 1}
-	scan := bufio.NewScanner(limit)
+	// Keep the original 1 KiB maximum token size while amortizing source
+	// reads over a bounded 32 KiB buffer, inside the original byte limit.
+	scan := bufio.NewScanner(bufio.NewReaderSize(limit, 32*1024))
 	scan.Buffer(make([]byte, 1024), 1024)
 	// Retain immutable, bounded batches of domain text rather than one
 	// heap object for each of the hundreds of thousands of suffix keys.

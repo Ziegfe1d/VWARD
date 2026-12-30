@@ -114,6 +114,7 @@ type categoryRoute struct {
 	exact       bool
 }
 type ipCategorySnapshot struct {
+	rawBytes  int
 	active    bool
 	lines     []string
 	routes    []categoryRoute
@@ -121,54 +122,50 @@ type ipCategorySnapshot struct {
 	groups    map[string]*fqdnList
 }
 
-func catalogDomainOverlap(d, svc string) bool {
-	if serviceHost(d) == svc {
-		return true
-	}
-	for _, s := range serviceDomains {
-		if s.name == svc {
-			for _, root := range strings.Fields(s.roots) {
-				if covers(root, d) {
-					return true
+// A root may match a parent entry (e.g. "org") for overlap checks.
+// Build that compact lookup once, not once for every domain on every read.
+var catalogRootAncestors = func() map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	for _, svc := range serviceDomains {
+		ancestors := out[svc.name]
+		if ancestors == nil {
+			ancestors = map[string]bool{}
+			out[svc.name] = ancestors
+		}
+		for _, root := range strings.Fields(svc.roots) {
+			for d := root; ; {
+				ancestors[d] = true
+				pos := strings.IndexByte(d, '.')
+				if pos < 0 {
+					break
 				}
+				d = d[pos+1:]
 			}
 		}
 	}
-	return false
+	return out
+}()
+
+func catalogDomainOverlap(d, svc string) bool {
+	return serviceHost(d) == svc || catalogRootAncestors[svc][d]
 }
-func parseIPCategorySnapshot(raw string, c configuration) (ipCategorySnapshot, error) {
-	return parseIPCategorySnapshotFor(raw, c, "telegram")
-}
-func parseIPCategorySnapshotFor(raw string, c configuration, svc string) (ipCategorySnapshot, error) {
-	var s ipCategorySnapshot
-	if !safeGroup(c.NativeTunnel) || c.Tunnel == "" {
-		return s, errors.New("неподтверждённый туннель")
-	}
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	raw = strings.TrimSuffix(strings.TrimRight(raw, "\n"), "\n\x1b[K")
-	if strings.ContainsAny(raw, "\x00\r\x1b") || !strings.HasSuffix(strings.TrimRight(raw, "\n"), "\n!") {
-		return s, errors.New("неполный running-config для IP-категорий")
-	}
-	m, e := parseNativeLists(raw)
-	if e != nil {
-		return s, e
-	}
-	s.groups = m
-	// A native snapshot missing the reserved Auto group cannot prove that
-	// service groups disappeared. Do not remove routes on a partial inventory.
-	if !usableAuto(lookupFQDN(m, c.AutoGroup), c.AutoGroup, c.NativeTunnel) {
-		return s, errors.New("основной Auto-список не подтверждён; IP-категория сохранена")
-	}
+
+// Select a service from an already validated, immutable native inventory.
+// Writers still obtain their own authoritative snapshot under domains.lock.
+func selectIPCategory(m map[string]*fqdnList, c configuration, svc string) (bool, error) {
 	// Only a known actual service domain can activate the category. Auto
 	// fallback is not permission to route an entire IP category.
 	active, other, blocked := false, false, false
 	for _, g := range m {
+		// Reserved geometry-only selector never activates a service.
+		if svc == "__none" {
+			break
+		}
 		matched, overlap := false, false
 		for _, d := range g.Includes {
 			if serviceHost(d) == svc {
-				matched = true
-			}
-			if catalogDomainOverlap(d, svc) {
+				matched, overlap = true, true
+			} else if catalogRootAncestors[svc][d] {
 				overlap = true
 			}
 		}
@@ -196,16 +193,63 @@ func parseIPCategorySnapshotFor(raw string, c configuration, svc string) (ipCate
 		}
 	}
 	if blocked || active && other {
-		return s, fmt.Errorf("смешанные маршруты/исключения %s; IP-категория не изменена", svc)
+		return false, fmt.Errorf("смешанные маршруты/исключения %s; IP-категория не изменена", svc)
 	}
 	if svc != "telegram" && svc != "__none" && active && catalogTarget(m, c, svc) == nil {
-		return s, errors.New("неоднозначный профиль сервиса; IP сохранены")
+		return false, errors.New("неоднозначный профиль сервиса; IP сохранены")
+	}
+	return active, nil
+}
+
+func parseIPCategorySnapshot(raw string, c configuration) (ipCategorySnapshot, error) {
+	return parseIPCategorySnapshotFor(raw, c, "telegram")
+}
+func parseIPCategorySnapshotFor(raw string, c configuration, svc string) (ipCategorySnapshot, error) {
+	return parseIPCategorySnapshotMode(raw, c, svc, false)
+}
+
+func parseIPCategorySnapshotMode(raw string, c configuration, svc string, retiring bool) (ipCategorySnapshot, error) {
+	s := ipCategorySnapshot{rawBytes: len(raw)}
+	if !safeGroup(c.NativeTunnel) || c.Tunnel == "" {
+		return s, errors.New("неподтверждённый туннель")
+	}
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.TrimSuffix(strings.TrimRight(raw, "\n"), "\n\x1b[K")
+	if strings.ContainsAny(raw, "\x00\r\x1b") || !strings.HasSuffix(strings.TrimRight(raw, "\n"), "\n!") {
+		return s, errors.New("неполный running-config для IP-категорий")
+	}
+	m, e := parseNativeLists(raw)
+	if e != nil {
+		return s, e
+	}
+	s.groups = m
+	// A native snapshot missing the reserved Auto group cannot prove that
+	// service groups disappeared. Do not remove routes on a partial inventory.
+	auto := lookupFQDN(m, c.AutoGroup)
+	// Dry retirement uses exact owned route receipts, not an operational
+	// Auto route. Shared Auto may remain attached to a foreign policy;
+	// preserve it and still require an observed Auto group and full inventory.
+	if auto == nil || (!retiring && !usableAuto(auto, c.AutoGroup, c.NativeTunnel)) {
+		return s, errors.New("основной Auto-список не подтверждён; IP-категория сохранена")
+	}
+	active, e := selectIPCategory(m, c, svc)
+	if e != nil {
+		return s, e
 	}
 	s.active = active
 	own := 0
 	policy := false
 	iface := false
 	for _, line := range strings.Split(raw, "\n") {
+		// Indented FQDN membership is already parsed above. Keep its exact
+		// text for native readback comparison without allocating Fields.
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
+			member := strings.TrimLeft(line, " \t")
+			if strings.HasPrefix(member, "include ") || strings.HasPrefix(member, "exclude ") {
+				s.lines = append(s.lines, line)
+				continue
+			}
+		}
 		f := strings.Fields(line)
 		if len(f) == 0 {
 			continue
@@ -607,6 +651,11 @@ func syncIPCategoryFor(ctx context.Context, c configuration, path string, call n
 	if e != nil || !slices.Equal(before.lines, fresh.lines) {
 		return r, errors.New("конфигурация изменилась до записи")
 	}
+	if len(add) > 0 {
+		if e = nativeGrowthAllowed(fresh.rawBytes); e != nil {
+			return r, e
+		}
+	}
 	s.Pending = true
 	if e = writeIPCategoryState(path, s); e != nil {
 		return r, e
@@ -812,7 +861,7 @@ func ipCategoryCLI(c configuration, args []string) error {
 		return nil
 	}
 	call := func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }
-	raw, _, e := readCatalogRaw(ctx, c, call)
+	_, snap, e := readCatalogRaw(ctx, c, call)
 	if e != nil {
 		return e
 	}
@@ -823,7 +872,7 @@ func ipCategoryCLI(c configuration, args []string) error {
 			errs = append(errs, fmt.Errorf("%s: %w", spec.name, e))
 			continue
 		}
-		snap, e := parseIPCategorySnapshotFor(raw, c, spec.name)
+		active, e := selectIPCategory(snap.groups, c, spec.name)
 		if e != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", spec.name, e))
 			continue
@@ -843,7 +892,7 @@ func ipCategoryCLI(c configuration, args []string) error {
 			}
 		}
 		if valid {
-			fmt.Printf("IP %s: active=%t owned=%d pending=%t; внешние маршруты не удаляются; IPv6 не настроен\n", spec.name, snap.active, count, s.Pending)
+			fmt.Printf("IP %s: active=%t owned=%d pending=%t; внешние маршруты не удаляются; IPv6 не настроен\n", spec.name, active, count, s.Pending)
 		}
 	}
 	return errors.Join(errs...)

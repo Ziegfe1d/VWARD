@@ -32,6 +32,9 @@ func publishDNSHost(d string, out chan<- string, observe func(string), enqueue .
 	}
 }
 func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), preview ...nativeListReader) (string, error) {
+	return autoDomainStepTxn(ctx, call, base, tun, d, book, permit, needsVPN, lock, nil, preview...)
+}
+func autoDomainStepTxn(ctx context.Context, call ndmCall, base, tun, d string, book *autoSeenBook, permit func() bool, needsVPN func(context.Context, string) bool, lock func() (io.Closer, error), txn *nativeListTxn, preview ...nativeListReader) (string, error) {
 	if !autoHost(d) || !permit() {
 		return "", nil
 	}
@@ -68,7 +71,17 @@ func autoDomainStep(ctx context.Context, call ndmCall, base, tun, d string, book
 	defer guard.Close()
 	q, stop = context.WithTimeout(ctx, 15*time.Second)
 	defer stop()
-	return applyAutoDomain(q, call, base, tun, d, book, time.Now(), permit, choice)
+	if txn != nil {
+		underlying := call
+		call = func(ctx context.Context, cmd string) (string, error) { return txn.call(ctx, cmd, underlying) }
+	}
+	dest, e := applyAutoDomain(q, call, base, tun, d, book, time.Now(), permit, choice)
+	if txn != nil {
+		if e = txn.finish(e); e != nil {
+			return "", e
+		}
+	}
+	return dest, e
 }
 func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, domains <-chan string, vpnGeneration func() uint64, direct, via *http.Client, refresh *atomic.Bool, dequeue ...func(string) time.Time) {
 	tick := time.NewTicker(time.Duration(c.DomainSeconds) * time.Second)
@@ -207,17 +220,17 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 				return data, e
 			}
 			started := time.Now()
-			dest, e := autoDomainStep(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) {
+			dest, e := autoDomainStepTxn(ctx, authoritative, c.AutoGroup, c.NativeTunnel, d, book, permit, probeVPN, func() (io.Closer, error) {
 				l, e := lockNativeLists(c.Runtime)
 				if e != nil {
 					return nil, e
 				}
-				if e = catalogPendingGuard(); e != nil {
+				if e = catalogMutationGuard(c); e != nil {
 					l.Close()
 					return nil, e
 				}
 				return l, nil
-			}, preview)
+			}, &nativeListTxn{origin: "native-auto"}, preview)
 			if e != nil {
 				snapshot = autoPreviewCache{}
 				log.Print("Route: ", e)

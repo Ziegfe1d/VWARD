@@ -255,3 +255,43 @@ func TestRetireProcessOwnership(t *testing.T) {
 		t.Fatal("orphaned owned xray accepted")
 	}
 }
+
+func TestRetireScopedComponents(t *testing.T) {
+	foreignVPN := retirementNativeFixture + "ip route 10.77.0.0/16 OpkgTun0\n!\n"
+	if e := retirementNativeSafeMode(foreignVPN, "OpkgTun0", false, true); e != nil {
+		t.Fatalf("ADS-only retirement blocked by foreign VPN: %v", e)
+	}
+	if e := retirementNativeSafeMode(foreignVPN, "OpkgTun0", true, false); e == nil {
+		t.Fatal("VPN dependency ignored")
+	}
+	activeADS := retirementNativeFixture + "dns-proxy\n filter profile VWARD_ADS description VWARD ADS BASE\n filter profile VWARD_ADS dns53 upstream 192.168.9.1:15353\n!\n"
+	if e := retirementNativeSafeMode(activeADS, "OpkgTun0", true, false); e != nil {
+		t.Fatalf("VPN-only removal blocked by remaining ADS: %v", e)
+	}
+	if e := retirementNativeSafeMode(activeADS, "OpkgTun0", false, true); e == nil {
+		t.Fatal("ADS dependency ignored")
+	}
+	nested := retirementNativeFixture + "interface Wireguard0\n description User\n ip address 10.77.0.1 255.255.255.0\n wireguard peer synthetic\n  allow-ips 10.99.0.0 255.255.0.0\n !\n up\n!\n\x1b[K"
+	if e := retirementNativeSafeMode(nested, "OpkgTun0", true, true); e != nil {
+		t.Fatal(e)
+	}
+	if e := retirementNativeSafeMode(nested+"\x1b[H", "OpkgTun0", true, true); e == nil {
+		t.Fatal("unexpected escape accepted")
+	}
+}
+func TestRetirementSelection(t *testing.T) {
+	for _, tc := range []struct {
+		mode, want     string
+		vpn, ads, full bool
+	}{
+		{"all", "ads", false, true, false}, {"all", "vpn", true, false, false}, {"all", "all", true, true, true},
+		{"ads", "all", false, true, true}, {"vpn", "all", true, false, true}, {"ads", "vpn", false, false, false},
+	} {
+		c := defaults()
+		c.Components = tc.mode
+		v, a, f := retirementSelection(c, tc.want)
+		if v != tc.vpn || a != tc.ads || f != tc.full {
+			t.Fatalf("%+v => %v %v %v", tc, v, a, f)
+		}
+	}
+}

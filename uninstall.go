@@ -25,7 +25,7 @@ const retireState = "VWARD files retired; configuration and native state retaine
 type retirementEntry struct{ active, saved, hash string }
 
 var retireNames = []retirementEntry{
-	{"/opt/etc/init.d/S95vward1", "S95vward1", "c67d838ff6149dfcf47716df5b8bd386f5885c513bab7f6d4d2a65c201890d2e"},
+	{"/opt/etc/init.d/S95vward1", "S95vward1", "bd4739096cca71782b49f8b09762341e481466620db1a47f77e1c4021236b403"},
 	{"/opt/share/vward-v1/hardware-probe.sh", "hardware-probe.sh", "3248881d6f1e5551db28e06ff9f4f13bda2ceb929bc3ffed9ac8707c990f3a56"},
 	{"/opt/bin/vward", "vward", ""},
 }
@@ -43,12 +43,16 @@ func retirementGuard() error {
 // policies, static routes, generic references and foreign ADS endpoints.
 // Unknown/partial snapshots are refused rather than guessed safe.
 func retirementNativeSafe(raw, tunnel string) error {
-	if !safeGroup(tunnel) {
+	return retirementNativeSafeMode(raw, tunnel, true, true)
+}
+func retirementNativeSafeMode(raw, tunnel string, vpn, ads bool) error {
+	if vpn && !safeGroup(tunnel) {
 		return errors.New("неподтверждённое имя туннеля")
 	}
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	if strings.ContainsAny(raw, "\x00\r") {
-		return errors.New("неподтверждённый running-config")
+	var e error
+	raw, e = normalizeRetirementRaw(raw)
+	if e != nil {
+		return e
 	}
 	if _, e := adsConfigLines(raw); e != nil {
 		return e
@@ -75,6 +79,9 @@ func retirementNativeSafe(raw, tunnel string) error {
 			if len(a) != 1 {
 				return errors.New("неподтверждённая граница раздела")
 			}
+			if (line[0] == ' ' || line[0] == '\t') && open {
+				continue
+			}
 			open = false
 			inTunnel = false
 			continue
@@ -89,7 +96,7 @@ func retirementNativeSafe(raw, tunnel string) error {
 			return errors.New("неподтверждённый раздел running-config")
 		}
 		// Permit the interface declaration itself, but preserve its contents.
-		declaration := top && len(a) == 2 && a[0] == "interface" && strings.EqualFold(a[1], tunnel)
+		declaration := vpn && top && len(a) == 2 && a[0] == "interface" && strings.EqualFold(a[1], tunnel)
 		if declaration {
 			tunnelCount++
 			if tunnelCount > 1 {
@@ -132,22 +139,25 @@ func retirementNativeSafe(raw, tunnel string) error {
 			otherLines = append(otherLines, line)
 		}
 		lower := strings.ToLower(line)
-		if !declaration && strings.Contains(lower, strings.ToLower(tunnel)) {
+		if vpn && !declaration && strings.Contains(lower, strings.ToLower(tunnel)) {
 			return errors.New("штатная конфигурация ещё ссылается на VPN; маршруты сохранены")
 		}
-		if strings.Contains(lower, "route rule") {
+		if vpn && strings.Contains(lower, "route rule") {
 			return errors.New("неподтверждённое нативное правило маршрутизации")
 		}
-		if strings.Contains(lower, "vward_ads") || strings.Contains(lower, "vward ads") {
+		if ads && (strings.Contains(lower, "vward_ads") || strings.Contains(lower, "vward ads")) {
 			return errors.New("штатная конфигурация ещё содержит ADS")
 		}
 		for _, port := range []string{"15353", "15354", "15355", "15356", "15357"} {
-			if strings.Contains(lower, port) {
+			if ads && strings.Contains(lower, port) {
 				return errors.New("возможна зависимость от порта ADS")
 			}
 		}
 	}
 	// A static gateway may refer to a tunnel subnet without spelling its name.
+	if !vpn {
+		return nil
+	}
 	if tunnelCount > 0 && len(prefixes) != 1 {
 		return errors.New("неподтверждённая подсеть VPN")
 	}
@@ -217,50 +227,91 @@ func retirementExact(path, hash string, self os.FileInfo) error {
 	}
 	return nil
 }
+func retirementSelection(c configuration, want string) (vpn, ads, full bool) {
+	vpn = c.hasVPN() && (want == "all" || want == "vpn")
+	ads = c.hasADS() && (want == "all" || want == "ads")
+	full = (vpn || ads) && (!c.hasVPN() || vpn) && (!c.hasADS() || ads)
+	return
+}
 func retireCLI(c configuration, args []string) error {
-	if len(args) != 1 || (args[0] != "--check" && args[0] != "--apply") {
-		return errors.New("vward uninstall --check | --apply")
+	want := "all"
+	if len(args) == 3 && args[1] == "--components" && validComponentMode(args[2]) {
+		want = args[2]
+	} else if len(args) != 1 {
+		return errors.New("vward uninstall --check | --apply [--components all|vpn|ads]")
+	}
+	if args[0] != "--check" && args[0] != "--apply" {
+		return errors.New("vward uninstall --check | --apply [--components all|vpn|ads]")
+	}
+	vpn, ads, full := retirementSelection(c, want)
+	if !vpn && !ads {
+		fmt.Println("Компонент не установлен; изменений нет")
+		return nil
 	}
 	if os.Geteuid() != 0 || os.Getenv("VWARD_CONFIG") != "" || c.NativeTunnel != "OpkgTun0" || c.Tunnel != "opkgtun0" || c.Runtime != "/tmp/vward1" || c.NDMC != "/bin/ndmc" || c.Xray != "/opt/bin/xray" {
 		return errors.New("нестандартная конфигурация; автоматическое удаление недоступно")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	initial, e := nativeCommand(ctx, c.NDMC, "show running-config")
-	if e != nil {
-		return e
+	// Same one-shot installation lock, no new resident process. Preview only
+	// checks it; apply excludes concurrent installers before any mutation.
+	const lifeLock = "/opt/tmp/vward-install.lock"
+	if _, e := os.Lstat(lifeLock); !os.IsNotExist(e) {
+		return errors.New("другая или прерванная установка")
 	}
-	if e = retirementNativeSafe(initial, c.NativeTunnel); e != nil {
-		return e
-	}
-	// Refuse rather than deactivating live routes or ADS. User must first
-	// transfer dependent routes and run ADS off under their own direction.
-	for _, path := range []string{filepath.Join(adsHome, "enabled"), filepath.Join(adsHome, "engine-owned")} {
-		if _, e := os.Lstat(path); !os.IsNotExist(e) {
-			return errors.New("состояние ADS не подтверждено как выключенное")
+	if args[0] == "--apply" {
+		if e := os.MkdirAll(filepath.Dir(lifeLock), 0700); e != nil {
+			return e
 		}
+		if e := os.Mkdir(lifeLock, 0700); e != nil {
+			return errors.New("другая операция установки/удаления")
+		}
+		defer os.Remove(lifeLock)
 	}
-	for _, p := range []string{filepath.Join(c.Runtime, "daemon.lock"), filepath.Join(c.Runtime, "domains.lock"), filepath.Join(adsRuntime, "cli.lock"), filepath.Join(adsRuntime, "lock")} {
-		f, e := retirementLock(p)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	// ADS commands already use cli.lock then domains.lock. Keep that order;
+	// both are nonblocking, so no opposite-order wait can deadlock.
+	if ads {
+		f, e := retirementLock(filepath.Join(adsRuntime, "cli.lock"))
 		if e != nil {
 			return e
 		}
 		defer f.Close()
 	}
-	for _, path := range []string{filepath.Join(adsHome, "enabled"), filepath.Join(adsHome, "engine-owned")} {
-		if _, e := os.Lstat(path); !os.IsNotExist(e) {
-			return errors.New("состояние ADS не подтверждено как выключенное")
-		}
+	nativeLock, e := retirementLock(filepath.Join(c.Runtime, "domains.lock"))
+	if e != nil {
+		return e
+	}
+	defer nativeLock.Close()
+	if e = catalogMutationGuard(c); e != nil {
+		return e
 	}
 	raw, e := nativeCommand(ctx, c.NDMC, "show running-config")
 	if e != nil {
 		return e
 	}
-	if initial != raw {
-		return errors.New("running-config изменился; повторите в окне обслуживания")
+	var vo *vpnOwnership
+	var ao adsOwnership
+	if vpn {
+		o, er := readVPNOwnership()
+		if er == nil {
+			vo = &o
+		} else if !os.IsNotExist(er) {
+			return er
+		}
 	}
-	if e = retirementNativeSafe(raw, c.NativeTunnel); e != nil {
+	if ads {
+		ao, e = readADSOwnership()
+		if e != nil {
+			return e
+		}
+	}
+	plan, e := makeRetirementProjection(raw, c, vpn, ads, vo, ao)
+	if e != nil {
 		return e
+	}
+	check, e := nativeCommand(ctx, c.NDMC, "show running-config")
+	if e != nil || check != raw {
+		return errors.New("running-config изменился; повторите в окне обслуживания")
 	}
 	current, e := os.Executable()
 	if e != nil {
@@ -270,27 +321,165 @@ func retireCLI(c configuration, args []string) error {
 	if e != nil {
 		return e
 	}
-
-	if e = retirementProcessesSafe("/proc", self, os.Getpid(), filepath.Join(c.Runtime, "xray.json"), c.Xray); e != nil {
-		return e
+	if full {
+		if e = retirementFiles(retiredDir, retireNames, self, false, false); e != nil {
+			return e
+		}
 	}
-	// Read back twice while VWARD's own writers are locked. External native admin
-	// activity still requires an exclusive maintenance window; do not mutate it.
-	raw2, e := nativeCommand(ctx, c.NDMC, "show running-config")
+	// Only a previously successful clean installer may authorize reinstall.
+	provenancePath := filepath.Join(reinstallDefault().Home, "install-owned")
+	st, provenanceErr := os.Lstat(provenancePath)
+	ownXray := ""
+	if provenanceErr == nil && st.Mode().IsRegular() && st.Mode().Perm() == 0600 && st.Size() <= 65 {
+		if b, er := os.ReadFile(provenancePath); er == nil {
+			ownXray = strings.TrimSpace(string(b))
+		}
+	}
+	reinstallOK := ownXray == "-" || hexDigest(ownXray)
+	wasVPN, wasADS, restoreOK := false, false, true
+	if vpn {
+		state, er := request(c, "status")
+		wasVPN = er == nil && strings.HasPrefix(state, "VWARD "+version+" | ")
+	}
+	if ads {
+		_, er := os.Stat(filepath.Join(adsHome, "enabled"))
+		wasADS = er == nil
+		for name := range ao.Profiles {
+			if name != "VWARD_ADS" {
+				restoreOK = false
+			}
+		}
+		for _, assignment := range ao.Assignments {
+			if assignment != "filter assign interface profile Home VWARD_ADS" {
+				restoreOK = false
+			}
+		}
+		// Do not promise to recreate changed device profiles or a nonstandard
+		// previous assignment pattern using the BASE-only installer.
+		if wasADS && (len(ao.Profiles) != 1 || len(ao.Assignments) != 1) {
+			restoreOK = false
+		}
+	}
+	if args[0] == "--check" {
+		fmt.Printf("План проверен: отключение выбранных компонентов, штатных операций VPN=%d, ADS=%d. Чужие объекты, доменные списки и Xray сохраняются.\n", len(plan.VPN), len(plan.ADS))
+		if vpn {
+			describeAutoRetirement(plan)
+		}
+		return nil
+	}
+	// The entire selected plan was validated first. Stop only our VPN daemon
+	// after proving all native dependencies are absent or exactly owned.
+	if vpn {
+		if status, er := request(c, "status"); er == nil {
+			if !strings.HasPrefix(status, "VWARD "+version+" | ") {
+				return errors.New("состояние VPN не подтверждено")
+			}
+			if answer, er := request(c, "stop"); er != nil || answer != "Остановлено" {
+				return errors.New("остановка VWARD не подтверждена")
+			}
+		}
+		if e = waitStopped(c, 6*time.Second); e != nil {
+			return e
+		}
+		f, e := retirementLock(filepath.Join(c.Runtime, "daemon.lock"))
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		// A running daemon has no clean persisted ownership record yet. Its
+		// confirmed shutdown allows a second read-only proof of auto additions.
+		if vo != nil && vo.Schema == 2 {
+			postStop, er := nativeCommand(ctx, c.NDMC, "show running-config")
+			if er != nil || postStop != raw {
+				return errors.New("штатные настройки изменились при остановке; удаление отменено")
+			}
+			vo.AutoMembers = retirementAutoMembers(filepath.Join(filepath.Dir(configPath()), "auto-seen.json"), time.Now())
+			plan, e = makeRetirementProjection(postStop, c, vpn, ads, vo, ao)
+			if e != nil {
+				return e
+			}
+		}
+		describeAutoRetirement(plan)
+		if g, er := parseNativeLists(plan.After); er != nil || lookupFQDN(g, "Auto_Domains") != nil {
+			restoreOK = false
+		}
+	}
+	if ads {
+		// Native assignments are removed and ordinary DNS checked before
+		// stopping the listener. If any step fails leave it alive and HOLD.
+		if e = adsNativeOffLocked(c); e != nil {
+			return e
+		}
+		if len(plan.ADS) == 0 {
+			if e = adsOrdinaryDNS(c); e != nil {
+				return e
+			}
+		}
+		if e = adsStop(); e != nil {
+			return e
+		}
+		if e = adsWaitStopped(); e != nil {
+			return e
+		}
+		f, e := retirementLock(filepath.Join(adsRuntime, "lock"))
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		for _, p := range []string{filepath.Join(adsHome, "enabled"), filepath.Join(adsHome, "engine-owned")} {
+			if e = os.Remove(p); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+		}
+	}
+	post, e := nativeCommand(ctx, c.NDMC, "show running-config")
 	if e != nil {
 		return e
 	}
-	if raw != raw2 {
-		return errors.New("running-config изменился; повторите в окне обслуживания")
-	}
-	if e = retirementFiles(retiredDir, retireNames, self, args[0] == "--apply", false); e != nil {
+	wantADS, e := retirementComparable(plan.AfterADS)
+	if e != nil {
 		return e
 	}
-	if args[0] == "--check" {
-		fmt.Println("Проверки пройдены: VWARD остановлен, ADS выключен, зависимости не найдены; штатные настройки и Xray будут сохранены")
+	gotADS, e := retirementComparable(post)
+	if e != nil || gotADS != wantADS {
+		return errors.New("сторонняя настройка изменилась; дальнейшее удаление отменено")
+	}
+	if len(plan.VPN) > 0 {
+		post, e = applyOwnedVPNRemoval(c, plan, vpn, ads, adsOrdinaryDNS)
+		if e != nil {
+			return e
+		}
+	}
+	if e = retirementNativeSafeMode(post, c.NativeTunnel, vpn, ads); e != nil {
+		return e
+	}
+	xray := ""
+	if vpn {
+		xray = c.Xray
+	}
+	if e = retirementProcessesSafeMode("/proc", self, os.Getpid(), filepath.Join(c.Runtime, "xray.json"), xray, !full && !vpn, !full && !ads); e != nil {
+		return e
+	}
+	if !full {
+		remain := "vpn"
+		if vpn {
+			remain = "ads"
+		}
+		if e = setComponentMode(remain); e != nil {
+			return e
+		}
+		fmt.Printf("Компонент выведен из активной установки; останется %s. Чужие настройки, общий бинарник, Xray и данные сохранены.\n", remain)
 		return nil
 	}
-	fmt.Println("VWARD удалён из активной установки. Xray, данные и все штатные настройки сохранены. Файлы восстановления: " + retiredDir)
+	if e = retirementFiles(retiredDir, retireNames, self, true, false); e != nil {
+		return e
+	}
+	if reinstallOK {
+		if e = reinstallDefault().recordRetirementMode(c.componentMode(), wasVPN, wasADS, ownXray, restoreOK); e != nil {
+			return errors.New("файлы удалены из активной установки; резерв оставлен, переустановка требует проверки")
+		}
+	}
+	fmt.Println("VWARD удалён из активной установки. Чужие штатные настройки, Xray и данные сохранены. Файлы восстановления: " + retiredDir)
 	return nil
 }
 
@@ -298,13 +487,19 @@ func retireCLI(c configuration, args []string) error {
 // Other Xray instances are intentionally left alone; only the VWARD runtime
 // config path denotes a possible dependency. Do not expose process arguments.
 func retirementProcessesSafe(proc string, self os.FileInfo, ownPID int, managedConfig, xray string) error {
+	return retirementProcessesSafeMode(proc, self, ownPID, managedConfig, xray, false, false)
+}
+func retirementProcessesSafeMode(proc string, self os.FileInfo, ownPID int, managedConfig, xray string, allowVPN, allowADS bool) error {
 	entries, e := os.ReadDir(proc)
 	if e != nil {
 		return e
 	}
-	xrayInfo, e := os.Stat(xray)
-	if e != nil {
-		return errors.New("неподтверждённый Xray")
+	var xrayInfo os.FileInfo
+	if xray != "" {
+		xrayInfo, e = os.Stat(xray)
+		if e != nil {
+			return errors.New("неподтверждённый Xray")
+		}
 	}
 	for _, entry := range entries {
 		pid, e := strconv.Atoi(entry.Name())
@@ -320,9 +515,20 @@ func retirementProcessesSafe(proc string, self os.FileInfo, ownPID int, managedC
 			return errors.New("неподтверждённый список процессов")
 		}
 		if os.SameFile(exe, self) {
+			b, e := os.ReadFile(filepath.Join(dir, "cmdline"))
+			if e != nil {
+				return errors.New("неподтверждённый процесс VWARD")
+			}
+			a := strings.Split(string(b), "\x00")
+			if allowVPN && len(a) >= 2 && a[1] == "run" {
+				continue
+			}
+			if allowADS && len(a) >= 3 && a[1] == "ads" && a[2] == "run" {
+				continue
+			}
 			return errors.New("обнаружен другой процесс VWARD")
 		}
-		if !os.SameFile(exe, xrayInfo) {
+		if xrayInfo == nil || !os.SameFile(exe, xrayInfo) {
 			continue
 		}
 		b, e := os.ReadFile(filepath.Join(dir, "cmdline"))
@@ -481,6 +687,10 @@ func retirementFiles(dir string, entries []retirementEntry, self os.FileInfo, ap
 }
 
 func restoreRetired(c configuration, args []string) error {
+	if _, e := os.Lstat(filepath.Join(reinstallDefault().Home, "reinstall-ready")); !os.IsNotExist(e) {
+		return errors.New("Используйте установщик: --reinstall restore или --reinstall fresh")
+	}
+
 	if len(args) != 1 || args[0] != "--apply" || os.Geteuid() != 0 || os.Getenv("VWARD_CONFIG") != "" || c.Runtime != "/tmp/vward1" {
 		return errors.New("vward restore --apply (root, штатная конфигурация)")
 	}

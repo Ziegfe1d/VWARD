@@ -1,7 +1,24 @@
 #!/bin/sh
+mode=$(/opt/bin/vward components) || exit 1
+case "$mode" in all|vpn|ads) ;; *) exit 1;;esac
+vpn(){ [ "$mode" != ads ]; }
+ads(){ [ "$mode" != vpn ]; }
+failed=0
 case "$1" in
- start) /opt/bin/vward start && /opt/bin/vward ads resume;;
- stop|status) /opt/bin/vward "$1";;
- restart) /opt/bin/vward stop && /opt/bin/vward start && /opt/bin/vward ads resume;;
+ start)
+  if vpn;then /opt/bin/vward start || failed=1;fi
+  if ads;then /opt/bin/vward ads resume || failed=1;fi;;
+ stop)
+  if vpn;then /opt/bin/vward stop || failed=1;fi
+  if ads;then /opt/bin/vward ads halt || failed=1;fi;;
+ status)
+  /opt/bin/vward status || failed=1
+  if [ "$mode" = all ];then /opt/bin/vward ads status || failed=1;fi;;
+ restart)
+  if vpn;then
+    if /opt/bin/vward stop;then /opt/bin/vward start || failed=1;else failed=1;fi
+  fi
+  if ads;then /opt/bin/vward ads resume || failed=1;fi;;
  *) echo "Usage: $0 start|stop|status|restart"; exit 1;;
 esac
+exit "$failed"

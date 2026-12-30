@@ -1,4 +1,5 @@
 {
+  "components": "all",
   "subscription": "https://example.invalid/your-subscription",
   "country": "FI",
   "wan": "REPLACE_WITH_WAN_INTERFACE",
@@ -10,5 +11,8 @@
   "xray": "/opt/bin/xray",
   "ndmc": "/bin/ndmc",
   "check_seconds": 30,
-  "domain_seconds": 5
+  "domain_seconds": 5,
+  "auto_server": true,
+  "auto_country": false,
+  "max_health_latency_ms": 0
 }

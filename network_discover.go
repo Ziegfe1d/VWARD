@@ -189,6 +189,32 @@ func providerKind(k string) bool {
 	}
 	return false
 }
+func selectFreshLAN(raw string, local []localInterface) (lan, dns string, err error) {
+	native, e := parseNativeInterfaces(raw)
+	if e != nil {
+		return "", "", e
+	}
+	count := 0
+	for _, n := range native {
+		if n.name != "Home" {
+			continue
+		}
+		count++
+		p, ok := nativeIPv4(n)
+		if n.kind != "Bridge" || n.state != "up" || n.link != "up" || n.security != "private" || !ok {
+			return "", "", errors.New("Home не подтверждён как активный частный IPv4-сегмент")
+		}
+		lan, e = uniqueLocal(p, local)
+		if e != nil {
+			return "", "", e
+		}
+		dns = p.Addr().String()
+	}
+	if count != 1 {
+		return "", "", errors.New("Home не определён однозначно")
+	}
+	return
+}
 func selectFreshNetwork(raw, routes string, local []localInterface) (wan, lan, dns string, err error) {
 	native, e := parseNativeInterfaces(raw)
 	if e != nil {
@@ -247,10 +273,6 @@ func discoverFreshNetwork(c *configuration) error {
 	if e != nil {
 		return e
 	}
-	routes, e := os.ReadFile("/proc/net/route")
-	if e != nil {
-		return e
-	}
 	ifs, e := net.Interfaces()
 	if e != nil {
 		return e
@@ -268,6 +290,19 @@ func discoverFreshNetwork(c *configuration) error {
 			}
 		}
 		local = append(local, li)
+	}
+	if !c.hasVPN() {
+		lan, dns, e := selectFreshLAN(raw, local)
+		if e != nil {
+			return e
+		}
+		c.WAN = ""
+		c.LAN, c.RouterDNS = lan, dns
+		return nil
+	}
+	routes, e := os.ReadFile("/proc/net/route")
+	if e != nil {
+		return e
 	}
 	wan, lan, dns, e := selectFreshNetwork(raw, string(routes), local)
 	if e != nil {

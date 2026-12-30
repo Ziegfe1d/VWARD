@@ -2,6 +2,13 @@
 # VWARD: штатные объекты Keenetic. Другие интерфейсы и списки не меняем.
 set -e
 umask 077
+preflight=0
+fresh=0
+case "$#" in
+0) ;;
+1) case "$1" in --check) preflight=1;; --check-fresh) preflight=1;fresh=1;; --apply-fresh) fresh=1;; *) exit 1;; esac;;
+*) exit 1;;
+esac
 N=${VWARD_NDMC:-/bin/ndmc}
 changed=0
 P=${VWARD_PREPARE_STATE:-/opt/etc/vward-v1/router-prepare.pending}
@@ -54,8 +61,7 @@ if [ -e "$P" ] || [ -L "$P" ]; then
 else
   foreign=$(foreign_hash "$cfg")
 fi
-begin(){
-  [ "$prepared" = 0 ] || return 0
+check_saved(){
   # Keenetic 5.2 may deny text access to startup-config. Do not silently save
   # unrelated unsaved changes if the initial saved state cannot be proven.
   running=$(ndm 'more running-config' 2>/dev/null) || running=
@@ -64,6 +70,10 @@ begin(){
     [ "${VWARD_ALLOW_SAVE_CURRENT:-0}" = 1 ] || fail 'Не подтверждено, что текущие настройки уже сохранены. Сохраните их вручную или повторите только если согласны сохранить все текущие настройки: VWARD_ALLOW_SAVE_CURRENT=1.'
     echo 'Подтверждено явное разрешение сохранить текущие настройки вместе с подготовкой VWARD.' >&2
   fi
+}
+begin(){
+  [ "$prepared" = 0 ] || return 0
+  check_saved
   check_current
   write_pending
   prepared=1
@@ -110,6 +120,26 @@ fi
 target(){ printf '%s\n' "$cfg" | awk -v g="$1" '$1=="!"{dns=0;next} /^[^[:space:]]/{dns=($1=="dns-proxy"&&NF==1)} dns&&$1=="route"&&$2=="object-group"&&$3==g{print $4}'; }
 member(){ printf '%s\n' "$cfg" | awk -v g="$1" -v d="$2" '$1=="!"{a=0;next} /^[^[:space:]]/{a=($1=="object-group"&&$2=="fqdn"&&$3==g&&NF==3)} a&&$1=="include"&&tolower($2)==d{n++} END{exit !n}'; }
 ru=$(target RU_Segment); auto=$(target Auto_Domains)
+own_vpn=0; retained_ru=
+ru_hash(){ printf '%s\n' "$cfg" | awk '
+  /^![[:space:]]*$/ {if(scope=="ru")print;scope="";next}
+  /^[^[:space:]]/ {scope="";if($0=="object-group fqdn RU_Segment")scope="ru";if($0=="dns-proxy")scope="dns"}
+  scope=="ru" {print;next}
+  scope=="dns"&&$1=="route"&&$2=="object-group"&&$3=="RU_Segment" {print}
+ ' | sha256sum | awk '{print $1}'; }
+if [ "$fresh" = 1 ]; then
+  # RU is permanently preserved. A pre-existing, correctly configured list
+  # and ISP binding can be reused read-only; never add members to foreign RU.
+  if has 'object-group fqdn RU_Segment';then
+    [ "$ru" = ISP ] && member RU_Segment ru && member RU_Segment xn--p1ai || fail 'Существующий RU_Segment имеет неполную или чужую настройку; список и маршрут сохранены.'
+    retained_ru=$(ru_hash) || exit 1
+  else
+    [ -z "$ru" ] || fail 'Маршрут RU_Segment без подтверждённого списка.'
+  fi
+  # An existing Auto list has unknown ancestry; do not silently adopt it.
+  if has 'object-group fqdn Auto_Domains' || [ -n "$auto" ];then fail 'Существующий Auto_Domains сохранён; его принадлежность новой установке не подтверждена.';fi
+  own_vpn=1
+fi
 [ -z "$ru" ] || [ "$ru" = ISP ] || { echo 'RU_Segment имеет другой маршрут; настройки сохранены без изменений.' >&2; exit 1; }
 [ -z "$auto" ] || [ "$auto" = OpkgTun0 ] || { echo 'Auto_Domains имеет другой маршрут; настройки сохранены без изменений.' >&2; exit 1; }
 # The native interface ID is reserved by VWARD; do not adopt an unrelated
@@ -198,6 +228,16 @@ if has 'interface OpkgTun0'; then
     fail 'OpkgTun0 уже существует с непроверенной конфигурацией VWARD; чужой интерфейс не используется, параметры не изменены.'
   fi
 fi
+if [ "$fresh" = 1 ] && has 'interface OpkgTun0'; then
+  fail 'Существующий OpkgTun0: принадлежность новой установке не подтверждена.'
+fi
+if [ "$fresh" = 1 ] && [ -e "$P" ]; then fail 'Незавершённая подготовка требует проверки.'; fi
+if [ "$fresh" = 1 ] && { [ -e "${P%/*}/vpn-prepare-owned" ] || [ -L "${P%/*}/vpn-prepare-owned" ]; };then fail 'Существующий журнал владения VPN требует проверки.';fi
+if [ "$preflight" = 1 ]; then
+  if [ "$fresh" = 1 ];then check_saved;fi
+  echo 'Проверка VPN пройдена, штатные настройки не менялись.'
+  exit 0
+fi
 if ! has 'interface OpkgTun0'; then
   apply 'interface OpkgTun0'
   apply 'interface OpkgTun0 description VWARD'
@@ -231,12 +271,28 @@ if [ "$prepared" = 1 ]; then
   if [ "$newtun" = 1 ]; then
     printf '%s\n' "$cfg" | awk '$1=="!"{a=0;next} /^[^[:space:]]/{a=($1=="interface"&&$2=="OpkgTun0"&&NF==2);if(a)n++} a&&$1=="description"&&($2=="VWARD"||$2=="\"VWARD\""){d=1} a&&$1=="ip"&&$2=="address"&&(($3=="198.18.0.1"&&$4=="255.255.255.252")||$3=="198.18.0.1/30"){ip=1} a&&$1=="security-level"&&$2=="public"{s=1} a&&$1=="ip"&&$2=="tcp"&&$3=="adjust-mss"&&$4=="pmtu"{m=1} a&&$1=="up"{u=1} a&&$1=="down"{bad=1} END{exit !(n==1&&d&&ip&&s&&m&&u&&!bad)}' || fail 'Полная настройка OpkgTun0 не подтверждена; конфигурация не сохранена.'
   fi
+  if [ -n "$retained_ru" ];then [ "$(ru_hash)" = "$retained_ru" ] || fail 'Сохранённый RU_Segment изменился во время подготовки; сохранение отменено.';fi
   if [ "$changed" = 1 ]; then
     check_current
     # Documented KN-1913 synchronous copy, not the asynchronous save request.
     out=$(ndm 'copy running-config startup-config') || fail 'Сохранение не подтверждено; журнал сохранён для повтора.'
     printf '%s\n' "$out" | grep -Fqx 'Copied: running-config -> startup-config' || fail 'Подтверждение сохранения неизвестно; журнал сохранён для повтора.'
     printf '%s\n' "$out"
+  fi
+  if [ "$own_vpn" = 1 ];then
+    owned_hash(){ printf '%s\n' "$cfg" | awk -v want="$1" '
+      /^![[:space:]]*$/ {if(scope==want&&want!="dns") print "!";scope="";next}
+      /^[^[:space:]]/ {scope="";if($1=="interface"&&$2=="OpkgTun0"&&NF==2)scope="tun";if($1=="object-group"&&$2=="fqdn"&&$3=="Auto_Domains"&&NF==3)scope="auto";if($1=="dns-proxy"&&NF==1)scope="dns"}
+      NF&&scope==want&&want!="dns" {$1=$1;print $0;next}
+      want=="dns"&&scope=="dns"&&$1=="route"&&$2=="object-group"&&$3=="Auto_Domains"&&$4=="OpkgTun0"&&NF==5&&$5=="auto" {$1=$1;print $0}
+    ' | sha256sum | awk '{print $1}'; }
+    tun_hash=$(owned_hash tun) || fail 'Владение туннелем не подтверждено.'
+    auto_hash=$(owned_hash auto) || fail 'Владение Auto не подтверждено.'
+    route_hash=$(owned_hash dns) || fail 'Владение маршрутом Auto не подтверждено.'
+    r="${P%/*}/vpn-prepare-owned"
+    [ ! -e "$r" ] && [ ! -L "$r" ] || fail 'Существующий журнал владения VPN не заменён.'
+    t=$(mktemp "${P%/*}/.vpn-owned.XXXXXX") || exit 1
+    printf 'VWARD_VPN_OWNED_2 %s %s %s\n' "$tun_hash" "$auto_hash" "$route_hash" > "$t" && mv -f "$t" "$r" || { rm -f "$t"; exit 1; }
   fi
   rm -f "$P"
   echo 'Штатная настройка Keenetic завершена.'

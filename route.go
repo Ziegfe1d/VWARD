@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os/exec"
@@ -93,12 +94,54 @@ func safeGroup(g string) bool {
 	}
 	return true
 }
+
+// A generous capture limit, separate from the firmware's configuration
+// capacity. Never accept a truncated native response as authoritative.
+const nativeOutputLimit = 2 * 1024 * 1024
+
+type nativeOutput struct {
+	buf      bytes.Buffer
+	cancel   context.CancelFunc
+	overflow bool
+}
+
+func (w *nativeOutput) Write(p []byte) (int, error) {
+	if len(p) > nativeOutputLimit-w.buf.Len() {
+		w.overflow = true
+		w.cancel()
+		return 0, errors.New("native output limit")
+	}
+	// bytes.Buffer may double a non-power-of-two backing allocation past
+	// the logical limit. Grow explicitly, preserving small-response memory
+	// usage and bounding even adversarially irregular pipe chunks.
+	need := w.buf.Len() + len(p)
+	if need > w.buf.Cap() {
+		next := max(64, w.buf.Cap())
+		for next < need {
+			next *= 2
+		}
+		next = min(next, nativeOutputLimit)
+		b := bytes.NewBuffer(make([]byte, 0, next))
+		_, _ = b.Write(w.buf.Bytes())
+		w.buf = *b
+	}
+	return w.buf.Write(p)
+}
 func nativeCommand(ctx context.Context, ndmc, cmd string) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	command := exec.CommandContext(ctx, ndmc, "-c", cmd)
 	// Bound pipe draining even if a subprocess inherits ndmc’s stdout/stderr.
 	command.WaitDelay = 100 * time.Millisecond
-	b, e := command.CombinedOutput()
-	s := string(b)
+	output := nativeOutput{cancel: cancel}
+	// os/exec serializes writes when Stdout and Stderr share the same writer.
+	command.Stdout = &output
+	command.Stderr = &output
+	e := command.Run()
+	if output.overflow {
+		return "", errors.New("ответ ndmc превысил безопасный размер; результат не подтверждён")
+	}
+	s := output.buf.String()
 	lower := strings.ToLower(s)
 	if e != nil || strings.Contains(lower, "error:") || strings.Contains(lower, "error[") || strings.Contains(lower, "core::configurator: not found") {
 		return "", errors.New("ошибка ndmc")

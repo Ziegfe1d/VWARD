@@ -16,14 +16,15 @@ for failed in ('replace-init','start','vpn','ads','foreign-init','stopped-start'
 echo "{ver}:$*" >> "$CALLS"
 case "$1" in
 version) echo "VWARD {ver}";;
+components) echo all;;
 stop) rm -f "$SOCKET";;
-start) [ "{ver}:$FAIL" != "1.0.19:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
-status) if [ "{ver}:$FAIL" = "1.0.19:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
-ads) [ "{ver}:$2:$FAIL" != "1.0.19:resume:ads" ] || exit 1;;
+start) [ "{ver}:$FAIL" != "1.0.20:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
+status) if [ ! -e "$SOCKET" ]; then echo "VWARD не запущен"; elif [ "{ver}:$FAIL" = "1.0.20:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
+ads) [ "{ver}:$2:$FAIL" != "1.0.20:resume:ads" ] || exit 1;;
 esac
 '''
   v=opt/'bin/vward';v.write_text(exe('1.0.13'));v.chmod(0o755)
-  (pkg/'vward-linux').write_text(exe('1.0.19'));(pkg/'vward-linux').chmod(0o755)
+  (pkg/'vward-linux').write_text(exe('1.0.20'));(pkg/'vward-linux').chmod(0o755)
   x=opt/'bin/xray';x.write_bytes(b'unchanged-xray');x.chmod(0o755);(pkg/'xray').write_bytes(x.read_bytes())
   init=opt/'etc/init.d/S95vward1';init.write_text('#!/bin/sh\n# old\n');init.chmod(0o755)
   (pkg/'S95vward1').write_text('#!/bin/sh\n# new\n');(pkg/'S95vward1').chmod(0o755)
@@ -34,9 +35,13 @@ esac
   before={z:z.read_bytes() for z in (v,init,h,c,x)};ino=x.stat().st_ino
   script=(D/'install.sh').read_text().replace('/opt/',str(opt)+'/').replace('/tmp/vward1/',str(rt)+'/').replace('[ "$(id -u)" = 0 ]','[ 1 = 1 ]').replace('sleep 35','sleep 0').replace('sleep 5','sleep 0').replace('sleep 1','sleep 0').replace('[ -S ','[ -e ').replace('[ ! -S ','[ ! -e ')
   script=script.replace('replace(){','replace(){\n  if [ "$FAIL" = replace-init ] && [ "$1" = S95vward1 ]; then return 99; fi\n  if [ "$FAIL" = foreign-init ] && [ "$1" = S95vward1 ]; then printf "# foreign edit\\n" > "$2"; return 99; fi')
+  script=script.replace('c67d838ff6149dfcf47716df5b8bd386f5885c513bab7f6d4d2a65c201890d2e',hashlib.sha256(init.read_bytes()).hexdigest()).replace('3248881d6f1e5551db28e06ff9f4f13bda2ceb929bc3ffed9ac8707c990f3a56',hashlib.sha256(h.read_bytes()).hexdigest())
   (pkg/'install.sh').write_text(script)
   env=dict(os.environ,CALLS=str(log),SOCKET=str(sock),FAIL="start" if failed=="stopped-start" else failed)
   r=subprocess.run(['sh',str(pkg/'install.sh')],capture_output=True,text=True,env=env)
+  if failed=='stopped-start':
+   assert r.returncode==0 and not sock.exists() and '1.0.20:start' not in log.read_text() and c.read_bytes()==before[c] and x.stat().st_ino==ino,(failed,r.stdout,r.stderr)
+   print(failed,'PASS stopped VPN preserved (no start on upgrade)');continue
   assert r.returncode!=0,(failed,r.stdout,r.stderr)
   if failed=='foreign-init':
    assert init.read_text()=='# foreign edit\n' and v.read_bytes()==before[v] and x.stat().st_ino==ino and c.read_bytes()==before[c]

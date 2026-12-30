@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -138,7 +139,7 @@ func adsDownload(c configuration, path string, l adsList) error {
 	if _, _, e := adsLoadPinned(path, l); e == nil {
 		return nil
 	}
-	f, e := os.CreateTemp(adsHome, ".list-")
+	f, e := os.CreateTemp(filepath.Dir(path), ".list-")
 	if e != nil {
 		return e
 	}
@@ -149,7 +150,11 @@ func adsDownload(c configuration, path string, l adsList) error {
 		return e
 	}
 	req.Header.Set("User-Agent", "VWARD ADS/"+version)
-	client := httpClient(c.WAN, "", 45*time.Second)
+	wan := c.WAN
+	if !c.hasVPN() {
+		wan = ""
+	}
+	client := httpClient(wan, "", 45*time.Second)
 	// Public list URLs are HTTPS; reject non-HTTPS redirections.
 	client.CheckRedirect = func(r *http.Request, prev []*http.Request) error {
 		if r.URL.Scheme != "https" || len(prev) > 4 {
@@ -183,13 +188,14 @@ func adsDownload(c configuration, path string, l adsList) error {
 	}
 	return os.Rename(f.Name(), path)
 }
-func adsLists(c configuration) error {
-	if e := os.MkdirAll(adsHome, 0700); e != nil {
+func adsLists(c configuration) error { return adsListsAt(c, adsHome) }
+func adsListsAt(c configuration, home string) error {
+	if e := os.MkdirAll(home, 0700); e != nil {
 		return e
 	}
 	tier := adsBase
 	fmt.Println("VWARD ADS: основной список", tier.Name)
-	return adsDownload(c, filepath.Join(adsHome, tier.Name+".txt"), tier)
+	return adsDownload(c, filepath.Join(home, tier.Name+".txt"), tier)
 }
 func adsRun(c configuration, profiles []adsProfile) error {
 	if e := os.MkdirAll(adsRuntime, 0700); e != nil {
@@ -687,22 +693,94 @@ func adsPlanSelected(lines []string, routerDNS string, requested adsProfile, hom
 func adsPlanOn(lines []string, routerDNS string) ([]string, bool, error) {
 	return adsPlanSelected(lines, routerDNS, adsProfiles[0], true)
 }
-func adsNativeOn(c configuration) error {
+func adsInstallCheckFrom(lines []string, lan string, fresh bool) error {
+	if _, _, e := adsPlanOn(lines, lan); e != nil {
+		return e
+	}
+	st := adsReadState(lines)
+	if fresh {
+		for _, p := range adsProfiles {
+			if adsExisting(st, p) {
+				return errors.New("существующий DNS-профиль VWARD не принадлежит новой установке")
+			}
+		}
+	}
+	_, e := adsRequiredFrom(lines, lan)
+	return e
+}
+func adsInstallCheck(c configuration, fresh bool) error {
 	lines, e := adsConfig(c)
 	if e != nil {
 		return e
 	}
-	cmds, own, e := adsPlanOn(lines, c.RouterDNS)
-	if e != nil {
+	if e = adsInstallCheckFrom(lines, c.RouterDNS, fresh); e != nil {
 		return e
 	}
-	for _, cmd := range cmds {
-		if e = adsNDM(c, cmd); e != nil {
+	if fresh {
+		if e = adsSavedBoundary(c); e != nil {
 			return e
 		}
 	}
-	if own {
-		if e = os.WriteFile(filepath.Join(adsHome, "engine-owned"), []byte("public\n"), 0600); e != nil {
+	ps, e := adsRequiredFrom(lines, c.RouterDNS)
+	if e != nil {
+		return e
+	}
+	lan, e := netip.ParseAddr(c.RouterDNS)
+	if e != nil {
+		return e
+	}
+	for _, p := range ps {
+		if !fresh && adsReady(c, []adsProfile{p}, false) {
+			continue
+		}
+		if e = adsCheckPort(lan, p); e != nil {
+			return fmt.Errorf("порт ADS %d занят или LAN недоступен: %w", p.port, e)
+		}
+	}
+	return nil
+}
+func adsNativeOn(c configuration) error { return adsNativeOnMode(c, false) }
+func adsNativeOnMode(c configuration, during bool) error {
+	if _, e := adsConfig(c); e != nil {
+		return e
+	}
+	lock, e := beginADSNative(c, during)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	lines, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	cmds, ownEngine, e := adsPlanOn(lines, c.RouterDNS)
+	if e != nil {
+		return e
+	}
+	own, e := readADSOwnership()
+	if e != nil {
+		return e
+	}
+	prior := adsReadState(lines)
+	if during {
+		for _, p := range adsProfiles {
+			stored, ok := own.Profiles[p.name]
+			if adsExisting(prior, p) && (!ok || !slices.Equal(stored, adsProfileRows(lines, p.name))) {
+				return errors.New("профиль ADS появился без подтверждения владения")
+			}
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	if during {
+		if e = adsSavedBoundary(c); e != nil {
+			return e
+		}
+	}
+	txn := nativeListTxn{origin: "native-ads"}
+	for _, cmd := range cmds {
+		if e = adsNativeCall(c, &txn, cmd); e != nil {
 			return e
 		}
 	}
@@ -714,76 +792,110 @@ func adsNativeOn(c configuration) error {
 	if e != nil || len(pending) != 0 {
 		return errors.New("штатная конфигурация VWARD ADS не подтверждена")
 	}
-	return adsNDM(c, "system configuration save")
-}
-func adsNativeOff(c configuration) error {
-	lines, e := adsConfig(c)
-	if e != nil {
+	if !adsExisting(prior, adsProfiles[0]) {
+		own.Profiles[adsProfiles[0].name] = adsProfileRows(lines, adsProfiles[0].name)
+	}
+	if !prior.homeAssigned {
+		for _, l := range lines {
+			if l == "filter assign interface profile Home VWARD_ADS" && !slices.Contains(own.Assignments, l) {
+				own.Assignments = append(own.Assignments, l)
+			}
+		}
+	}
+	own.Engine = own.Engine || ownEngine
+	saveCmd := "system configuration save"
+	if during {
+		saveCmd = "copy running-config startup-config"
+	}
+	if e = adsNativeCall(c, &txn, saveCmd); e != nil {
 		return e
 	}
-	st := adsReadState(lines)
-	other := false
-	ownedProfiles := map[string]bool{}
-	for _, p := range adsProfiles {
-		if adsProfileMatches(st, p, c.RouterDNS) {
-			ownedProfiles[p.name] = true
-		}
+	if e = writeADSOwnership(own); e != nil {
+		return e
 	}
-	for name, p := range st.profiles {
-		if !ownedProfiles[name] {
-			other = true
-			// An unrelated profile using one of our ports must not be stranded.
-			for _, u := range p.upstreams {
-				for _, pr := range adsProfiles {
-					if u == fmt.Sprintf("dns53 %s:%d", c.RouterDNS, pr.port) {
-						return errors.New("сторонний DNS-профиль использует ADS")
-					}
-				}
-			}
-		}
-	}
-	for _, a := range st.assignments {
-		if a[3] == "profile" && ownedProfiles[a[5]] && (a[2] == "host" || a[2] == "interface") {
-			if e = adsNDM(c, "dns-proxy no filter assign "+a[2]+" profile "+a[4]); e != nil {
-				return e
-			}
-		} else {
-			other = true
-		}
-	}
-	for _, p := range adsProfiles {
-		if ownedProfiles[p.name] {
-			if e = adsNDM(c, "dns-proxy no filter profile "+p.name); e != nil {
-				return e
-			}
-		}
-	}
-	owned := filepath.Join(adsHome, "engine-owned")
-	if _, e = os.Stat(owned); e == nil && !other && st.engine == "public" {
-		if e = adsNDM(c, "dns-proxy no filter engine"); e != nil {
+	if ownEngine {
+		if e = os.WriteFile(filepath.Join(adsHome, "engine-owned"), []byte("public\n"), 0600); e != nil {
 			return e
 		}
 	}
-	lines, e = adsConfig(c)
+	return txn.finish(nil)
+}
+func adsNativeOff(c configuration) error {
+	if _, e := adsConfig(c); e != nil {
+		return e
+	}
+	lock, e := beginADSNative(c, false)
 	if e != nil {
 		return e
 	}
-	post := adsReadState(lines)
-	for name := range ownedProfiles {
-		if post.profiles[name] != nil {
-			return errors.New("профиль ADS всё ещё активен")
-		}
-	}
-	for _, a := range post.assignments {
-		if ownedProfiles[a[5]] {
-			return errors.New("назначение ADS всё ещё активно")
-		}
-	}
-	if e = adsNDM(c, "system configuration save"); e != nil {
+	defer lock.Close()
+	return adsNativeOffLocked(c)
+}
+func adsNativeOffLocked(c configuration) error { return adsNativeOffWith(c, adsOrdinaryDNS) }
+func adsNativeOffWith(c configuration, verifyDNS func(configuration) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	raw, e := nativeCommand(ctx, c.NDMC, "show running-config")
+	if e != nil {
 		return e
 	}
-	_ = os.Remove(owned)
-	return nil
+	lines, e := adsConfigLines(raw)
+	if e != nil {
+		return e
+	}
+	own, e := readADSOwnership()
+	if e != nil {
+		return e
+	}
+	cmds, e := adsRemovalPlan(lines, c.RouterDNS, own)
+	if e != nil {
+		return e
+	}
+	projected, e := adsProjectRemovalRaw(raw, cmds)
+	if e != nil {
+		return e
+	}
+	if e = retirementNativeSafeMode(projected, c.NativeTunnel, false, true); e != nil {
+		return e
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	if e = adsSavedBoundary(c); e != nil {
+		return e
+	}
+	txn := nativeListTxn{origin: "native-ads"}
+	for _, cmd := range cmds {
+		if e = adsNativeCall(c, &txn, cmd); e != nil {
+			return e
+		}
+	}
+	post, e := nativeCommand(ctx, c.NDMC, "show running-config")
+	if e != nil {
+		return e
+	}
+	want, e := retirementComparable(projected)
+	if e != nil {
+		return e
+	}
+	got, e := retirementComparable(post)
+	if e != nil || got != want {
+		return errors.New("изменились сторонние настройки; сохранение ADS отменено")
+	}
+	if e = retirementNativeSafeMode(post, c.NativeTunnel, false, true); e != nil {
+		return e
+	}
+	if e = verifyDNS(c); e != nil {
+		return e
+	}
+	if e = adsNativeCall(c, &txn, "copy running-config startup-config"); e != nil {
+		return e
+	}
+	if e = writeADSOwnership(adsOwnership{Schema: 1, Profiles: map[string][]string{}}); e != nil {
+		return e
+	}
+	_ = os.Remove(filepath.Join(filepath.Dir(configPath()), "ads", "engine-owned"))
+	return txn.finish(nil)
 }
 func adsProfileCreate(c configuration, kind string) error {
 	p, ok := adsProfileByKind(kind)
@@ -815,8 +927,25 @@ func adsProfileCreate(c configuration, kind string) error {
 	if len(cmds) == 0 {
 		return nil
 	}
+	lock, e := beginADSNative(c, false)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	latest, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	if !slices.Equal(lines, latest) {
+		return errors.New("DNS-конфигурация изменилась; создание отменено")
+	}
+	own, e := readADSOwnership()
+	if e != nil {
+		return e
+	}
+	txn := nativeListTxn{origin: "native-ads"}
 	for _, cmd := range cmds {
-		if e = adsNDM(c, cmd); e != nil {
+		if e = adsNativeCall(c, &txn, cmd); e != nil {
 			return e
 		}
 	}
@@ -828,7 +957,14 @@ func adsProfileCreate(c configuration, kind string) error {
 	if e != nil || len(pending) != 0 {
 		return errors.New("создание DNS-профиля не подтверждено")
 	}
-	return adsNDM(c, "system configuration save")
+	own.Profiles[p.name] = adsProfileRows(lines, p.name)
+	if e = adsNativeCall(c, &txn, "system configuration save"); e != nil {
+		return e
+	}
+	if e = writeADSOwnership(own); e != nil {
+		return e
+	}
+	return txn.finish(nil)
 }
 func adsPlanRemove(lines []string, lan string, p adsProfile) (string, error) {
 	if p.label == "BASE" {
@@ -861,7 +997,27 @@ func adsProfileRemove(c configuration, kind string) error {
 	if e != nil || cmd == "" {
 		return e
 	}
-	if e = adsNDM(c, cmd); e != nil {
+	lock, e := beginADSNative(c, false)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	latest, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	if !slices.Equal(lines, latest) {
+		return errors.New("DNS-конфигурация изменилась; удаление отменено")
+	}
+	own, e := readADSOwnership()
+	if e != nil {
+		return e
+	}
+	if !slices.Equal(own.Profiles[p.name], adsProfileRows(lines, p.name)) {
+		return errors.New("владение DNS-профилем не подтверждено")
+	}
+	txn := nativeListTxn{origin: "native-ads"}
+	if e = adsNativeCall(c, &txn, cmd); e != nil {
 		return e
 	}
 	lines, e = adsConfig(c)
@@ -871,7 +1027,14 @@ func adsProfileRemove(c configuration, kind string) error {
 	if adsExisting(adsReadState(lines), p) {
 		return errors.New("удаление профиля не подтверждено")
 	}
-	if e = adsNDM(c, "system configuration save"); e != nil {
+	if e = adsNativeCall(c, &txn, "system configuration save"); e != nil {
+		return e
+	}
+	delete(own.Profiles, p.name)
+	if e = writeADSOwnership(own); e != nil {
+		return e
+	}
+	if e = txn.finish(nil); e != nil {
 		return e
 	}
 	if _, e = os.Stat(filepath.Join(adsHome, "enabled")); e == nil {
@@ -898,6 +1061,30 @@ func adsCLI(c configuration, args []string) error {
 		adsStatus()
 		adsNativeStatus(c)
 		return nil
+	}
+	if args[0] == "check" {
+		if len(args) == 1 {
+			return adsInstallCheck(c, false)
+		}
+		if len(args) == 2 && args[1] == "--fresh" {
+			return adsInstallCheck(c, true)
+		}
+		return errors.New("vward ads check [--fresh]")
+	}
+	if args[0] == "fetch" {
+		if len(args) != 1 {
+			return errors.New("vward ads fetch")
+		}
+		home := filepath.Join(filepath.Dir(configPath()), "ads")
+		if home == adsHome {
+			if e := retirementGuard(); e != nil {
+				return e
+			}
+		}
+		if _, e := adsLoadCustom(filepath.Join(home, "custom.rules")); e != nil {
+			return e
+		}
+		return adsListsAt(c, home)
 	}
 	if args[0] == "run" {
 		ps := []adsProfile{}
@@ -930,6 +1117,35 @@ func adsCLI(c configuration, args []string) error {
 	}
 	enabled := filepath.Join(adsHome, "enabled")
 	switch args[0] {
+	case "pending", "release":
+		if len(args) != 1 {
+			return errors.New("vward ads pending | release")
+		}
+		l, e := lockNativeLists(c.Runtime)
+		if e != nil {
+			return e
+		}
+		defer l.Close()
+		rec, e := readCatalogPending()
+		if os.IsNotExist(e) && args[0] == "pending" {
+			fmt.Println("Нет незавершённых изменений ADS")
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if rec.Service != "native-ads" {
+			return errors.New("незавершённая операция другого компонента")
+		}
+		if args[0] == "pending" {
+			fmt.Println("Незавершённое изменение ADS; перед освобождением проверьте настройки Keenetic.")
+			return nil
+		}
+		if e = clearCatalogPending(); e != nil {
+			return e
+		}
+		fmt.Println("Журнал ADS освобождён; штатные настройки и владение не изменены")
+		return nil
 	case "prefetch":
 		if _, e := os.Stat(enabled); os.IsNotExist(e) {
 			return nil
@@ -949,6 +1165,15 @@ func adsCLI(c configuration, args []string) error {
 	case "test":
 		return adsTest(c)
 	case "on":
+		duringInstall := len(args) == 2 && args[1] == "--install"
+		if len(args) != 1 && !duringInstall {
+			return errors.New("vward ads on")
+		}
+		if duringInstall {
+			if e := validateInstallReceipt(c); e != nil {
+				return e
+			}
+		}
 		lines, e := adsConfig(c)
 		if e != nil {
 			return e
@@ -962,13 +1187,14 @@ func adsCLI(c configuration, args []string) error {
 		if e := adsTest(c); e != nil {
 			return e
 		}
-		if e := adsNativeOn(c); e != nil {
+		if e := adsNativeOnMode(c, duringInstall); e != nil {
 			return e
 		}
 		if e := os.WriteFile(enabled, []byte("1\n"), 0600); e != nil {
 			return e
 		}
 		adsStatus()
+		adsNativeStatus(c)
 		return nil
 	case "reload":
 		if _, e := os.Stat(enabled); e != nil {
@@ -984,6 +1210,27 @@ func adsCLI(c configuration, args []string) error {
 			return adsStart(c)
 		}
 		return nil
+	case "halt":
+		// Native assignments must not be stranded by Entware stop.
+		lines, e := adsConfig(c)
+		if e != nil {
+			return e
+		}
+		own, e := readADSOwnership()
+		if e != nil {
+			return e
+		}
+		cmds, e := adsRemovalPlan(lines, c.RouterDNS, own)
+		if e != nil {
+			return e
+		}
+		if len(cmds) > 0 {
+			return errors.New("ADS имеет штатные зависимости; для отключения используйте ads off")
+		}
+		if e = adsStop(); e != nil {
+			return e
+		}
+		return adsWaitStopped()
 	case "off":
 		if e := adsNativeOff(c); e != nil {
 			return e
@@ -1060,7 +1307,36 @@ func adsDevice(c configuration, mac, kind string) error {
 			}
 		}
 	}
-	if e = adsNDM(c, "dns-proxy filter assign host profile "+mac+" "+p.name); e != nil {
+	lock, e := beginADSNative(c, false)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	latest, e := adsConfig(c)
+	if e != nil {
+		return e
+	}
+	if !slices.Equal(lines, latest) {
+		return errors.New("DNS-конфигурация изменилась; назначение отменено")
+	}
+	own, e := readADSOwnership()
+	if e != nil {
+		return e
+	}
+	canOwn := true
+	for _, a := range st.assignments {
+		if a[2] == "host" && strings.EqualFold(a[4], mac) {
+			row := strings.Join(a, " ")
+			at := slices.Index(own.Assignments, row)
+			if at < 0 {
+				canOwn = false
+			} else {
+				own.Assignments = append(own.Assignments[:at], own.Assignments[at+1:]...)
+			}
+		}
+	}
+	txn := nativeListTxn{origin: "native-ads"}
+	if e = adsNativeCall(c, &txn, "dns-proxy filter assign host profile "+mac+" "+p.name); e != nil {
 		return e
 	}
 	lines, e = adsConfig(c)
@@ -1070,7 +1346,17 @@ func adsDevice(c configuration, mac, kind string) error {
 	st = adsReadState(lines)
 	for _, a := range st.assignments {
 		if a[2] == "host" && a[3] == "profile" && strings.EqualFold(a[4], mac) && a[5] == p.name && adsProfileMatches(st, p, c.RouterDNS) {
-			return adsNDM(c, "system configuration save")
+			if e = adsNativeCall(c, &txn, "system configuration save"); e != nil {
+				return e
+			}
+			row := strings.Join(a, " ")
+			if canOwn && !slices.Contains(own.Assignments, row) {
+				own.Assignments = append(own.Assignments, row)
+			}
+			if e = writeADSOwnership(own); e != nil {
+				return e
+			}
+			return txn.finish(nil)
 		}
 	}
 	return errors.New("назначение DNS-профиля не подтверждено")
@@ -1093,6 +1379,9 @@ func adsNativeStatus(c configuration) {
 		}
 	}
 	fmt.Printf("Назначения VWARD ADS в Keenetic: %d\n", n)
+	if n == 0 {
+		fmt.Println("Внимание: ни одному устройству или сегменту не назначен VWARD ADS. Выберите профиль в настройках Keenetic; чужие назначения сохранены.")
+	}
 }
 func adsTest(c configuration) error {
 	failed := false

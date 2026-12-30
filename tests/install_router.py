@@ -54,7 +54,7 @@ assert r.returncode!=0 and log.splitlines()==['show running-config'],log
 r,log=run(existing.replace(' ip address 198.18.0.1 255.255.255.252\n',''))
 assert r.returncode!=0 and log.splitlines()==['show running-config'],log
 r,log=run(existing.replace(' description VWARD\n',' description User\n').replace(' ip address 198.18.0.1 255.255.255.252',' ip address 198.18.0.5 255.255.255.252'))
-assert r.returncode==0 and log.splitlines()==['show running-config'],log
+assert r.returncode!=0 and log.splitlines()==['show running-config'],log
 r,log=run(existing.replace(' ip address 198.18.0.1 255.255.255.252',' ip address 198.18.0.1 255.255.255.252\n down'))
 assert r.returncode!=0 and log.splitlines()==['show running-config'],log
-print('router preparation: clean/existing/conflict/partial-hold/custom-preserved/down-hold PASS')
+print('router preparation: clean/existing/conflict/partial-hold/custom-held/down-hold PASS')

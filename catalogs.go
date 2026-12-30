@@ -299,6 +299,49 @@ func catalogTarget(m map[string]*fqdnList, c configuration, svc string) *fqdnLis
 	}
 	return nil
 }
+
+// For larger candidate batches, compare the native inventory once. The
+// temporary index is sized by the bounded source feed, not by router size.
+// Small plans (including the authoritative single-command recheck) retain
+// the simple scan to avoid allocating a map.
+func catalogPlanOverlap(m map[string]*fqdnList, primary []string) map[string]bool {
+	blocked := make(map[string]bool, len(primary))
+	ancestors := make(map[string][]string, len(primary))
+	for _, d := range primary {
+		if _, ok := blocked[d]; ok {
+			continue
+		}
+		blocked[d] = false
+		for k := d; ; {
+			ancestors[k] = append(ancestors[k], d)
+			i := strings.IndexByte(k, '.')
+			if i < 0 {
+				break
+			}
+			k = k[i+1:]
+		}
+	}
+	for _, g := range m {
+		for _, entries := range [][]string{g.Includes, g.Excludes} {
+			for _, v := range entries {
+				for _, d := range ancestors[v] {
+					blocked[d] = true
+				}
+				for k := v; ; {
+					if _, ok := blocked[k]; ok {
+						blocked[k] = true
+					}
+					i := strings.IndexByte(k, '.')
+					if i < 0 {
+						break
+					}
+					k = k[i+1:]
+				}
+			}
+		}
+	}
+	return blocked
+}
 func planCatalogDomains(m map[string]*fqdnList, g *fqdnList, c configuration, primary, confirmed []string) []string {
 	if g == nil || catalogTarget(m, c, listService(g)) != g {
 		return nil
@@ -308,6 +351,17 @@ func planCatalogDomains(m map[string]*fqdnList, g *fqdnList, c configuration, pr
 		return nil
 	}
 	svc := listService(g)
+	// Keep near-full and one-entry plans cheap.
+	var overlap map[string]bool
+	if len(primary) > 16 && room >= 8 {
+		total := 0
+		for _, v := range m {
+			total += len(v.Includes) + len(v.Excludes)
+		}
+		if total > 512 {
+			overlap = catalogPlanOverlap(m, primary)
+		}
+	}
 	var out []string
 	for _, d := range primary {
 		if !catalogDomainSafe(d) || (!slices.Contains(confirmed, d) && serviceHost(d) != svc) {
@@ -317,18 +371,25 @@ func planCatalogDomains(m map[string]*fqdnList, g *fqdnList, c configuration, pr
 			continue
 		}
 		conflict := false
-		for _, other := range m {
-			for _, entries := range [][]string{other.Includes, other.Excludes} {
-				for _, v := range entries {
-					if covers(d, v) || covers(v, d) {
-						conflict = true
-						break
+		if overlap != nil {
+			conflict = overlap[d]
+		} else {
+			for _, other := range m {
+				for _, entries := range [][]string{other.Includes, other.Excludes} {
+					for _, v := range entries {
+						if covers(d, v) || covers(v, d) {
+							conflict = true
+							break
+						}
 					}
 				}
+				if conflict {
+					break
+				}
 			}
-			if conflict {
-				break
-			}
+		}
+		if conflict {
+			continue
 		}
 		for _, v := range out {
 			if covers(d, v) || covers(v, d) {
@@ -431,7 +492,7 @@ func withoutCatalogDomain(lines []string, id, d string) ([]string, bool) {
 	return out, found == 1
 }
 func syncCatalogDomains(ctx context.Context, c configuration, call ndmCall, svc string, feed catalogDomainCacheEntry, permit func() bool) (int, bool, error) {
-	if e := catalogPendingGuard(); e != nil {
+	if e := catalogMutationGuard(c); e != nil {
 		return 0, false, e
 	}
 	allowed := func() bool { return ctx.Err() == nil && permit != nil && permit() }
@@ -450,6 +511,9 @@ func syncCatalogDomains(ctx context.Context, c configuration, call ndmCall, svc 
 	more := len(plan) > 10
 	if more {
 		plan = plan[:10]
+	}
+	if e := nativeGrowthAllowed(before.rawBytes); e != nil {
+		return 0, false, e
 	}
 	if e := beginCatalogPending(svc, g.ID, plan); e != nil {
 		return 0, false, e
@@ -509,7 +573,7 @@ type catalogRefreshResult struct {
 
 func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Client, cache *catalogCache, permit func() bool, ip, domain, fetchOK bool) (catalogRefreshResult, error) {
 	var r catalogRefreshResult
-	if e := catalogPendingGuard(); e != nil {
+	if e := catalogMutationGuard(c); e != nil {
 		return r, e
 	}
 	allowed := func() bool { return ctx.Err() == nil && permit != nil && permit() }
@@ -520,7 +584,7 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 		return r, e
 	}
 	call := func(ctx context.Context, cmd string) (string, error) { return nativeCommand(ctx, c.NDMC, cmd) }
-	raw, initial, e := readCatalogRaw(ctx, c, call)
+	_, initial, e := readCatalogRaw(ctx, c, call)
 	if e != nil {
 		return r, e
 	}
@@ -532,7 +596,7 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 			if !allowed() {
 				return r, errors.Join(append(errs, errors.New("VPN/состояние изменилось"))...)
 			}
-			snap, e := parseIPCategorySnapshotFor(raw, c, spec.name)
+			active, e := selectIPCategory(initial.groups, c, spec.name)
 			if e != nil {
 				record(spec.name, e)
 				continue
@@ -547,12 +611,12 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 				record(spec.name, errors.New("незавершённое изменение IP; vward ip release "+spec.name))
 				continue
 			}
-			if !snap.active && len(state.Owned) == 0 {
+			if !active && len(state.Owned) == 0 {
 				r.lines = append(r.lines, ipCategoryResult{service: spec.name}.String())
 				continue
 			}
 			var feed ipCategoryFeed
-			if snap.active {
+			if active {
 				if !fetchOK {
 					record(spec.name, errors.New("VPN не подтверждён; активная категория сохранена"))
 					continue
@@ -574,7 +638,7 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 				lock.Close()
 				return r, e
 			}
-			if e = catalogPendingGuard(); e != nil {
+			if e = catalogMutationGuard(c); e != nil {
 				lock.Close()
 				return r, e
 			}
@@ -591,17 +655,23 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 				continue
 			}
 			fn := func(context.Context) (ipCategoryFeed, error) {
-				if !snap.active {
+				if !active {
 					return ipCategoryFeed{}, errors.New("профиль изменился; обновление отложено")
 				}
 				return feed, nil
 			}
 			res, e := syncIPCategoryFor(ctx, c, path, call, fn, allowed, local, spec.name, others)
-			lock.Close()
 			if e != nil {
 				record(spec.name, e)
+				// Do not continue to domain writes after a lost IP acknowledgement.
+				hold := catalogMutationGuard(c)
+				lock.Close()
+				if hold != nil {
+					return r, errors.Join(append(errs, hold)...)
+				}
 				continue
 			}
+			lock.Close()
 			r.lines = append(r.lines, res.String())
 			if res.added+res.removed > 0 {
 				// At most one native batch per cycle. The next cycle re-reads all
@@ -616,6 +686,11 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 		return r, errors.Join(append(errs, errors.New("VPN не подтверждён; доменные списки сохранены"))...)
 	}
 	if domain {
+		// Every domain catalog operation grows the configuration. Avoid
+		// downloading feeds and reacquiring the native lock at the budget.
+		if e := nativeGrowthAllowed(initial.rawBytes); e != nil {
+			return r, errors.Join(append(errs, e)...)
+		}
 		for _, spec := range domainCatalogSpecs {
 			if !allowed() {
 				return r, errors.Join(append(errs, errors.New("VPN/состояние изменилось"))...)
@@ -642,15 +717,14 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 				lock.Close()
 				return r, e
 			}
-			if e = catalogPendingGuard(); e != nil {
-				lock.Close()
-				return r, e
-			}
+			// syncCatalogDomains checks the complete mutation guard itself,
+			// immediately under this same lock, before any native mutation.
+			// Do not reread all five durable IP receipts twice here.
 			n, more, e := syncCatalogDomains(ctx, c, call, spec.name, feed, allowed)
 			lock.Close()
 			if e != nil {
 				record(spec.name, e)
-				if p := catalogPendingGuard(); p != nil {
+				if p := catalogMutationGuard(c); p != nil {
 					return r, errors.Join(append(errs, p)...)
 				}
 				continue

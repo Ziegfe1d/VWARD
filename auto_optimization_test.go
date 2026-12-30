@@ -24,6 +24,7 @@ func (f autoOptTransport) RoundTrip(r *http.Request) (*http.Response, error) { r
 func autoOptLoopFixture(t *testing.T, input []string, pending ...bool) (string, func()) {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("VWARD_CONFIG", filepath.Join(dir, "config.json"))
 	script := `#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
@@ -351,18 +352,27 @@ func TestOptAutoCaptureBurstRealWorkerTiming(t *testing.T) {
 	}
 	t.Logf("2001 observed inputs; accepted domain saved at %v; %s", elapsed, strings.TrimSpace(buf.String()))
 }
+
+// A failed native save must not be silently persisted by a later unrelated
+// worker transaction. The stale preview is also invalidated, but writes
+// remain held until the operator explicitly reviews/releases the receipt.
 func TestOptAutoSaveErrorInvalidatesPreview(t *testing.T) {
 	dir, stop := autoOptLoopFixture(t, []string{"first.example.net", "next.example.net"})
 	if e := os.WriteFile(filepath.Join(dir, "fail-save-once"), nil, 0600); e != nil {
 		t.Fatal(e)
 	}
-	optWaitSaves(t, dir, 1, 4*time.Second)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && strings.Count(optRead(t, dir, "commands"), "system configuration save\n") == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(1300 * time.Millisecond)
 	stop()
 	cmds := optRead(t, dir, "commands")
-	if strings.Count(cmds, "show running-config\n") != 6 || strings.Count(cmds, "system configuration save\n") != 2 {
-		t.Fatal("uncertain save reused stale preview", cmds)
+	if strings.Count(cmds, "system configuration save\n") != 1 || optRead(t, dir, "saves") != "" || optRead(t, dir, "members") != "first.example.net\n" {
+		t.Fatal("unconfirmed runtime was saved by a later candidate", cmds)
 	}
-	if optRead(t, dir, "members") != "first.example.net\nnext.example.net\n" {
-		t.Fatal("wrong modeled runtime membership")
+	p, e := readCatalogPending()
+	if e != nil || p.Service != "native-auto" {
+		t.Fatal("durable auto receipt missing", p, e)
 	}
 }

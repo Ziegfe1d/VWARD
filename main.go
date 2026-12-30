@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -21,29 +20,33 @@ import (
 	"time"
 )
 
-const version = "1.0.19"
+const version = "1.0.20"
 
 type configuration struct {
-	Subscription  string `json:"subscription"`
-	Country       string `json:"country"`
-	WAN           string `json:"wan"`
-	LAN           string `json:"lan"`
-	RouterDNS     string `json:"router_dns"`
-	Tunnel        string `json:"tunnel"`
-	NativeTunnel  string `json:"native_tunnel"`
-	AutoGroup     string `json:"auto_group"`
-	Xray          string `json:"xray"`
-	NDMC          string `json:"ndmc"`
-	Runtime       string `json:"runtime"`
-	Log           string `json:"log"`
-	ProbePort     int    `json:"probe_port"`
-	CheckSeconds  int    `json:"check_seconds"`
-	DomainSeconds int    `json:"domain_seconds"`
-	HealthURL     string `json:"health_url"`
+	Components         string `json:"components,omitempty"`
+	Subscription       string `json:"subscription"`
+	Country            string `json:"country"`
+	WAN                string `json:"wan"`
+	LAN                string `json:"lan"`
+	RouterDNS          string `json:"router_dns"`
+	Tunnel             string `json:"tunnel"`
+	NativeTunnel       string `json:"native_tunnel"`
+	AutoGroup          string `json:"auto_group"`
+	Xray               string `json:"xray"`
+	NDMC               string `json:"ndmc"`
+	Runtime            string `json:"runtime"`
+	Log                string `json:"log"`
+	ProbePort          int    `json:"probe_port"`
+	CheckSeconds       int    `json:"check_seconds"`
+	DomainSeconds      int    `json:"domain_seconds"`
+	HealthURL          string `json:"health_url"`
+	AutoServer         bool   `json:"auto_server"`
+	AutoCountry        bool   `json:"auto_country"`
+	MaxHealthLatencyMS int    `json:"max_health_latency_ms"`
 }
 
 func defaults() configuration {
-	return configuration{Country: "FI", Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "Auto_Domains", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
+	return configuration{Country: "FI", AutoServer: true, Tunnel: "opkgtun0", NativeTunnel: "OpkgTun0", AutoGroup: "Auto_Domains", Xray: "/opt/bin/xray", NDMC: "/bin/ndmc", Runtime: "/tmp/vward1", Log: "/opt/var/log/vward1.log", ProbePort: 17801, CheckSeconds: 30, DomainSeconds: 5, HealthURL: "https://www.gstatic.com/generate_204"}
 }
 func configPath() string {
 	if x := os.Getenv("VWARD_CONFIG"); x != "" {
@@ -61,7 +64,15 @@ func loadConfig() (configuration, error) {
 		return c, e
 	}
 	c.Country = strings.ToUpper(c.Country)
-	if c.Subscription == "" || c.CheckSeconds < 5 || c.DomainSeconds < 1 || c.ProbePort < 1024 || c.ProbePort > 65535 || c.WAN == "" || c.LAN == "" || net.ParseIP(c.RouterDNS) == nil || !safeGroup(c.AutoGroup) {
+	if e = validateComponents(c); e != nil {
+		return c, e
+	}
+	if c.hasVPN() {
+		if e = validateFailover(c); e != nil {
+			return c, e
+		}
+	}
+	if c.hasVPN() && (c.Subscription == "" || c.CheckSeconds < 5 || c.DomainSeconds < 1 || c.ProbePort < 1024 || c.ProbePort > 65535 || c.WAN == "" || !safeGroup(c.AutoGroup)) {
 		return c, errors.New("неполная конфигурация")
 	}
 	return c, nil
@@ -283,7 +294,8 @@ func run(c configuration) error {
 	}()
 	var vpnGeneration atomic.Uint64
 	var ipRefresh atomic.Bool
-	var nodes, selected []node
+	var nodes []node
+	selection := newFailoverState(nil, c)
 	// Only network I/O runs off the state-owning OS thread. At most one
 	// subscription/health check is pending; rotations cancel it, and its
 	// generation must still match before its result can change VPN state.
@@ -293,13 +305,13 @@ func run(c configuration) error {
 		nodes        []node
 		err          error
 		ok           bool
+		elapsed      time.Duration
 	}
 	results := make(chan networkResult, 1)
 	var pending context.CancelFunc
 	var workerDone chan struct{}
 	var p process
 	defer p.stop()
-	cur := -1
 	healthy := false
 	invalidateVPN := func() {
 		vpnGeneration.Store((vpnGeneration.Load() &^ 1) + 2)
@@ -347,27 +359,27 @@ func run(c configuration) error {
 			if subscription {
 				r.nodes, r.err = downloadSubscription(checkCtx, link, wan)
 			} else {
+				started := time.Now()
 				r.ok = probe(checkCtx, via, healthURL, true)
+				r.elapsed = time.Since(started)
 			}
 			results <- r
 		}()
 	}
 	applyCountry := func() {
 		invalidateVPN()
-		selected = countryNodes(nodes, c.Country)
-		cur = -1
+		selection = newFailoverState(nodes, c)
 		current = "нет"
 		healthy = false
 		p.stop()
 	}
-	next := func() {
+	launch := func() {
 		invalidateVPN()
 		healthy = false
-		if len(selected) == 0 {
+		n, ok := selection.current()
+		if !ok {
 			return
 		}
-		cur = nextIndex(len(selected), cur)
-		n := selected[cur]
 		current = n.Name
 		if current == "" {
 			current = n.Host
@@ -376,7 +388,21 @@ func run(c configuration) error {
 			log.Print("VPN: запуск Xray не удался: ", e)
 			return
 		}
-		log.Printf("VPN: %s, %s", c.Country, current)
+		log.Printf("VPN: %s, %s", n.Country, current)
+	}
+	fail := func(dead bool) {
+		selection.failedNode()
+		if c.AutoServer || dead {
+			if c.AutoServer {
+				log.Printf("VPN: смена сервера %s", current)
+			}
+			launch()
+		} else {
+			// Keep the selected live process and retry the existing check
+			// on the next tick; a failed check must still disable readiness.
+			healthy = false
+			invalidateVPN()
+		}
 	}
 	initial := true
 	startNetworkCheck(true)
@@ -387,13 +413,12 @@ func run(c configuration) error {
 		if pending != nil {
 			return
 		}
-		if len(selected) == 0 {
+		if _, ok := selection.current(); !ok {
 			startNetworkCheck(true)
 			return
 		}
 		if !p.alive() {
-			log.Printf("VPN: смена сервера %s", current)
-			next()
+			fail(true)
 			return
 		}
 		startNetworkCheck(false)
@@ -435,7 +460,7 @@ func run(c configuration) error {
 				nodes = result.nodes
 				startAutoWorker()
 				applyCountry()
-				next()
+				launch()
 				// Preserve the original first-check delay after initial launch.
 				healthTick.Reset(healthInterval)
 				continue
@@ -443,21 +468,28 @@ func run(c configuration) error {
 			if result.subscription {
 				if result.err == nil {
 					nodes = result.nodes
-					selected = countryNodes(nodes, c.Country)
-					cur = -1
-					next()
+					applyCountry()
+					launch()
 				}
 				continue
 			}
-			if result.ok && p.alive() {
+			alive := p.alive()
+			if result.ok && alive {
+				if selection.overLatency(result.elapsed) {
+					log.Printf("VPN: HTTPS-отклик выше порога, %d мс", result.elapsed.Milliseconds())
+					fail(false)
+					continue
+				}
+				if selection.slow == 0 {
+					selection.healthyNode()
+				}
 				if !healthy {
 					log.Printf("VPN: доступен %s", current)
 				}
 				healthy = true
 				vpnGeneration.Store(vpnGeneration.Load() | 1)
 			} else {
-				log.Printf("VPN: смена сервера %s", current)
-				next()
+				fail(!alive)
 			}
 		case r := <-requests:
 			if ctx.Err() != nil {
@@ -481,7 +513,11 @@ func run(c configuration) error {
 					healthy = false
 					invalidateVPN()
 				}
-				r.reply <- fmt.Sprintf("VWARD %s | страна=%s | сервер=%s | VPN=%t", version, c.Country, current, healthy)
+				activeCountry := c.Country
+				if n, ok := selection.current(); ok {
+					activeCountry = n.Country
+				}
+				r.reply <- fmt.Sprintf("VWARD %s | страна=%s | сервер=%s | VPN=%t", version, activeCountry, current, healthy)
 			case "ip-refresh":
 				ipRefresh.Store(true)
 				r.reply <- "IP refresh queued"
@@ -492,11 +528,12 @@ func run(c configuration) error {
 				}
 				r.reply <- countryList(nodes)
 			case "next":
-				if len(selected) == 0 && pending != nil {
+				if _, ok := selection.current(); !ok && pending != nil {
 					r.reply <- "Подписка загружается"
 					continue
 				}
-				next()
+				selection.manualNext()
+				launch()
 				r.reply <- "Сервер: " + current
 			case "country":
 				if len(a) != 2 {
@@ -515,13 +552,16 @@ func run(c configuration) error {
 				if country != c.Country {
 					old := c.Country
 					c.Country = country
-					if e := saveConfig(c); e != nil {
+					if e := setConfigCountry(c.Country); e != nil {
 						c.Country = old
 						r.reply <- "Не удалось сохранить конфигурацию"
 						continue
 					}
 					applyCountry()
-					next()
+					launch()
+				} else if n, ok := selection.current(); !ok || n.Country != country {
+					applyCountry()
+					launch()
 				}
 				r.reply <- "Страна: " + c.Country
 			case "stop":
@@ -538,43 +578,39 @@ func run(c configuration) error {
 		}
 	}
 }
-func setup() error {
+func setup(mode string) error {
+	if !validComponentMode(mode) {
+		return errors.New("неизвестный набор компонентов")
+	}
 	if _, e := os.Stat(configPath()); e == nil {
 		return errors.New("config.json уже существует")
 	} else if !os.IsNotExist(e) {
 		return e
 	}
 	c := defaults()
+	c.Components = mode
 	if e := discoverFreshNetwork(&c); e != nil {
 		return fmt.Errorf("Автоопределение сети: %w; конфигурация не создана", e)
 	}
 	fmt.Printf("WAN: %s | LAN: %s | DNS роутера: %s\n", c.WAN, c.LAN, c.RouterDNS)
-	r := bufio.NewReader(os.Stdin)
-	fmt.Print("VLESS-подписка (HTTPS): ")
-	line, e := r.ReadString('\n')
-	if e != nil {
-		return e
-	}
-	c.Subscription = strings.TrimSpace(line)
-	u, e := url.Parse(c.Subscription)
-	if e != nil || u.Scheme != "https" || u.Host == "" {
-		return errors.New("укажите HTTPS-ссылку подписки")
-	}
-	fmt.Print("Код страны [FI]: ")
-	line, e = r.ReadString('\n')
-	if e != nil {
-		return e
-	}
-	if x := strings.ToUpper(strings.TrimSpace(line)); x != "" {
-		if len(x) != 2 || x[0] < 'A' || x[0] > 'Z' || x[1] < 'A' || x[1] > 'Z' {
-			return errors.New("нужен код страны из двух букв")
+	if c.hasVPN() {
+		probe := func(ctx context.Context, n node) (time.Duration, error) {
+			return setupTCPProbe(ctx, c.WAN, n)
 		}
-		c.Country = x
+		a, e := readSetupVPN(context.Background(), bufio.NewReader(os.Stdin), os.Stdout, c.WAN, c.Country, downloadSubscription, probe)
+		if e != nil {
+			return e
+		}
+		c.Subscription, c.Country = a.Subscription, a.Country
+		c.AutoServer, c.AutoCountry, c.MaxHealthLatencyMS = a.AutoServer, a.AutoCountry, a.MaxHealthLatencyMS
+		if e := validateFailover(c); e != nil {
+			return e
+		}
 	}
-	if e = os.MkdirAll(filepath.Dir(configPath()), 0700); e != nil {
+	if e := os.MkdirAll(filepath.Dir(configPath()), 0700); e != nil {
 		return e
 	}
-	if e = saveConfig(c); e != nil {
+	if e := saveConfig(c); e != nil {
 		return e
 	}
 	fmt.Println("Конфигурация сохранена. Для запуска: vward start")
@@ -582,7 +618,7 @@ func setup() error {
 }
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
-		fmt.Println("VWARD " + version + ": setup | info | start | stop | status | countries | country FI | next | domains | ip status/sync/release | ads | tunnel check | uninstall | restore | version")
+		fmt.Println("VWARD " + version + ": setup | components | info | start | stop | status | countries | country FI | next | domains | ip status/sync/release | ads | tunnel check | uninstall | restore | version")
 		return
 	}
 	cmd := os.Args[1]
@@ -602,8 +638,22 @@ func main() {
 		}
 		return
 	}
+	if cmd == "reinstall" {
+		if e := reinstallCLI(os.Args[2:]); e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		return
+	}
 	if cmd == "setup" {
-		if e := setup(); e != nil {
+		mode := "all"
+		if len(os.Args) == 4 && os.Args[2] == "--components" {
+			mode = os.Args[3]
+		} else if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "vward setup --components all|vpn|ads")
+			os.Exit(1)
+		}
+		if e := setup(mode); e != nil {
 			fmt.Fprintln(os.Stderr, e)
 			os.Exit(1)
 		}
@@ -612,6 +662,30 @@ func main() {
 	c, e := loadConfig()
 	if e != nil {
 		fmt.Fprintln(os.Stderr, "Конфигурация:", e)
+		os.Exit(1)
+	}
+	if cmd == "components" {
+		fmt.Println(c.componentMode())
+		return
+	}
+	if !c.hasVPN() {
+		switch cmd {
+		case "start", "run", "stop", "countries", "country", "next", "domains", "ip", "tunnel":
+			fmt.Fprintln(os.Stderr, "VWARD VPN не установлен")
+			os.Exit(1)
+		case "status":
+			fmt.Println("VWARD " + version + " | VPN=not-installed | ADS")
+			adsStatus()
+			adsNativeStatus(c)
+			return
+		}
+	}
+	if cmd == "ads" && !c.hasADS() {
+		if len(os.Args) == 2 || os.Args[2] == "status" {
+			fmt.Println("VWARD ADS не установлен")
+			return
+		}
+		fmt.Fprintln(os.Stderr, "VWARD ADS не установлен")
 		os.Exit(1)
 	}
 	switch cmd {
