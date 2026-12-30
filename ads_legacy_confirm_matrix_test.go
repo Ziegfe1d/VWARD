@@ -1,0 +1,206 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func TestLegacyConfirmationMatrix(t *testing.T) {
+	for _, mode := range []string{"only-honor", "both", "stale-config", "stale-ownership", "listener-ownership-change", "listener-custom-change", "unsaved-config", "wrong-token", "wrong-scope", "custom-rule", "foreign-reference", "modified-source", "foreign-target", "full", "no-assignment", "repeat"} {
+		t.Run(mode, func(t *testing.T) {
+			raw := "!\nsystem\n!\ndns-proxy\n filter engine public\n"
+			for _, p := range adsProfiles[:3] {
+				raw += " filter profile " + p.name + " description VWARD ADS " + p.label + "\n"
+				raw += fmt.Sprintf(" filter profile %s dns53 upstream 192.168.9.1:%d\n", p.name, p.port)
+			}
+			a := "filter assign host profile 00:11:22:33:44:55 VWARD_ADS_HONOR"
+			b := "filter assign host profile 00:11:22:33:44:66 VWARD_ADS_TCL"
+			if mode != "no-assignment" {
+				raw += " " + a + "\n"
+			}
+			raw += " " + b + "\n"
+			outside := "object-group fqdn Unrelated\n include unrelated.example\n!\n"
+			foreign := " filter profile Foreign description unrelated\n filter profile Foreign dns53 upstream 192.0.2.1:53\n filter assign host profile 00:11:22:33:44:77 Foreign\n"
+			raw += foreign
+			switch mode {
+			case "modified-source":
+				raw = strings.Replace(raw, "description VWARD ADS HONOR", "description Changed", 1)
+			case "foreign-target":
+				raw += " filter profile VWARD_ADS_MOBILE description VWARD ADS MOBILE\n filter profile VWARD_ADS_MOBILE dns53 upstream 192.168.9.1:15359\n"
+			case "full":
+				for j := 0; j < 4; j++ {
+					raw += fmt.Sprintf(" filter profile Foreign%d description unrelated\n", j)
+				}
+			}
+			raw += "!\n" + outside
+			if mode == "foreign-reference" {
+				raw += "ip policy Unrelated\n description VWARD_ADS_HONOR\n!\n"
+			}
+			c, p, l := removalFixture(t, raw)
+			mock := strings.Replace(removalMock, "out=[];scope=\"\";drop=False", `if cmd.startswith("dns-proxy filter "):
+ row=cmd[len("dns-proxy "):].replace('"',"")
+ a=row.split()
+ if a[1]=="profile" and len(a)==3:
+  sys.exit(0)
+ if a[1]=="assign":
+  raw="\n".join(l for l in raw.splitlines() if not l.strip().startswith(" ".join(a[:5])+" "))+"\n"
+ raw=raw.replace("dns-proxy\n","dns-proxy\n "+row+"\n")
+ p.write_text(raw)
+ print("confirmed");sys.exit(0)
+out=[];scope="";drop=False`, 1)
+			if e := os.WriteFile(c.NDMC, []byte(mock), 0700); e != nil {
+				t.Fatal(e)
+			}
+			home := t.TempDir()
+			if e := os.WriteFile(filepath.Join(home, "enabled"), []byte("1"), 0600); e != nil {
+				t.Fatal(e)
+			}
+			if mode == "custom-rule" {
+				if e := os.WriteFile(filepath.Join(home, "honor.rules"), []byte("example.test\n"), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			labels := []string{"HONOR"}
+			if mode == "both" || mode == "repeat" {
+				labels = append(labels, "TCL")
+			}
+			starts := 0
+			start := func(_ configuration, ps []adsProfile) error {
+				starts++
+				if mode == "listener-ownership-change" {
+					return writeADSOwnership(adsOwnership{Schema: 1, Engine: true, Profiles: map[string][]string{}})
+				}
+				if mode == "listener-custom-change" {
+					return os.WriteFile(filepath.Join(home, "honor.rules"), []byte("example.test\n"), 0600)
+				}
+				return nil
+			}
+			preview := func() (string, error) {
+				f, e := os.CreateTemp(t.TempDir(), "stdout")
+				if e != nil {
+					t.Fatal(e)
+				}
+				old := os.Stdout
+				os.Stdout = f
+				e = adsMigrationLegacyWith(c, false, home, start, labels, "")
+				os.Stdout = old
+				f.Seek(0, 0)
+				b, _ := io.ReadAll(f)
+				f.Close()
+				return string(b), e
+			}
+			out, e := preview()
+			current, _ := os.ReadFile(p)
+			calls, _ := os.ReadFile(l)
+			if string(current) != raw || starts != 0 || strings.Contains(string(calls), "copy running-config") {
+				t.Fatal("preview mutated configuration", out, e)
+			}
+			if _, e := os.Stat(adsOwnershipPath()); !os.IsNotExist(e) {
+				t.Fatal("preview created receipt", e)
+			}
+			tokenMatch := regexp.MustCompile(`Токен:\s*([0-9a-f]{64})`).FindStringSubmatch(out)
+			hold := mode == "custom-rule" || mode == "foreign-reference" || mode == "modified-source" || mode == "foreign-target" || mode == "full"
+			if hold && len(tokenMatch) == 0 {
+				return
+			}
+			if e != nil || len(tokenMatch) != 2 {
+				t.Fatal("missing token", out, e)
+			}
+			token := tokenMatch[1]
+			if mode == "wrong-token" {
+				token = strings.Repeat("0", 64)
+			}
+			applyLabels := labels
+			if mode == "wrong-scope" {
+				applyLabels = []string{"HONOR", "TCL"}
+			}
+			if mode == "stale-config" {
+				raw += "system\n description changed\n!\n"
+				os.WriteFile(p, []byte(raw), 0600)
+			}
+			if mode == "stale-ownership" {
+				own := adsOwnership{Schema: 1, Engine: true, Profiles: map[string][]string{}}
+				if e := writeADSOwnership(own); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if mode == "unsaved-config" {
+				os.WriteFile(os.Getenv("RETIRE_SAVED"), []byte(raw+"system\n description changed\n!\n"), 0600)
+			}
+			oldOwn, oldOwnErr := os.ReadFile(adsOwnershipPath())
+			oldSaved, _ := os.ReadFile(os.Getenv("RETIRE_SAVED"))
+			oldCalls, _ := os.ReadFile(l)
+			e = adsMigrationLegacyWith(c, true, home, start, applyLabels, token)
+			current, _ = os.ReadFile(p)
+			got := string(current)
+			if mode == "listener-ownership-change" || mode == "listener-custom-change" {
+				ownNow, ownErr := readADSOwnership()
+				savedNow, _ := os.ReadFile(os.Getenv("RETIRE_SAVED"))
+				callsNow, _ := os.ReadFile(l)
+				delta := string(callsNow[len(oldCalls):])
+				if e == nil || got != raw || starts != 1 || ownErr != nil || len(ownNow.Profiles) != 0 || string(savedNow) != string(oldSaved) || strings.Contains(delta, "dns-proxy filter ") || strings.Contains(delta, "copy running-config") {
+					t.Fatal("change during start unsafe", e, delta)
+				}
+				return
+			}
+			noChange := hold || mode == "wrong-token" || mode == "wrong-scope" || mode == "stale-config" || mode == "stale-ownership" || mode == "unsaved-config"
+			if noChange {
+				newOwn, newOwnErr := os.ReadFile(adsOwnershipPath())
+				newSaved, _ := os.ReadFile(os.Getenv("RETIRE_SAVED"))
+				newCalls, _ := os.ReadFile(l)
+				delta := string(newCalls[len(oldCalls):])
+				if got != raw || starts != 0 || string(newOwn) != string(oldOwn) || (newOwnErr == nil) != (oldOwnErr == nil) || string(newSaved) != string(oldSaved) || strings.Contains(delta, "dns-proxy filter ") || strings.Contains(delta, "copy running-config") {
+					t.Fatal("unsafe mutation", mode, e, got, delta)
+				}
+				return
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			stored, _ := os.ReadFile(os.Getenv("RETIRE_SAVED"))
+			if string(stored) != got {
+				t.Fatal("saved configuration mismatch")
+			}
+			if !strings.Contains(got, outside) || !strings.Contains(got, foreign) {
+				t.Fatal("foreign configuration lost", got)
+			}
+			if strings.Contains(got, "filter profile VWARD_ADS_HONOR ") {
+				t.Fatal("legacy profile retained", got)
+			}
+			if mode != "no-assignment" && !strings.Contains(got, "00:11:22:33:44:55 VWARD_ADS_MOBILE") {
+				t.Fatal("assignment not migrated", got)
+			}
+			if mode == "both" || mode == "repeat" {
+				if !strings.Contains(got, "00:11:22:33:44:66 VWARD_ADS_TV") || strings.Contains(got, "filter profile VWARD_ADS_TCL ") {
+					t.Fatal("TV migration failed", got)
+				}
+			} else if !strings.Contains(got, b) {
+				t.Fatal("unapproved scope modified", got)
+			}
+			if mode == "repeat" {
+				before := starts
+				oldCalls, _ := os.ReadFile(l)
+				for i := 0; i < 2; i++ {
+					e = adsMigrationLegacyWith(c, true, home, start, applyLabels, token)
+					if e == nil {
+						t.Fatal("replay allowed")
+					}
+					if e = adsMigrationWith(c, true, home, start); e != nil {
+						t.Fatal(e)
+					}
+				}
+				again, _ := os.ReadFile(p)
+				newCalls, _ := os.ReadFile(l)
+				delta := string(newCalls[len(oldCalls):])
+				if string(again) != got || starts != before || strings.Contains(delta, "copy running-config") || strings.Contains(delta, "dns-proxy filter ") {
+					t.Fatal("replay/ordinary repeat mutated", delta)
+				}
+			}
+		})
+	}
+}

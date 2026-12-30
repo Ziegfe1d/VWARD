@@ -1497,8 +1497,14 @@ func adsCLI(c configuration, args []string) error {
 		adsNativeStatus(c)
 		return nil
 	case "migrate":
+		if len(args) >= 3 && args[1] == "--legacy-check" {
+			return adsMigrationLegacyWith(c, false, adsHome, adsMigrationStart, args[2:], "")
+		}
+		if len(args) >= 4 && args[1] == "--legacy-apply" {
+			return adsMigrationLegacyWith(c, true, adsHome, adsMigrationStart, args[3:], args[2])
+		}
 		if len(args) != 2 || (args[1] != "--check" && args[1] != "--apply") {
-			return errors.New("vward ads migrate --check|--apply")
+			return errors.New("vward ads migrate --check|--apply|--legacy-check HONOR TCL|--legacy-apply TOKEN HONOR TCL")
 		}
 		return adsMigration(c, args[1] == "--apply")
 	case "reload":
@@ -1556,7 +1562,7 @@ func adsCLI(c configuration, args []string) error {
 		}
 		return adsDevice(c, args[1], args[2])
 	default:
-		return errors.New("vward ads on|off|prepare|reload|test|status|iot-rules check|migrate --check|--apply|profile list|KIND|device MAC " + adsProfileKinds)
+		return errors.New("vward ads on|off|prepare|reload|test|status|iot-rules check|migrate --check|--apply|--legacy-check LABEL...|--legacy-apply TOKEN LABEL...|profile list|KIND|device MAC " + adsProfileKinds)
 	}
 }
 

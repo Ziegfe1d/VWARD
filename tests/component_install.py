@@ -29,7 +29,7 @@ esac
 '''
   def put(f,data):
    f.write_bytes(data if isinstance(data,bytes) else data.encode());f.chmod(0o755)
-  put(pkg/'vward-linux',exe('1.0.22','new'));put(pkg/'xray',b'exact-xray');put(pkg/'S95vward1',(D/'S95vward1').read_bytes());put(pkg/'hardware-probe.sh','#!/bin/sh\necho mipsle-softfloat\n');(pkg/'PACKAGE-ID').write_text('mipsle-softfloat\n')
+  put(pkg/'vward-linux',exe('1.0.23','new'));put(pkg/'xray',b'exact-xray');put(pkg/'S95vward1',(D/'S95vward1').read_bytes());put(pkg/'hardware-probe.sh','#!/bin/sh\necho mipsle-softfloat\n');(pkg/'PACKAGE-ID').write_text('mipsle-softfloat\n')
   put(pkg/'router-prepare.sh','#!/bin/sh\necho "prepare:$*" >> "$CALLS"\n[ "$FAIL" != native-check ]\n')
   if existing:
    put(v,exe('1.0.18','old'));c.write_text(existing+'\n');put(i,'#!/bin/sh\n# old\n');put(h,'#!/bin/sh\n# old probe\n')

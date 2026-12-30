@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,6 +29,10 @@ func adsMigrationExact(lines []string, st adsNativeState, p adsProfile, lan stri
 	return adsProfileMatches(st, p, lan) && adsTypeOwned(lines, p, own) && !st.profiles[p.name].interceptEnabled
 }
 func planADSMigration(lines []string, lan string, own adsOwnership, honorCustom bool) (adsMigrationPlan, error) {
+	return planADSMigrationSelected(lines, lan, own, honorCustom, nil)
+}
+
+func planADSMigrationSelected(lines []string, lan string, own adsOwnership, honorCustom bool, selected []string) (adsMigrationPlan, error) {
 	var plan adsMigrationPlan
 	st := adsReadState(lines)
 	if st.engine != "public" || !adsProfileMatches(st, adsProfiles[0], lan) {
@@ -35,7 +41,7 @@ func planADSMigration(lines []string, lan string, own adsOwnership, honorCustom 
 	hold := func(p adsProfile, why string) { plan.holds = append(plan.holds, p.label+": "+why) }
 	targets := map[string]bool{}
 	for _, p := range adsProfiles {
-		if !adsLegacyVendor(p) || !adsExisting(st, p) {
+		if !adsLegacyVendor(p) || !adsExisting(st, p) || (len(selected) > 0 && !slices.Contains(selected, p.label)) {
 			continue
 		}
 		if !adsMigrationExact(lines, st, p, lan, own) {
@@ -135,7 +141,10 @@ func adsMigrationCompare(a, b []string) bool {
 // complete validated snapshot. Only exact source rows inside dns-proxy may
 // contain the source name. Comments, aliases, policy references all HOLD.
 func adsMigrationCanRetire(raw string, lines []string, p adsProfile) bool {
-	rows := adsProfileRows(lines, p.name)
+	return adsMigrationReferencesExact(raw, adsProfileRows(lines, p.name), p)
+}
+
+func adsMigrationReferencesExact(raw string, rows []string, p adsProfile) bool {
 	if len(rows) == 0 {
 		return false
 	}
@@ -201,25 +210,31 @@ func adsMigrationWithout(lines []string, p adsProfile) []string {
 }
 
 func adsMigration(c configuration, apply bool) error {
-	return adsMigrationWith(c, apply, adsHome, func(c configuration, ps []adsProfile) error {
-		if e := adsStartWith(c, ps); e != nil {
-			return e
+	return adsMigrationWith(c, apply, adsHome, adsMigrationStart)
+}
+
+func adsMigrationStart(c configuration, ps []adsProfile) error {
+	if e := adsStartWith(c, ps); e != nil {
+		return e
+	}
+	if !adsReady(c, ps, true) {
+		return errors.New("слушатели ADS не подтверждены")
+	}
+	// Prove both ordinary forwarding and blocking on new target types,
+	// not just a local health label, before moving any native client.
+	var targets []adsProfile
+	for _, p := range ps {
+		if p.label == "TV" || p.label == "MOBILE" {
+			targets = append(targets, p)
 		}
-		if !adsReady(c, ps, true) {
-			return errors.New("слушатели ADS не подтверждены")
-		}
-		// Prove both ordinary forwarding and blocking on new target types,
-		// not just a local health label, before moving any native client.
-		var targets []adsProfile
-		for _, p := range ps {
-			if p.label == "TV" || p.label == "MOBILE" {
-				targets = append(targets, p)
-			}
-		}
-		return adsTestProfiles(c, targets)
-	})
+	}
+	return adsTestProfiles(c, targets)
 }
 func adsMigrationWith(c configuration, apply bool, home string, start func(configuration, []adsProfile) error) error {
+	return adsMigrationLegacyWith(c, apply, home, start, nil, "")
+}
+
+func adsMigrationLegacyWith(c configuration, apply bool, home string, start func(configuration, []adsProfile) error, labels []string, token string) error {
 	if _, e := os.Lstat(filepath.Join(home, "enabled")); os.IsNotExist(e) {
 		fmt.Println("ADS выключен; миграция не нужна")
 		return nil
@@ -241,9 +256,50 @@ func adsMigrationWith(c configuration, apply bool, home string, start func(confi
 	}
 	_, he := os.Lstat(filepath.Join(home, "honor.rules"))
 	custom := !os.IsNotExist(he)
-	plan, e := planADSMigration(lines, c.RouterDNS, own, custom)
-	if e != nil {
-		return e
+	var plan adsMigrationPlan
+	originalOwnership := own
+	if len(labels) > 0 {
+		labels, e = adsLegacySelection(labels)
+		if e != nil {
+			return e
+		}
+		// The token binds the exact inspected native rows, relevant reference
+		// checks, recorded ownership and explicit selected labels. No MAC or
+		// infrastructure credentials are printed.
+		digest, e := adsLegacyToken(raw, own, labels)
+		if e != nil {
+			return e
+		}
+		if apply && token != digest {
+			return errors.New("настройки изменились или токен не совпадает; повторите --legacy-check")
+		}
+		own, plan, e = adsLegacyConsentPlan(raw, lines, c.RouterDNS, own, custom, labels)
+		if e != nil {
+			return e
+		}
+		for _, label := range labels {
+			n := 0
+			p, _ := adsProfileByKind(strings.ToLower(label))
+			for _, m := range plan.moves {
+				if strings.HasSuffix(m.old, " "+p.name) {
+					n++
+				}
+			}
+			dest := "TV"
+			if label == "HONOR" {
+				dest = "MOBILE"
+			}
+			fmt.Printf("%s → %s: назначений %d; старый профиль будет удалён после проверки нового.\n", label, dest, n)
+		}
+		if !apply {
+			fmt.Printf("Токен: %s\n", digest)
+			fmt.Printf("После проверки подтвердите:\nvward ads migrate --legacy-apply %s %s\n", digest, strings.Join(labels, " "))
+		}
+	} else {
+		plan, e = planADSMigration(lines, c.RouterDNS, own, custom)
+		if e != nil {
+			return e
+		}
 	}
 	fmt.Printf("Миграция ADS %s: новых профилей %d, назначений %d, кандидатов на удаление %d\n", adsMigrationVersion, len(plan.create), len(plan.moves), len(plan.retire))
 	for _, h := range plan.holds {
@@ -275,6 +331,25 @@ func adsMigrationWith(c configuration, apply bool, home string, start func(confi
 	latest, _, e := adsMigrationRaw(c)
 	if e != nil || raw != latest {
 		return errors.New("running-config изменился, миграция отменена")
+	}
+	// Explicitly authorised exact legacy receipts may be needed on restart
+	// after a partial native operation. Persist only after new listeners are
+	// healthy and the reviewed snapshot is rechecked.
+	if len(labels) > 0 {
+		currentOwn, oe := readADSOwnership()
+		before, be := adsLegacyToken(raw, originalOwnership, labels)
+		after, ae := adsLegacyToken(latest, currentOwn, labels)
+		if oe != nil || be != nil || ae != nil || before != after {
+			return errors.New("журнал владения изменился; миграция отменена")
+		}
+		if slices.Contains(labels, "HONOR") {
+			if _, he := os.Lstat(filepath.Join(home, "honor.rules")); !os.IsNotExist(he) {
+				return errors.New("появился локальный honor.rules; миграция отменена")
+			}
+		}
+		if e = writeADSOwnership(own); e != nil {
+			return errors.New("журнал согласия не сохранён; назначения не изменены")
+		}
 	}
 	outside := adsMigrationOutside(raw)
 	read := func() ([]string, error) {
@@ -389,4 +464,109 @@ func adsMigrationWith(c configuration, apply bool, home string, start func(confi
 	}
 	fmt.Println("Миграция ADS подтверждена; DNS слушатели оставлены до следующего штатного запуска.")
 	return nil
+}
+
+// The operator chooses specific legacy names; no automatic adoption by name.
+func adsLegacySelection(labels []string) ([]string, error) {
+	if len(labels) == 0 || len(labels) > 4 {
+		return nil, errors.New("укажите HONOR, TCL, SAMSUNG или LG")
+	}
+	out := make([]string, 0, len(labels))
+	for _, l := range labels {
+		p, ok := adsProfileByKind(strings.ToLower(l))
+		if !ok || !adsLegacyVendor(p) || slices.Contains(out, p.label) {
+			return nil, errors.New("неверный или повторный legacy-профиль")
+		}
+		out = append(out, p.label)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+func adsLegacyToken(raw string, own adsOwnership, labels []string) (string, error) {
+	// Full configuration snapshot prevents unknown references changing between
+	// preview and apply. Hash only, never expose the actual snapshot.
+	b, e := json.Marshal(struct {
+		Raw    string
+		Own    adsOwnership
+		Labels []string
+	}{raw, own, labels})
+	if e != nil {
+		return "", e
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b)), nil
+}
+
+// Build a temporary ownership projection only after explicit, scoped consent.
+// If any selected profile or assignment cannot be safely moved, do nothing.
+func adsLegacyConsentPlan(raw string, lines []string, lan string, own adsOwnership, custom bool, labels []string) (adsOwnership, adsMigrationPlan, error) {
+	st := adsReadState(lines)
+	// Copy ownership to avoid changing caller's existing receipt on HOLD.
+	verified := adsOwnership{Schema: own.Schema, Engine: own.Engine, Profiles: map[string][]string{}, Assignments: slices.Clone(own.Assignments)}
+	for n, rows := range own.Profiles {
+		verified.Profiles[n] = slices.Clone(rows)
+	}
+	fail := func(l, why string) (adsOwnership, adsMigrationPlan, error) {
+		return own, adsMigrationPlan{}, fmt.Errorf("HOLD %s: %s; настройки не изменены", l, why)
+	}
+	for _, l := range labels {
+		p, _ := adsProfileByKind(strings.ToLower(l))
+		if !adsProfileMatches(st, p, lan) || st.profiles[p.name].interceptEnabled {
+			return fail(l, "нет точного стандартного профиля")
+		}
+		if l == "HONOR" && custom {
+			return fail(l, "есть локальный honor.rules")
+		}
+		rows := adsProfileRows(lines, p.name)
+		if len(rows) < 2 || len(rows) > 3 || (len(rows) == 3 && !slices.Contains(rows, "filter profile "+p.name)) {
+			return fail(l, "нестандартные строки профиля")
+		}
+		for _, row := range own.Assignments {
+			if strings.HasSuffix(row, " "+p.name) && !slices.Contains(lines, row) {
+				return fail(l, "сохранённое назначение не совпадает")
+			}
+		}
+		if prior, ok := own.Profiles[p.name]; ok && !slices.Equal(prior, rows) {
+			return fail(l, "существующий журнал владения не совпадает")
+		}
+		refs := slices.Clone(rows)
+		for _, row := range lines {
+			a := strings.Fields(row)
+			if len(a) < 2 || a[0] != "filter" || a[1] != "assign" || !slices.Contains(a[2:], p.name) {
+				continue
+			}
+			if !adsAssignmentSafe(row) || a[5] != p.name {
+				return fail(l, "неоднозначное назначение")
+			}
+			n := 0
+			for _, other := range st.assignments {
+				if other[2] == a[2] && strings.EqualFold(other[4], a[4]) {
+					n++
+				}
+			}
+			if n != 1 {
+				return fail(l, "конфликт назначений")
+			}
+			// Only exact assignments to a selected, explicitly confirmed profile.
+			// Retain every assignment outside that scope.
+			refs = append(refs, row)
+			if !slices.Contains(verified.Assignments, row) {
+				verified.Assignments = append(verified.Assignments, row)
+			}
+		}
+		if !adsMigrationReferencesExact(raw, refs, p) {
+			return fail(l, "есть сторонние ссылки или неоднозначные строки")
+		}
+		verified.Profiles[p.name] = rows
+	}
+	if len(verified.Assignments) > 256 {
+		return fail("ADS", "слишком много назначений")
+	}
+	plan, e := planADSMigrationSelected(lines, lan, verified, custom, labels)
+	if e != nil {
+		return own, adsMigrationPlan{}, e
+	}
+	if len(plan.holds) > 0 || len(plan.retire) != len(labels) {
+		return fail("ADS", "перенос не подтверждён: "+strings.Join(plan.holds, "; "))
+	}
+	return verified, plan, nil
 }

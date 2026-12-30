@@ -14,11 +14,11 @@ for mode,fault in [('vpn','start'),('ads','ads'),('all','ads')]:
    put(pkg/'vward-linux','''#!/bin/sh
 printf '%s\\n' "$*" >> "$CALLS"
 case "$1" in
- version) echo 'VWARD 1.0.22';;
+ version) echo 'VWARD 1.0.23';;
  components) cat "${VWARD_CONFIG:-$CFG}";;
  setup) printf '%s\\n' "$3" > "${VWARD_CONFIG:-$CFG}";;
  start) [ "$FAULT" != 'start' ] || exit 44; echo started > "$SOCK";;
- status) echo 'VWARD 1.0.22 | fixture | VPN=true';;
+ status) echo 'VWARD 1.0.23 | fixture | VPN=true';;
  ads) if [ "$2" = on ]; then [ "$FAULT" != 'ads' ] || exit 45; fi;;
 esac
 ''')
