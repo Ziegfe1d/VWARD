@@ -181,6 +181,18 @@ type nativeListTxn struct {
 	marked, saved bool
 }
 
+// Accept the exact synchronous response, including the format observed on
+// KeeneticOS 5.2.2. Do not accept substrings or unrelated copy destinations.
+func nativeStartupSaveACK(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		switch strings.TrimSuffix(line, "\r") {
+		case "Copied: running-config -> startup-config", `Core::FileSystem::Repository: Copied "flash:startup-config".`:
+			return true
+		}
+	}
+	return false
+}
+
 func (t *nativeListTxn) call(ctx context.Context, cmd string, call ndmCall) (string, error) {
 	if cmd == "show running-config" {
 		return call(ctx, cmd)
@@ -195,7 +207,7 @@ func (t *nativeListTxn) call(ctx context.Context, cmd string, call ndmCall) (str
 		t.marked = true
 	}
 	out, e := call(ctx, cmd)
-	if e == nil && (cmd == "system configuration save" || (t.origin == "native-ads" || t.origin == "native-vpn-retire") && cmd == "copy running-config startup-config" && strings.Contains(out, "Copied: running-config -> startup-config")) {
+	if e == nil && (cmd == "system configuration save" || (t.origin == "native-ads" || t.origin == "native-vpn-retire") && cmd == "copy running-config startup-config" && nativeStartupSaveACK(out)) {
 		t.saved = true
 	}
 	return out, e

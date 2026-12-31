@@ -192,6 +192,15 @@ func adsMigrationOutside(raw string) string {
 	var result []string
 	scope := false
 	for _, l := range strings.Split(raw, "\n") {
+		// Keenetic updates this service timestamp after each native write.
+		// Ignore only the exact, valid metadata row; keep all real changes.
+		const changePrefix = "! $$$ Last change: "
+		if stamp, ok := strings.CutPrefix(strings.TrimSuffix(l, "\r"), changePrefix); ok && strings.HasSuffix(stamp, " GMT") {
+			if _, err := time.Parse(time.RFC1123, stamp); err == nil {
+				scope = false
+				continue
+			}
+		}
 		a := strings.Fields(l)
 		if len(a) > 0 {
 			if a[0] == "!" {

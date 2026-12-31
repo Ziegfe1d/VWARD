@@ -205,13 +205,7 @@ func adsNativeCall(c configuration, t *nativeListTxn, cmd string) error {
 	_, e := t.call(ctx, cmd, func(ctx context.Context, cmd string) (string, error) {
 		out, e := nativeCommand(ctx, c.NDMC, cmd)
 		if e == nil && cmd == "copy running-config startup-config" {
-			acknowledged := false
-			for _, l := range strings.Split(out, "\n") {
-				if strings.TrimRight(l, "\r") == "Copied: running-config -> startup-config" {
-					acknowledged = true
-				}
-			}
-			if !acknowledged {
+			if !nativeStartupSaveACK(out) {
 				return "", errors.New("синхронное сохранение Keenetic не подтверждено")
 			}
 		}

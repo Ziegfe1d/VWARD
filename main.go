@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const version = "1.0.24"
+const version = "1.0.25"
 
 type configuration struct {
 	Components         string `json:"components,omitempty"`
