@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as td:
   assert (r.returncode in code and needle.lower() in (r.stdout+r.stderr).lower()),(args,r.returncode,r.stdout,r.stderr)
   assert cfg.read_bytes()==before and native.read_bytes()==snapshot and all(x=='show running-config' for x in calls.read_text().splitlines()),args
   count+=1;print(' '.join(args),'PASS',r.returncode)
- run(['version'],[0],'1.0.26')
+ run(['version'],[0],'1.0.27')
  run(['help'],[0],'domains')
  run(['components'],[0],'all')
  run(['status'],[0],'не запущен')

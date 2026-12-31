@@ -62,13 +62,47 @@ func normalizeRetirementRaw(raw string) (string, error) {
 		return "", errors.New("неподтверждённый running-config")
 	}
 	var lines []string
+	header := true
+	seenStamp, seenDigest := false, false
 	for _, l := range strings.Split(raw, "\n") {
-		if strings.HasPrefix(l, "! $$$ Last change:") {
-			continue
+		if !strings.HasPrefix(l, "! $$$ ") {
+			header = false
+		}
+		if header {
+			if stamp, ok := strings.CutPrefix(l, "! $$$ Last change: "); ok && !seenStamp {
+				seenStamp = true
+				if _, err := time.Parse(time.RFC1123, stamp); err == nil && strings.HasSuffix(stamp, " GMT") {
+					continue
+				}
+			}
+			if digest, ok := strings.CutPrefix(l, "! $$$ Md5 checksum: "); ok && !seenDigest {
+				seenDigest = true
+				if _, err := hex.DecodeString(digest); err == nil && len(digest) == 32 {
+					continue
+				}
+			}
 		}
 		lines = append(lines, l)
 	}
 	return strings.Join(lines, "\n") + "\n", nil
+}
+
+// Native Keenetic metadata is not a configuration stanza. Retain the stable
+// metadata in exact projections; remove it only for dependency/stanza parsing.
+// A partial, unknown, or non-header sequence remains subject to strict checks.
+func retirementConfigBody(raw string) string {
+	lines := strings.Split(raw, "\n")
+	fields := []string{"! $$$ Agent: ", "! $$$ Model: ", "! $$$ Username: ", "! $$$ Version: "}
+	if len(lines) <= len(fields) {
+		return raw
+	}
+	for i, prefix := range fields {
+		value, ok := strings.CutPrefix(lines[i], prefix)
+		if !ok || strings.TrimSpace(value) == "" || strings.ContainsAny(value, "\t\r\x00\x1b") {
+			return raw
+		}
+	}
+	return strings.Join(lines[len(fields):], "\n")
 }
 
 // Remove only exact proven owned stanza/rows in a dry projection. Its

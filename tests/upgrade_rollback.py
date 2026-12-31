@@ -18,13 +18,13 @@ case "$1" in
 version) echo "VWARD {ver}";;
 components) if [ "$FAIL" = vpn-only ];then echo vpn;else echo all;fi;;
 stop) rm -f "$SOCKET";;
-start) [ "{ver}:$FAIL" != "1.0.26:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
-status) if [ ! -e "$SOCKET" ]; then echo "VWARD не запущен"; elif [ "{ver}:$FAIL" = "1.0.26:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
-ads) [ "{ver}:$2:$FAIL" != "1.0.26:resume:ads" ] || exit 1; if [ "$2" = migrate ]; then [ ! -e "$MARKER" ] || exit 90; [ "$FAIL" != migrate ] || exit 91; fi;;
+start) [ "{ver}:$FAIL" != "1.0.27:start" ] || exit 1; echo "{ver}" > "$SOCKET";;
+status) if [ ! -e "$SOCKET" ]; then echo "VWARD не запущен"; elif [ "{ver}:$FAIL" = "1.0.27:vpn" ]; then echo "VWARD {ver} | fixture | VPN=false"; else echo "VWARD {ver} | fixture | VPN=true"; fi;;
+ads) [ "{ver}:$2:$FAIL" != "1.0.27:resume:ads" ] || exit 1; if [ "$2" = migrate ]; then [ ! -e "$MARKER" ] || exit 90; [ "$FAIL" != migrate ] || exit 91; fi;;
 esac
 '''
   v=opt/'bin/vward';v.write_text(exe('1.0.13'));v.chmod(0o755)
-  (pkg/'vward-linux').write_text(exe('1.0.26'));(pkg/'vward-linux').chmod(0o755)
+  (pkg/'vward-linux').write_text(exe('1.0.27'));(pkg/'vward-linux').chmod(0o755)
   x=opt/'bin/xray';x.write_bytes(b'unchanged-xray');x.chmod(0o755);(pkg/'xray').write_bytes(x.read_bytes())
   init=opt/'etc/init.d/S95vward1';init.write_text('#!/bin/sh\n# old\n');init.chmod(0o755)
   (pkg/'S95vward1').write_text('#!/bin/sh\n# new\n');(pkg/'S95vward1').chmod(0o755)
@@ -42,12 +42,12 @@ esac
   r=subprocess.run(['sh',str(pkg/'install.sh')],capture_output=True,text=True,env=env)
   if failed in ('migrate','ads-disabled','vpn-only'):
    assert r.returncode==0 and v.read_bytes()==(pkg/'vward-linux').read_bytes() and c.read_bytes()==before[c] and x.stat().st_ino==ino,(failed,r.stdout,r.stderr)
-   assert ('1.0.26:ads migrate --apply' in log.read_text()) == (failed=='migrate'),log.read_text()
+   assert ('1.0.27:ads migrate --apply' in log.read_text()) == (failed=='migrate'),log.read_text()
    if failed=='migrate':assert 'миграция ADS не подтверждена' in r.stderr and '1.0.13:ads resume' not in log.read_text(),(r.stderr,log.read_text())
    assert not (c.parent/'upgrade.pending').exists()
    print(failed,'PASS post-commit migration scope');continue
   if failed=='stopped-start':
-   assert r.returncode==0 and not sock.exists() and '1.0.26:start' not in log.read_text() and c.read_bytes()==before[c] and x.stat().st_ino==ino,(failed,r.stdout,r.stderr)
+   assert r.returncode==0 and not sock.exists() and '1.0.27:start' not in log.read_text() and c.read_bytes()==before[c] and x.stat().st_ino==ino,(failed,r.stdout,r.stderr)
    print(failed,'PASS stopped VPN preserved (no start on upgrade)');continue
   assert r.returncode!=0,(failed,r.stdout,r.stderr)
   if failed=='foreign-init':

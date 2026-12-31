@@ -54,6 +54,7 @@ func retirementNativeSafeMode(raw, tunnel string, vpn, ads bool) error {
 	if e != nil {
 		return e
 	}
+	raw = retirementConfigBody(raw)
 	if _, e := adsConfigLines(raw); e != nil {
 		return e
 	}

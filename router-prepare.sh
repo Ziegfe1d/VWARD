@@ -26,7 +26,10 @@ hash(){ h=$(printf '%s\n' "$1" | sha256sum) || return 1; h=${h%% *}; printf '%s\
 # members, descriptions, policies, upstreams and unrelated config remain in the
 # same normalized order. Unknown output forms fail closed in final checks.
 foreign_hash(){ printf '%s\n' "$1" | awk -v own="$newtun" '
-  /^! *\$\$\$ Last change:/ {next}
+  BEGIN {header=1}
+  !/^! \$\$\$ / {header=0}
+  header && !seen_stamp && /^! \$\$\$ Last change: [A-Z][a-z][a-z], [0-9][0-9] [A-Z][a-z][a-z] [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] GMT$/ {seen_stamp=1; next}
+  header && !seen_digest && /^! \$\$\$ Md5 checksum: [0-9A-Fa-f]+$/ && NF==5 && length($5)==32 {seen_digest=1; next}
   $1=="!" {if(scope=="")print "|"$0;scope="";next}
   /^[^[:space:]]/ {
     scope=""
@@ -276,7 +279,7 @@ if [ "$prepared" = 1 ]; then
     check_current
     # Documented KN-1913 synchronous copy, not the asynchronous save request.
     out=$(ndm 'copy running-config startup-config') || fail 'Сохранение не подтверждено; журнал сохранён для повтора.'
-    printf '%s\n' "$out" | grep -Fqx 'Copied: running-config -> startup-config' || fail 'Подтверждение сохранения неизвестно; журнал сохранён для повтора.'
+    printf '%s\n' "$out" | grep -Fqx -e 'Copied: running-config -> startup-config' -e 'Core::FileSystem::Repository: Copied "flash:startup-config".' || fail 'Подтверждение сохранения неизвестно; журнал сохранён для повтора.'
     printf '%s\n' "$out"
   fi
   if [ "$own_vpn" = 1 ];then

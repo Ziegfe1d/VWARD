@@ -16,9 +16,9 @@ for scenario in ('active-success','stopped-success','confirmed-rollback','uncert
 set -eu
 printf '%s\\n' '{tag}:'"$*" >> "$CALLS"
 case "$1" in
- version) echo 'VWARD 1.0.26';;
+ version) echo 'VWARD 1.0.27';;
  components) echo all;;
- status) if [ -e "$SOCKET" ]; then echo 'VWARD 1.0.26 | fixture | VPN=true';else echo 'VWARD не запущен';fi;;
+ status) if [ -e "$SOCKET" ]; then echo 'VWARD 1.0.27 | fixture | VPN=true';else echo 'VWARD не запущен';fi;;
  start|stop) [ "$(cat "$MARKER")" = upgrade-in-progress ] || exit 71; if [ "$1" = start ];then echo {tag} > "$SOCKET";else if [ "$SCENARIO" = interrupted ];then touch "$READY";sleep 1;fi; rm -f "$SOCKET";fi;;
  ads) case "$2" in prefetch) :;; resume) [ "$(cat "$MARKER")" = upgrade-in-progress ] || exit 72; if [ "$SCENARIO" = uncertain-rollback ] || [ "$SCENARIO:{tag}" = confirmed-rollback:new ];then exit 73;fi;; *) exit 74;; esac;;
  *) exit 75;;
