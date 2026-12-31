@@ -1,5 +1,5 @@
 #!/bin/sh
-# VWARD 1.0.25: новая установка или обновление только нового поколения.
+# VWARD 1.0.26: новая установка или обновление только нового поколения.
 set -e
 export PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 umask 077
@@ -151,7 +151,7 @@ start(){
   "$V" version || return 1
   "$V" start || return 1
   sleep 35
-  wait_vpn 'VWARD 1.0.25'
+  wait_vpn 'VWARD 1.0.26'
 }
 wait_socket_down(){
   for i in 1 2 3 4 5; do [ ! -S /tmp/vward1/control.sock ] && break; sleep 1; done
@@ -216,7 +216,7 @@ rollback_upgrade(){
 }
 if [ -x "$V" ] && [ -s "$C" ] && [ -x "$I" ] && [ ! -e "$P" ]; then
   old=$($V version)
-  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16'|'VWARD 1.0.17'|'VWARD 1.0.18'|'VWARD 1.0.19'|'VWARD 1.0.20'|'VWARD 1.0.21'|'VWARD 1.0.22'|'VWARD 1.0.23'|'VWARD 1.0.24'|'VWARD 1.0.25') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
+  case "$old" in 'VWARD 1.0.0'|'VWARD 1.0.1'|'VWARD 1.0.2'|'VWARD 1.0.3'|'VWARD 1.0.4'|'VWARD 1.0.5'|'VWARD 1.0.6'|'VWARD 1.0.7'|'VWARD 1.0.8'|'VWARD 1.0.9'|'VWARD 1.0.10'|'VWARD 1.0.11'|'VWARD 1.0.12'|'VWARD 1.0.13'|'VWARD 1.0.14'|'VWARD 1.0.15'|'VWARD 1.0.16'|'VWARD 1.0.17'|'VWARD 1.0.18'|'VWARD 1.0.19'|'VWARD 1.0.20'|'VWARD 1.0.21'|'VWARD 1.0.22'|'VWARD 1.0.23'|'VWARD 1.0.24'|'VWARD 1.0.25'|'VWARD 1.0.26') ;; *) echo 'Другая версия: автоматическое обновление отменено'; exit 1;; esac
   mode=$(./vward-linux components) || exit 1
   case "$mode" in all|vpn|ads) ;; *) echo 'Набор установленных компонентов не подтверждён.' >&2; exit 1;; esac
   [ -z "$selection" ] || [ "$selection" = "$mode" ] || { echo 'Изменение набора компонентов при обновлении отменено; сначала проверьте отдельную установку/удаление.' >&2; exit 1; }
@@ -225,7 +225,7 @@ if [ -x "$V" ] && [ -s "$C" ] && [ -x "$I" ] && [ ! -e "$P" ]; then
     [ -x "$X" ] && [ ! -L "$X" ] && [ "$(sha256sum "$X" | cut -d ' ' -f1)" = "$(sha256sum xray | cut -d ' ' -f1)" ] || { echo 'Xray отличается; обновление отменено'; exit 1; }
   fi
   new=$(./vward-linux version)
-  [ "$new" = 'VWARD 1.0.25' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
+  [ "$new" = 'VWARD 1.0.26' ] || { echo 'Версия бинарника не соответствует пакету.' >&2; exit 1; }
   # Old stock or exact new file only: user-custom init/probe is not ours to overwrite.
   if ! cmp -s "$I" S95vward1 && [ "$(sha256sum "$I" | cut -d ' ' -f1)" != c67d838ff6149dfcf47716df5b8bd386f5885c513bab7f6d4d2a65c201890d2e ]; then
     echo 'Штатный файл запуска изменён; обновление отменено.' >&2;exit 1

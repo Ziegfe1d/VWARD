@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -197,6 +198,16 @@ func adsMigrationOutside(raw string) string {
 		const changePrefix = "! $$$ Last change: "
 		if stamp, ok := strings.CutPrefix(strings.TrimSuffix(l, "\r"), changePrefix); ok && strings.HasSuffix(stamp, " GMT") {
 			if _, err := time.Parse(time.RFC1123, stamp); err == nil {
+				scope = false
+				continue
+			}
+		}
+		// Keenetic's configuration digest is derived from the native data.
+		// It changes even when our only expected edit is a filter profile.
+		// Ignore precisely the digest envelope; real rows remain compared.
+		const checksumPrefix = "! $$$ Md5 checksum: "
+		if checksum, ok := strings.CutPrefix(strings.TrimSuffix(l, "\r"), checksumPrefix); ok && len(checksum) == 32 {
+			if _, err := hex.DecodeString(checksum); err == nil {
 				scope = false
 				continue
 			}
@@ -416,9 +427,18 @@ func adsMigrationLegacyWith(c configuration, apply bool, home string, start func
 				}
 			}
 			current, e := read()
+			if e != nil {
+				return fmt.Errorf("создание профиля не подтверждено: %w; назначения сохранены", e)
+			}
 			currentState := adsReadState(current)
-			if e != nil || !adsProfileMatches(currentState, p, c.RouterDNS) || currentState.profiles[p.name].interceptEnabled != plan.intercept[p.name] || !adsMigrationCompare(lines, adsMigrationWithout(current, p)) {
-				return errors.New("создание профиля не подтверждено; назначения сохранены")
+			if !adsProfileMatches(currentState, p, c.RouterDNS) {
+				return errors.New("создание профиля не подтверждено: описание или DNS-адрес; назначения сохранены")
+			}
+			if currentState.profiles[p.name].interceptEnabled != plan.intercept[p.name] {
+				return errors.New("создание профиля не подтверждено: режим перехвата DNS; назначения сохранены")
+			}
+			if !adsMigrationCompare(lines, adsMigrationWithout(current, p)) {
+				return errors.New("создание профиля не подтверждено: другие строки ADS изменились; назначения сохранены")
 			}
 			own.Profiles[p.name] = adsProfileRows(current, p.name)
 			lines = current

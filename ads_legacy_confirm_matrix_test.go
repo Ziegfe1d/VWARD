@@ -11,7 +11,7 @@ import (
 )
 
 func TestLegacyConfirmationMatrix(t *testing.T) {
-	for _, mode := range []string{"only-honor", "both", "stale-config", "stale-ownership", "listener-ownership-change", "listener-custom-change", "unsaved-config", "wrong-token", "wrong-scope", "custom-rule", "foreign-reference", "modified-source", "foreign-target", "full", "no-assignment", "repeat", "intercept-both", "intercept-no-assignments", "intercept-timestamp", "intercept-timestamp-foreign-change", "intercept-timestamp-bad-save", "intercept-missing-readback", "intercept-conflict-target"} {
+	for _, mode := range []string{"only-honor", "both", "stale-config", "stale-ownership", "listener-ownership-change", "listener-custom-change", "unsaved-config", "wrong-token", "wrong-scope", "custom-rule", "foreign-reference", "modified-source", "foreign-target", "full", "no-assignment", "repeat", "intercept-both", "intercept-no-assignments", "intercept-timestamp", "intercept-timestamp-foreign-change", "intercept-timestamp-bad-save", "intercept-timestamp-checksum", "intercept-timestamp-checksum-auto", "intercept-timestamp-checksum-foreign-change", "intercept-missing-readback", "intercept-conflict-target"} {
 		t.Run(mode, func(t *testing.T) {
 			raw := "!\nsystem\n!\ndns-proxy\n filter engine public\n"
 			for _, p := range adsProfiles[:3] {
@@ -57,6 +57,9 @@ func TestLegacyConfirmationMatrix(t *testing.T) {
 			if strings.HasPrefix(mode, "intercept-timestamp") {
 				raw = "! $$$ Last change: Thu, 31 Dec 2026 03:40:40 GMT\n" + raw
 			}
+			if strings.Contains(mode, "checksum") {
+				raw = "! $$$ Agent: default\n! $$$ Md5 checksum: 0123456789abcdef0123456789abcdef\n! $$$ Model: Viva\n! $$$ Username: admin\n! $$$ Version: 5.02.C.2.0-1\n" + raw
+			}
 			c, p, l := removalFixture(t, raw)
 			mock := strings.Replace(removalMock, "out=[];scope=\"\";drop=False", `if cmd.startswith("dns-proxy filter "):
  row=cmd[len("dns-proxy "):].replace('"',"")
@@ -81,7 +84,7 @@ out=[];scope="";drop=False`, 1)
  print`, 1)
 				mock = strings.Replace(mock, "p.write_text(written)", `written=written.replace("03:40:45 GMT","03:40:46 GMT")
 p.write_text(written)`, 1)
-				if mode == "intercept-timestamp-foreign-change" {
+				if mode == "intercept-timestamp-foreign-change" || mode == "intercept-timestamp-checksum-foreign-change" {
 					t.Setenv("TEST_ADS_FOREIGN", "1")
 				} else {
 					t.Setenv("TEST_ADS_FOREIGN", "")
@@ -89,6 +92,13 @@ p.write_text(written)`, 1)
 			}
 			if mode == "intercept-missing-readback" {
 				mock = strings.Replace(mock, "a=row.split()", "a=row.split()\n if a[1]==\"profile\" and len(a)==5 and a[3]==\"intercept\":sys.exit(0)", 1)
+			}
+			if strings.Contains(mode, "checksum") {
+				mock = strings.Replace(mock, "p.write_text(raw)\n print", `raw=raw.replace("0123456789abcdef0123456789abcdef","1123456789abcdef0123456789abcdef")
+ p.write_text(raw)
+ print`, 1)
+				mock = strings.Replace(mock, "p.write_text(written)", `written=written.replace("1123456789abcdef0123456789abcdef","2123456789abcdef0123456789abcdef")
+p.write_text(written)`, 1)
 			}
 			if e := os.WriteFile(c.NDMC, []byte(mock), 0700); e != nil {
 				t.Fatal(e)
@@ -116,6 +126,62 @@ p.write_text(written)`, 1)
 					return os.WriteFile(filepath.Join(home, "honor.rules"), []byte("example.test\n"), 0600)
 				}
 				return nil
+			}
+			if mode == "intercept-timestamp-checksum-auto" {
+				lines, e := adsConfigLines(raw)
+				if e != nil {
+					t.Fatal(e)
+				}
+				ownership := adsOwnership{Schema: 1, Profiles: map[string][]string{}}
+				for _, name := range []string{"VWARD_ADS_HONOR", "VWARD_ADS_TCL"} {
+					ownership.Profiles[name] = adsProfileRows(lines, name)
+				}
+				if e = writeADSOwnership(ownership); e != nil {
+					t.Fatal(e)
+				}
+				if e = adsMigrationWith(c, true, home, start); e != nil {
+					t.Fatal(e)
+				}
+				result, e := os.ReadFile(p)
+				if e != nil {
+					t.Fatal(e)
+				}
+				state, e := adsConfigLines(string(result))
+				if e != nil {
+					t.Fatal(e)
+				}
+				st := adsReadState(state)
+				own, e := readADSOwnership()
+				if e != nil {
+					t.Fatal(e)
+				}
+				for _, kind := range []string{"mobile", "tv"} {
+					dest, _ := adsProfileByKind(kind)
+					if !adsMigrationExact(state, st, dest, c.RouterDNS, own) || !st.profiles[dest.name].interceptEnabled {
+						t.Fatal("missing destination", kind)
+					}
+				}
+				for _, kind := range []string{"honor", "tcl"} {
+					old, _ := adsProfileByKind(kind)
+					if adsExisting(st, old) {
+						t.Fatal("legacy retained", kind)
+					}
+				}
+				saved, _ := os.ReadFile(os.Getenv("RETIRE_SAVED"))
+				if string(saved) != string(result) {
+					t.Fatal("save mismatch")
+				}
+				if _, e = os.Stat(catalogPendingPath()); !os.IsNotExist(e) {
+					t.Fatal("pending remains", e)
+				}
+				if !strings.Contains(string(result), outside) || !strings.Contains(string(result), foreign) {
+					t.Fatal("foreign settings lost")
+				}
+				before := starts
+				if e = adsMigrationWith(c, true, home, start); e != nil || starts != before {
+					t.Fatal("repeat changed state", e)
+				}
+				return
 			}
 			preview := func() (string, error) {
 				f, e := os.CreateTemp(t.TempDir(), "stdout")
@@ -205,7 +271,7 @@ p.write_text(written)`, 1)
 				}
 				return
 			}
-			if mode == "intercept-timestamp-foreign-change" {
+			if mode == "intercept-timestamp-foreign-change" || mode == "intercept-timestamp-checksum-foreign-change" {
 				if e == nil || !strings.Contains(got, "include changed.example") || !strings.Contains(got, "filter profile VWARD_ADS_HONOR ") || !strings.Contains(got, "filter profile VWARD_ADS_TCL ") {
 					t.Fatal("actual foreign change accepted", e, got)
 				}
