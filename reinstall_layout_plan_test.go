@@ -48,7 +48,7 @@ func makeLayoutFixture(t *testing.T, active string) layoutFixture {
 			t.Fatal(err)
 		}
 	}
-	proof := layoutPlanEvidence{Layout: active, Native: fixtureNativeFingerprint, Files: map[string]layoutFileEvidence{}}
+	proof := layoutPlanEvidence{Schema: layoutEvidenceSchema, Layout: active, Native: fixtureNativeFingerprint, Files: map[string]layoutFileEvidence{}}
 	cfg, err := json.Marshal(map[string]any{"runtime": rt, "log": log, "subscription": "synthetic-only", "user_field": "keep"})
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func makeLayoutFixture(t *testing.T, active string) layoutFixture {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proof.Files[f.key] = layoutFileEvidence{SHA: digest, Mode: f.mode}
+		proof.Files[f.key] = layoutFileEvidence{SHA: digest, Mode: f.mode, Size: int64(len(f.data))}
 	}
 	// Foreign/log sentinels must not be changed by this read-only stage.
 	for _, name := range []string{"foreign", "log-old"} {
@@ -163,7 +163,7 @@ func TestLayoutPlanLegacyAndCanonical(t *testing.T) {
 }
 
 func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
-	for _, variant := range []string{"both", "partial-target", "foreign", "symlink", "hardlink", "bad-mode", "bad-digest", "custom-path", "pending", "wrong-native", "fingerprint-error", "wrong-layout", "unknown-layout", "missing-probe", "duplicate-runtime", "duplicate-case-runtime", "noncanonical-runtime", "duplicate-user-field", "legacy-pending", "new-schema-pending"} {
+	for _, variant := range []string{"both", "partial-target", "foreign", "symlink", "hardlink", "bad-mode", "bad-digest", "custom-path", "pending", "wrong-native", "fingerprint-error", "wrong-layout", "unknown-layout", "missing-probe", "duplicate-runtime", "duplicate-case-runtime", "noncanonical-runtime", "duplicate-user-field", "legacy-pending", "new-schema-pending", "unknown-evidence-schema", "unknown-config-schema", "bad-size", "foreign-directory"} {
 		t.Run(variant, func(t *testing.T) {
 			f := makeLayoutFixture(t, "legacy")
 			fp := func() (string, error) { return fixtureNativeFingerprint, nil }
@@ -185,14 +185,20 @@ func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
 			case "bad-mode":
 				err = os.Chmod(filepath.Join(f.paths.Legacy.Home, "config.json"), 0644)
 			case "bad-digest":
-				f.proof.Files["home/config.json"] = layoutFileEvidence{SHA: strings.Repeat("b", 64), Mode: 0600}
+				ev := f.proof.Files["home/config.json"]
+				ev.SHA = strings.Repeat("b", 64)
+				f.proof.Files["home/config.json"] = ev
 			case "custom-path":
 				p := filepath.Join(f.paths.Legacy.Home, "config.json")
 				err = os.WriteFile(p, []byte(`{"runtime":"/synthetic/custom","subscription":"keep"}`), 0600)
 				if err == nil {
 					d, er := fileDigest(p)
 					err = er
-					f.proof.Files["home/config.json"] = layoutFileEvidence{SHA: d, Mode: 0600}
+					st, statErr := os.Stat(p)
+					if statErr != nil {
+						t.Fatal(statErr)
+					}
+					f.proof.Files["home/config.json"] = layoutFileEvidence{SHA: d, Mode: 0600, Size: st.Size()}
 				}
 			case "pending":
 				err = os.WriteFile(f.paths.Legacy.Journal, []byte("{"), 0600)
@@ -200,7 +206,7 @@ func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
 				fp = func() (string, error) { return strings.Repeat("b", 64), nil }
 			case "fingerprint-error":
 				fp = func() (string, error) { return "", os.ErrPermission }
-			case "duplicate-runtime", "duplicate-case-runtime", "noncanonical-runtime", "duplicate-user-field":
+			case "duplicate-runtime", "duplicate-case-runtime", "noncanonical-runtime", "duplicate-user-field", "unknown-config-schema":
 				p := filepath.Join(f.paths.Legacy.Home, "config.json")
 				raw, er := json.Marshal(f.paths.LegacyRuntime)
 				if er != nil {
@@ -216,12 +222,18 @@ func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
 					body = `{"Runtime":` + string(raw) + `}`
 				case "duplicate-user-field":
 					body = `{"user_field":"first","user_field":"second"}`
+				case "unknown-config-schema":
+					body = `{"layout_schema":99}`
 				}
 				err = os.WriteFile(p, []byte(body), 0600)
 				if err == nil {
 					d, er := fileDigest(p)
 					err = er
-					f.proof.Files["home/config.json"] = layoutFileEvidence{SHA: d, Mode: 0600}
+					st, statErr := os.Stat(p)
+					if statErr != nil {
+						t.Fatal(statErr)
+					}
+					f.proof.Files["home/config.json"] = layoutFileEvidence{SHA: d, Mode: 0600, Size: st.Size()}
 				}
 			case "legacy-pending":
 				body, er := json.Marshal(reinstallJournal{Archive: filepath.Join(filepath.Dir(f.paths.Legacy.Home), ".vward-reserve-fixture", "previous"), Native: fixtureNativeFingerprint})
@@ -233,6 +245,14 @@ func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
 				err = os.WriteFile(f.paths.Legacy.Journal, []byte(`{"operation":"layout-migration","layout_schema":99,"migration":{}}`), 0600)
 			case "unknown-layout":
 				f.proof.Layout = "future-unknown"
+			case "unknown-evidence-schema":
+				f.proof.Schema = 99
+			case "bad-size":
+				ev := f.proof.Files["home/config.json"]
+				ev.Size++
+				f.proof.Files["home/config.json"] = ev
+			case "foreign-directory":
+				err = os.Mkdir(filepath.Join(f.paths.Legacy.Home, "unconfirmed-directory"), 0700)
 			case "wrong-layout":
 				f.proof.Layout = "canonical"
 			case "missing-probe":
