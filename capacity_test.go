@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"vward/internal/nativecapacity"
 )
 
 // Synthetic external configuration, no live router commands. The number of
@@ -84,8 +86,8 @@ func TestCapacityBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		n       int
 		blocked bool
-	}{{nativeGrowthSoftBudget - nativeGrowthReserve - 1, false}, {nativeGrowthSoftBudget - nativeGrowthReserve, false}, {nativeGrowthSoftBudget - nativeGrowthReserve + 1, true}, {nativeGrowthSoftBudget, true}} {
-		if got := nativeGrowthAllowed(tc.n) != nil; got != tc.blocked {
+	}{{nativecapacity.SoftBudget - nativecapacity.Reserve - 1, false}, {nativecapacity.SoftBudget - nativecapacity.Reserve, false}, {nativecapacity.SoftBudget - nativecapacity.Reserve + 1, true}, {nativecapacity.SoftBudget, true}} {
+		if got := nativecapacity.GrowthAllowed(tc.n) != nil; got != tc.blocked {
 			t.Fatalf("bytes=%d blocked=%t want=%t", tc.n, got, tc.blocked)
 		}
 	}

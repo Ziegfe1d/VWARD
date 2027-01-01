@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"vward/internal/nativecapacity"
 )
 
 const nativeListLimit = 300
@@ -464,7 +466,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 				}
 			}
 		}
-		if e = nativeGrowthAllowed(rawBytes); e != nil {
+		if e = nativecapacity.GrowthAllowed(rawBytes); e != nil {
 			return "", e
 		}
 		if e = apply("object-group fqdn " + id); e != nil {
@@ -562,7 +564,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			return "Без изменений", nil
 		}
 		if len(args[2]) > len(g.Description) {
-			if e = nativeGrowthAllowed(rawBytes); e != nil {
+			if e = nativecapacity.GrowthAllowed(rawBytes); e != nil {
 				return "", e
 			}
 		}
@@ -601,7 +603,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			}
 			expected = target + opts
 			if len(expected) > len(g.RouteArgs) {
-				if e = nativeGrowthAllowed(rawBytes); e != nil {
+				if e = nativecapacity.GrowthAllowed(rawBytes); e != nil {
 					return "", e
 				}
 			}
@@ -623,7 +625,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			return "", e
 		}
 		if cmd == "add" && !slices.Contains(g.Includes, item) || cmd == "exclude" && !slices.Contains(g.Excludes, item) {
-			if e = nativeGrowthAllowed(rawBytes); e != nil {
+			if e = nativecapacity.GrowthAllowed(rawBytes); e != nil {
 				return "", e
 			}
 		}
@@ -664,7 +666,7 @@ func manageLists(ctx context.Context, call ndmCall, tun string, args []string) (
 			return "", errors.New("запись пересекается с исключением целевого списка")
 		}
 		if !slices.Contains(dest.Includes, next) {
-			if e = nativeGrowthAllowed(rawBytes); e != nil {
+			if e = nativecapacity.GrowthAllowed(rawBytes); e != nil {
 				return "", e
 			}
 		}

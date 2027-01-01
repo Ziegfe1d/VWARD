@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"vward/internal/nativecapacity"
 )
 
 // First dedicated service source. Native DNS routing remains responsible for
@@ -652,7 +654,7 @@ func syncIPCategoryFor(ctx context.Context, c configuration, path string, call n
 		return r, errors.New("конфигурация изменилась до записи")
 	}
 	if len(add) > 0 {
-		if e = nativeGrowthAllowed(fresh.rawBytes); e != nil {
+		if e = nativecapacity.GrowthAllowed(fresh.rawBytes); e != nil {
 			return r, e
 		}
 	}

@@ -1,4 +1,5 @@
-package main
+// Package nativecapacity contains the pure VWARD native configuration growth budget.
+package nativecapacity
 
 import "fmt"
 
@@ -9,12 +10,12 @@ import "fmt"
 // per-transaction reserve, not a purported hardware or firmware limit.
 // This intentionally applies conservatively even on unknown firmware; users
 // may still inspect and remove entries. There is no additional router query.
-const nativeGrowthSoftBudget = 448 * 1024
-const nativeGrowthReserve = 4 * 1024
+const SoftBudget = 448 * 1024
+const Reserve = 4 * 1024
 
-func nativeGrowthAllowed(rawBytes int) error {
-	if rawBytes > nativeGrowthSoftBudget-nativeGrowthReserve {
-		return fmt.Errorf("мягкий бюджет VWARD: running-config %d байт, рост приостановлен (ориентир %d байт с запасом %d; не точный лимит прошивки)", rawBytes, nativeGrowthSoftBudget, nativeGrowthReserve)
+func GrowthAllowed(rawBytes int) error {
+	if rawBytes > SoftBudget-Reserve {
+		return fmt.Errorf("мягкий бюджет VWARD: running-config %d байт, рост приостановлен (ориентир %d байт с запасом %d; не точный лимит прошивки)", rawBytes, SoftBudget, Reserve)
 	}
 	return nil
 }

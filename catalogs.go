@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/net/publicsuffix"
+
+	"vward/internal/nativecapacity"
 )
 
 const catalogRaw = "https://raw.githubusercontent.com/"
@@ -512,7 +514,7 @@ func syncCatalogDomains(ctx context.Context, c configuration, call ndmCall, svc 
 	if more {
 		plan = plan[:10]
 	}
-	if e := nativeGrowthAllowed(before.rawBytes); e != nil {
+	if e := nativecapacity.GrowthAllowed(before.rawBytes); e != nil {
 		return 0, false, e
 	}
 	if e := beginCatalogPending(svc, g.ID, plan); e != nil {
@@ -688,7 +690,7 @@ func runSelectiveCatalog(ctx context.Context, c configuration, client *http.Clie
 	if domain {
 		// Every domain catalog operation grows the configuration. Avoid
 		// downloading feeds and reacquiring the native lock at the budget.
-		if e := nativeGrowthAllowed(initial.rawBytes); e != nil {
+		if e := nativecapacity.GrowthAllowed(initial.rawBytes); e != nil {
 			return r, errors.Join(append(errs, e)...)
 		}
 		for _, spec := range domainCatalogSpecs {

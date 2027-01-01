@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vward/internal/nativecapacity"
 )
 
 const autoSoftLimit = 270
@@ -177,7 +179,7 @@ func applyAutoDomainReadback(ctx context.Context, call ndmCall, base, tun, d str
 	// Reserve before pruning/creating groups or adding a destination. A
 	// duplicate transfer with an existing destination can still shrink.
 	if dest := lookupFQDN(m, plan.dest); plan.fallback || dest == nil || !slices.Contains(dest.Includes, d) {
-		if e := nativeGrowthAllowed(rawBytes); e != nil {
+		if e := nativecapacity.GrowthAllowed(rawBytes); e != nil {
 			return "", e
 		}
 	}
