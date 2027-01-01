@@ -34,3 +34,5 @@ jobs:
         run: go test . -run '^TestLayoutIntegratedTransactionFaultBoundaries/reserve-create/resume$' -count=1 -v
       - name: Durable checkpoint restart contract
         run: go test . -run '^TestDurableLayoutCheckpointRestart$' -count=1 -v
+      - name: Unique observed checkpoint phase contract
+        run: go test . -run '^TestDurableCheckpointRejectsDuplicatePhaseDigests$' -count=1 -v

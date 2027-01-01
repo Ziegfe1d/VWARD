@@ -286,3 +286,56 @@ func TestDurableCheckpointTempDrift(t *testing.T) {
 	}
 	assertLayoutUnchanged(t, filepath.Dir(f.root), before)
 }
+
+func TestDurableCheckpointRejectsDuplicatePhaseDigests(t *testing.T) {
+	for _, variant := range []string{"exact", "case-alias"} {
+		t.Run(variant, func(t *testing.T) {
+			f := makeDurableCheckpointFixture(t)
+			other := f.states[0]
+			if variant == "case-alias" {
+				other = strings.ToUpper(other)
+			}
+			// A fresh independently persisted proof with two phases
+			// describing the same observed digest is ambiguous.
+			p := layoutCheckpointProof{Operation: "layout-proof", Schema: 1,
+				ArtifactPin: strings.Repeat("b", 64), Native: f.native,
+				States: []string{f.states[0], other, f.states[2]}}
+			raw, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.root, f.ctx.Proof), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			pin := fmt.Sprintf("%x", sha256.Sum256(raw))
+			if err := os.WriteFile(f.anchor, []byte(pin), 0600); err != nil {
+				t.Fatal(err)
+			}
+			c := f.restarted(t)
+			before := layoutFixtureSnapshot(t, filepath.Dir(f.root))
+			// No initial journal may be created from ambiguous proof.
+			for i := 0; i < 2; i++ {
+				if err := beginLayoutCheckpoint(c, layoutCheckpointIO{}); err == nil {
+					t.Fatal("duplicate observed phase digest accepted")
+				}
+				assertLayoutUnchanged(t, filepath.Dir(f.root), before)
+			}
+			// Even a structurally valid legacy-shaped checkpoint from
+			// the former implementation cannot authorize this proof.
+			j := layoutCheckpointJournal{Operation: "layout-migration", Schema: 1, ProofSHA: pin, Index: 0, State: f.states[0]}
+			if err := writeReinstallJSON(filepath.Join(f.root, c.Journal), j); err != nil {
+				t.Fatal(err)
+			}
+			before = layoutFixtureSnapshot(t, filepath.Dir(f.root))
+			for i := 0; i < 2; i++ {
+				if _, err := recoverLayoutCheckpoint(c, layoutCheckpointIO{}); err == nil {
+					t.Fatal("duplicate digest proof accepted on restart")
+				}
+				if err := advanceLayoutCheckpoint(c, 0, layoutCheckpointIO{}); err == nil {
+					t.Fatal("ambiguous phase advance accepted")
+				}
+				assertLayoutUnchanged(t, filepath.Dir(f.root), before)
+			}
+		})
+	}
+}
