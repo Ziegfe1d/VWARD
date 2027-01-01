@@ -1,0 +1,150 @@
+name: Stable 1.x staged layout verification
+
+on:
+  push:
+    branches: [refactor/1.x-layout]
+  pull_request:
+    branches: [refactor/1.x-layout]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 58912d30ab52f27ef92cd1fd02902696472da8c0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify modules
+        id: modules
+        run: |
+          go version
+          go mod download
+          go mod verify
+      - name: ADS synthetic regression
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test . -run '^TestADSRequestedVendorSyntheticRules$' -count=1 -v
+      - name: ADS historical pinned Normal integration
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          fixture="$dir/normal.txt"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 60 --max-filesize 16777216 \
+            --output "$fixture" \
+            'https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/multi-onlydomains.txt'
+          test "$(wc -c < "$fixture")" -le 16777216
+          printf '%s  %s\n' '8bb461808b98ba4b375adb20d14e52792301766b0e29b7fc1bd96ab8294cca7d' "$fixture" | sha256sum -c -
+          VWARD_ADS_HISTORIC_NORMAL_FIXTURE="$fixture" go test . -run '^TestADSRequestedVendorPinnedRules$' -count=1 -v
+          VWARD_ADS_HISTORIC_NORMAL_FIXTURE="$fixture" go test -race . -run '^TestADSRequestedVendorPinnedRules$' -count=1 -v
+      - name: Retirement refusal fixture regression
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go env GOOS GOARCH
+          stat -f -c '%T' "$RUNNER_TEMP"
+          go test . -run '^TestRetireForeignFileRefusal$' -count=10 -v
+          go test . -run '^TestRetire' -count=1
+          go test -race . -run '^TestRetire' -count=1
+      - name: Ordinary tests
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test ./...
+      - name: Race tests
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test -race ./...
+      - name: Vet
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go vet ./...
+      - name: Compile targets
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          GOARCH=mipsle GOMIPS=softfloat go build -trimpath -o /tmp/vward-mipsle .
+          GOARCH=mips GOMIPS=softfloat go build -trimpath -o /tmp/vward-mips .
+          GOARCH=arm64 GOARM64=v8.0 go build -trimpath -o /tmp/vward-arm64 .
+
+      - name: Confirm exact docs candidate and unchanged release archives
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "58912d30ab52f27ef92cd1fd02902696472da8c0"
+          test "$(cat VERSION)" = 1.0.27
+          sha256sum -c SHA256SUMS
+          grep -Fq edb589c702ba645bcc1b7962debee60353ed61f6 docs/INSTALL-CURRENT.md
+          grep -Fq 'docs/REPOSITORY-LAYOUT.md' README.md
+          python3 - <<'PY'
+          import hashlib, io, pathlib, re, tarfile
+          root=pathlib.Path('.')
+          doc=root/'docs/REPOSITORY-LAYOUT.md'
+          for link in re.findall(r'\]\(([^ )]+)\)',doc.read_text()):
+              if '://' not in link:
+                  target=doc.parent/link.split('#',1)[0]
+                  assert target.exists(),link
+                  print('relative doc link OK',link)
+          for row in (root/'packages/manifest-1.0.27.tsv').read_text().splitlines():
+              ident, digest, total, expanded, parts=row.split()
+              arc=b''.join((root/'packages'/f'VWARD_1.0.27-{ident}.tar.gz.part{i}').read_bytes() for i in range(int(parts)))
+              assert len(arc)==int(total) and hashlib.sha256(arc).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(arc),mode='r:gz') as t:
+                  members=t.getmembers()
+                  assert len(members)==31 and all(m.isfile() and '..' not in pathlib.PurePosixPath(m.name).parts and not m.name.startswith('/') for m in members)
+                  data={m.name:t.extractfile(m).read() for m in members}
+              checks={line.split('  ',1)[1]:line.split('  ',1)[0] for line in data['SHA256SUMS'].decode().splitlines()}
+              assert set(checks)==set(data)-{'SHA256SUMS'}
+              for n,d in checks.items():
+                  assert hashlib.sha256(data[n]).hexdigest()==d
+                  if n not in {'vward-linux','xray','PACKAGE-ID','README.md','CHANGELOG.md'} and not n.startswith('docs/'):
+                      assert (root/n).read_bytes()==data[n],n
+              print('archive',ident,'exact original SHA and internal checks OK')
+          PY
+      - name: Verify independent source rebuild equals published release
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          GOARCH=mipsle GOMIPS=softfloat go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/vward-docs-mipsle .
+          GOARCH=mips GOMIPS=softfloat go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/vward-docs-mips .
+          GOARCH=arm64 GOARM64=v8.0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/vward-docs-arm64 .
+          printf '%s  %s\n' \
+            2a92861112568e6a74e0ebc26cd1c1566e0de990171249571d3a6a5e542c6cd7 /tmp/vward-docs-mipsle \
+            760b371383c0c912b08dcc7b8cd14b7a154fbc7b638f6256240bb507a31a484c /tmp/vward-docs-mips \
+            1bdb2207310528206f6c2cb178f633c8fc8333688d71e5b2419bc22983e2ed95 /tmp/vward-docs-arm64 | sha256sum -c -
+
+      - name: Verify preserved historical documents and compatibility links
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          test "$(git hash-object docs/archive/LIFECYCLE-UNINSTALL.md)" = "6d68533d18b52c9a6abf18bc57b6f82260ea5441"
+          grep -Fq 'docs/archive/LIFECYCLE-UNINSTALL.md' 'LIFECYCLE-UNINSTALL.md'
+          test "$(git hash-object docs/archive/LIST-RETIREMENT-LAB.md)" = "b8e8175601e7c735d6c3aafa41641b173981470b"
+          grep -Fq 'docs/archive/LIST-RETIREMENT-LAB.md' 'LIST-RETIREMENT-LAB.md'
+          test "$(git hash-object docs/archive/NATIVE-INSTALL-RECOVERY.md)" = "fd8aa99b9dc15672f3c5d3d93dd827563ea35026"
+          grep -Fq 'docs/archive/NATIVE-INSTALL-RECOVERY.md' 'NATIVE-INSTALL-RECOVERY.md'
+          test "$(git hash-object docs/archive/REINSTALL-LAB.md)" = "9deb23611d4a5ae8cd18cf5e03c2063a89974536"
+          grep -Fq 'docs/archive/REINSTALL-LAB.md' 'REINSTALL-LAB.md'
+          python3 - <<'PY'
+          import pathlib,re
+          for p in (pathlib.Path('docs/archive/README.md'),pathlib.Path('scripts/README.md'),pathlib.Path('docs/REPOSITORY-LAYOUT.md')):
+              for link in re.findall(r'\]\(([^ )]+)\)',p.read_text()):
+                  if '://' not in link:
+                      assert (p.parent/link.split('#',1)[0]).exists(),(p,link)
+          print('archive, compatibility and scripts index links verified')
+          PY
