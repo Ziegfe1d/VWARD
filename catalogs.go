@@ -15,6 +15,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"vward/internal/nativecapacity"
+	"vward/internal/servicecatalog"
 )
 
 const catalogRaw = "https://raw.githubusercontent.com/"
@@ -294,7 +295,7 @@ func catalogTarget(m map[string]*fqdnList, c configuration, svc string) *fqdnLis
 	}
 	if g != nil {
 		for _, d := range g.Includes {
-			if serviceHost(d) == svc {
+			if servicecatalog.Host(d) == svc {
 				return g
 			}
 		}
@@ -366,10 +367,10 @@ func planCatalogDomains(m map[string]*fqdnList, g *fqdnList, c configuration, pr
 	}
 	var out []string
 	for _, d := range primary {
-		if !catalogDomainSafe(d) || (!slices.Contains(confirmed, d) && serviceHost(d) != svc) {
+		if !catalogDomainSafe(d) || (!slices.Contains(confirmed, d) && servicecatalog.Host(d) != svc) {
 			continue
 		}
-		if v := serviceHost(d); v != "" && v != svc {
+		if v := servicecatalog.Host(d); v != "" && v != svc {
 			continue
 		}
 		conflict := false

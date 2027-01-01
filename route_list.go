@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"vward/internal/nativecapacity"
+	"vward/internal/servicecatalog"
 )
 
 const nativeListLimit = 300
@@ -959,4 +960,18 @@ func domainsCLI(c configuration, args []string) error {
 		}
 	}
 	return e
+}
+
+func listService(g *fqdnList) string {
+	d, i := servicecatalog.Label(g.Description), servicecatalog.Label(g.ID)
+	if d != "" {
+		if i != "" && i != d {
+			return ""
+		}
+		return d
+	}
+	if strings.TrimSpace(g.Description) == "" {
+		return i
+	}
+	return ""
 }

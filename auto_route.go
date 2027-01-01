@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vward/internal/nativecapacity"
+	"vward/internal/servicecatalog"
 )
 
 const autoSoftLimit = 270
@@ -107,7 +108,7 @@ func chooseAuto(m map[string]*fqdnList, base, tun, d string) autoChoice {
 	if !autoHost(d) || !safeGroup(base) || !safeGroup(tun) {
 		return autoChoice{}
 	}
-	target, protected := autoServiceTarget(m, serviceHost(d), tun, d)
+	target, protected := autoServiceTarget(m, servicecatalog.Host(d), tun, d)
 	if protected {
 		return autoChoice{}
 	}
@@ -423,7 +424,7 @@ func withoutAutoEntry(entries []string, d string) []string {
 // ancestor, descendant or equal FQDN, including a non-routed user list,
 // remains a competing policy just as in chooseAuto's admission checks.
 func autoFinalConfirmed(m map[string]*fqdnList, plan autoChoice, tun, d string) bool {
-	target, protected := autoServiceTarget(m, serviceHost(d), tun, d)
+	target, protected := autoServiceTarget(m, servicecatalog.Host(d), tun, d)
 	if protected || plan.fallback && target != nil || !plan.fallback && (target == nil || target.ID != plan.dest) {
 		return false
 	}

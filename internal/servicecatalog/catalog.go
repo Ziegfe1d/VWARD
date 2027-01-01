@@ -1,15 +1,17 @@
-package main
+// Package servicecatalog owns the built-in static service classification data and lookups.
+package servicecatalog
 
 import "strings"
 
 // Reviewed, compact build-time subset. See docs/service-auto-sources.md.
 // Keep tenant/CDN names exact; never expand generic shared hosts or regexes.
-type serviceDomainSet struct {
-	name                  string
-	aliases, roots, exact string
+type DomainSet struct {
+	Name                  string
+	Aliases, Roots, Exact string
 }
 
-var serviceDomains = []serviceDomainSet{
+// Domains is the single source of built-in service data. Consumers must read it only.
+var Domains = []DomainSet{
 	{"meta", "meta|facebook|instagram|whatsapp|meta (facebook, instagram, whatsapp)", "instagram.com cdninstagram.com ig.me facebook.com facebook.net fbcdn.net fbsbx.com fb.com whatsapp.com whatsapp.net wa.me threads.net threads.com meta.com", ""},
 	{"youtube", "youtube|ютуб", "youtube.com googlevideo.com ytimg.com ggpht.com youtu.be yt.be youtube-nocookie.com youtubekids.com", "youtubei.googleapis.com youtubeembeddedplayer.googleapis.com jnn-pa.googleapis.com wide-youtube.l.google.com ytimg.l.google.com youtube-ui.l.google.com yt-video-upload.l.google.com yt3.googleusercontent.com"},
 	{"supercell", "supercell|brawl stars|supercell (brawl stars)", "supercell.com supercell.net supercellgames.com supercellid.com brawlstars.com brawlstarsgame.com clashofclans.com clashroyale.com hayday.com boombeach.com squadbusters.com", "supercell.helpshift.com supercell.zendesk.com"},
@@ -43,20 +45,20 @@ func indexServices() (map[string]string, map[string]string, map[string]string) {
 			m[k] = v
 		}
 	}
-	for _, r := range serviceDomains {
-		for _, a := range strings.Split(r.aliases, "|") {
-			add(aliases, a, r.name)
+	for _, r := range Domains {
+		for _, a := range strings.Split(r.Aliases, "|") {
+			add(aliases, a, r.Name)
 		}
-		for _, d := range strings.Fields(r.roots) {
-			add(roots, d, r.name)
+		for _, d := range strings.Fields(r.Roots) {
+			add(roots, d, r.Name)
 		}
-		for _, d := range strings.Fields(r.exact) {
-			add(exact, d, r.name)
+		for _, d := range strings.Fields(r.Exact) {
+			add(exact, d, r.Name)
 		}
 	}
 	return aliases, roots, exact
 }
-func serviceHost(d string) string {
+func Host(d string) string {
 	result := ""
 	if v, ok := serviceExact[d]; ok {
 		if v == "" {
@@ -79,19 +81,6 @@ func serviceHost(d string) string {
 	}
 	return result
 }
-func serviceLabel(s string) string {
+func Label(s string) string {
 	return serviceAlias[strings.ToLower(strings.Join(strings.Fields(s), " "))]
-}
-func listService(g *fqdnList) string {
-	d, i := serviceLabel(g.Description), serviceLabel(g.ID)
-	if d != "" {
-		if i != "" && i != d {
-			return ""
-		}
-		return d
-	}
-	if strings.TrimSpace(g.Description) == "" {
-		return i
-	}
-	return ""
 }

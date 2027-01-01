@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"vward/internal/servicecatalog"
 )
 
 func round2LegacyPlan(m map[string]*fqdnList, g *fqdnList, c configuration, primary, confirmed []string) []string {
@@ -23,10 +25,10 @@ func round2LegacyPlan(m map[string]*fqdnList, g *fqdnList, c configuration, prim
 	svc := listService(g)
 	var out []string
 	for _, d := range primary {
-		if !catalogDomainSafe(d) || (!slices.Contains(confirmed, d) && serviceHost(d) != svc) {
+		if !catalogDomainSafe(d) || (!slices.Contains(confirmed, d) && servicecatalog.Host(d) != svc) {
 			continue
 		}
-		if v := serviceHost(d); v != "" && v != svc {
+		if v := servicecatalog.Host(d); v != "" && v != svc {
 			continue
 		}
 		conflict := false

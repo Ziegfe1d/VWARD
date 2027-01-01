@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"vward/internal/nativecapacity"
+	"vward/internal/servicecatalog"
 )
 
 // First dedicated service source. Native DNS routing remains responsible for
@@ -128,13 +129,13 @@ type ipCategorySnapshot struct {
 // Build that compact lookup once, not once for every domain on every read.
 var catalogRootAncestors = func() map[string]map[string]bool {
 	out := map[string]map[string]bool{}
-	for _, svc := range serviceDomains {
-		ancestors := out[svc.name]
+	for _, svc := range servicecatalog.Domains {
+		ancestors := out[svc.Name]
 		if ancestors == nil {
 			ancestors = map[string]bool{}
-			out[svc.name] = ancestors
+			out[svc.Name] = ancestors
 		}
-		for _, root := range strings.Fields(svc.roots) {
+		for _, root := range strings.Fields(svc.Roots) {
 			for d := root; ; {
 				ancestors[d] = true
 				pos := strings.IndexByte(d, '.')
@@ -149,7 +150,7 @@ var catalogRootAncestors = func() map[string]map[string]bool {
 }()
 
 func catalogDomainOverlap(d, svc string) bool {
-	return serviceHost(d) == svc || catalogRootAncestors[svc][d]
+	return servicecatalog.Host(d) == svc || catalogRootAncestors[svc][d]
 }
 
 // Select a service from an already validated, immutable native inventory.
@@ -165,7 +166,7 @@ func selectIPCategory(m map[string]*fqdnList, c configuration, svc string) (bool
 		}
 		matched, overlap := false, false
 		for _, d := range g.Includes {
-			if serviceHost(d) == svc {
+			if servicecatalog.Host(d) == svc {
 				matched, overlap = true, true
 			} else if catalogRootAncestors[svc][d] {
 				overlap = true

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"vward/internal/servicecatalog"
 )
 
 // Capture updates the small set of existing Auto entries before the bounded
@@ -286,7 +288,7 @@ func autoDomainLoop(ctx context.Context, c configuration, book *autoSeenBook, do
 			log.Print("Route: ", e)
 		} else if dest != "" {
 			snapshot.storeParsed(verified, lastReadAt)
-			if refresh != nil && serviceHost(d) != "" {
+			if refresh != nil && servicecatalog.Host(d) != "" {
 				ipTick.changed(time.Now())
 			}
 			processing := time.Since(started)

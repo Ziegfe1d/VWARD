@@ -11,15 +11,17 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"vward/internal/servicecatalog"
 )
 
 func scaleLegacyOverlap(d, svc string) bool {
-	if serviceHost(d) == svc {
+	if servicecatalog.Host(d) == svc {
 		return true
 	}
-	for _, s := range serviceDomains {
-		if s.name == svc {
-			for _, root := range strings.Fields(s.roots) {
+	for _, s := range servicecatalog.Domains {
+		if s.Name == svc {
+			for _, root := range strings.Fields(s.Roots) {
 				if covers(root, d) {
 					return true
 				}
@@ -54,7 +56,7 @@ func scaleLegacySnapshot(raw string, c configuration, svc string) (ipCategorySna
 	for _, g := range m {
 		matched, overlap := false, false
 		for _, d := range g.Includes {
-			if serviceHost(d) == svc {
+			if servicecatalog.Host(d) == svc {
 				matched = true
 			}
 			if scaleLegacyOverlap(d, svc) {
