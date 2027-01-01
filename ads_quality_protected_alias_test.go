@@ -54,5 +54,27 @@ func TestADSQualityAuditProtectedAliasPinnedObservation(t *testing.T) {
  }
  if e=scanner.Err();e!=nil {t.Fatal(e)}
  t.Logf("AUDIT_PINNED_PROTECTED_ALIAS entries=%d vendor_removed=%d protected_nontelemetry_entries=%d checked=%d direct_allow_alias_block=%d",n,removed,protectedNonTelemetry,checked,mismatch)
+ // Supplemental coverage delta is calculated on the pinned base, not
+ // inferred from the nominal number of device rules. These are curated
+ // rule targets and controls, not independent evidence of real ad traffic.
+ targets:=[]string{"api.cid.samba.tv","events.cid.samba.tv","platform.cid.samba.tv","preferences.cid.samba.tv","acr0.samsungcloudsolution.com","aic.cdpbeacon.lgtvcommon.com","apm.yun.hihonor.com","apm-ap.yun.hihonor.com","apm-eu.yun.hihonor.com","apm-fr.yun.hihonor.com","apm-ru.yun.hihonor.com","apm-sg.yun.hihonor.com"}
+ home:=t.TempDir()
+ for _,label:=range []string{"BASE","TV","MOBILE","IOT"} {
+  pr,ok:=adsProfileByKind(label);if !ok {t.Fatal(label)}
+  extra,e:=adsExtraAt(pr,base,home);if e!=nil {t.Fatal(e)}
+  directAdd,directAllow,aliasAdd,aliasAllow:=0,0,0,0
+  for _,d:=range targets {
+   const origin="ordinary-alias.lab.invalid"
+   reply:=qualityAliasReply(t,origin,d)
+   bD:=adsBlockedWithCustom(base,nil,nil,d,nil)
+   pD:=adsBlockedWithCustom(base,extra,nil,d,nil)
+   bA:=adsBlockedWithCustom(base,nil,nil,origin,reply)
+   pA:=adsBlockedWithCustom(base,extra,nil,origin,reply)
+   if pD&&!bD {directAdd++};if !pD&&bD {directAllow++}
+   if pA&&!bA {aliasAdd++};if !pA&&bA {aliasAllow++}
+   t.Logf("AUDIT_PINNED_PROFILE profile=%s target=%s direct_block=%t alias_block=%t",label,d,pD,pA)
+  }
+  t.Logf("AUDIT_PINNED_PROFILE_DELTA profile=%s targets=%d direct_added_block=%d direct_added_allow=%d alias_added_block=%d alias_added_allow=%d",label,len(targets),directAdd,directAllow,aliasAdd,aliasAllow)
+ }
  // Count of potential mismatches, not actual observed aliases or device failures.
 }
