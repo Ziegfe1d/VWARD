@@ -30,7 +30,7 @@
 3. Подключите новую флешку к USB-порту роутера. Для ОС 5.1 и новее откройте «Управление» → «Накопители и устройства». В списке сверяйте метку, размер, номер порта, раздел и файловую систему. Если метки нет, роутер может показывать идентификатор. Не выбирайте диск только потому, что он первый в списке.
 4. Если не уверены в диске или его назначении, остановитесь. При наличии действующего Entware, другого VPN или сервисов на существующем USB форматирование не требуется и может быть опасно.
 
-Официальные инструкции: [резерв startup-config](https://support.keenetic.com/skipper/kn-1912/en/16479-saving-the-startup-config-configuration-file.html), [управление накопителями KN-1913](https://support.keenetic.com/skipper/kn-1913/en/100924-formatting-and-checking-a-file-system-on-a-usb-drive.html).
+Официальные инструкции: [резерв startup-config](https://support.keenetic.com/skipper/kn-1912/en/16479-saving-the-startup-config-configuration-file.html), [управление накопителями](https://support.keenetic.com/skipper/kn-1913/en/100924-formatting-and-checking-a-file-system-on-a-usb-drive.html).
 
 ## 4. Подготовьте EXT4 (только новый/очищаемый накопитель)
 
@@ -49,7 +49,7 @@
 Entware — система сторонних пакетов, необходимая VWARD. Устанавливается отдельно на EXT4.
 
 1. В системных компонентах включите «Поддержка открытых пакетов» (Open Package support). Сохраните текущий набор прочих компонентов. После установки должна появиться страница менеджера OPKG.
-2. Откройте [официальную инструкцию Entware для KN-1913](https://support.keenetic.com/skipper/kn-1913/en/20980-installing-the-entware-repository-on-a-usb-drive.html). Для модели KN-1913 там указан архив mipsel. Для другой модели найдите её документацию: архив может отличаться. [Русскоязычный аналог для NC-1913](https://support.netcraze.ru/viva/nc-1913/ru/20980-installing-the-entware-repository-on-a-usb-drive.html). Берите архив только по ссылке производителя для своей модели; не распаковывайте его.
+2. Определите архитектуру в [таблице совместимости](COMPATIBILITY.md#модели-с-entware-на-usb). Найдите официальный архив Entware для своей модели: [MIPS LE](https://support.keenetic.com/skipper/kn-1913/en/20980-installing-the-entware-repository-on-a-usb-drive.html), [MIPS BE](https://support.keenetic.com/hero-dsl/kn-2410/en/20980-installing-the-entware-repository-on-a-usb-drive.html), [ARM64](https://support.keenetic.com/hopper/kn-3811/en/20980-installing-the-entware-repository-on-a-usb-drive.html). Берите архив по ссылке производителя для своей модели; не распаковывайте его.
 3. Через файловый менеджер скопируйте скачанный архив в папку `install` в корне подготовленного EXT4-раздела. Для сетевого доступа потребуется штатное файловое приложение (например SMB), если оно не включено. На телефоне используйте файловый менеджер с доступом к локальной SMB-папке; на ПК — сетевую папку. Не открывайте файловый доступ в интернет.
 4. В менеджере OPKG выберите именно этот EXT4-раздел и разрешите доступ к службе OPKG локальной административной учётной записи, если требуется. Сохраните. Не меняйте уже используемый OPKG-диск ради VWARD.
 5. В «Диагностика» → «Системный журнал» дождитесь сообщения об успешном завершении Entware (финальный этап 5/5). При ошибке не переходите к установке VWARD.

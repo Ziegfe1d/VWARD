@@ -2,9 +2,9 @@
 
 [← VWARD](../README.md) · [Совместимость](COMPATIBILITY.md) · [Обновление и переустановка](INSTALL-CURRENT.md)
 
-**VWARD 1.0.27 · Keenetic Viva KN-1913 · KeeneticOS 5.2.**
+**VWARD 1.0.27 · Keenetic / Netcraze · KeeneticOS / NDMS 5.0 и новее**
 
-Порядок действий для нового накопителя. Для других моделей сначала проверьте [совместимость](COMPATIBILITY.md) и выберите установщик Entware по индексу модели.
+Проверьте [совместимость и архитектуру своей модели](COMPATIBILITY.md).
 
 - Если Entware установлен, переходите к [шагу 6: SSH](#6-подключитесь-по-ssh).
 - Если VWARD установлен, используйте [обновление без форматирования](INSTALL-CURRENT.md).
@@ -19,7 +19,7 @@
 - Откройте в браузере [http://192.168.1.1](http://192.168.1.1). Другие адреса: [my.keenetic.net](https://my.keenetic.net) / [my.netcraze.net](https://my.netcraze.net).
 - Войдите под своей учётной записью администратора.
 - На смартфоне нажмите значок меню ☰ слева вверху.
-- «Статус → Системный монитор»: запишите индекс модели (например, KN-1913).
+- «Статус → Системный монитор»: запишите индекс модели (KN- или NC-) и версию ОС.
 - (Рекомендуется, необязательно) «Управление → Настройки системы → Файлы»: скачайте резервную копию настроек (`startup-config`). В старых версиях раздел называется «Системные файлы».
 
 [Как открыть настройки](https://support.keenetic.com/skipper/kn-1913/en/13520-web-interface.html) · [Резервная копия](https://support.netcraze.ru/viva/nc-1913/ru/146573-device-settings-backup-and-restore.html).
@@ -62,13 +62,27 @@ show media
 
 В ответе найдите раздел своей флешки с `"fstype": "ext4"`. Скопируйте значение `"label"` (например, `EXT4-aBcD1234`).
 
-Для Viva KN-1913 (mipsel) в следующей команде замените `ИМЯ` на эту метку, сохранив `:/`.
+По [таблице совместимости](COMPATIBILITY.md#модели-с-entware-на-usb) определите архитектуру своего роутера. Выберите **только одну** команду ниже, заменив `ИМЯ` на метку USB-раздела. Сохраните `:/`.
+
+**MIPS LE (mipsel):**
 
 ```
 opkg disk ИМЯ:/ https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz
 ```
 
-Ожидается подтверждение выбора диска. Для других моделей возьмите ссылку установщика из документации своей модели; не выбирайте архитектуру наугад. При `disk is unchanged` или ошибке не форматируйте диск и не сбрасывайте привязку вслепую.
+**MIPS BE (mips):**
+
+```
+opkg disk ИМЯ:/ https://bin.entware.net/mipssf-k3.4/installer/mips-installer.tar.gz
+```
+
+**ARM64 (aarch64):**
+
+```
+opkg disk ИМЯ:/ https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz
+```
+
+Результат — подтверждение выбора USB-диска. Если архитектура неизвестна, остановитесь и сверяйтесь с документацией производителя; не выбирайте пакет наугад. При `disk is unchanged` или ошибке не форматируйте диск и не сбрасывайте привязку вслепую.
 
 Сохраните:
 
@@ -78,7 +92,7 @@ system configuration save
 
 Откройте «Управление → Диагностика → Системный журнал». Дождитесь сообщения о завершении Entware (этап 5/5). SSH-сервер Entware (Dropbear) запускается автоматически.
 
-[Консоль роутера](https://support.netcraze.ru/viva/nc-1913/ru/18480-command-line-interface--cli-.html) · [Официальная установка Entware](https://support.keenetic.com/skipper/kn-1913/en/20980-installing-the-entware-repository-on-a-usb-drive.html). Если RCI-команда недоступна на вашей прошивке, используйте [установку Entware через веб-интерфейс](BEGINNER-DETAILS.md#5-установите-entware-если-его-ещё-нет).
+[Консоль роутера](https://support.netcraze.ru/viva/nc-1913/ru/18480-command-line-interface--cli-.html) · Официальные инструкции Entware: [MIPS LE](https://support.keenetic.com/skipper/kn-1913/en/20980-installing-the-entware-repository-on-a-usb-drive.html), [MIPS BE](https://support.keenetic.com/hero-dsl/kn-2410/en/20980-installing-the-entware-repository-on-a-usb-drive.html), [ARM64](https://support.keenetic.com/hopper/kn-3811/en/20980-installing-the-entware-repository-on-a-usb-drive.html). Если RCI-команда недоступна на вашей прошивке, используйте [установку Entware через веб-интерфейс](BEGINNER-DETAILS.md#5-установите-entware-если-его-ещё-нет).
 
 ## 6. Подключитесь по SSH
 
@@ -92,7 +106,7 @@ system configuration save
 | Protocol | SSH |
 | Port | `222` при установленном штатном сервере SSH, иначе `22` |
 | Username | `root` |
-| Password | первоначальный пароль Entware из инструкции производителя (для новой Viva указан `keenetic`) |
+| Password | пароль Entware; при первом входе по умолчанию `keenetic`, если производитель не указал иной |
 
 Сохраните подключение и откройте его. На ПК можно использовать штатный терминал: `ssh root@192.168.1.1 -p 222` (при необходимости порт 22).
 
