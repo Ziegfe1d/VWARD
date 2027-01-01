@@ -393,10 +393,6 @@ func adsReady(c configuration, profiles []adsProfile, current bool) bool {
 	}
 	return true
 }
-func adsAllReady(c configuration) bool {
-	ps, e := adsRequired(c)
-	return e == nil && adsReady(c, ps, true)
-}
 func adsWaitStopped() error {
 	if e := privateRuntime(adsRuntime, false); e != nil {
 		if os.IsNotExist(e) {
@@ -605,14 +601,6 @@ func adsStatus() {
 		}
 	}
 }
-func adsOwned(n string) bool {
-	for _, p := range adsProfiles {
-		if n == p.name {
-			return true
-		}
-	}
-	return false
-}
 func adsConfig(c configuration) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -659,15 +647,6 @@ func adsConfigLines(raw string) ([]string, error) {
 		return nil, errors.New("ответ не похож на running-config")
 	}
 	return out, nil
-}
-func adsNDM(c configuration, cmd string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	out, e := nativeCommand(ctx, c.NDMC, cmd)
-	if e == nil && strings.Contains(strings.ToLower(out), "not found") {
-		return errors.New("недопустимая команда ndmc")
-	}
-	return e
 }
 
 type adsNativeProfile struct {

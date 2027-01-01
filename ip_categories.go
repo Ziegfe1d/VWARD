@@ -455,9 +455,6 @@ func (r ipCategoryResult) String() string {
 	}
 	return fmt.Sprintf("IP %s: active=%t added=%d removed=%d external=%d owned=%d IPv6_unsupported=%d more=%t", name, r.active, r.added, r.removed, r.external, r.owned, r.v6, r.more)
 }
-func readIPCategorySnapshot(ctx context.Context, c configuration, call ndmCall) (ipCategorySnapshot, error) {
-	return readIPCategorySnapshotFor(ctx, c, call, "telegram")
-}
 func readIPCategorySnapshotFor(ctx context.Context, c configuration, call ndmCall, svc string) (ipCategorySnapshot, error) {
 	q, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
