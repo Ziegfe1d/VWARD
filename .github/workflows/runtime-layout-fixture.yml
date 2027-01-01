@@ -87,6 +87,13 @@ jobs:
           sha256sum -c SHA256SUMS
           test -z "$(gofmt -l reinstall_layout_plan_test.go reinstall_layout_plan.go reinstall_layout_caps_test.go reinstall_layout_bench_test.go)"
           go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -count=10 -v
+      - name: Filesystem transaction scenario fixtures (no production wiring)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          test -z "$(gofmt -l reinstall_layout_transaction_fixture_test.go)"
+          go test . -run '^TestLayoutTransactionFixture' -count=10 -v
+          go test -race . -run '^TestLayoutTransactionFixture' -count=1 -v
       - name: Compare four one-time synthetic inspection variants on isolated host
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: |

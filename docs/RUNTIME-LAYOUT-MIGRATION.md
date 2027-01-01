@@ -72,6 +72,21 @@
 
 После отдельного review: параметризованный файловый fixture в существующей reinstall lifecycle модели. Проверяем одно новое layout operation, общий журнал и lock, резерв и подтверждение точного состояния перед каждым переходом; старый reader отказывается, torn journal HOLD, отказ/повтор/noop, foreign sentinel неизменён. Не создавать второй state machine, не подключать CLI или настоящие пути/процессы/сеть. Доверенный источник receipt и контроль конкурентных изменений ещё не доказаны; следующий этап до этого не подключается.
 
+### Измеренное состояние эксперимента
+
+CI exact b84aad9b90224848d7de7f97db4f7aa40ef0aa9e: [full CI and benchmark](https://github.com/Ziegfe1d/VWARD/actions/runs/53125746890/job/164510898594), 10 чередующихся измерений каждого варианта (median ns/op, B/op, allocs/op):
+
+| Fixture | Pre-cap | Capped | Queue capacity | Capacity + redundant stat |
+| --- | --- | --- | --- | --- |
+| 7 файлов | 205270.5 / 22644 / 386 | 219047.5 / 26385.5 / 405 | 217647.5 / 25671 / 402 | 214216 / 25222 / 396 |
+| 64 файла | 1030386 / 124570 / 1994 | 1038785 / 137475 / 2029 | 1036011.5 / 128665 / 2017 | 1028266.5 / 128203 / 2011 |
+
+Combined vs pre-cap 7 файлов: +4.36% времени, +11.39% allocated bytes; диапазоны времени не перекрываются. 64 файла: −0.21% времени (диапазоны перекрываются), +2.92% allocated bytes. **HOLD strict parity**, не ослаблять проверку. Ни RAM/RSS, ни нагрузка штатного DNS/VPN на реальном роутере не измерены. Unwired helper. Повторять микрооптимизации без конкретного основания не требуется.
+
+### Следующий fixture-only этап: файловые границы
+
+В `reinstall_layout_transaction_fixture_test.go` описаны пять synthetic boundary states одного journal (journal only, home reserved, both reserved, both staged, committed), восстановление исходного fixture вручную в тесте, canonical-only повтор/no-op и сохранение foreign/log/opaque user data. Используются имеющиеся `writeReinstallJSON`, `readReinstallJSON`, `syncRetirementDir`, `fileDigest`, `inspectReinstallLayout`, legacy `recover` для отказа; второй state machine не добавлен. Torn journal, foreign target и native fingerprint failure сохраняют снимок fixture без изменений. Это не реализация production recover/finish и не доказательство crash durability или реального reinstall. Авторитетная receipt, bounded encoded parser, подтверждение concurrent changes, ошибки I/O/fsync/disk-full на каждой границе, и реальный процессный quiesce всё ещё отдельные HOLD. Не применять на устройстве.
+
 ## 6. Ограничения выпуска и acceptance
 
 - Рабочий immutable 1.0.27 package/bootstrap/manifest SHA не меняются. Текущий `install-owned` receipt в 1.0.27 подтверждает главным образом Xray hash, а не произвольный VWARD binary одной строки версии. До будущей миграции проверять точный исходный VWARD hash для architecture по опубликованному artifact provenance; same-version неизвестный/custom binary — HOLD.
