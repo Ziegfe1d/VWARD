@@ -14,28 +14,28 @@ vward domains list
 
 ## 2. Создайте новый список
 
-Только если ID `VWARD_TWITTER` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
+Только если ID `X_Twitter` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
 
 ```sh
-vward domains create VWARD_TWITTER "X-Twitter" none &&
-vward domains add VWARD_TWITTER x.com &&
-vward domains add VWARD_TWITTER twitter.com &&
-vward domains add VWARD_TWITTER t.co &&
-vward domains add VWARD_TWITTER twimg.com &&
-vward domains show VWARD_TWITTER
+vward domains create X_Twitter "X-Twitter" none &&
+vward domains add X_Twitter x.com &&
+vward domains add X_Twitter twitter.com &&
+vward domains add X_Twitter t.co &&
+vward domains add X_Twitter twimg.com &&
+vward domains show X_Twitter
 ```
 
-Ожидается `Создан: VWARD_TWITTER`, сообщения о добавлении и проверенный список с включениями x.com, twitter.com, t.co, twimg.com. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
+Ожидается `Создан: X_Twitter`, сообщения о добавлении и проверенный список с включениями x.com, twitter.com, t.co, twimg.com. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
 
 ## 3. Выберите маршрут (необязательно)
 
 При необходимости назначьте маршрут отдельно, только после проверки списка, отсутствия пересечений и работоспособности выбранного подключения. Штатный маршрут действует для настроенной сети, а не только для текущего SSH-сеанса. Для VPN сначала выполните [проверку туннеля](../DIAGNOSTICS.md) и дождитесь подтверждённого `VPN=true`. Если VWARD сообщает конфликт или HOLD, маршрут не меняйте. Подробнее: [ручная настройка](../commands/domain-edit.md).
 
 ```sh
-vward domains route VWARD_TWITTER vpn
+vward domains route X_Twitter vpn
 ```
 
-Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show VWARD_TWITTER` и проверьте приложения с домашнего устройства.
+Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show X_Twitter` и проверьте приложения с домашнего устройства.
 
 ## 4. Пополнение
 

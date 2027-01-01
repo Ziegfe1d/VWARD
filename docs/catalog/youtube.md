@@ -14,28 +14,28 @@ vward domains list
 
 ## 2. Создайте новый список
 
-Только если ID `VWARD_YOUTUBE` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
+Только если ID `YouTube` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
 
 ```sh
-vward domains create VWARD_YOUTUBE "YouTube" none &&
-vward domains add VWARD_YOUTUBE youtube.com &&
-vward domains add VWARD_YOUTUBE youtu.be &&
-vward domains add VWARD_YOUTUBE googlevideo.com &&
-vward domains add VWARD_YOUTUBE ytimg.com &&
-vward domains show VWARD_YOUTUBE
+vward domains create YouTube "YouTube" none &&
+vward domains add YouTube youtube.com &&
+vward domains add YouTube youtu.be &&
+vward domains add YouTube googlevideo.com &&
+vward domains add YouTube ytimg.com &&
+vward domains show YouTube
 ```
 
-Ожидается `Создан: VWARD_YOUTUBE`, сообщения о добавлении и проверенный список с включениями youtube.com, youtu.be, googlevideo.com, ytimg.com. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
+Ожидается `Создан: YouTube`, сообщения о добавлении и проверенный список с включениями youtube.com, youtu.be, googlevideo.com, ytimg.com. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
 
 ## 3. Выберите маршрут (необязательно)
 
 При необходимости назначьте маршрут отдельно, только после проверки списка, отсутствия пересечений и работоспособности выбранного подключения. Штатный маршрут действует для настроенной сети, а не только для текущего SSH-сеанса. Для VPN сначала выполните [проверку туннеля](../DIAGNOSTICS.md) и дождитесь подтверждённого `VPN=true`. Если VWARD сообщает конфликт или HOLD, маршрут не меняйте. Подробнее: [ручная настройка](../commands/domain-edit.md).
 
 ```sh
-vward domains route VWARD_YOUTUBE vpn
+vward domains route YouTube vpn
 ```
 
-Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show VWARD_YOUTUBE` и проверьте приложения с домашнего устройства.
+Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show YouTube` и проверьте приложения с домашнего устройства.
 
 ## 4. Пополнение
 

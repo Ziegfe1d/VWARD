@@ -14,28 +14,28 @@ vward domains list
 
 ## 2. Создайте новый список
 
-Только если ID `VWARD_META` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
+Только если ID `Meta` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
 
 ```sh
-vward domains create VWARD_META "Meta" none &&
-vward domains add VWARD_META facebook.com &&
-vward domains add VWARD_META instagram.com &&
-vward domains add VWARD_META whatsapp.com &&
-vward domains add VWARD_META threads.net &&
-vward domains show VWARD_META
+vward domains create Meta "Meta" none &&
+vward domains add Meta facebook.com &&
+vward domains add Meta instagram.com &&
+vward domains add Meta whatsapp.com &&
+vward domains add Meta threads.net &&
+vward domains show Meta
 ```
 
-Ожидается `Создан: VWARD_META`, сообщения о добавлении и проверенный список с включениями facebook.com, instagram.com, whatsapp.com, threads.net. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
+Ожидается `Создан: Meta`, сообщения о добавлении и проверенный список с включениями facebook.com, instagram.com, whatsapp.com, threads.net. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
 
 ## 3. Выберите маршрут (необязательно)
 
 При необходимости назначьте маршрут отдельно, только после проверки списка, отсутствия пересечений и работоспособности выбранного подключения. Штатный маршрут действует для настроенной сети, а не только для текущего SSH-сеанса. Для VPN сначала выполните [проверку туннеля](../DIAGNOSTICS.md) и дождитесь подтверждённого `VPN=true`. Если VWARD сообщает конфликт или HOLD, маршрут не меняйте. Подробнее: [ручная настройка](../commands/domain-edit.md).
 
 ```sh
-vward domains route VWARD_META vpn
+vward domains route Meta vpn
 ```
 
-Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show VWARD_META` и проверьте приложения с домашнего устройства.
+Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show Meta` и проверьте приложения с домашнего устройства.
 
 ## 4. Пополнение
 

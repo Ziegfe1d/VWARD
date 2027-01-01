@@ -14,28 +14,28 @@ vward domains list
 
 ## 2. Создайте новый список
 
-Только если ID `VWARD_NETFLIX` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
+Только если ID `Netflix` свободен и соответствующего списка нет. Этот блок **не меняет маршрутизацию**; он создаёт список и добавляет начальные имена. При первой ошибке выполнение прекращается, уже сделанные изменения могут остаться.
 
 ```sh
-vward domains create VWARD_NETFLIX "Netflix" none &&
-vward domains add VWARD_NETFLIX netflix.com &&
-vward domains add VWARD_NETFLIX nflxvideo.net &&
-vward domains add VWARD_NETFLIX nflximg.net &&
-vward domains add VWARD_NETFLIX nflxso.net &&
-vward domains show VWARD_NETFLIX
+vward domains create Netflix "Netflix" none &&
+vward domains add Netflix netflix.com &&
+vward domains add Netflix nflxvideo.net &&
+vward domains add Netflix nflximg.net &&
+vward domains add Netflix nflxso.net &&
+vward domains show Netflix
 ```
 
-Ожидается `Создан: VWARD_NETFLIX`, сообщения о добавлении и проверенный список с включениями netflix.com, nflxvideo.net, nflximg.net, nflxso.net. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
+Ожидается `Создан: Netflix`, сообщения о добавлении и проверенный список с включениями netflix.com, nflxvideo.net, nflximg.net, nflxso.net. Проверьте, что маршрут не назначен. При ошибке не повторяйте блок вслепую.
 
 ## 3. Выберите маршрут (необязательно)
 
 При необходимости назначьте маршрут отдельно, только после проверки списка, отсутствия пересечений и работоспособности выбранного подключения. Штатный маршрут действует для настроенной сети, а не только для текущего SSH-сеанса. Для VPN сначала выполните [проверку туннеля](../DIAGNOSTICS.md) и дождитесь подтверждённого `VPN=true`. Если VWARD сообщает конфликт или HOLD, маршрут не меняйте. Подробнее: [ручная настройка](../commands/domain-edit.md).
 
 ```sh
-vward domains route VWARD_NETFLIX vpn
+vward domains route Netflix vpn
 ```
 
-Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show VWARD_NETFLIX` и проверьте приложения с домашнего устройства.
+Для прямого подключения через провайдера вместо этого можно выбрать `isp`; если хотите сохранить только список, оставьте `none`. Затем выполните `vward domains show Netflix` и проверьте приложения с домашнего устройства.
 
 ## 4. Пополнение
 
