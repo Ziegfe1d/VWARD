@@ -68,3 +68,33 @@ func TestCompactBaseRetainedMemory(t *testing.T) {
 	runtime.KeepAlive(p)
 	runtime.KeepAlive(input)
 }
+
+func TestCompactBaseFullUniverse(t *testing.T) {
+	const n = 240000
+	var source strings.Builder
+	source.Grow(n*26)
+	for i:=0;i<n;i++ { fmt.Fprintf(&source,"ads-%06d.zone-%02d.test\n",i,i%99) }
+	p,count,err:=ParseDomains(strings.NewReader(source.String()),n,n)
+	if err!=nil || count!=n { t.Fatalf("parse n=%d err=%v", count,err) }
+	for i:=0;i<n;i++ {
+		name:=fmt.Sprintf("ads-%06d.zone-%02d.test",i,i%99)
+		if !p.BlocksQuery(name) || !p.BlocksQuery("child."+strings.ToUpper(name)+".") || p.BlocksQuery("not-"+name) {
+			t.Fatalf("parity failed for %s", name)
+		}
+	}
+	t.Logf("BASE_PARITY checks=%d entries=%d",3*n,n)
+}
+
+func TestCompactBaseLimits(t *testing.T) {
+	for _,tc:=range []struct{name,input string; max,min int}{
+		{"capacity","a.test\nb.test\n",1,1},
+		{"incomplete","a.test\n",3,2},
+		{"invalid","bad name.test\n",10,1},
+		{"oversized-token",strings.Repeat("x",1024)+".test\n",10,1},
+	} {
+		t.Run(tc.name,func(t *testing.T){
+			p,_,err:=ParseDomains(strings.NewReader(tc.input),tc.max,tc.min)
+			if err==nil||p!=nil{t.Fatal("invalid/incomplete source accepted")}
+		})
+	}
+}
