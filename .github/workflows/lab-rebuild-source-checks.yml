@@ -107,3 +107,34 @@ jobs:
               echo "ELF evidence unavailable: readelf not installed"
             fi
           done
+      - name: Tunnel inventory targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test ./internal/tunnelinventory -count=10 -v
+          go test -race ./internal/tunnelinventory -count=1 -v
+          go vet ./internal/tunnelinventory
+      - name: Cross-compile tunnel inventory test binaries (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          GOARCH=mipsle GOMIPS=softfloat go test -c -trimpath -o "$dir/tunnelinventory-mipsle.test" ./internal/tunnelinventory
+          GOARCH=mips GOMIPS=softfloat go test -c -trimpath -o "$dir/tunnelinventory-mipsbe.test" ./internal/tunnelinventory
+          GOARCH=arm64 GOARM64=v8.0 go test -c -trimpath -o "$dir/tunnelinventory-arm64.test" ./internal/tunnelinventory
+          for target in mipsle mipsbe arm64; do
+            bin="$dir/tunnelinventory-$target.test"
+            test -s "$bin"
+            (cd "$dir" && sha256sum "tunnelinventory-$target.test")
+            if command -v readelf >/dev/null 2>&1; then
+              echo "ELF evidence: $target"
+              readelf -h "$bin"
+              case "$target" in mipsle|mipsbe) readelf -A "$bin" ;; esac
+            else
+              echo "ELF evidence unavailable: readelf not installed"
+            fi
+          done
