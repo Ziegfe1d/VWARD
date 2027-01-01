@@ -1,26 +1,72 @@
-# Будущая транзакционная переустановка и имена каталогов
+# План канонического расположения VWARD на накопителе (Stable 1.x)
 
-План обсуждения, не готовая команда. Установленный и опубликованный VWARD 1.0.27 не изменён. Форматирование накопителя, ручное переименование рабочих файлов, двойной запуск и автоматическое удаление резервов исключены.
+**Только план эксперимента.** База исходников e46e182cf5ba15da1bf9d213c9f0f24ad3951e6c (три изолированных небольших структурных этапа). Рабочий и опубликованный пакет 1.0.27 остаётся закреплён на edb589c702ba645bcc1b7962debee60353ed61f6. `VERSION=1.0.27` в экспериментальной ветке не означает право заменить публичные файлы или выполнять установку.
 
-## Предпочтительные имена
+Цель: один будущий подтверждённый вызов переустановки с сохранением данных и нативных настроек, без форматирования USB, ручного переименования, новых фоновых процессов, таймеров, зависимостей или дополнительной нагрузки роутера. Перестройка исходников и миграция накопителя — разные работы.
 
-| Сейчас | Предлагается после отдельной проверки |
+## 1. Карта расположения и совместимость
+
+| Сейчас | Предлагаемое активное расположение |
 | --- | --- |
 | /opt/etc/vward-v1 | /opt/etc/vward |
 | /opt/share/vward-v1 | /opt/share/vward |
 | /tmp/vward1 | /tmp/vward (только новый runtime) |
 | /opt/var/log/vward1.log | /opt/var/log/vward.log (сохранить историю) |
+| /tmp/vward-ads, /opt/var/log/vward-ads.log | оставить имя компонента, не версии |
+| /opt/bin/vward, /opt/bin/xray, /opt/etc/init.d/S95vward1 | оставить в первом этапе ради совместимости; изменение имени init — отдельное подтверждаемое решение |
+| /opt/tmp/vward-install.lock, /opt/etc/vward-reinstall.pending | сохранить общий lock и журнал для всех старых/новых установщиков |
 
-vward-ads обозначает компонент, а не версию, и может сохранить имя. `/opt/bin/vward`, `/opt/bin/xray`, штатный init и общий lifecycle lock `/opt/tmp/vward-install.lock` остаются совместимыми; journal `/opt/etc/vward-reinstall.pending` — отдельный контролируемый резерв.
+Точная инвентаризация: [RUNTIME-LAYOUT-REFERENCES.md](RUNTIME-LAYOUT-REFERENCES.md). Не изменять исторические bootstrap/архивы/URL, пакетную раскладку или лицензии. Не создавать ссылку старого config на действующий новый config; старые программы должны безопасно остановиться или распознать неизменённое старое расположение, а не создавать второй экземпляр.
 
-## Один проверенный entrypoint в будущем
+## 2. Существующие механизмы, которые переиспользуем
 
-1. Определить модель, файловую систему и свободное место; проверить точный закреплённый пакет, контрольные суммы, отсутствие чужого владения и незавершённых неизвестных действий. Взять совместимый lock, не запускать второй экземпляр.
-2. Создать приватный проверенный резерв конфигурации, VPN preference/subscription, ADS/custom rules и ownership/receipts, логов и собственных файлов. Снять read-only native DNS assignments/profiles, routes/domain lists, проверить результаты; не менять чужой Entware или Keenetic.
-3. Долговечно записать транзакционный журнал до изменения. Остановить только доказанно собственные процессы, подготовить новый layout на том же разделе, сохранить байты и права постоянных данных. Не переносить устаревшие PID/socket/lock как данные. Атомарные операции, проверка SHA и native readback; не делать параллельной active state.
-4. Запустить только ранее активные компоненты, проверить работоспособность, профили, DNS и неизменность нативной конфигурации. Ошибка или прерывание — идемпотентный resume или rollback с исходным состоянием. Старые пути/пакеты не должны создавать второй экземпляр: совместимый guard/HOLD. Резерв сохраняется до подтверждения.
-5. Только после стенда fresh/reinstall/repeat, отказов по каждому journal boundary, disk full/ownership ambiguity, rollback, всех архитектур, проверок неизменности производительности и отдельного физического теста предложить согласованную copy-ready команду. Не публиковать другой бинарник как уже выпущенный 1.0.27.
+- `install.sh`: общий mkdir-lock, checksum и проверка платформы, staged writes, owner checks, `upgrade.pending`, подтверждённый rollback; текущий same-version repair сравнивает содержимое бинарника и уже умеет возвращать прежние файлы. Но он работает только со старым config path и после обновления может выполнять ADS-migrate. **Нельзя использовать его целиком как path-only migration.**
+- `reinstall.go`: уже параметризованные `reinstallPaths`, `fileDigest`, атомарный `writeReinstallJSON` с O_EXCL/0600/fsync, `archive`, `recover`, `nativeReinstallFingerprint`, `finish`. Существующий журнал — одна точка durable transaction. Его `inspect` сейчас требует завершённого retirement, receipt и отсутствия активных файлов. Не выдавать активную установку за retired и не запускать uninstall.
+- `catalog_pending.go`/native mutation guards: блокируют штатные изменения по install/upgrade/router-prepare и ADS/IP journal. Существующий маркер upgrade должен защищать старый и будущий активный home во время остановки/переноса; guard — не второй самостоятельный журнал.
+- `uninstall.go`/runtime ownership: проверенные файлы, native lock, PID/socket/ownership, rollback; не удалять native objects при данном переносе. Те же проверки и одна модель владения.
+- Расположение разрешать один раз при запуске CLI/daemon (старое/новое подтверждённое); не добавлять stat/fallback на каждый DNS запрос и пакет трафика. `VWARD_CONFIG`/ `VWARD_PREPARE_STATE` прежние test/staging overrides оставить и проверить, не превращать их в обход владения.
 
-## Обслуживание
+## 3. Состояние, которое сохраняется
 
-Текущий install.sh удаляет штатный временный stage/lock по обработанному EXIT/HUP/INT/TERM; подтверждённые upgrade backup удаляются только после успешного apply/rollback. Резервы reinstall сознательно сохраняются, pending/receipts — данные восстановления. Crash может оставить временные файлы. Журналы пишутся append 0600; собственная ротация не подтверждена. Сначала read-only состояние/размер/возраст. Удалять только доказанно свои orphan temp при отсутствии активной транзакции; резервы, pending/receipts, чужие файлы автоматически не удалять. Ротацию ограничить отдельным согласованным проектом без дополнительного процесса или таймера, с нулевой измеримой регрессией CPU/RSS/I/O. Никаких изменений на реальном роутере в рамках source refactor.
+- **Весь подтверждённый постоянный home**, не только config: config.json (subscription, server/country preference, selected components, autoselection settings, router network/tunnel), ADS cached pro.txt/custom.rules/honor.rules/iot.rules/enabled/engine-owned, ads-owned.json, vpn-prepare-owned, ip-owned.json и ip-owned-<service>.json, auto-seen.json (manual epoch), install-owned, прочие проверенные постоянные записи внутри home. Путь runtime/log менять только если поле явно равно старому штатному значению или отсутствует; нестандартное значение/неизвестный schema/неоднозначный объект — HOLD. Сохранять семантику неизвестных JSON полей; не переписывать subscription/preferences. Raw original config, modes, hashes в резерве.
+- Native running-config snapshot/fingerprint подтверждает, что DNS profiles/assignments/intercept, IP/FQDN lists/routes, чужие VPN и собственные записи не изменились. Миграция пути не должна выполнять native create/remove/save или вызывать ADS on/off/migrate, router-prepare --apply, retireCLI. Compare canonical fingerprint до/после; если внешний редактор внёс изменение, не откатывать чужое, остановиться.
+- Штатные журналы сохранить по подтверждённым inode/owner/mode; не подменять пользовательский нестандартный log path. Logs, backup/native receipts, private reserves не удалять автоматически.
+- /tmp state: control.sock, daemon.lock/domains.lock, xray.json, ADS pid/lock/cli.lock — ephemeral, не переносить как конфигурацию, не использовать stale PID/socket. Auto/IP ownership persistent files находятся в config home (не /tmp). Старое runtime должно быть подтверждённо quiescent, неизвестный inode/process/path — HOLD.
+- Любая неизвестная запись, link/hardlink/нестандартный тип в старом или целевом home не считается VWARD-owned по одному имени. Не обходить link и не удалять её. Сохранить резерв и остановиться вместо тихого пропуска данных, нужных пользователю. Не трогать остальные Entware-деревья.
+
+## 4. Одна транзакция: последовательность и rollback
+
+1. Preflight read-only: точный source/artifact pin и architecture/checksum, free disk/FS/modes, подтвердить старый active layout, owned executable/probe/init, config/receipts, только один layout и отсутствующий/подтверждённый target, нет pending/foreign ownership. Снять подтверждённое состояние работающих компонентов и native fingerprint. Не доверять одной строке версии.
+2. Общий существующий lifecycle lock + единый journal с явным operation/layout schema и точными src/dst/reserve/digests/phase. Существующие старые native guards удерживают старую сторону. Legacy journal форматы и recovery продолжить поддерживать; старый 1.0.27 recovery не должен принять новый тип операции за свой retired archive (это обязательно доказать fixture).
+3. Создать приватный резерв всего подтверждённого постоянного дерева/owned install bytes/logs на том же FS, verify hashes/perms; fsync файлов/директорий. Прежний active path не использовать как alias. До остановки ADS проверить cached pinned list/локальные rules, порты и возможность восстановления, не скачивать новый список в путь-only operation.
+4. Quiesce только доказанно собственные процессы/locks. **Блокер:** текущий `ads halt` намеренно отклоняет halt при наличии native assignments, а `ads off` меняет native state. Для пути-only операции нужна проверенная внутренняя maintenance остановка/restart через уже существующие adsStop/adsWaitStopped и ownership lock, без общего публичного обхода guard и без native writes. Ожидается короткое окно DNS/VPN недоступности; если его нельзя гарантированно ограничить и откатить, HOLD. Не запускать второй daemon для сокрытия окна; foreign process не останавливать.
+5. Stage нового home и log path, записать canonical config из старого с двумя разрешёнными полями; остальное byte/semantic parity. Существующий upgrade marker на старой и canonical стороне блокирует native writers до подтверждения. Атомарно переключить собственные файлы и подтверждённый layout, сохранить прежние shared binary/init paths. Старый home не содержит активного config после успешного cutover, backup — изолированный reserve: старый installer при существующих binary/init не должен начать fresh install. Никаких symlink aliases.
+6. Запустить только ранее активные компоненты с прежними портами и профилями; read-only статус, проверка service, DNS/assignment и native fingerprint, file digests. Удалять только подтверждённый transient guard после всех проверок; journal завершить через существующий verified finish. Старый reserve не удалять автоматически.
+7. Crash/retry: до write — no-op; после reserve/stage — восстановление по recorded phase; после swap/start — подтвердить own files/runtime/native readback или откатить только наши exact bytes к старому layout и исходному режиму. Любое неизвестное состояние/изменение чужой конфигурации — HOLD с резервом, не пытаться исправлять чужие записи. Повторный запуск после успеха должен быть проверенным no-op. Старый installer/restore не должен приводить к двойной active установке ни на одной границе.
+
+## 5. Первый самый маленький test-first этап (без изменения runtime defaults)
+
+Экспериментальная fixture на `t.TempDir()`, старый и будущий home задаются параметрами рядом с уже существующим `reinstallPaths` и injected fingerprint/ownership readbacks. Сначала добавить тесты, затем только read-only layout-plan/inspection helper, без move/copy/stop, без hardcoded реального /opt, /tmp, /proc, /bin/ndmc, без изменения prod default или команды. Reuse existing fileDigest/private checks and journal parsing; не создавать отдельный state machine.
+
+| Синтетический сценарий | Ожидаемый результат |
+| --- | --- |
+| old-only подтверждённое дерево с config, ADS rules, ownership, usage state, logs | точная карта данных и будущих путей, список допустимых path fields; preflight не изменяет ни одного inode/байта |
+| new-only с точным подтверждённым layout receipt | idempotent no-op; отсутствие новых файлов |
+| old + new активные, неизвестная цель, symlink/foreign file, custom runtime/log, unknown pending/schema | HOLD, no writes, preserved data |
+| journal старого retired-reinstall формата | прежняя семантика recovery, не reinterpret |
+| journal нового operation/layout discriminator передан старому reader | безопасный отказ ещё до mutate; сохранить backup |
+| отказ read-only fingerprint/file digest/receipt, неизвестный active process или неоднозначный owner | HOLD без остановки процессов |
+| simulated interruption at preflight/repeat | стабильная одинаковая карта/no-op, no write |
+
+Следующим отдельным подтверждаемым этапом после review — файловая транзакция только на временном fixture: добиваться idempotence; имитировать crash/error на каждой journal/backup/copy/rename/sync/finish/recover границе, native fake fingerprint drift, disk-full, same-version old installer/fresh refusal, foreign sentinel остаётся byte-identical. Process/ADS stop/restart и shell installer — позже, с искусственным owned process fixture либо изолированным стендом; настоящий роутер не использовать в агентском тестировании.
+
+## 6. Ограничения выпуска и acceptance
+
+- Рабочий immutable 1.0.27 package/bootstrap/manifest SHA не меняются. Текущий `install-owned` receipt в 1.0.27 подтверждает главным образом Xray hash, а не произвольный VWARD binary одной строки версии. До будущей миграции проверять точный исходный VWARD hash для architecture по опубликованному artifact provenance; same-version неизвестный/custom binary — HOLD.
+- `PACKAGE-ID` сейчас обозначает архитектуру; не переиспользовать как version/build identifier без отдельного дизайна. Эксперимент сохраняет VERSION, но его будущий test-only delivery должен иметь явно отличный artifact name/channel, exact source commit + binary/package SHA + layout schema, не публичный файл `VWARD_1.0.27-<arch>`. Явное согласование отдельного test artifact и установки — после всех gates, не сейчас. Не перезаписывать raw URL/manifest старого выпуска.
+- Full CI (ordinary/race/vet, licensed pinned fixture, existing retirement+upgrade/reinstall tests, 3 architectures/ABI), exact archive/file/readback checks, crash/repeat/foreign conditions; benchmark одинаковых workload CPU/RSS/I/O/p95 и отсутствие новых runtime timers/processes, regression HOLD. Host/QEMU лаборатория отдельно от physical KN-1913; полный реальный reinstall/rollback/повторная установка, native unchanged и продолжение эксплуатации проверяются владельцем только после согласованного тестового выпуска.
+- Только затем подготовить одну проверенную copy-ready команду для пользователя (переустановка с данными, без форматирования). Сейчас готовой команды **нет**, рабочая 1.0.27 остаётся неизменной.
+
+## 7. Обслуживание накопителя — отдельный follow-up
+
+Штатный EXIT/HUP/INT/TERM очищает временный stage/lock; успешный rollback/apply очищает только подтверждённый upgrade reserve. Crash может оставить временные файлы. `.vward-reserve-*` и journals/receipts намеренно предназначены для восстановления, не мусор. Логи пишутся append 0600, встроенной ротации не найдено. Сначала read-only размеры/age/ownership/active transaction status; ротация и удаление orphan temporary files только после отдельных доказанных условий, без нового процесса/таймера, без увеличения нагрузки. Не удалять резервы, пользовательские или чужие файлы автоматически.
