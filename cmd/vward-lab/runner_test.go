@@ -23,6 +23,7 @@ const expectedHelp = expectedVersion + "Read-only synthetic commands:\n" +
 	"  logs summary\n" +
 	"  tunnel inventory\n" +
 	"  config preview\n" +
+	"  panel preview\n" +
 	"No actual router state is read or changed.\n"
 const expectedUsageError = "VWARD LAB | synthetic-only: invalid usage\n"
 const expectedFailure = "VWARD LAB | synthetic-only: HOLD\n"
