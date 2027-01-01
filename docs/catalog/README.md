@@ -2,28 +2,28 @@
 
 [← VWARD](../../README.md) · [Подключение по SSH](../SSH.md) · [Все команды](../commands/README.md) · [Источники и лицензии](SOURCES.md)
 
-Готовые начальные наборы доменных имён популярных сервисов для уже установленного VWARD 1.x.x. Каждый набор создаётся как отдельный штатный список Keenetic, **без назначения маршрута**. Пользователь сам выбирает маршрут. После назначения собственного VPN VWARD может пополнять подходящие списки из поддерживаемых источников. Это начальные наборы, а не исчерпывающие списки всех адресов сервиса.
+Расширенные наборы доменных имён популярных сервисов для уже установленного VWARD 1.x.x: **16 сервисов, 455 доменов**. Данные сверены с закреплёнными [источниками](SOURCES.md) от 01.01.2027. Списки добавляются **без назначения маршрута**; пользователь сам выбирает направление. После назначения собственного VPN VWARD может пополнять подходящие списки. Абсолютно полный или неизменный набор всех адресов любого сервиса гарантировать нельзя.
 
 ## Каталог сервисов
 
-| Сервис | Начальные домены | IP-категория |
-| --- | ---: | --- |
-| [Telegram](telegram.md) | 3 | IPv4 |
-| [YouTube](youtube.md) | 4 | — |
-| [Meta (Facebook, Instagram, WhatsApp)](meta.md) | 4 | IPv4 |
-| [X / Twitter](twitter.md) | 4 | IPv4 |
-| [Discord](discord.md) | 4 | — |
-| [TikTok](tiktok.md) | 3 | — |
-| [Netflix](netflix.md) | 4 | IPv4 |
-| [Spotify](spotify.md) | 4 | — |
-| [Roblox](roblox.md) | 3 | IPv4 |
-| [Signal](signal.md) | 3 | — |
-| [Reddit](reddit.md) | 3 | — |
-| [Twitch](twitch.md) | 3 | — |
-| [ChatGPT / OpenAI](chatgpt.md) | 4 | — |
-| [Claude](claude.md) | 3 | — |
-| [Google AI](google-ai.md) | 3 | — |
-| [Supercell](supercell.md) | 4 | — |
+| Сервис | Домены | Текстовый список | IP-категория |
+| --- | ---: | --- | --- |
+| [Telegram](telegram.md) | 18 | [TXT](lists/telegram.txt) | IPv4 |
+| [YouTube](youtube.md) | 179 | [TXT](lists/youtube.txt) | — |
+| [Meta (Facebook, Instagram, WhatsApp)](meta.md) | 34 | [TXT](lists/meta.txt) | IPv4 |
+| [X / Twitter](twitter.md) | 17 | [TXT](lists/twitter.txt) | IPv4 |
+| [Discord](discord.md) | 22 | [TXT](lists/discord.txt) | — |
+| [TikTok](tiktok.md) | 26 | [TXT](lists/tiktok.txt) | — |
+| [Netflix](netflix.md) | 23 | [TXT](lists/netflix.txt) | IPv4 |
+| [Spotify](spotify.md) | 17 | [TXT](lists/spotify.txt) | — |
+| [Roblox](roblox.md) | 34 | [TXT](lists/roblox.txt) | IPv4 |
+| [Signal](signal.md) | 7 | [TXT](lists/signal.txt) | — |
+| [Reddit](reddit.md) | 12 | [TXT](lists/reddit.txt) | — |
+| [Twitch](twitch.md) | 8 | [TXT](lists/twitch.txt) | — |
+| [ChatGPT / OpenAI](chatgpt.md) | 11 | [TXT](lists/chatgpt.txt) | — |
+| [Claude](claude.md) | 11 | [TXT](lists/claude.txt) | — |
+| [Google AI](google-ai.md) | 17 | [TXT](lists/google-ai.txt) | — |
+| [Supercell](supercell.md) | 19 | [TXT](lists/supercell.txt) | — |
 
 ## Подготовка
 
@@ -41,6 +41,10 @@ vward domains pending
 - Убедитесь, что текущие настройки Keenetic сохранены и нет несвязанных изменений: ручные команды сохраняют текущую штатную конфигурацию. Не выполняйте изменения удалённо, если существует риск потерять доступ.
 - Выберите один сервис и откройте его страницу. Команды создают новый список с новым ID; при ошибке блок останавливается, уже выполненные изменения могут остаться. Не запускайте блок повторно вслепую. Проверьте `vward domains list` и `vward domains pending`.
 - Максимум 300 записей на список, включая исключения; также учитывается общий бюджет конфигурации. Не устанавливайте ненужные списки.
+
+## Добавление полного списка
+
+[Инструкция для вставки готового TXT](IMPORT.md). Для небольших наборов команды полного добавления через SSH приведены на странице сервиса; для крупных предпочтительна вставка одним сохранением, поскольку в 1.x.x ещё нет пакетного импорта.
 
 ## Обновление списков
 
