@@ -10,7 +10,7 @@ import (
 // The digests below were captured from the unchanged public 1.0.27 source,
 // including rule order, literal newlines and final newlines.
 func TestPinnedRuleBytes(t *testing.T) {
-	if BaseSHA256 != "58fb72665de1d168c376f692c3c7a4d3adca6a7b3fab754" {
+	if BaseSHA256 != "58fb72665de1d168c376f692c3c7a4d3adca6c062849e74bf96da6a7b3fab754" {
 		t.Fatal("base list digest changed")
 	}
 	cases := []struct {
