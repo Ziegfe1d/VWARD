@@ -115,7 +115,7 @@ check_ads_paths(){
   if [ -L "$A" ] || { [ -e "$A" ] && [ ! -d "$A" ]; }; then
     echo 'Неподтверждённый каталог ADS; установка отменена.' >&2; return 1
   fi
-  for name in pro.txt custom.rules honor.rules iot.rules enabled engine-owned; do
+  for name in pro.txt normal.txt oisd-small.txt selected-filter custom.rules honor.rules iot.rules enabled engine-owned; do
     if [ -L "$A/$name" ] || { [ -e "$A/$name" ] && [ ! -f "$A/$name" ]; }; then
       echo 'Неподтверждённый файл ADS; установка отменена.' >&2; return 1
     fi
@@ -326,7 +326,7 @@ if has_ads && [ "$retired" = 0 ]; then
   check_ads_paths || exit 1
   if [ ! -e "$P" ]; then
     # No receipt/config/binary exists to establish ownership of prior ADS files.
-    for name in pro.txt custom.rules honor.rules iot.rules enabled engine-owned; do
+    for name in pro.txt normal.txt oisd-small.txt selected-filter custom.rules honor.rules iot.rules enabled engine-owned; do
       [ ! -e "$A/$name" ] || { echo 'Обнаружены ранее существовавшие файлы ADS; требуется проверка.' >&2; exit 1; }
     done
   fi
@@ -362,7 +362,7 @@ elif [ "$reinstall" = restore ];then
   if has_ads;then
     [ ! -L "${C%/*}/ads" ] || exit 1
     mkdir -p "$stage/ads"
-    for name in custom.rules honor.rules iot.rules pro.txt;do
+    for name in custom.rules honor.rules iot.rules pro.txt normal.txt oisd-small.txt selected-filter;do
       src="${C%/*}/ads/$name"
       if [ -e "$src" ] || [ -L "$src" ];then
         [ ! -L "$src" ] && [ -f "$src" ] || exit 1
@@ -398,7 +398,7 @@ if [ ! -e "$P" ]; then
 fi
 if has_ads && [ -d "$stage/ads" ];then
   mkdir -p "${C%/*}/ads"
-  for name in pro.txt custom.rules honor.rules iot.rules;do
+  for name in pro.txt normal.txt oisd-small.txt selected-filter custom.rules honor.rules iot.rules;do
     src="$stage/ads/$name"
     if [ -f "$src" ];then cp "$src" "${C%/*}/ads/$name";chmod 600 "${C%/*}/ads/$name";fi
   done
