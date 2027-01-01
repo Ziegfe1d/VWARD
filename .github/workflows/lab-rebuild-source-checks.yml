@@ -235,3 +235,100 @@ jobs:
               echo "ELF evidence unavailable: readelf not installed"
             fi
           done
+      - name: Standalone LAB CLI targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test ./cmd/vward-lab -count=10 -v
+          go test -race ./cmd/vward-lab -count=1 -v
+          go vet ./cmd/vward-lab
+      - name: Build and smoke standalone LAB host CLI (synthetic only)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          bin="$dir/vward-lab"
+          go build -trimpath -o "$bin" ./cmd/vward-lab
+          test -s "$bin"
+          (cd "$dir" && sha256sum vward-lab)
+          cd "$dir"
+          smoke() {
+            label="$1"; shift
+            "$bin" "$@" >"$label.out" 2>"$label.err"
+            test ! -s "$label.err"
+            test -s "$label.out"
+            test "$(wc -c <"$label.out")" -le 16384
+            "$bin" "$@" >"$label.repeat" 2>"$label.repeat.err"
+            test ! -s "$label.repeat.err"
+            cmp "$label.out" "$label.repeat"
+            printf 'Synthetic CLI smoke PASS: %s (%s bytes)\n' "$label" "$(wc -c <"$label.out")"
+            sha256sum "$label.out"
+          }
+          smoke no-args
+          smoke help help
+          smoke help-alias --help
+          smoke version version
+          smoke version-alias --version
+          smoke info info
+          smoke diagnostic diagnostic
+          smoke logs-summary logs summary
+          smoke tunnel-inventory tunnel inventory
+          smoke config-preview config preview
+          printf '%s\n' 'VWARD 2.0.0 | LAB | NOT RELEASE | synthetic-only' >expected-version
+          cmp expected-version version.out
+          cmp version.out version-alias.out
+          cmp no-args.out help.out
+          cmp help.out help-alias.out
+          grep -Fxq 'No actual router state is read or changed.' help.out
+          for label in info diagnostic logs-summary tunnel-inventory config-preview; do
+            grep -Fq '{"version":"2.0.0","channel":"LAB","scope":"synthetic","release":false,"data":' "$label.out"
+          done
+          grep -Fq '"declared_mode":"vpn","status":"MODEL_CLEAR"' info.out
+          grep -Fq '"vpn_backend":{"state":"unknown","reason":"unavailable"' diagnostic.out
+          grep -Fq '"tunnel_ipv4_conflict_free":{"state":"unknown","reason":"stale"' diagnostic.out
+          grep -Fq '"ads_backend":{"state":"not_installed"' diagnostic.out
+          grep -Fq '"state":"unknown","counts":null' logs-summary.out
+          grep -Fq '"recommendation":{"status":"MODEL_SELECTED","reason":"model-selected","id":"fixture-existing-vpn"}' tunnel-inventory.out
+          grep -Fq '"scope":"synthetic_preview_only"' config-preview.out
+          if grep -Fq '"failover"' config-preview.out; then exit 1; fi
+          code=0
+          "$bin" opaque-fixture-marker >invalid.out 2>invalid.err || code=$?
+          test "$code" -eq 2
+          test ! -s invalid.out
+          printf '%s\n' 'VWARD LAB | synthetic-only: invalid usage' >expected-error
+          cmp expected-error invalid.err
+          echo 'Synthetic CLI invalid usage PASS (exit 2; no stdout; fixed stderr)'
+      - name: Cross-compile standalone LAB CLI and test binaries (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          GOARCH=mipsle GOMIPS=softfloat go build -trimpath -o "$dir/vward-lab-mipsle" ./cmd/vward-lab
+          GOARCH=mips GOMIPS=softfloat go build -trimpath -o "$dir/vward-lab-mipsbe" ./cmd/vward-lab
+          GOARCH=arm64 GOARM64=v8.0 go build -trimpath -o "$dir/vward-lab-arm64" ./cmd/vward-lab
+          GOARCH=mipsle GOMIPS=softfloat go test -c -trimpath -o "$dir/vward-lab-mipsle.test" ./cmd/vward-lab
+          GOARCH=mips GOMIPS=softfloat go test -c -trimpath -o "$dir/vward-lab-mipsbe.test" ./cmd/vward-lab
+          GOARCH=arm64 GOARM64=v8.0 go test -c -trimpath -o "$dir/vward-lab-arm64.test" ./cmd/vward-lab
+          for target in mipsle mipsbe arm64; do
+            for suffix in '' .test; do
+              name="vward-lab-$target$suffix"
+              bin="$dir/$name"
+              test -s "$bin"
+              (cd "$dir" && sha256sum "$name")
+              if command -v readelf >/dev/null 2>&1; then
+                echo "ELF evidence: $name"
+                readelf -h "$bin"
+                case "$target" in mipsle|mipsbe) readelf -A "$bin" ;; esac
+              else
+                echo "ELF evidence unavailable: readelf not installed"
+              fi
+            done
+          done
