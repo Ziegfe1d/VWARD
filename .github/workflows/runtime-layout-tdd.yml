@@ -32,3 +32,5 @@ jobs:
         run: go test . -run '^TestLayoutAuthority' -count=1 -v
       - name: Integrated transaction first checkpoint contract
         run: go test . -run '^TestLayoutIntegratedTransactionFaultBoundaries/reserve-create/resume$' -count=1 -v
+      - name: Durable checkpoint restart contract
+        run: go test . -run '^TestDurableLayoutCheckpointRestart$' -count=1 -v
