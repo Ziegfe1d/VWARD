@@ -50,6 +50,31 @@ jobs:
           printf '%s  %s\n' '8bb461808b98ba4b375adb20d14e52792301766b0e29b7fc1bd96ab8294cca7d' "$fixture" | sha256sum -c -
           VWARD_ADS_HISTORIC_NORMAL_FIXTURE="$fixture" go test . -run '^TestADSRequestedVendorPinnedRules$' -count=1 -v
           VWARD_ADS_HISTORIC_NORMAL_FIXTURE="$fixture" go test -race . -run '^TestADSRequestedVendorPinnedRules$' -count=1 -v
+      - name: Retirement refusal fixture regression
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go env GOOS GOARCH
+          stat -f -c '%T' "$RUNNER_TEMP"
+          go test . -run '^TestRetireForeignFileRefusal        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test ./...
+      - name: Race tests
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test -race ./...
+      - name: Vet
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go vet ./...
+      - name: Compile targets
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          GOARCH=mipsle GOMIPS=softfloat go build -trimpath -o /tmp/vward-mipsle .
+          GOARCH=mips GOMIPS=softfloat go build -trimpath -o /tmp/vward-mips .
+          GOARCH=arm64 GOARM64=v8.0 go build -trimpath -o /tmp/vward-arm64 .
+ -count=10 -v
+          go test . -run '^TestRetire' -count=1
+          go test -race . -run '^TestRetire' -count=1
       - name: Ordinary tests
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: go test ./...
