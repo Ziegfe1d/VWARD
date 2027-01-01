@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,38 +158,104 @@ func TestRestoreInterruptedEachRename(t *testing.T) {
 		})
 	}
 }
+func snapshotRetirementTestTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	snapshot := make(map[string]string)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		value := fmt.Sprintf("%v", info.Mode())
+		switch {
+		case info.IsDir():
+		case info.Mode()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			value += ":" + target
+		case info.Mode().IsRegular():
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			value += fmt.Sprintf(":%x", sha256.Sum256(content))
+		default:
+			return fmt.Errorf("unexpected file type in temporary fixture")
+		}
+		snapshot[rel] = value
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 func TestRetireForeignFileRefusal(t *testing.T) {
 	for _, mode := range []string{"modified", "symlink", "foreign-binary", "foreign-retired-dir", "fake-marker", "occupied-target", "foreign-extra-file"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, es, self, _ := retirementTestFiles(t)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			switch mode {
 			case "modified":
-				os.WriteFile(es[0].active, []byte("foreign"), 0755)
+				must(os.WriteFile(es[0].active, []byte("foreign"), 0755))
 			case "symlink":
-				os.Remove(es[0].active)
-				os.Symlink(es[1].active, es[0].active)
+				must(os.Remove(es[0].active))
+				must(os.Symlink(es[1].active, es[0].active))
 			case "foreign-binary":
-				os.Remove(es[2].active)
-				os.WriteFile(es[2].active, []byte("foreign"), 0755)
+				// Build the replacement while the original still exists.
+				// This makes the negative fixture independent of inode reuse.
+				replacement := filepath.Join(filepath.Dir(dir), "replacement")
+				must(os.WriteFile(replacement, []byte("foreign"), 0755))
+				other, err := os.Lstat(replacement)
+				must(err)
+				if !other.Mode().IsRegular() || os.SameFile(self, other) {
+					t.Fatal("fixture precondition: replacement must have distinct identity")
+				}
+				must(os.Rename(replacement, es[2].active))
+				actual, err := os.Lstat(es[2].active)
+				must(err)
+				if !actual.Mode().IsRegular() || !os.SameFile(other, actual) || os.SameFile(self, actual) {
+					t.Fatal("fixture precondition: distinct replacement identity was not retained")
+				}
 			case "foreign-retired-dir":
-				os.Mkdir(dir, 0755)
+				must(os.Mkdir(dir, 0755))
+				must(os.Chmod(dir, 0755))
 			case "fake-marker":
-				os.Mkdir(dir, 0700)
-				os.WriteFile(filepath.Join(dir, "state"), []byte("unknown"), 0600)
+				must(os.Mkdir(dir, 0700))
+				must(os.WriteFile(filepath.Join(dir, "state"), []byte("unknown"), 0600))
 			case "occupied-target":
-				os.Mkdir(dir, 0700)
-				os.WriteFile(filepath.Join(dir, "state"), []byte(retireState), 0600)
-				os.WriteFile(filepath.Join(dir, es[0].saved), []byte("foreign"), 0600)
+				must(os.Mkdir(dir, 0700))
+				must(os.WriteFile(filepath.Join(dir, "state"), []byte(retireState), 0600))
+				must(os.WriteFile(filepath.Join(dir, es[0].saved), []byte("foreign"), 0600))
 			case "foreign-extra-file":
-				os.Mkdir(dir, 0700)
-				os.WriteFile(filepath.Join(dir, "state"), []byte(retireState), 0600)
-				os.WriteFile(filepath.Join(dir, "foreign"), []byte("untouched"), 0600)
+				must(os.Mkdir(dir, 0700))
+				must(os.WriteFile(filepath.Join(dir, "state"), []byte(retireState), 0600))
+				must(os.WriteFile(filepath.Join(dir, "foreign"), []byte("untouched"), 0600))
 			}
-			if e := retirementFiles(dir, es, self, true, false); e == nil {
-				t.Fatal("unsafe accepted")
-			}
-			if _, e := os.Stat(es[1].active); e != nil {
-				t.Fatal("unrelated active file changed")
+			root := filepath.Dir(dir)
+			before := snapshotRetirementTestTree(t, root)
+			for _, apply := range []bool{false, true} {
+				if e := retirementFiles(dir, es, self, apply, false); e == nil {
+					t.Fatalf("unsafe accepted (apply=%v)", apply)
+				}
+				if after := snapshotRetirementTestTree(t, root); !maps.Equal(before, after) {
+					t.Fatalf("retirement refusal changed temporary fixture (apply=%v)", apply)
+				}
 			}
 		})
 	}
