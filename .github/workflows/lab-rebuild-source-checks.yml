@@ -379,3 +379,52 @@ jobs:
               echo "ELF evidence unavailable: readelf not installed"
             fi
           done
+      - name: Shared native tunnel diagnostics targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test ./internal/nativeobserve ./internal/labcli ./cmd/vward-lab -count=10 -v
+          go test -race ./internal/nativeobserve ./internal/labcli ./cmd/vward-lab -count=1 -v
+          go vet ./internal/nativeobserve ./internal/labcli ./cmd/vward-lab
+          go test . -run '^(TestRuntimeTunnel(Coexist|TerminalTrailer)|TestNativeObserveLegacyWrapperParity)$' -count=10 -v
+          go test -race . -run '^(TestRuntimeTunnel(Coexist|TerminalTrailer)|TestNativeObserveLegacyWrapperParity)$' -count=1 -v
+      - name: Standalone shared parser dependency inventory (read-only)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          go list -deps -f '{{.ImportPath}} {{.Standard}}' ./cmd/vward-lab >"$dir/deps"
+          cat "$dir/deps"
+          awk '$2=="false" && $1 !~ /^vward\// {bad=1} END {exit bad}' "$dir/deps"
+          grep -Fxq 'vward/internal/nativeobserve false' "$dir/deps"
+          echo 'Standalone shared parser uses only stdlib and VWARD internal packages'
+      - name: Cross-compile shared native parser and CLI tests (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          for pkg in nativeobserve labcli; do
+            GOARCH=mipsle GOMIPS=softfloat go test -c -trimpath -o "$dir/$pkg-mipsle.test" "./internal/$pkg"
+            GOARCH=mips GOMIPS=softfloat go test -c -trimpath -o "$dir/$pkg-mipsbe.test" "./internal/$pkg"
+            GOARCH=arm64 GOARM64=v8.0 go test -c -trimpath -o "$dir/$pkg-arm64.test" "./internal/$pkg"
+            for target in mipsle mipsbe arm64; do
+              bin="$dir/$pkg-$target.test"
+              test -s "$bin"
+              (cd "$dir" && sha256sum "$pkg-$target.test")
+              if command -v readelf >/dev/null 2>&1; then
+                echo "ELF evidence: $pkg $target"
+                readelf -h "$bin"
+                case "$target" in mipsle|mipsbe) readelf -A "$bin" ;; esac
+              else
+                echo "ELF evidence unavailable: readelf not installed"
+              fi
+            done
+          done
