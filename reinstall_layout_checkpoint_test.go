@@ -320,7 +320,7 @@ func TestDurableCheckpointRejectsDuplicatePhaseDigests(t *testing.T) {
 				}
 				assertLayoutUnchanged(t, filepath.Dir(f.root), before)
 			}
-			// Even a structurally valid legacy-shaped checkpoint from
+			// Even a structurally valid earlier checkpoint from
 			// the former implementation cannot authorize this proof.
 			j := layoutCheckpointJournal{Operation: "layout-migration", Schema: 1, ProofSHA: pin, Index: 0, State: f.states[0]}
 			if err := writeReinstallJSON(filepath.Join(f.root, c.Journal), j); err != nil {

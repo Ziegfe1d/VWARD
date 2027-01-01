@@ -5,6 +5,7 @@ package main
 // installed ownership. No component, native, or user-file mutation occurs here.
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,10 +166,22 @@ func (s *layoutCheckpointSession) readProof() (layoutCheckpointProof, error) {
 		len(p.States) == 0 || len(p.States) > 64 {
 		return zero, errLayoutCheckpoint
 	}
+	// A recoverable phase must have independently observable, distinct
+	// state evidence. Sync-only steps with identical observations are not
+	// separate durable phases. Compare decoded bytes (including case aliases).
+	seen := make(map[[32]byte]struct{}, len(p.States))
 	for _, state := range p.States {
-		if !hexDigest(state) {
+		var digest [32]byte
+		if len(state) != 64 {
 			return zero, errLayoutCheckpoint
 		}
+		if _, err := hex.Decode(digest[:], []byte(state)); err != nil {
+			return zero, errLayoutCheckpoint
+		}
+		if _, duplicate := seen[digest]; duplicate {
+			return zero, errLayoutCheckpoint
+		}
+		seen[digest] = struct{}{}
 	}
 	return p, nil
 }
