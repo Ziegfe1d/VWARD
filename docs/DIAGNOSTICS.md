@@ -1,4 +1,4 @@
-# Диагностика VWARD 1.0.27
+# Диагностика VWARD 1.x.x
 
 [← VWARD](../README.md) · [Команды](COMMANDS.md) · [Установка и обновление](INSTALL-CURRENT.md)
 

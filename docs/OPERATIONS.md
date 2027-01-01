@@ -1,4 +1,4 @@
-# Архитектура и эксплуатация VWARD 1.0.27
+# Архитектура и эксплуатация VWARD 1.x.x
 
 [← VWARD](../README.md) · [Установка](BEGINNER.md) · [Команды](COMMANDS.md) · [Диагностика](DIAGNOSTICS.md)
 

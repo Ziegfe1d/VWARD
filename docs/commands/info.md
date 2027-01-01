@@ -13,12 +13,14 @@ vward info
 ## Пример вывода (фрагмент; значения условные)
 
 ```text
-VWARD 1.0.27
+VWARD 1.x.x
 package_id=mipsle-softfloat
 entware_arch=mipsel-3.4
 disk_free_kib=524288
 disk_fs=ext4
 ```
+
+`1.x.x` — обозначение установленной версии; реальные цифры отображаются в терминале.
 
 ## Что делать дальше
 

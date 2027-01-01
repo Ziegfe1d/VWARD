@@ -1,4 +1,4 @@
-# Совместимость VWARD 1.0.27
+# Совместимость VWARD 1.x.x
 
 [← VWARD](../README.md) · [Первая установка](BEGINNER.md) · [Обновление](INSTALL-CURRENT.md)
 
@@ -56,7 +56,7 @@
 
 - Start KN-1110, Lite KN-1310, Speedster KN-3013, Sprinter KN-3711: нет USB для стандартной установки.
 - 4G KN-1210/1211/1213, Extra KN-1714, Launcher KN-1221, Carrier KN-1721: USB предназначен для модемов, а не накопителей.
-- 64 МБ ОЗУ: полный комплект VWARD 1.0.27 не рекомендуется.
+- 64 МБ ОЗУ: полный комплект VWARD не рекомендуется.
 - Встроенное хранилище Entware (UBIFS) вместо USB EXT4: VWARD на нём отдельно не проверен.
 
 [Официальные ограничения USB](https://support.netcraze.ru/giga/nc-1013/ru/18484-connecting-a-usb-drive.html) · [Start и Lite](https://blog.keenetic.ru/posovetuyte-nedorogoy-router/) · [Speedster](https://keenetic.com/en/compare/routers?products=keenetic-hero-dsl%2Ckeenetic-hero-4g%2Ckeenetic-speedster%2Ckeenetic-skipper) · [Sprinter](https://keenetic.com/en/compare/routers?all=1&products=keenetic-titan%2Ckeenetic-sprinter).
@@ -89,4 +89,4 @@
 
 `package_id` должен быть `mipsle-softfloat`, `mips-softfloat` или `arm64`. Детектор сверяет реальную архитектуру Entware/ELF и ядро, показывает модель, версию ОС, память, свободное место и файловую систему. Результат подтверждает подбор пакета, но не гарантирует работу VPN/ADS на конкретной прошивке. При ошибке не продолжайте установку.
 
-[Первая установка](BEGINNER.md) · [Установка и обновление 1.0.27](INSTALL-CURRENT.md) · [Диагностика](DIAGNOSTICS.md)
+[Первая установка](BEGINNER.md) · [Обновление](INSTALL-CURRENT.md) · [Диагностика](DIAGNOSTICS.md)

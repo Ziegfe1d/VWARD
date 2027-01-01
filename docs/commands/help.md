@@ -13,8 +13,10 @@ vward help
 ## Пример вывода
 
 ```text
-VWARD 1.0.27: setup | components | info | start | stop | status | countries | country FI | servers [FI] | server НОМЕР@РЕВИЗИЯ | next | ...
+VWARD 1.x.x: setup | components | info | start | stop | status | countries | country FI | servers [FI] | server НОМЕР@РЕВИЗИЯ | next | ...
 ```
+
+`1.x.x` — обозначение установленной версии; реальные цифры отображаются в терминале.
 
 ## Что делать дальше
 
