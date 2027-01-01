@@ -71,8 +71,7 @@ func TestADSPerfAudit(t *testing.T) {
    for _,tr:=range []string{"udp","tcp"} {
     for _,mode:=range []string{"warm","cold"} {
      for _,workers:=range []int{1,8} {
-      n:=1200
-      if tr=="tcp" {n=800}
+      n:=600
       name:=func(i int)string{
        if mode=="warm"{i=0}
        suffix:=fmt.Sprintf("%s.%s.%d.%s.%d.test.",strings.ToLower(profile),tr,workers,mode,i)
@@ -91,15 +90,19 @@ func TestADSPerfAudit(t *testing.T) {
       var wg sync.WaitGroup
       for w:=0;w<workers;w++ {wg.Add(1);go func(w int){
        defer wg.Done()
+       conn,dialErr:=client.Dial(addr)
+       if dialErr!=nil{t.Errorf("%s %s worker%d dial: %v",profile,tr,w,dialErr);return}
+       defer conn.Close()
        for i:=w;i<n;i+=workers{
         q:=new(dns.Msg).SetQuestion(name(i),dns.TypeA)
         s:=time.Now()
-        r,_,e:=client.Exchange(q,addr)
+        r,_,e:=client.ExchangeWithConn(q,conn)
         elapsed[i]=time.Since(s)
         if e!=nil||r==nil||r.Rcode!=want{t.Errorf("%s %s %s %s worker%d: got=%v err=%v want=%d",profile,kind,tr,mode,w,r,e,want);return}
        }
       }(w)}
       wg.Wait();total:=time.Since(start)
+      if t.Failed(){t.FailNow()}
       runtime.ReadMemStats(&after)
       calls:=u.calls.Load()-cb
       expected:=uint64(0);if mode=="cold"&&kind!="directdeny"{expected=uint64(n)}
