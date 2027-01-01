@@ -1,0 +1,92 @@
+name: Stable source typed dependency map
+on:
+  push:
+    branches: [audit/1.x-dependency-map]
+permissions:
+  contents: read
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: de56ba251a2b8d8204a74e96572d1a4b6afde589
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Static type resolution and dependency map (do not execute router code)
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "de56ba251a2b8d8204a74e96572d1a4b6afde589"
+          go mod download
+          go mod verify
+          cat >"$RUNNER_TEMP/vward-types-map.go" <<'GO'
+          package main
+          import (
+            "fmt"
+            "go/types"
+            "os"
+            "path/filepath"
+            "sort"
+            "strings"
+            "golang.org/x/tools/go/packages"
+          )
+          func group(p string) string {
+            if p=="main.go" {return "entrypoint"}
+            for _,x:=range []string{"ads"} {if strings.HasPrefix(p,x){return "ads"}}
+            for _,x:=range []string{"auto_","domains","route","catalog","ip_categories","ip_retirement","ip6_check"} {if strings.HasPrefix(p,x){return "routing"}}
+            for _,x:=range []string{"vpn","failover","server_selection","setup_country","service_"} {if strings.HasPrefix(p,x){return "vpn"}}
+            for _,x:=range []string{"network","native_capacity","tunnel_guard","runtime_security"} {if strings.HasPrefix(p,x){return "platform"}}
+            return "lifecycle"
+          }
+          type set map[string]bool
+          func add(m map[string]set,key,value string){if m[key]==nil{m[key]=set{}};m[key][value]=true}
+          func sorted(m set) []string {s:=make([]string,0,len(m));for x:=range m{s=append(s,x)};sort.Strings(s);return s}
+          func printMap(name string,m map[string]set) {keys:=set{};for k:=range m{keys[k]=true};for _,k:=range sorted(keys){fmt.Printf("%s %s count=%d %s\n",name,k,len(m[k]),strings.Join(sorted(m[k]),","))}}
+          func main(){
+            cwd,_:=os.Getwd()
+            cfg:=&packages.Config{Mode:packages.NeedName|packages.NeedFiles|packages.NeedCompiledGoFiles|packages.NeedImports|packages.NeedTypes|packages.NeedSyntax|packages.NeedTypesInfo|packages.NeedTypesSizes,Dir:cwd,Tests:true}
+            ps,e:=packages.Load(cfg,".");if e!=nil{panic(e)}
+            if packages.PrintErrors(ps)>0{panic("type resolution failed")}
+            var prod,test *packages.Package
+            for _,p:=range ps {
+              if p.PkgPath!="vward"||p.TypesInfo==nil{continue}
+              hasTests:=false
+              for _,f:=range p.CompiledGoFiles{if strings.HasSuffix(f,"_test.go"){hasTests=true}}
+              if hasTests{test=p}else{prod=p}
+            }
+            if prod==nil||test==nil{panic("both production and test package variants required")}
+            counts:=map[string]set{}; groups:=map[string]set{}; incoming:=map[string]set{}; outgoing:=map[string]set{}; testRefs:=map[string]set{}
+            files:=set{}
+            for _,f:=range prod.CompiledGoFiles {if filepath.Dir(f)==cwd{files[filepath.Base(f)]=true}}
+            fmt.Printf("PRODUCTION_FILES %d\n",len(files))
+            for id,obj:=range prod.TypesInfo.Uses {
+              if obj==nil||obj.Pkg()!=prod.Types||!obj.Pos().IsValid(){continue}
+              fromp:=prod.Fset.Position(id.Pos()).Filename; top:=prod.Fset.Position(obj.Pos()).Filename
+              if filepath.Dir(fromp)!=cwd||filepath.Dir(top)!=cwd||fromp==top{continue}
+              from,to:=filepath.Base(fromp),filepath.Base(top)
+              if !files[from]||!files[to]{continue}
+              kind:=fmt.Sprintf("%T",obj);kind=strings.TrimPrefix(kind,"*types.")
+              if f,ok:=obj.(*types.Func);ok{if sig,ok:=f.Type().(*types.Signature);ok&&sig.Recv()!=nil{kind="method"}}
+              item:=to+":"+kind+":"+obj.Name()
+              add(outgoing,from,item);add(incoming,to,from+":"+kind+":"+obj.Name())
+              add(counts,from+" -> "+to,kind+":"+obj.Name())
+              if group(from)!=group(to){add(groups,group(from)+" -> "+group(to),from+":"+item)}
+            }
+            for id,obj:=range test.TypesInfo.Uses {
+              if obj==nil||obj.Pkg()!=test.Types||!obj.Pos().IsValid(){continue}
+              a:=test.Fset.Position(id.Pos()).Filename;b:=test.Fset.Position(obj.Pos()).Filename
+              if filepath.Dir(a)!=cwd||filepath.Dir(b)!=cwd||!strings.HasSuffix(a,"_test.go")||strings.HasSuffix(b,"_test.go"){continue}
+              add(testRefs,filepath.Base(b),filepath.Base(a)+":"+obj.Name())
+            }
+            for _,f:=range sorted(files){fmt.Printf("FILE %s typed_out=%d typed_in=%d tests=%d\n",f,len(outgoing[f]),len(incoming[f]),len(testRefs[f]))}
+            printMap("GROUP",groups);printMap("FILE_EDGE",counts)
+          }
+          GO
+          go run "$RUNNER_TEMP/vward-types-map.go"
