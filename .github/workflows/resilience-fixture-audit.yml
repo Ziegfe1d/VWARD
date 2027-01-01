@@ -1,0 +1,24 @@
+name: Bounded resilience fixture audit
+on:
+  push:
+    branches: ['lab/vward-resilience-audit']
+permissions:
+  contents: read
+jobs:
+  fixture-resilience:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify modules
+        run: go mod verify
+      - name: Synthetic interrupted transaction and rollback
+        run: go test -timeout 120s -v -count=2 -run '^(TestRound2ActualProcessCrash|TestRound2FaultMatrix|TestRound2RepeatedCatalogNoVPN|TestRound2HealthyNoChangeAllCategories)$' .
+      - name: Synthetic lifecycle and retained config
+        run: go test -timeout 120s -v -count=3 -run '^(TestADSInstallFreshOwnershipPreflight|TestADSInstallPreflightEngine|TestADSRemovalRequiresOwnership|TestADSSaveBoundary|TestMigrationRepeatMatrix|TestComponentSelectionPreservesUnknownConfig|TestCountryPersistenceDoesNotReinstallRemovedComponent|TestReinstallArchiveRecovery)$' .
+      - name: Local loopback resolver and port conflict
+        run: go test -timeout 120s -v -count=3 -run '^(TestADSProxyLocal|TestADSRouterOnly|TestADSRequestedVendorLocalDNS|TestADSRequestedVendorPortConflict|TestADSDoHSingleAttempt)$' .
