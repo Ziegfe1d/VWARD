@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VWARD · LAB</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/panel.js" defer></script>
+</head>
+<body>
+  <header class="titlebar">
+    <div><strong>VWARD</strong> <span class="badge">LAB</span></div>
+    <button id="theme" type="button" aria-label="Переключить тему" hidden>Тема</button>
+    <div class="scope">Синтетические данные · Только чтение</div>
+  </header>
+  <nav aria-label="Разделы панели">
+    <a href="#overview">Обзор</a><a href="#vpn">VPN</a><a href="#routes">Маршруты</a><a href="#ads">ADS/DNS</a><a href="#system">Система/Журнал</a>
+  </nav>
+  <main>
+    <section id="overview" aria-labelledby="overview-title">
+      <h2 id="overview-title">Обзор</h2>
+      <dl>{{range .Overview}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>
+      <p class="hint">Подсказка: показаны только предоставленные синтетические наблюдения.</p>
+    </section>
+    <section id="vpn" aria-labelledby="vpn-title">
+      <h2 id="vpn-title">VPN</h2>
+      <dl>{{range .VPN}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>
+      <p>Фактический путь клиента не измерен.</p>
+    </section>
+    <section id="routes" aria-labelledby="routes-title">
+      <h2 id="routes-title">Маршруты</h2>
+      <dl>{{range .Routes}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>
+      <p>Изменения не применялись. Число собственных маршрутов не отражает сторонние маршруты.</p>
+    </section>
+    <section id="ads" aria-labelledby="ads-title">
+      <h2 id="ads-title">ADS/DNS</h2>
+      <dl>{{range .ADS}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>
+    </section>
+    <section id="system" aria-labelledby="system-title">
+      <h2 id="system-title">Система/Журнал</h2>
+      <dl>{{range .System}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>
+      <h3>Синтетическая сводка событий</h3>
+      {{if .EventKnown}}<dl>{{range .Events}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>{{else}}<p>Сводка событий: неизвестно</p>{{end}}
+      <p>Необработанные журналы не читаются. Считаются предоставленные записи, а не уникальные реальные события.</p>
+    </section>
+  </main>
+</body>
+</html>
