@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -175,7 +174,7 @@ func TestLayoutAuthorityFixtureRefusesAmbiguity(t *testing.T) {
 }
 
 func TestLayoutAuthorityPrewriteDriftFixture(t *testing.T) {
-	for _, variant := range []string{"unchanged", "identical-home-replacement", "identical-artifact-replacement", "mtime", "mode", "native", "guard", "manifest-identity"} {
+	for _, variant := range []string{"unchanged", "identical-home-replacement", "identical-artifact-replacement", "identical-directory-files", "mtime", "mode", "native", "guard", "manifest-identity"} {
 		t.Run(variant, func(t *testing.T) {
 			f := makeLayoutAuthorityFixture(t, "legacy")
 			a, err := f.observe()
@@ -206,6 +205,20 @@ func TestLayoutAuthorityPrewriteDriftFixture(t *testing.T) {
 				replace(filepath.Join(f.input.Paths.Legacy.Home, "config.json"))
 			case "identical-artifact-replacement":
 				replace(filepath.Join(f.input.ArtifactRoot, "vward"))
+			case "identical-directory-files":
+				old := filepath.Join(f.input.Paths.Legacy.Home, "ads")
+				saved := filepath.Join(f.f.root, "old-directory")
+				if err := os.Rename(old, saved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(old, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"custom.rules", "enabled"} {
+					if err := os.Rename(filepath.Join(saved, name), filepath.Join(old, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "mtime":
 				p := filepath.Join(f.input.Paths.Legacy.Home, "config.json")
 				st, err := os.Stat(p)
@@ -256,23 +269,29 @@ func TestLayoutAuthorityGuardChangesDuringRead(t *testing.T) {
 	assertLayoutUnchanged(t, f.f.root, before)
 }
 
-type layoutAuthorityManifest struct {
-	Version, PackageID, Source, Mode string
-	Files                            map[string]layoutFileEvidence
+func TestLayoutAuthorityFixtureComponentModes(t *testing.T) {
+	for _, mode := range []string{"vpn", "ads"} {
+		t.Run(mode, func(t *testing.T) {
+			f := makeLayoutAuthorityFixture(t, "legacy")
+			f.input.Manifest.Mode = mode
+			if mode == "ads" {
+				delete(f.input.Manifest.Files, "artifact/xray")
+				if err := os.Remove(filepath.Join(f.input.ArtifactRoot, "xray")); err != nil {
+					t.Fatal(err)
+				}
+				body := []byte("-\n")
+				if err := os.WriteFile(filepath.Join(f.input.Paths.Legacy.Home, "install-owned"), body, 0600); err != nil {
+					t.Fatal(err)
+				}
+				e := layoutFileEvidence{SHA: fmt.Sprintf("%x", sha256.Sum256(body)), Mode: 0600, Size: int64(len(body))}
+				f.input.Inventory.Files["home/install-owned"] = e
+				f.input.Receipt.Files["home/install-owned"] = e
+			}
+			before := layoutFixtureSnapshot(t, f.f.root)
+			if got, err := f.observe(); err != nil || got.Plan.Mode != "migrate" {
+				t.Fatal("confirmed synthetic component mode denied")
+			}
+			assertLayoutUnchanged(t, f.f.root, before)
+		})
+	}
 }
-type layoutAuthorityInputs struct {
-	Paths              reinstallLayoutPaths
-	ArtifactRoot       string
-	Manifest           layoutAuthorityManifest
-	Inventory, Receipt layoutPlanEvidence
-}
-type layoutAuthorityGuard struct {
-	LockConfirmed, LifecycleClear, ComponentsConfirmed bool
-}
-type layoutAuthoritySnapshot struct{ Plan layoutPlan }
-
-// RED only.
-func prepareLayoutAuthority(layoutAuthorityInputs, func() (layoutAuthorityGuard, error), func() (string, error)) (layoutAuthoritySnapshot, error) {
-	return layoutAuthoritySnapshot{}, errors.New("authority fixture producer not implemented")
-}
-func sameLayoutAuthority(layoutAuthoritySnapshot, layoutAuthoritySnapshot) bool { return false }

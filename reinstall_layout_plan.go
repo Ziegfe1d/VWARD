@@ -55,6 +55,10 @@ type layoutPlan struct {
 }
 
 func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fingerprint func() (string, error)) (layoutPlan, error) {
+	return inspectReinstallLayoutObserved(p, proof, fingerprint, nil)
+}
+
+func inspectReinstallLayoutObserved(p reinstallLayoutPaths, proof layoutPlanEvidence, fingerprint func() (string, error), observe func(string, string, os.FileInfo)) (layoutPlan, error) {
 	hold := func() (layoutPlan, error) {
 		return layoutPlan{}, errors.New("расположение VWARD не подтверждено; изменения не выполнялись")
 	}
@@ -131,12 +135,17 @@ func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fi
 	// hashing. A bad later area cannot cause reads of earlier valid files.
 	checked := make(map[string]bool, len(proof.Files))
 	entries := 0
-	homeArea, err := preflightLayoutArea("home", home, homeInfo, proof.Files, allowedDirs, checked, &entries)
+	var homeObserve, shareObserve func(string, os.FileInfo)
+	if observe != nil {
+		homeObserve = func(rel string, info os.FileInfo) { observe("home", rel, info) }
+		shareObserve = func(rel string, info os.FileInfo) { observe("share", rel, info) }
+	}
+	homeArea, err := preflightLayoutAreaObserved("home", home, homeInfo, proof.Files, allowedDirs, checked, &entries, homeObserve)
 	if err != nil {
 		return hold()
 	}
 	defer homeArea.root.Close()
-	shareArea, err := preflightLayoutArea("share", share, shareInfo, proof.Files, allowedDirs, checked, &entries)
+	shareArea, err := preflightLayoutAreaObserved("share", share, shareInfo, proof.Files, allowedDirs, checked, &entries, shareObserve)
 	if err != nil {
 		return hold()
 	}
@@ -158,6 +167,14 @@ func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fi
 	native, err := fingerprint()
 	if err != nil || native != proof.Native {
 		return hold()
+	}
+	if observe != nil {
+		for _, f := range homeArea.files {
+			observe("home", f.rel, f.info)
+		}
+		for _, f := range shareArea.files {
+			observe("share", f.rel, f.info)
+		}
 	}
 	if active == "canonical" {
 		return layoutPlan{Mode: "noop"}, nil
@@ -242,6 +259,10 @@ type layoutAreaInspection struct {
 // small batches rather than loading an arbitrary directory into memory.
 // Neither area hashes file contents until both metadata passes succeed.
 func preflightLayoutArea(area, path string, start os.FileInfo, evidence map[string]layoutFileEvidence, allowedDirs, checked map[string]bool, entries *int) (*layoutAreaInspection, error) {
+	return preflightLayoutAreaObserved(area, path, start, evidence, allowedDirs, checked, entries, nil)
+}
+
+func preflightLayoutAreaObserved(area, path string, start os.FileInfo, evidence map[string]layoutFileEvidence, allowedDirs, checked map[string]bool, entries *int, observeDir func(string, os.FileInfo)) (*layoutAreaInspection, error) {
 	bad := errors.New("unconfirmed layout area")
 	root, err := os.OpenRoot(path)
 	if err != nil {
@@ -330,6 +351,9 @@ func preflightLayoutArea(area, path string, start os.FileInfo, evidence map[stri
 		atPath, err := root.Lstat(rel)
 		if err != nil || !layoutPrivateDir(atPath) || !os.SameFile(end, atPath) || !end.ModTime().Equal(atPath.ModTime()) {
 			return bad
+		}
+		if observeDir != nil {
+			observeDir(rel, atPath)
 		}
 		return nil
 	}
