@@ -30,9 +30,26 @@ jobs:
           go version
           go mod download
           go mod verify
-      - name: ADS synthetic regression and historical gate status
+      - name: ADS synthetic regression
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
-        run: go test . -run '^(TestADSRequestedVendorSyntheticRules|TestADSRequestedVendorPinnedRules)$' -count=1 -v
+        run: go test . -run '^TestADSRequestedVendorSyntheticRules$' -count=1 -v
+      - name: ADS historical pinned Normal integration
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          fixture="$dir/normal.txt"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 60 --max-filesize 16777216 \
+            --output "$fixture" \
+            'https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/multi-onlydomains.txt'
+          test "$(wc -c < "$fixture")" -le 16777216
+          printf '%s  %s\n' '8bb461808b98ba4b375adb20d14e52792301766b0e29b7fc1bd96ab8294cca7d' "$fixture" | sha256sum -c -
+          VWARD_ADS_HISTORIC_NORMAL_FIXTURE="$fixture" go test . -run '^TestADSRequestedVendorPinnedRules$' -count=1 -v
+          VWARD_ADS_HISTORIC_NORMAL_FIXTURE="$fixture" go test -race . -run '^TestADSRequestedVendorPinnedRules$' -count=1 -v
       - name: Ordinary tests
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: go test ./...
