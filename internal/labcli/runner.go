@@ -124,7 +124,7 @@ func diagnosticData() ([]byte, error) {
 		AsOf: 1000, Version: diagnostic.Version{Known: true, Major: 2},
 		Mode: diagnostic.ModeVPN, Model: diagnostic.ModelUnknown, Arch: diagnostic.ArchUnknown,
 		VPNBackend: diagnostic.Observation{Value: diagnostic.Unknown, Reason: diagnostic.Unavailable},
-		TunnelIPv4ConflictFree: diagnostic.Observation{Value: diagnostic.Positive, Reason: diagnostic.Observed, At: 699},
+		TunnelIPv4ConflictFree: fixtureTunnelObservation(nativeFixtureRaw, true, 1000, 699),
 		DomainPending: diagnostic.Observation{Value: diagnostic.Disabled, Reason: diagnostic.DisabledReason, At: 1000},
 		IPPending: diagnostic.Observation{Value: diagnostic.Unknown, Reason: diagnostic.Timeout},
 		DomainGroupCount: diagnostic.Metric{Known: true, At: 1000, Count: 0},

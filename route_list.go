@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"vward/internal/nativeobserve"
 )
 
 const nativeListLimit = 300
@@ -206,14 +208,7 @@ func parseNativeLists(raw string) (map[string]*fqdnList, error) {
 
 // Recognize the documented interface or gateway [+ interface] form and
 // auto/reject options. Unknown fields (e.g. disabled metadata) fail closed.
-func knownNativeInterface(name string) bool {
-	for _, part := range strings.Split(name, "/") {
-		if !safeGroup(part) {
-			return false
-		}
-	}
-	return true
-}
+func knownNativeInterface(name string) bool { return nativeobserve.KnownNativeInterface(name) }
 func knownRouteArgs(f []string) bool {
 	if len(f) == 0 {
 		return false

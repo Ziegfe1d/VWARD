@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"vward/internal/nativeobserve"
 )
 
 type routeSnapshot struct {
@@ -83,17 +85,7 @@ func eligible(r routeSnapshot, d, auto, tun string) bool {
 	}
 	return true
 }
-func safeGroup(g string) bool {
-	if len(g) == 0 || len(g) > 64 {
-		return false
-	}
-	for _, c := range g {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
-			return false
-		}
-	}
-	return true
-}
+func safeGroup(g string) bool { return nativeobserve.SafeGroup(g) }
 
 // A generous capture limit, separate from the firmware's configuration
 // capacity. Never accept a truncated native response as authoritative.
