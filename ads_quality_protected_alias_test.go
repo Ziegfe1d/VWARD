@@ -1,0 +1,58 @@
+package main
+
+import (
+ "bufio"
+ "fmt"
+ "os"
+ "strings"
+ "testing"
+ "github.com/miekg/dns"
+ "vward/internal/dnsfilter"
+)
+
+func qualityAliasReply(t *testing.T, name,target string) *dns.Msg {
+ t.Helper()
+ q:=new(dns.Msg).SetQuestion(dns.Fqdn(name),dns.TypeA)
+ r:=new(dns.Msg).SetReply(q)
+ rr,e:=dns.NewRR(fmt.Sprintf("%s 60 IN CNAME %s",dns.Fqdn(name),dns.Fqdn(target)))
+ if e!=nil {t.Fatal(e)}
+ r.Answer=[]dns.RR{rr}
+ return r
+}
+
+// Observation, not an asserted production contract: compare a direct
+// protected query with the same target reached through an ordinary alias.
+func TestADSQualityAuditProtectedAliasObservation(t *testing.T) {
+ base,e:=dnsfilter.Parse(strings.NewReader("block suffix googleapis.com\nblock exact clientmetrics-pa.googleapis.com\nblock exact ads.lab.invalid\n"));if e!=nil {t.Fatal(e)}
+ for _,target:=range []string{"play.googleapis.com","clientmetrics-pa.googleapis.com","ads.lab.invalid","ordinary.lab.invalid"} {
+  const name="ordinary-alias.lab.invalid"
+  direct:=adsBlockedWithCustom(base,nil,nil,target,nil)
+  alias:=adsBlockedWithCustom(base,nil,nil,name,qualityAliasReply(t,name,target))
+  t.Logf("AUDIT_PROTECTED_ALIAS synthetic_target=%s protected=%t direct_block=%t alias_block=%t",target,adsProtected(target),direct,alias)
+ }
+}
+
+func TestADSQualityAuditProtectedAliasPinnedObservation(t *testing.T) {
+ path:=os.Getenv("VWARD_ADS_BENCH_FIXTURE");if path=="" {t.Skip("pinned fixture opt-in")}
+ base,n,e:=adsLoadPinned(path,adsBase);if e!=nil {t.Fatal(e)}
+ removed:=base.ExcludeZone("hihonor.com","honor.com")
+ f,e:=os.Open(path);if e!=nil {t.Fatal(e)};defer f.Close()
+ seen:=map[string]bool{}
+ checked,protectedNonTelemetry,mismatch:=0,0,0
+ scanner:=bufio.NewScanner(f)
+ for scanner.Scan() {
+  d:=dnsfilter.NormalizeName(strings.TrimSpace(scanner.Text()))
+  if d=="" || strings.HasPrefix(d,"#") || seen[d] {continue}
+  seen[d]=true
+  if !adsProtected(d) || adsKnownTelemetry(d) {continue}
+  protectedNonTelemetry++
+  const origin="ordinary-alias.lab.invalid"
+  direct:=adsBlockedWithCustom(base,nil,nil,d,nil)
+  alias:=adsBlockedWithCustom(base,nil,nil,origin,qualityAliasReply(t,origin,d))
+  checked++
+  if !direct&&alias {mismatch++;if mismatch<=10 {t.Logf("AUDIT_PINNED_PROTECTED_TARGET %s direct=allow alias=block",d)}}
+ }
+ if e=scanner.Err();e!=nil {t.Fatal(e)}
+ t.Logf("AUDIT_PINNED_PROTECTED_ALIAS entries=%d vendor_removed=%d protected_nontelemetry_entries=%d checked=%d direct_allow_alias_block=%d",n,removed,protectedNonTelemetry,checked,mismatch)
+ // Count of potential mismatches, not actual observed aliases or device failures.
+}
