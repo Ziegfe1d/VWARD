@@ -1,10 +1,10 @@
-![VWARD — VPN, маршрутизация и DNS-фильтрация для Keenetic](docs/assets/vward-banner.svg)
+![VWARD — VLESS (Xray), маршрутизация по доменам и IPv4, DNS-блокировка рекламы для Keenetic](docs/assets/vward-banner.svg)
 
 [![Stable 1.0.27](https://img.shields.io/badge/Stable-1.0.27-2D8A62?style=flat-square)](docs/INSTALL-CURRENT.md) [![Keenetic](https://img.shields.io/badge/Platform-Keenetic-1677B9?style=flat-square)](docs/COMPATIBILITY.md) [![Go](https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod) [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-46637A?style=flat-square)](LICENSE)
 
 **Ваша сеть. Ваши правила.**
 
-VWARD — модульное решение на Go для управления VPN, маршрутизацией и DNS-фильтрацией на роутерах Keenetic и Netcraze с Entware. Настройте правила для всей домашней сети: выбирайте, какие сервисы подключаются через VPN, а какие напрямую, и управляйте DNS-фильтрацией для разных устройств.
+VWARD — модульная программа на Go для роутеров Keenetic и Netcraze с Entware: **VPN-подключения по протоколу VLESS (Xray), маршрутизация по доменным именам и IPv4-адресам, DNS-блокировка рекламных и отслеживающих доменов.** Настраивайте выборочную маршрутизацию сервисов через VPN или напрямую и DNS-фильтрацию для разных типов устройств.
 
 **VPN и ADS работают независимо:** установите только VPN, только DNS-блокировку рекламы или оба компонента.
 
