@@ -743,7 +743,7 @@ func setup(mode string) error {
 	fmt.Println("Конфигурация сохранена. Для запуска: vward start")
 	return nil
 }
-func main() {
+func legacyMain() {
 	if len(os.Args) < 2 || os.Args[1] == "help" {
 		fmt.Println("VWARD " + version + ": setup | components | info | start | stop | status | countries | country FI | servers [FI] | server НОМЕР@РЕВИЗИЯ | next | health-services | domains | ip status/sync/release/ipv6-check | ads | tunnel check | uninstall | restore | version")
 		return
