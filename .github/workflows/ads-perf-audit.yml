@@ -1,7 +1,7 @@
-name: ADS loopback performance audit
+name: ADS compact policy performance recheck
 on:
   push:
-    branches: [lab/ads-perf-audit]
+    branches: [lab/ads-perf-recheck-128]
 permissions:
   contents: read
 jobs:
@@ -20,8 +20,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          ref: edb589c702ba645bcc1b7962debee60353ed61f6
-          path: baseline
+          ref: fb3454ff1e1701a0f696181ddf58e3f9090548f7
+          path: control
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version-file: candidate/go.mod
@@ -32,16 +32,18 @@ jobs:
           go version
           uname -m
           grep -m1 'model name' /proc/cpuinfo
-          git -C baseline rev-parse HEAD
+          git -C control rev-parse HEAD
           git -C candidate rev-parse HEAD
-          cp candidate/ads_perf_audit_test.go baseline/
-          for d in baseline candidate; do
-            (cd "$d"; go mod download; go mod verify; go test -c -o "$RUNNER_TEMP/$d.test" .)
+          cp candidate/ads_perf_audit_test.go control/
+          cp candidate/internal/dnsfilter/compact_base_recheck_test.go control/internal/dnsfilter/
+          for d in control candidate; do
+            (cd "$d"; go mod download; go mod verify; go test -c -o "$RUNNER_TEMP/$d.test" .; go test -c -o "$RUNNER_TEMP/$d.rules.test" ./internal/dnsfilter)
           done
       - name: ABBA same-host tests, separate processes
         run: |
           set -eu
-          for variant in baseline candidate candidate baseline; do
+          for variant in control candidate candidate control; do
             echo "VARIANT=$variant"
+            "$RUNNER_TEMP/$variant.rules.test" -test.run '^TestCompactBase' -test.v -test.timeout=2m
             PERF_VARIANT=$variant /usr/bin/time -v "$RUNNER_TEMP/$variant.test" -test.run '^TestADSPerfAudit$' -test.v -test.timeout=5m
           done
