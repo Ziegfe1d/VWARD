@@ -170,3 +170,37 @@ jobs:
               echo "ELF evidence unavailable: readelf not installed"
             fi
           done
+      - name: Console and config transfer targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test ./internal/configtransfer ./internal/console -count=10 -v
+          go test -race ./internal/configtransfer ./internal/console -count=1 -v
+          go vet ./internal/configtransfer ./internal/console
+          go test ./internal/configtransfer ./internal/console -run '^$' -bench . -benchmem
+      - name: Cross-compile console and config transfer test binaries (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          for pkg in configtransfer console; do
+            GOARCH=mipsle GOMIPS=softfloat go test -c -trimpath -o "$dir/$pkg-mipsle.test" "./internal/$pkg"
+            GOARCH=mips GOMIPS=softfloat go test -c -trimpath -o "$dir/$pkg-mipsbe.test" "./internal/$pkg"
+            GOARCH=arm64 GOARM64=v8.0 go test -c -trimpath -o "$dir/$pkg-arm64.test" "./internal/$pkg"
+            for target in mipsle mipsbe arm64; do
+              bin="$dir/$pkg-$target.test"
+              test -s "$bin"
+              (cd "$dir" && sha256sum "$pkg-$target.test")
+              if command -v readelf >/dev/null 2>&1; then
+                echo "ELF evidence: $pkg $target"
+                readelf -h "$bin"
+                case "$target" in mipsle|mipsbe) readelf -A "$bin" ;; esac
+              else
+                echo "ELF evidence unavailable: readelf not installed"
+              fi
+            done
+          done
