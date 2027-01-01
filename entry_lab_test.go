@@ -12,7 +12,7 @@ import (
 
 func TestLabRootCommandParity(t *testing.T) {
 	commands := [][]string{nil, {"help"}, {"--help"}, {"version"}, {"--version"}, {"info"}, {"diagnostic"},
-		{"logs", "summary"}, {"tunnel", "inventory"}, {"config", "preview"}}
+		{"logs", "summary"}, {"tunnel", "inventory"}, {"config", "preview"}, {"panel", "preview"}}
 	for _, args := range commands {
 		var got, gotErr, want, wantErr bytes.Buffer
 		code := runLabEntry(args, &got, &gotErr)
@@ -24,6 +24,10 @@ func TestLabRootCommandParity(t *testing.T) {
 		if strings.HasPrefix(got.String(), "{") {
 			if !strings.HasPrefix(got.String(), `{"version":"2.0.0","channel":"LAB","scope":"synthetic","release":false,"data":`) {
 				t.Fatal("tagged root missing synthetic scope")
+			}
+		} else if len(args)==2 && args[0]=="panel" && args[1]=="preview" {
+			if !strings.HasPrefix(got.String(),"<!doctype html>") || !strings.Contains(got.String(),"Синтетические данные") || !strings.Contains(got.String(),"LAB") {
+				t.Fatal("tagged root missing offline LAB marker")
 			}
 		} else if !strings.HasPrefix(got.String(), "VWARD 2.0.0 | LAB | NOT RELEASE | synthetic-only\n") {
 			t.Fatal("tagged root missing LAB marker")

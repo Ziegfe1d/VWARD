@@ -277,12 +277,26 @@ jobs:
           smoke logs-summary logs summary
           smoke tunnel-inventory tunnel inventory
           smoke config-preview config preview
+          smoke panel-preview panel preview
           printf '%s\n' 'VWARD 2.0.0 | LAB | NOT RELEASE | synthetic-only' >expected-version
           cmp expected-version version.out
           cmp version.out version-alias.out
           cmp no-args.out help.out
           cmp help.out help-alias.out
           grep -Fxq 'No actual router state is read or changed.' help.out
+          grep -Fxq '  panel preview' help.out
+          printf '%s  %s\n' \
+            'c972d4ced92e2148f00866cd870d5ca090d5833e99b94ac8544308adffb57807' version.out \
+            '96b45d33c184d211bc93ea6cc69d2fb3025e018c44ded7b25ba8e157e6475763' info.out \
+            '26b171ba5e17ae9f37ec8fe5752a55fa81daf389bee135351b44699a5f86c1e7' diagnostic.out \
+            '60e058775a417dc524ad9503fedba2b01a83342ea914ba997f14898877e3a9c3' logs-summary.out \
+            'ce7a149b3e511d69096caa164eb17f46394245b667b2c85294467c04358c2666' tunnel-inventory.out \
+            'e3ebb7bc5cb89a8d52ea30f515969096f4e83a2b2692270cc7750ab8205d111a' config-preview.out | sha256sum -c -
+          for marker in '<!doctype html>' 'LAB' 'Синтетические данные' 'Только чтение' '<style>' 'Неизвестно (данные устарели)' 'Не установлено' 'Сводка событий: неизвестно'; do
+            grep -Fq "$marker" panel-preview.out
+          done
+          if grep -Eq '<script|<button|<form|src=|href="/|https?://' panel-preview.out; then exit 1; fi
+          echo 'Offline synthetic panel content PASS (not browser rendering)'
           for label in info diagnostic logs-summary tunnel-inventory config-preview; do
             grep -Fq '{"version":"2.0.0","channel":"LAB","scope":"synthetic","release":false,"data":' "$label.out"
           done
@@ -427,4 +441,37 @@ jobs:
                 echo "ELF evidence unavailable: readelf not installed"
               fi
             done
+          done
+      - name: Integrated shared report and panel targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test ./internal/labreport -count=10 -v
+          go test -race ./internal/labreport -count=1 -v
+          go test ./internal/labcli ./internal/console -run '^TestIntegrated' -count=10 -v
+          go test -race ./internal/labcli ./internal/console -run '^TestIntegrated' -count=1 -v
+          go vet ./internal/labreport ./internal/labcli ./internal/console
+      - name: Cross-compile shared labreport test binaries (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          GOARCH=mipsle GOMIPS=softfloat go test -c -trimpath -o "$dir/labreport-mipsle.test" ./internal/labreport
+          GOARCH=mips GOMIPS=softfloat go test -c -trimpath -o "$dir/labreport-mipsbe.test" ./internal/labreport
+          GOARCH=arm64 GOARM64=v8.0 go test -c -trimpath -o "$dir/labreport-arm64.test" ./internal/labreport
+          for target in mipsle mipsbe arm64; do
+            bin="$dir/labreport-$target.test"
+            test -s "$bin"
+            (cd "$dir" && sha256sum "labreport-$target.test")
+            if command -v readelf >/dev/null 2>&1; then
+              echo "ELF evidence: labreport $target"
+              readelf -h "$bin"
+              case "$target" in mipsle|mipsbe) readelf -A "$bin" ;; esac
+            else
+              echo "ELF evidence unavailable: readelf not installed"
+            fi
           done

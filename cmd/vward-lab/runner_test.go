@@ -270,7 +270,7 @@ type fullErrorWriter struct{}
 func (fullErrorWriter) Write(p []byte) (int, error) { return len(p), errors.New("synthetic writer failure marker") }
 
 func TestCLIWriterFailure(t *testing.T) {
-	for _, args := range [][]string{{"version"}, {"diagnostic"}, {"help"}} {
+	for _, args := range [][]string{{"version"}, {"diagnostic"}, {"help"}, {"panel", "preview"}} {
 		for _, kind := range []string{"short", "error", "full-error", "nil"} {
 			var stderr bytes.Buffer
 			var code int
