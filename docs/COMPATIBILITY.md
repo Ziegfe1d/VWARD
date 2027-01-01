@@ -1,0 +1,70 @@
+# Совместимость VWARD 1.0.27
+
+Сравните **точный индекс модели (KN-/NC-)**, версию ОС и объём памяти. Название модели может различаться в разных странах. Найти индекс и прошивку можно в [веб-интерфейсе](http://192.168.1.1) → «Статус → Системный монитор».
+
+## Версия KeeneticOS / NDMS
+
+| Версия ОС | Статус |
+| --- | --- |
+| 5.2.2 | Подтверждена на Viva KN-1913: обновление, VPN и DNS-профили. |
+| 5.0–5.1 и остальные 5.x | Технические предпосылки есть; точная совместимость VWARD не подтверждена, необходима проверка. |
+| 4.x и младше | Полный комплект не поддерживается: нужная штатная DNS-маршрутизация введена в 5.0. Отдельная работа ADS на старых версиях не подтверждена. |
+
+[Описание штатных DNS-маршрутов от производителя](https://support.netcraze.ru/viva/nc-1913/ru/51150-dns-based-routes.html).
+
+## Модели с Entware на USB
+
+Зелёный статус относится только к физически проверенной конфигурации. Остальные модели в таблице имеют официальную инструкцию Entware и подходящую архитектуру, но ещё не прошли физическую приёмку VWARD.
+
+| Модель | ОЗУ | Entware / пакет VWARD | Статус |
+| --- | ---: | --- | --- |
+| [Viva KN-1913 / Skipper](https://keenetic.com/en/keenetic-skipper) | 256 МБ | mipsel / mipsle-softfloat | 🟢 Проверено, OS 5.2.2 |
+| [Viva KN-1912](https://support.keenetic.com/skipper/kn-1912/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mipsel / mipsle-softfloat | 🟡 Требуется проверка |
+| [Viva NC-1913](https://support.netcraze.ru/viva/nc-1913/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | — | mipsel / mipsle-softfloat | 🟡 Требуется проверка |
+| [Hopper KN-3810](https://support.keenetic.com/hopper/kn-3810/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mipsel / mipsle-softfloat | 🟡 Требуется проверка |
+| [Ultra KN-1810 / Titan](https://support.keenetic.com/titan/kn-1810/en/20980-1--installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mipsel / mipsle-softfloat | 🟡 Требуется проверка |
+| [Giga KN-1011 / Hero](https://support.keenetic.com/hero/kn-1011/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | mipsel / mipsle-softfloat | 🟡 Требуется проверка |
+| [Giga SE KN-2410 / Hero DSL](https://support.keenetic.com/hero-dsl/kn-2410/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mips / mips-softfloat | 🟡 Требуется проверка |
+| [Ultra KN-1811 / Titan](https://support.keenetic.com/titan/kn-1811/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Peak KN-2710](https://support.keenetic.com/peak/kn-2710/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Hopper KN-3811](https://support.keenetic.com/hopper/kn-3811/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Hopper SE KN-3812](https://support.keenetic.com/hopper-se/kn-3812/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Giga KN-1012 / Hero](https://support.keenetic.com/hero/kn-1012/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Giga NC-1013 / KN-1013](https://support.netcraze.ru/giga/nc-1013/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ (KN-1013) | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Ultra NC-1812 / Titan KN-1812](https://support.netcraze.ru/ultra/nc-1812/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | 1 ГБ (KN-1812) | aarch64 / arm64 | 🟡 Требуется проверка |
+| [Viva KN-1910](https://support.keenetic.com/skipper/kn-1910/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | mipsel / mipsle-softfloat | 🟠 Полный комплект не рекомендуем до проверки |
+| [Extra KN-1711 / Carrier](https://support.keenetic.com/carrier/kn-1711/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | mipsel / mipsle-softfloat | 🟠 Полный комплект не рекомендуем до проверки |
+| [Extra KN-1713 / Carrier](https://support.keenetic.com/carrier/kn-1713/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | mipsel / mipsle-softfloat | 🟠 Ресурсные тесты, полный комплект не рекомендуем |
+
+Характеристики ОЗУ: [Viva 1912/1913](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-skipper%2Ckeenetic-skipper-kn-1912), [Hopper 3810/3811](https://keenetic.com/en/compare/routers?products=keenetic-hopper%2Ckeenetic-hopper-kn-3810), [Hopper SE](https://keenetic.com/en/keenetic-hopper-se), [Giga 1011/1013](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-hero%2Ckeenetic-hero-kn-1011), [Giga 1012](https://keenetic.com/en/keenetic-hero-kn-1012), [Giga SE 2410](https://files.docs.keenetic.net/Download/KN-2410/KN-2410-Hero_DSL-Datasheet-En.pdf), [Ultra 1810/1812](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-titan%2Ckeenetic-titan-kn-1810), [Ultra 1811/1812](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-titan%2Ckeenetic-titan-kn-1811), [Peak](https://blog.keenetic.ru/peak-kn-2710/), [Extra 1711/1713](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-carrier-kn-1713%2Ckeenetic-carrier-kn-1711), [Viva 1910/1913](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-skipper%2Ckeenetic-skipper-kn-1910).
+
+Если вашей модели нет в таблице, это не означает несовместимость: найдите официальную инструкцию Entware именно для своего индекса и выполните проверку ниже. Физическая работа VWARD пока не подтверждена.
+
+## Когда устройство не подходит
+
+- Start KN-1110, Lite KN-1310, Speedster KN-3013, Sprinter KN-3711: нет USB для стандартной установки.
+- 4G KN-1210/1211/1213, Extra KN-1714, Launcher KN-1221, Carrier KN-1721: USB предназначен для модемов, а не накопителей.
+- 64 МБ ОЗУ: полный комплект VWARD 1.0.27 не рекомендуется.
+- Встроенное хранилище Entware (UBIFS) вместо USB EXT4: VWARD на нём отдельно не проверен.
+
+[Официальные ограничения USB](https://support.netcraze.ru/giga/nc-1013/ru/18484-connecting-a-usb-drive.html) · [Start и Lite](https://blog.keenetic.ru/posovetuyte-nedorogoy-router/) · [Speedster](https://keenetic.com/en/compare/routers?products=keenetic-hero-dsl%2Ckeenetic-hero-4g%2Ckeenetic-speedster%2Ckeenetic-skipper) · [Sprinter](https://keenetic.com/en/compare/routers?all=1&products=keenetic-titan%2Ckeenetic-sprinter).
+
+## Проверка до установки VWARD
+
+1. Убедитесь, что на вашей модели доступен компонент «Поддержка открытых пакетов (OPKG)». Нужен рабочий Entware на USB-накопителе EXT4 и SSH.
+2. Рекомендуется не менее 256 МБ ОЗУ. Для установки оставьте минимум 128 МБ свободного места в `/opt` с запасом; установщик самостоятельно проверит точный объём для выбранного пакета. Это место на диске, а не ОЗУ.
+3. Если Entware уже установлен, в SSH выполните блок ниже. Он скачивает только закреплённый аппаратный детектор, проверяет его SHA-256, выводит сведения и удаляет временный файл. VWARD не устанавливается, настройки роутера не изменяются.
+
+```sh
+(
+  P=$(mktemp /tmp/vward-hw.XXXXXX) || exit 1
+  trap 'rm -f "$P"' EXIT
+  /opt/bin/wget -q --output-document="$P" https://raw.githubusercontent.com/Ziegfe1d/VWARD/edb589c702ba645bcc1b7962debee60353ed61f6/hardware-probe.sh &&
+  printf '%s  %s\n' 3248881d6f1e5551db28e06ff9f4f13bda2ceb929bc3ffed9ac8707c990f3a56 "$P" | sha256sum -c - &&
+  sh "$P" --summary
+)
+```
+
+`package_id` должен быть `mipsle-softfloat`, `mips-softfloat` или `arm64`. Детектор сверяет реальную архитектуру Entware/ELF и ядро, показывает модель, версию ОС, память, свободное место и файловую систему. Результат подтверждает подбор пакета, но не гарантирует работу VPN/ADS на конкретной прошивке. При ошибке не продолжайте установку.
+
+[Первая установка](BEGINNER.md) · [Установка и обновление 1.0.27](INSTALL-CURRENT.md) · [Диагностика](DIAGNOSTICS.md)
