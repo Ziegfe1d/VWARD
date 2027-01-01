@@ -47,8 +47,11 @@ esac
   (c.parent/'private-data').write_text('private-reserve')
   # User-only IoT rules belong to private retained ADS configuration.
   iot=c.parent/'ads/iot.rules'
+  selected=c.parent/'ads/selected-filter';selected_cache=c.parent/'ads/oisd-small.txt'
   if mode!='vpn':
    iot.parent.mkdir(exist_ok=True);iot.write_text('block exact telemetry.device.invalid\n');iot.chmod(0o600)
+   selected.write_text('oisd-small\n');selected.chmod(0o600)
+   selected_cache.write_text('synthetic-staged-list\n');selected_cache.chmod(0o600)
   archive=p/'archive';env.update(ARCHIVE=str(archive),FAIL=fail)
   if fail=='xray':xray.write_text('foreign')
   old={x.relative_to(opt):x.read_bytes() for x in opt.rglob('*') if x.is_file()};calls.write_text('')
@@ -65,6 +68,11 @@ esac
     saved_iot=archive/'previous/ads/iot.rules';assert saved_iot.read_text()=='block exact telemetry.device.invalid\n' and (saved_iot.stat().st_mode & 0o777)==0o600
     if choice=='restore':assert iot.read_bytes()==saved_iot.read_bytes() and (iot.stat().st_mode & 0o777)==0o600
     else:assert not iot.exists()
+    for active,expected in [(selected,'oisd-small\n'),(selected_cache,'synthetic-staged-list\n')]:
+     retained=archive/'previous/ads'/active.name
+     assert retained.read_text()==expected and (retained.stat().st_mode & 0o777)==0o600
+     if choice=='restore':assert active.read_bytes()==retained.read_bytes() and (active.stat().st_mode & 0o777)==0o600
+     else:assert not active.exists()
    assert c.read_text().strip()==new_mode and (c.parent/'install-owned').exists()
    assert not (c.parent/'retired').exists()
    assert sock.exists()==(new_mode!='ads' and (choice!='restore' or 'vpn' not in disabled)) and enabled.exists()==(new_mode!='vpn' and (choice!='restore' or 'ads' not in disabled))
