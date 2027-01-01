@@ -335,3 +335,47 @@ jobs:
       - name: Tagged LAB root entry parity
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: go test -tags vward_lab . -run '^TestLabRoot(CommandParity|RejectsOperationalCommands)$' -count=1 -v
+      - name: Tagged LAB root source and dependency inventory (read-only)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          go list -f 'DEFAULT root files={{join .GoFiles ","}} imports={{join .Imports ","}}' .
+          go list -tags vward_lab -f 'TAGGED root files={{join .GoFiles ","}} imports={{join .Imports ","}}' .
+          go list -tags vward_lab -deps -f 'DEP {{.ImportPath}} standard={{.Standard}} files={{join .GoFiles ","}} imports={{join .Imports ","}}' .
+      - name: Tagged LAB root targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test -tags vward_lab . -run '^TestLabRoot(CommandParity|RejectsOperationalCommands)$' -count=10 -v
+          go test -race -tags vward_lab . -run '^TestLabRoot(CommandParity|RejectsOperationalCommands)$' -count=1 -v
+          go vet -tags vward_lab .
+      - name: Compile tagged LAB root host and three ABI targets (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          GOARCH=amd64 go build -tags vward_lab -trimpath -o "$dir/vward-lab-root-amd64" .
+          GOARCH=mipsle GOMIPS=softfloat go build -tags vward_lab -trimpath -o "$dir/vward-lab-root-mipsle" .
+          GOARCH=mips GOMIPS=softfloat go build -tags vward_lab -trimpath -o "$dir/vward-lab-root-mipsbe" .
+          GOARCH=arm64 GOARM64=v8.0 go build -tags vward_lab -trimpath -o "$dir/vward-lab-root-arm64" .
+          GOARCH=mipsle GOMIPS=softfloat go test -tags vward_lab -c -trimpath -o "$dir/vward-lab-root-mipsle.test" .
+          GOARCH=mips GOMIPS=softfloat go test -tags vward_lab -c -trimpath -o "$dir/vward-lab-root-mipsbe.test" .
+          GOARCH=arm64 GOARM64=v8.0 go test -tags vward_lab -c -trimpath -o "$dir/vward-lab-root-arm64.test" .
+          for name in vward-lab-root-amd64 vward-lab-root-mipsle vward-lab-root-mipsbe vward-lab-root-arm64 vward-lab-root-mipsle.test vward-lab-root-mipsbe.test vward-lab-root-arm64.test; do
+            bin="$dir/$name"
+            test -s "$bin"
+            (cd "$dir" && sha256sum "$name")
+            if command -v readelf >/dev/null 2>&1; then
+              echo "ELF evidence: $name"
+              readelf -h "$bin"
+              case "$name" in *-mipsle*|*-mipsbe*) readelf -A "$bin" ;; esac
+            else
+              echo "ELF evidence unavailable: readelf not installed"
+            fi
+          done
