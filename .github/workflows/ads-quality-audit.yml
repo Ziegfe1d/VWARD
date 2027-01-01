@@ -17,11 +17,11 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Synthetic labelled matrix
-        run: go test -v -count=1 -run '^TestADSQualityAuditSyntheticMatrix$' .
+        run: go test -v -count=1 -run '^TestADSQualityAudit(SyntheticMatrix|ProtectedAliasObservation)$' .
       - name: Verify the exact pinned public source and existing profile checks
         if: always()
         run: |
           set -eu
           curl --proto '=https' --tlsv1.2 --fail --location --max-time 60 'https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/pro-onlydomains.txt' -o "$RUNNER_TEMP/pro.txt"
           printf '%s  %s\n' '58fb72665de1d168c376f692c3c7a4d3adca6c062849e74bf96da6a7b3fab754' "$RUNNER_TEMP/pro.txt" | sha256sum -c
-          VWARD_ADS_BENCH_FIXTURE="$RUNNER_TEMP/pro.txt" go test -v -count=1 -run '^TestADSPolicyGatePinnedProfiles$' .
+          VWARD_ADS_BENCH_FIXTURE="$RUNNER_TEMP/pro.txt" go test -v -count=1 -run '^Test(ADSPolicyGatePinnedProfiles|ADSQualityAuditProtectedAliasPinnedObservation)$' .
