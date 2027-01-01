@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"vward/internal/dnsfilter"
@@ -95,26 +99,86 @@ func TestADSRequestedVendorSamePortAmbiguous(t *testing.T) {
 		t.Fatal("ambiguous listener allowed")
 	}
 }
-func TestADSRequestedVendorPinnedRules(t *testing.T) {
-	b, n, e := adsLoad("../vward-ads-fixture/normal.txt", 260000, 10000)
+// Synthetic scale regression: use the same workload cardinality as the legacy
+// fixture, but do not claim these generated entries are the upstream snapshot.
+func TestADSRequestedVendorSyntheticRules(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "vendor-normal-synthetic.txt")
+	var rows strings.Builder
+	seed := []string{
+		"fixture-a.hihonor.com",
+		"fixture-b.hihonor.com",
+		"fixture-c.hihonor.com",
+		"fixture-d.hihonor.com",
+		"fixture-e.honor.com",
+		"fixture-f.honor.com",
+		"fixture-g.honor.com",
+		"acr0.samsungcloudsolution.com",
+		"aic.cdpbeacon.lgtvcommon.com",
+	}
+	for _, domain := range seed {
+		rows.WriteString(domain + "\n")
+	}
+	for i := 0; i < 196097-len(seed); i++ {
+		fmt.Fprintf(&rows, "fixture-%06d.example.invalid\n", i)
+	}
+	if e := os.WriteFile(path, []byte(rows.String()), 0600); e != nil {
+		t.Fatal(e)
+	}
+	b, n, e := adsLoad(path, 260000, 10000)
 	if e != nil {
 		t.Fatal(e)
 	}
+	checkADSRequestedVendorRules(t, home, b, n)
+	for _, domain := range seed[:7] {
+		if b.BlocksQuery(domain) {
+			t.Fatalf("excluded Honor entry still blocked: %s", domain)
+		}
+	}
+}
+
+// Historical integration gate: the old Normal snapshot is not the synthetic
+// workload. Keep its exact digest and all prior behavioral/count assertions.
+// The caller must separately obtain and authorize the fixed upstream bytes.
+func TestADSRequestedVendorPinnedRules(t *testing.T) {
+	const pinnedSHA256 = "8bb461808b98ba4b375adb20d14e52792301766b0e29b7fc1bd96ab8294cca7d"
+	path := os.Getenv("VWARD_ADS_HISTORIC_NORMAL_FIXTURE")
+	if path == "" {
+		t.Skip("BLOCKED: historical Normal integration fixture not supplied; synthetic regression is separate")
+	}
+	f, e := os.Open(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	h := sha256.New()
+	b, n, e := adsParseDomains(io.TeeReader(f, h), 260000, 10000)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got := fmt.Sprintf("%x", h.Sum(nil)); got != pinnedSHA256 {
+		t.Fatalf("historical Normal fixture SHA256 mismatch: got %s", got)
+	}
+	checkADSRequestedVendorRules(t, t.TempDir(), b, n)
+}
+
+func checkADSRequestedVendorRules(t *testing.T, home string, b *dnsfilter.Policy, n int) {
+	t.Helper()
 	if n != 196097 || b.ExcludeZone("hihonor.com", "honor.com") != 7 {
 		t.Fatal("wrong fixture")
 	}
 	s, _ := adsProfileByKind("samsung")
 	l, _ := adsProfileByKind("lg")
 	c, _ := adsProfileByKind("tcl")
-	sp, e := adsExtra(s, b)
+	sp, e := adsExtraAt(s, b, home)
 	if e != nil {
 		t.Fatal(e)
 	}
-	lp, e := adsExtra(l, b)
+	lp, e := adsExtraAt(l, b, home)
 	if e != nil {
 		t.Fatal(e)
 	}
-	cp, e := adsExtra(c, b)
+	cp, e := adsExtraAt(c, b, home)
 	if e != nil {
 		t.Fatal(e)
 	}

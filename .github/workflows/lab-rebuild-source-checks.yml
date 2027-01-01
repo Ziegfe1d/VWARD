@@ -30,6 +30,9 @@ jobs:
           go version
           go mod download
           go mod verify
+      - name: ADS synthetic regression and historical gate status
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test . -run '^(TestADSRequestedVendorSyntheticRules|TestADSRequestedVendorPinnedRules)$' -count=1 -v
       - name: Ordinary tests
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: go test ./...
