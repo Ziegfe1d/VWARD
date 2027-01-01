@@ -20,4 +20,4 @@ vward domains show Auto_Domains
 
 Отдельный `domains check` не существует. Для проверки используйте `list`, `show ID`, `pending`, а для конфликта туннеля — `vward tunnel check`.
 
-[Ручная настройка доменных списков](domain-edit.md).
+[Каталог доменов и IP](../catalog/README.md) · [Ручная настройка доменных списков](domain-edit.md).
