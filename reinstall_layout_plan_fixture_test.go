@@ -14,10 +14,10 @@ import (
 )
 
 type reinstallLayoutPaths struct {
-	Legacy, Canonical                reinstallPaths
-	LegacyShare, CanonicalShare      string
-	LegacyRuntime, CanonicalRuntime  string
-	LegacyLog, CanonicalLog          string
+	Legacy, Canonical               reinstallPaths
+	LegacyShare, CanonicalShare     string
+	LegacyRuntime, CanonicalRuntime string
+	LegacyLog, CanonicalLog         string
 }
 
 type layoutFileEvidence struct {
@@ -31,10 +31,10 @@ type layoutPlanEvidence struct {
 }
 
 type layoutPlan struct {
-	Mode                           string
-	HomeFrom, HomeTo               string
-	ShareFrom, ShareTo             string
-	ConfigFields                   []string
+	Mode               string
+	HomeFrom, HomeTo   string
+	ShareFrom, ShareTo string
+	ConfigFields       []string
 }
 
 func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fingerprint func() (string, error)) (layoutPlan, error) {
