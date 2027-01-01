@@ -55,21 +55,24 @@ ADS блокирует рекламные и отслеживающие доме
 
 ## Основные команды
 
+Нажмите на команду, чтобы открыть инструкцию: назначение, пример вывода и дальнейшие действия.
+
 | Назначение | Команда |
 | --- | --- |
-| Версия | `vward version` |
-| Состояние | `vward status` |
-| Информация о роутере | `vward info` |
-| Компоненты | `vward components` |
-| Страны | `vward countries` |
-| Серверы Германии | `vward servers DE` |
-| Выбор сервера | `vward server НОМЕР@РЕВИЗИЯ` |
-| Запуск / остановка VPN | `vward start` / `vward stop` |
-| Доменные списки | `vward domains list` |
-| IP-категории | `vward ip status` |
-| DNS-профили | `vward ads profile list` |
-| Проверка ADS | `vward ads test` |
-| Справка | `vward help` |
+| Версия | [`vward version`](docs/commands/version.md) |
+| Состояние | [`vward status`](docs/commands/status.md) |
+| Информация о роутере | [`vward info`](docs/commands/info.md) |
+| Компоненты | [`vward components`](docs/commands/components.md) |
+| Страны | [`vward countries`](docs/commands/countries.md) |
+| Список серверов | [`vward servers DE`](docs/commands/servers.md) |
+| Выбор сервера | [`vward server НОМЕР@РЕВИЗИЯ`](docs/commands/server.md) |
+| Запуск VPN | [`vward start`](docs/commands/start.md) |
+| Остановка VPN | [`vward stop`](docs/commands/stop.md) |
+| Доменные списки | [`vward domains list`](docs/commands/domains-list.md) |
+| IP-категории | [`vward ip status`](docs/commands/ip-status.md) |
+| DNS-профили | [`vward ads profile list`](docs/commands/ads-profile-list.md) |
+| Проверка ADS | [`vward ads test`](docs/commands/ads-test.md) |
+| Справка | [`vward help`](docs/commands/help.md) |
 
 Код страны и идентификатор сервера выбирайте из вывода программы. VPN-команды доступны при установленном VPN, ADS-команды — при установленном ADS. Смена сервера или остановка VPN могут прервать соединения.
 
