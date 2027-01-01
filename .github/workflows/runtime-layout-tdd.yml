@@ -28,3 +28,5 @@ jobs:
         run: go test . -run '^TestLayoutReceiptReaderBoundaries$' -count=1 -v
       - name: Verified file adapter fixture contract
         run: go test . -run '^(TestLayoutReceiptFileAdapter|TestLayoutVerifiedDescriptorMetadataDrift|TestLayoutReceiptRootIdentity)$' -count=1 -v
+      - name: Authority and pre-write drift fixture contract
+        run: go test . -run '^TestLayoutAuthority' -count=1 -v
