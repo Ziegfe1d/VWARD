@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -189,11 +188,4 @@ func TestLayoutReceiptRootIdentity(t *testing.T) {
 		t.Fatal("replaced root accepted")
 	}
 	assertLayoutUnchanged(t, base, before)
-}
-
-func readLayoutReceiptAt(string, string) (layoutPlanEvidence, error) {
-	return layoutPlanEvidence{}, errors.New("receipt adapter not implemented")
-}
-func withVerifiedLayoutFile(*os.Root, string, os.FileInfo, layoutFileEvidence, func(*os.File) error) error {
-	return errors.New("verified file helper not implemented")
 }

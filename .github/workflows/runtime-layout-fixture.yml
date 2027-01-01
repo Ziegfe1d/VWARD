@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 12
+          fetch-depth: 16
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -108,7 +108,14 @@ jobs:
           test -z "$(gofmt -l reinstall_layout_receipt.go reinstall_layout_receipt_reader_test.go reinstall_layout_receipt_fixture_test.go)"
           go test . -run '^TestLayoutReceiptReaderBoundaries$' -count=10 -v
           go test -race . -run '^TestLayoutReceiptReaderBoundaries$' -count=1 -v
-      - name: Compare four one-time synthetic inspection variants on isolated host
+      - name: Verified file adapter fixture contract
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          test -z "$(gofmt -l reinstall_layout_receipt_file.go reinstall_layout_receipt_file_test.go reinstall_layout_plan.go)"
+          go test . -run '^(TestLayoutReceiptFileAdapter|TestLayoutVerifiedDescriptorMetadataDrift|TestLayoutReceiptRootIdentity)$' -count=10 -v
+          go test -race . -run '^(TestLayoutReceiptFileAdapter|TestLayoutVerifiedDescriptorMetadataDrift|TestLayoutReceiptRootIdentity)$' -count=1 -v
+      - name: Compare five one-time synthetic inspection variants on isolated host
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: |
           set -eu
@@ -117,25 +124,30 @@ jobs:
           cp reinstall_layout_receipt_fixture_test.go "$RUNNER_TEMP/layout.receipt.go"
           cp reinstall_layout_receipt.go "$RUNNER_TEMP/layout.parser.go"
           cp reinstall_layout_receipt_reader_test.go "$RUNNER_TEMP/layout.reader.go"
-          trap 'cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go; cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go; cp "$RUNNER_TEMP/layout.parser.go" reinstall_layout_receipt.go; cp "$RUNNER_TEMP/layout.reader.go" reinstall_layout_receipt_reader_test.go' EXIT
+          cp reinstall_layout_receipt_file.go "$RUNNER_TEMP/layout.adapter.go"
+          cp reinstall_layout_receipt_file_test.go "$RUNNER_TEMP/layout.adapter-test.go"
+          trap 'cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go; cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go; cp "$RUNNER_TEMP/layout.parser.go" reinstall_layout_receipt.go; cp "$RUNNER_TEMP/layout.reader.go" reinstall_layout_receipt_reader_test.go; cp "$RUNNER_TEMP/layout.adapter.go" reinstall_layout_receipt_file.go; cp "$RUNNER_TEMP/layout.adapter-test.go" reinstall_layout_receipt_file_test.go' EXIT
           git show cbcafbdbe6bdf105a9357ba360a67e0daf9734a8:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.baseline.go"
           git show a2b620e8835199eb84926418d064e11f37ee68bf:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.capped.go"
           git show 0b1180215f44b509d0a4fe65fba627102f39375d:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.alloc.go"
+          git show bcfeb4cdd6787779b2cdda5f86a03283f024629a:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.previous.go"
           # Build once per exact source variant, execution order alternates.
-          for variant in baseline capped alloc candidate; do
+          for variant in baseline capped alloc previous candidate; do
             cp "$RUNNER_TEMP/layout.$variant.go" reinstall_layout_plan.go
             if [ "$variant" = baseline ]; then rm -f reinstall_layout_caps_test.go reinstall_layout_receipt_fixture_test.go reinstall_layout_receipt.go reinstall_layout_receipt_reader_test.go; else cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go; cp "$RUNNER_TEMP/layout.parser.go" reinstall_layout_receipt.go; cp "$RUNNER_TEMP/layout.reader.go" reinstall_layout_receipt_reader_test.go; fi
+            if [ "$variant" = candidate ]; then cp "$RUNNER_TEMP/layout.adapter.go" reinstall_layout_receipt_file.go; cp "$RUNNER_TEMP/layout.adapter-test.go" reinstall_layout_receipt_file_test.go; else rm -f reinstall_layout_receipt_file.go reinstall_layout_receipt_file_test.go; fi
             go test -c -o "$RUNNER_TEMP/layout.$variant.test" .
             if [ "$variant" != baseline ]; then
               "$RUNNER_TEMP/layout.$variant.test" -test.run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -test.count=10
             fi
           done
           for i in $(seq 1 10); do
-            case $((i % 4)) in
-              0) order="baseline capped alloc candidate" ;;
-              1) order="capped alloc candidate baseline" ;;
-              2) order="alloc candidate baseline capped" ;;
-              3) order="candidate baseline capped alloc" ;;
+            case $((i % 5)) in
+              0) order="baseline capped alloc previous candidate" ;;
+              1) order="capped alloc previous candidate baseline" ;;
+              2) order="alloc previous candidate baseline capped" ;;
+              3) order="previous candidate baseline capped alloc" ;;
+              4) order="candidate baseline capped alloc previous" ;;
             esac
             for variant in $order; do
               echo "BENCH_VARIANT $variant iteration $i"
@@ -147,7 +159,9 @@ jobs:
           cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go
           cp "$RUNNER_TEMP/layout.parser.go" reinstall_layout_receipt.go
           cp "$RUNNER_TEMP/layout.reader.go" reinstall_layout_receipt_reader_test.go
-          git diff --exit-code -- reinstall_layout_plan.go reinstall_layout_caps_test.go reinstall_layout_receipt_fixture_test.go reinstall_layout_receipt.go reinstall_layout_receipt_reader_test.go
+          cp "$RUNNER_TEMP/layout.adapter.go" reinstall_layout_receipt_file.go
+          cp "$RUNNER_TEMP/layout.adapter-test.go" reinstall_layout_receipt_file_test.go
+          git diff --exit-code -- reinstall_layout_plan.go reinstall_layout_caps_test.go reinstall_layout_receipt_fixture_test.go reinstall_layout_receipt.go reinstall_layout_receipt_reader_test.go reinstall_layout_receipt_file.go reinstall_layout_receipt_file_test.go
       - name: Independent source binary identities (read-only helper not wired)
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         env:

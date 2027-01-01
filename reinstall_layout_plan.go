@@ -380,36 +380,53 @@ func layoutFileMatches(st os.FileInfo, e layoutFileEvidence) bool {
 
 // Open the verified relative file without a final symlink or blocking on a
 // substitute FIFO. Inspect the descriptor before reading any bytes.
-func inspectLayoutFile(root *os.Root, rel string, start os.FileInfo, e layoutFileEvidence, config bool) ([]byte, error) {
+// Both callers validate the initial rooted FileInfo as a regular, owned file
+// before opening. Recheck descriptor/path identity and metadata around read.
+func withVerifiedLayoutFile(root *os.Root, rel string, start os.FileInfo, e layoutFileEvidence, read func(*os.File) error) error {
 	bad := errors.New("unconfirmed layout file")
 	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !layoutFileMatches(st, e) || !os.SameFile(start, st) || !start.ModTime().Equal(st.ModTime()) {
-		return nil, bad
+		return bad
 	}
-	h := sha256.New()
-	var b bytes.Buffer
-	var writer io.Writer = h
-	if config {
-		writer = io.MultiWriter(h, &b)
-	}
-	n, err := io.Copy(writer, io.LimitReader(f, e.Size+1))
-	if err != nil || n != e.Size || fmt.Sprintf("%x", h.Sum(nil)) != e.SHA {
-		return nil, bad
+	if err := read(f); err != nil {
+		return err
 	}
 	end, err := f.Stat()
 	if err != nil || !layoutFileMatches(end, e) || !os.SameFile(st, end) || !st.ModTime().Equal(end.ModTime()) {
-		return nil, bad
+		return bad
 	}
 	atPath, err := root.Lstat(rel)
 	if err != nil || !layoutFileMatches(atPath, e) || !os.SameFile(end, atPath) || !end.ModTime().Equal(atPath.ModTime()) {
-		return nil, bad
+		return bad
 	}
-	return b.Bytes(), nil
+	return nil
+}
+
+func inspectLayoutFile(root *os.Root, rel string, start os.FileInfo, e layoutFileEvidence, config bool) ([]byte, error) {
+	var result []byte
+	err := withVerifiedLayoutFile(root, rel, start, e, func(f *os.File) error {
+		h := sha256.New()
+		var b bytes.Buffer
+		var writer io.Writer = h
+		if config {
+			writer = io.MultiWriter(h, &b)
+		}
+		n, err := io.Copy(writer, io.LimitReader(f, e.Size+1))
+		if err != nil || n != e.Size || fmt.Sprintf("%x", h.Sum(nil)) != e.SHA {
+			return errors.New("unconfirmed layout file")
+		}
+		result = b.Bytes()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // The existing configuration is a flat JSON object. Preserve opaque other
