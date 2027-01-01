@@ -142,6 +142,15 @@ func (p *Policy) BlocksAnswer(q string, msg *dns.Msg) bool {
 	if p == nil || msg == nil || msg.Rcode != dns.RcodeSuccess || p.decision(q) == allow {
 		return false
 	}
+	return MatchAnswerAliases(q, msg, p.BlocksQuery)
+}
+
+// MatchAnswerAliases visits only reachable DNS alias targets and reports
+// whether any target matches. The caller supplies its policy precedence.
+func MatchAnswerAliases(q string, msg *dns.Msg, matches func(string) bool) bool {
+	if msg == nil || msg.Rcode != dns.RcodeSuccess {
+		return false
+	}
 	// Most replies have no alias or one CNAME. Avoid allocating the graph
 	// until a second edge actually requires it; the graph traversal below
 	// is retained for branching chains and cycles.
@@ -181,7 +190,7 @@ func (p *Policy) BlocksAnswer(q string, msg *dns.Msg) bool {
 	}
 	name := NormalizeName(q)
 	if len(aliases) == 0 {
-		return firstOwner == name && firstTarget != name && p.BlocksQuery(firstTarget)
+		return firstOwner == name && firstTarget != name && matches(firstTarget)
 	}
 	visited := map[string]bool{name: true}
 	queue := []string{name}
@@ -193,13 +202,19 @@ func (p *Policy) BlocksAnswer(q string, msg *dns.Msg) bool {
 				continue
 			}
 			visited[dest] = true
-			if p.BlocksQuery(dest) {
+			if matches(dest) {
 				return true
 			}
 			queue = append(queue, dest)
 		}
 	}
 	return false
+}
+
+// QueryDecision returns the explicit decision in a single policy lookup.
+func (p *Policy) QueryDecision(name string) (allowed, blocked bool) {
+	d := p.decision(name)
+	return d == allow, d == block
 }
 
 // BlocksQuery reports a local block before any transport or resolver is selected.
