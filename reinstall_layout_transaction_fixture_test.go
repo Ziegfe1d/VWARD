@@ -156,6 +156,17 @@ func TestLayoutTransactionFixture(t *testing.T) {
 					t.Fatal("opaque user configuration changed")
 				}
 				snapshot := layoutFixtureSnapshot(t, f.root)
+				for _, roots := range [][2]string{{p.HomeFrom, h}, {p.ShareFrom, sh}} {
+					for originalPath, originalEntry := range before {
+						rel, err := filepath.Rel(roots[0], originalPath)
+						if err != nil || !filepath.IsLocal(rel) {
+							continue
+						}
+						if got, ok := snapshot[filepath.Join(roots[1], rel)]; !ok || got != originalEntry {
+							t.Fatal("reserve path/inode/mode/data differs from original")
+						}
+					}
+				}
 				for i := 0; i < 2; i++ {
 					got, err := inspectReinstallLayout(f.paths, proof, fp)
 					if err != nil || got.Mode != "noop" {
@@ -200,7 +211,7 @@ func splitLayoutFixtureKey(key string) (string, string, bool) {
 }
 
 func TestLayoutTransactionFixtureUncertain(t *testing.T) {
-	for _, variant := range []string{"torn", "foreign-target", "native-drift"} {
+	for _, variant := range []string{"torn", "foreign-target", "native-drift", "native-error"} {
 		t.Run(variant, func(t *testing.T) {
 			f := makeLayoutFixture(t, "legacy")
 			fp := func() (string, error) { return fixtureNativeFingerprint, nil }
@@ -217,6 +228,8 @@ func TestLayoutTransactionFixtureUncertain(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "native-drift":
+				fp = func() (string, error) { return strings.Repeat("b", 64), nil }
+			case "native-error":
 				fp = func() (string, error) { return "", os.ErrPermission }
 			}
 			before := layoutFixtureSnapshot(t, f.root)

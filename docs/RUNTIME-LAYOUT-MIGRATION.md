@@ -87,6 +87,12 @@ Combined vs pre-cap 7 файлов: +4.36% времени, +11.39% allocated byt
 
 В `reinstall_layout_transaction_fixture_test.go` описаны пять synthetic boundary states одного journal (journal only, home reserved, both reserved, both staged, committed), восстановление исходного fixture вручную в тесте, canonical-only повтор/no-op и сохранение foreign/log/opaque user data. Используются имеющиеся `writeReinstallJSON`, `readReinstallJSON`, `syncRetirementDir`, `fileDigest`, `inspectReinstallLayout`, legacy `recover` для отказа; второй state machine не добавлен. Torn journal, foreign target и native fingerprint failure сохраняют снимок fixture без изменений. Это не реализация production recover/finish и не доказательство crash durability или реального reinstall. Авторитетная receipt, bounded encoded parser, подтверждение concurrent changes, ошибки I/O/fsync/disk-full на каждой границе, и реальный процессный quiesce всё ещё отдельные HOLD. Не применять на устройстве.
 
+### Encoded receipt fixture: граница доверия
+
+Legacy `readReinstallJSON` проверяет тип, mode 0600 и size ≤32768 B по Lstat до ReadFile; затем json.Unmarshal допускает extra/duplicate/case-variant/missing keys. Существующую совместимость не меняем. Characterization tests отдельно фиксируют эту семантику и отказ legacy recover на неподтверждённом fixture. Это не гарантия атомарного чтения или защиты от конкурентной подмены.
+
+Строгий test-only контракт layout receipt: bounded reader → ровно Schema/Layout/Native/Files, уникальные и точные key names, ≤64 файлов, ровно SHA/Mode/Size на запись, unknown/missing/duplicate/null/trailing и превышение размера/schema отклоняются. После decode применяются прежние числовые limits и read-only planner с injected fingerprint. Успешный parse не подтверждает ownership: mismatch digest, отсутствующий file proof или successful fingerprint drift приводят к HOLD; оба прохода неизменны по inode/mode/bytes. В committed fixture отдельно сверяем оригинальные reserve home/share paths, inode, mode и bytes. Нового production decoder/receipt source нет; остаются authoritative proof и race-safe bounded reader, отдельная проверка перед любой записью.
+
 ## 6. Ограничения выпуска и acceptance
 
 - Рабочий immutable 1.0.27 package/bootstrap/manifest SHA не меняются. Текущий `install-owned` receipt в 1.0.27 подтверждает главным образом Xray hash, а не произвольный VWARD binary одной строки версии. До будущей миграции проверять точный исходный VWARD hash для architecture по опубликованному artifact provenance; same-version неизвестный/custom binary — HOLD.

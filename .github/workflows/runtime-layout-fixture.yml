@@ -94,20 +94,28 @@ jobs:
           test -z "$(gofmt -l reinstall_layout_transaction_fixture_test.go)"
           go test . -run '^TestLayoutTransactionFixture' -count=10 -v
           go test -race . -run '^TestLayoutTransactionFixture' -count=1 -v
+      - name: Bounded encoded receipt and legacy decoder characterization
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          test -z "$(gofmt -l reinstall_layout_receipt_fixture_test.go reinstall_layout_transaction_fixture_test.go)"
+          go test . -run '^(TestLayoutLegacyDecoderCharacterization|TestLayoutEncodedReceiptFixture)$' -count=10 -v
+          go test -race . -run '^(TestLayoutLegacyDecoderCharacterization|TestLayoutEncodedReceiptFixture)$' -count=1 -v
       - name: Compare four one-time synthetic inspection variants on isolated host
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: |
           set -eu
           cp reinstall_layout_plan.go "$RUNNER_TEMP/layout.candidate.go"
           cp reinstall_layout_caps_test.go "$RUNNER_TEMP/layout.caps.go"
-          trap 'cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go; cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go' EXIT
+          cp reinstall_layout_receipt_fixture_test.go "$RUNNER_TEMP/layout.receipt.go"
+          trap 'cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go; cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go' EXIT
           git show cbcafbdbe6bdf105a9357ba360a67e0daf9734a8:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.baseline.go"
           git show a2b620e8835199eb84926418d064e11f37ee68bf:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.capped.go"
           git show 0b1180215f44b509d0a4fe65fba627102f39375d:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.alloc.go"
           # Build once per exact source variant, execution order alternates.
           for variant in baseline capped alloc candidate; do
             cp "$RUNNER_TEMP/layout.$variant.go" reinstall_layout_plan.go
-            if [ "$variant" = baseline ]; then rm -f reinstall_layout_caps_test.go; else cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; fi
+            if [ "$variant" = baseline ]; then rm -f reinstall_layout_caps_test.go reinstall_layout_receipt_fixture_test.go; else cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go; fi
             go test -c -o "$RUNNER_TEMP/layout.$variant.test" .
             if [ "$variant" != baseline ]; then
               "$RUNNER_TEMP/layout.$variant.test" -test.run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -test.count=10
@@ -127,7 +135,8 @@ jobs:
           done
           cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go
           cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go
-          git diff --exit-code -- reinstall_layout_plan.go reinstall_layout_caps_test.go
+          cp "$RUNNER_TEMP/layout.receipt.go" reinstall_layout_receipt_fixture_test.go
+          git diff --exit-code -- reinstall_layout_plan.go reinstall_layout_caps_test.go reinstall_layout_receipt_fixture_test.go
       - name: Independent source binary identities (read-only helper not wired)
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         env:
