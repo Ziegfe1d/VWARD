@@ -332,3 +332,6 @@ jobs:
               fi
             done
           done
+      - name: Tagged LAB root entry parity
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test -tags vward_lab . -run '^TestLabRoot(CommandParity|RejectsOperationalCommands)$' -count=1 -v
