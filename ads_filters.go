@@ -293,7 +293,7 @@ func adsFilterMutation(c configuration, args []string) error {
 		if e = adsDownloadWith(c, adsFilterPath(adsHome, old), old, true); e != nil {
 			return e
 		}
-		fmt.Println("Закреплённый список проверен и обновлён; выбор фильтра и DNS-профили не изменены.")
+		fmt.Println("Закреплённый снимок повторно загружен и проверен; выбор фильтра и DNS-профили не изменены.")
 		return nil
 	case "select":
 		if len(args) != 2 {

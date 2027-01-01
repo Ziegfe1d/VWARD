@@ -158,3 +158,20 @@ func TestADSFilterRollbackFailureReported(t *testing.T) {
 	e:=adsFilterTransition(old,next,ops)
 	if e==nil||!strings.Contains(e.Error(),"откат не подтверждён")||commits!=0{t.Fatalf("err=%v commits=%d",e,commits)}
 }
+
+func TestADSFilterForeignNewCacheRefusal(t *testing.T) {
+	home:=t.TempDir()
+	for _,name:=range []string{"normal","oisd-small"}{
+		l,_:=adsListByName(name)
+		path:=adsFilterPath(home,l)
+		before:=[]byte("foreign.local.invalid\n")
+		if e:=os.WriteFile(path,before,0600);e!=nil{t.Fatal(e)}
+		st,_:=os.Stat(path)
+		for _,force:=range []bool{false,true}{
+			e:=adsDownloadWith(defaults(),path,l,force)
+			if e==nil||!strings.Contains(e.Error(),"существующий список не подтверждён"){t.Fatalf("%s force=%t err=%v",name,force,e)}
+			got,_:=os.ReadFile(path);after,_:=os.Stat(path)
+			if string(got)!=string(before)||!os.SameFile(st,after){t.Fatalf("foreign file changed %s",name)}
+		}
+	}
+}

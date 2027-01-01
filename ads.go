@@ -232,7 +232,24 @@ func adsDownloadWith(c configuration, path string, l adsList, force bool) error 
 	if e := adsCachePathSafe(path); e != nil {
 		return e
 	}
-	if !force {
+	// Unlike the historical pro.txt (already owned by VWARD), the two
+	// new catalogue paths may collide with a previously foreign file.
+	// Never overwrite an unverified existing object under a new name.
+	existing := false
+	if l != adsBase {
+		if _, e := os.Lstat(path); e == nil {
+			existing = true
+			if _, _, e = adsLoadPinned(path, l); e != nil {
+				return fmt.Errorf("%s: существующий список не подтверждён; файл не изменён: %w", l.Name, e)
+			}
+			if !force {
+				return nil
+			}
+			debug.FreeOSMemory()
+		} else if !os.IsNotExist(e) {
+			return e
+		}
+	} else if !force {
 		if _, _, e := adsLoadPinned(path, l); e == nil {
 			return nil
 		}
@@ -290,6 +307,23 @@ func adsDownloadWith(c configuration, path string, l adsList, force bool) error 
 	}
 	if e = adsCachePathSafe(path); e != nil {
 		return e
+	}
+	if l != adsBase {
+		if existing {
+			// A pinned update of an already valid source verifies the
+			// same snapshot; no rewrite or flash wear is necessary.
+			_, _, e = adsLoadPinned(path, l)
+			if e != nil {
+				return fmt.Errorf("%s: список изменился во время проверки; файл не заменён: %w", l.Name, e)
+			}
+			return nil
+		}
+		// First installation is atomic and refuses late collisions;
+		// the verified temporary link is removed by the defer above.
+		if e = os.Link(f.Name(), path); e != nil {
+			return fmt.Errorf("%s: не удалось безопасно сохранить новый список: %w", l.Name, e)
+		}
+		return nil
 	}
 	return os.Rename(f.Name(), path)
 }
