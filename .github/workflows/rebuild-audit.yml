@@ -77,14 +77,20 @@ jobs:
             go version -m "$dir/vward-linux"
             readelf -h "$dir/vward-linux" | grep -E 'Class:|Data:|Machine:|Flags:'
             readelf -h "$dir/xray" | grep -E 'Class:|Data:|Machine:|Flags:'
-            stripped=""
-            if go version -m "$dir/vward-linux" | grep -q 'ldflags.*-s -w'; then stripped="-s -w"; fi
-            if [ "$2" = arm64 ]; then
-              GOOS=linux CGO_ENABLED=0 GOARCH=arm64 GOARM64=v8.0 go build -buildvcs=false -trimpath -ldflags="$stripped" -o "$dir/rebuilt" .
-            else
-              GOOS=linux CGO_ENABLED=0 GOARCH="$2" GOMIPS=softfloat go build -buildvcs=false -trimpath -ldflags="$stripped" -o "$dir/rebuilt" .
-            fi
-            sha256sum "$dir/vward-linux" "$dir/rebuilt"
-            wc -c "$dir/vward-linux" "$dir/rebuilt"
-            if cmp -s "$dir/vward-linux" "$dir/rebuilt"; then echo "SOURCE_REBUILD_EQUAL $1 yes"; else echo "SOURCE_REBUILD_EQUAL $1 no (review build metadata)"; fi
+            for variant in strip strip-no-buildid; do
+              flags="-s -w"
+              if [ "$variant" = strip-no-buildid ]; then flags="$flags -buildid="; fi
+              if [ "$2" = arm64 ]; then
+                GOOS=linux CGO_ENABLED=0 GOARCH=arm64 GOARM64=v8.0 go build -buildvcs=false -trimpath -ldflags="$flags" -o "$dir/$variant" .
+              else
+                GOOS=linux CGO_ENABLED=0 GOARCH="$2" GOMIPS=softfloat go build -buildvcs=false -trimpath -ldflags="$flags" -o "$dir/$variant" .
+              fi
+              sha256sum "$dir/vward-linux" "$dir/$variant"
+              wc -c "$dir/vward-linux" "$dir/$variant"
+              if cmp -s "$dir/vward-linux" "$dir/$variant"; then echo "SOURCE_REBUILD_EQUAL $1 $variant yes"; else echo "SOURCE_REBUILD_EQUAL $1 $variant no"; fi
+            done
+            echo "Original build ID:"
+            go tool buildid "$dir/vward-linux"
+            echo "Stripped build ID:"
+            go tool buildid "$dir/strip"
           done
