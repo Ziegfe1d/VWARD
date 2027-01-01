@@ -4,19 +4,7 @@
 
 [← VWARD](../README.md) · [Установка](BEGINNER.md) · [Обновление](INSTALL-CURRENT.md) · [Диагностика](DIAGNOSTICS.md)
 
-## Содержание
-
-- [Установка и обновление](commands/install-reference.md)
-- [Основные команды](commands/README.md)
-- [VPN: страна и сервер](commands/vpn.md)
-- [Дополнительная проверка сервисов](commands/health-services.md)
-- [Блокировка рекламы (ADS)](commands/ads.md)
-- [DNS-профили и назначения](commands/ads-profile.md)
-- [Доменные списки](commands/domains.md)
-- [Ручная настройка доменов](commands/domain-edit.md)
-- [IP-категории](commands/ip.md)
-- [Незавершённые операции](commands/pending.md)
-- [Удаление и восстановление](commands/recovery.md)
+[Перейти к перечню основных и дополнительных команд](commands/README.md).
 
 ## Установка и обновление
 
