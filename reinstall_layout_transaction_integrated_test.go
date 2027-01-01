@@ -222,7 +222,19 @@ func (r *layoutTxnFixtureRun) record(t *testing.T, completed int) layoutTxnFixtu
 
 func (r *layoutTxnFixtureRun) fresh(t *testing.T, fail string) error {
 	t.Helper()
-	return errors.New("fixture transaction first checkpoint not implemented")
+	b, err := r.f.observe()
+	if err != nil || !sameLayoutAuthority(r.begin, b) {
+		return errors.New("fixture pre-write drift")
+	}
+	j := r.record(t, 0)
+	if fail == "journal-write" {
+		return errors.New("injected fixture initial journal write failure")
+	}
+	if err := writeReinstallJSON(r.journal, j); err != nil {
+		return err
+	}
+	r.expected[0] = j.State.Snapshot
+	return nil
 }
 
 func (r *layoutTxnFixtureRun) checked(t *testing.T) (layoutTxnFixtureCheckpoint, error) {
