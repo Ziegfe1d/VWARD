@@ -68,49 +68,7 @@ jobs:
           fetch pro 'https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/pro-onlydomains.txt' '58fb72665de1d168c376f692c3c7a4d3adca6c062849e74bf96da6a7b3fab754'
           fetch normal 'https://raw.githubusercontent.com/hagezi/dns-blocklists/94496b9731cb83671295f2903556b3d98c503370/wildcard/multi-onlydomains.txt' '8bb461808b98ba4b375adb20d14e52792301766b0e29b7fc1bd96ab8294cca7d'
           fetch oisd-small 'https://raw.githubusercontent.com/sjhgvr/oisd/17518f0386632f50646a27bbdd867dd9ef116e17/domainswild2_small.txt' 'ae661a9bfc995b230a88c84b8fd5f2eba1f199d6207a27ebc9d1094d4d040b98'
-          VWARD_ADS_CATALOG_FIXTURE="$dir" go test . -run '^TestADSFilter|^TestADSDefaultFilterMemory
-        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
-        run: |
-          go env GOOS GOARCH
-          stat -f -c '%T' "$RUNNER_TEMP"
-          go test . -run '^TestRetireForeignFileRefusal$' -count=10 -v
-          go test . -run '^TestRetire' -count=1
-          go test -race . -run '^TestRetire' -count=1
-      - name: Ordinary tests
-        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
-        run: go test ./...
-      - name: Race tests
-        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
-        run: go test -race ./...
-      - name: Vet
-        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
-        run: go vet ./...
-      - name: Compile targets
-        id: compile
-        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
-        env:
-          GOOS: linux
-          CGO_ENABLED: "0"
-        run: |
-          GOARCH=mipsle GOMIPS=softfloat go build -trimpath -ldflags "-s -w" -o /tmp/vward-mipsle .
-          GOARCH=mips GOMIPS=softfloat go build -trimpath -ldflags "-s -w" -o /tmp/vward-mips .
-          GOARCH=arm64 GOARM64=v8.0 go build -trimpath -ldflags "-s -w" -o /tmp/vward-arm64 .
-      - name: Host CLI, candidate lifecycle and ephemeral exact package rehearsal
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        run: |
-          set -eu
-          go build -trimpath -ldflags "-s -w" -o /tmp/vward-128-host .
-          /tmp/vward-128-host version
-          for p in /tmp/vward-mipsle /tmp/vward-mips /tmp/vward-arm64; do
-            go version -m "$p"
-          done
-          if command -v busybox >/dev/null 2>&1; then
-            export VWARD_TEST_BUSYBOX="$(command -v busybox)"
-          else
-            echo "BusyBox not present on CI runner: POSIX shell fixtures only"
-          fi
-          python3 tests/patch_128_candidate_lab.py /tmp/vward-128-host /tmp/vward-mipsle /tmp/vward-mips /tmp/vward-arm64
- -count=1 -v
+          VWARD_ADS_CATALOG_FIXTURE="$dir" go test . -run '^TestADSFilter|^TestADSDefaultFilterMemory$' -count=1 -v
           VWARD_ADS_CATALOG_FIXTURE="$dir" go test -race . -run '^TestADSFilter' -count=1 -v
           go build -o "$dir/vward" .
           mkdir -p "$dir/local"
@@ -218,9 +176,6 @@ jobs:
           chmod 600 "$d/pro.txt"
           for variant in control candidate candidate control; do
             echo "VARIANT=$variant"
-            VWARD_ADS_CATALOG_FIXTURE="$d" "$RUNNER_TEMP/$variant.test" -test.run '^TestADSDefaultFilterMemory
-            PERF_VARIANT=$variant /usr/bin/time -v "$RUNNER_TEMP/$variant.test" -test.run '^TestADSPerfAudit$' -test.v -test.timeout=5m
-          done
- -test.v -test.timeout=2m
+            VWARD_ADS_CATALOG_FIXTURE="$d" "$RUNNER_TEMP/$variant.test" -test.run '^TestADSDefaultFilterMemory$' -test.v -test.timeout=2m
             PERF_VARIANT=$variant /usr/bin/time -v "$RUNNER_TEMP/$variant.test" -test.run '^TestADSPerfAudit$' -test.v -test.timeout=5m
           done
