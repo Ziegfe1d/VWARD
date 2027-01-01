@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"net"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/AdguardTeam/dnsproxy/upstream"
 
 	"github.com/miekg/dns"
 	"vward/internal/dnsfilter"
@@ -62,5 +67,80 @@ func TestADSExceptionConsistency(t *testing.T) {
 				t.Fatalf("blocked=%t, want %t", got, tc.block)
 			}
 		})
+	}
+}
+
+type exceptionFixtureUpstream struct{}
+
+func (*exceptionFixtureUpstream) Address() string { return "synthetic-exception-fixture" }
+func (*exceptionFixtureUpstream) Close() error { return nil }
+func (*exceptionFixtureUpstream) Exchange(q *dns.Msg) (*dns.Msg, error) {
+	r := new(dns.Msg).SetReply(q)
+	owner := q.Question[0].Name
+	target := owner
+	switch owner {
+	case "local-alias.invalid.":
+		target = "local.list.invalid."
+	case "profile-alias.invalid.":
+		target = "device.list.invalid."
+	case "blocked-alias.invalid.":
+		target = "other.list.invalid."
+	}
+	if target != owner {
+		r.Answer = append(r.Answer, &dns.CNAME{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: target})
+	}
+	r.Answer = append(r.Answer, &dns.A{Hdr: dns.RR_Header{Name: target, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)})
+	return r, nil
+}
+
+func TestADSExceptionConsistencyLive(t *testing.T) {
+	base, _, err := adsParseDomains(strings.NewReader("list.invalid\n"), 10, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := dnsfilter.Parse(strings.NewReader("allow exact device.list.invalid\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom, err := dnsfilter.Parse(strings.NewReader("allow exact local.list.invalid\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	addr := l.Addr().String()
+	l.Close()
+	p, err := newADSProxy(adsLoopback, port, "test", base, profile, &adsCounters{}, []upstream.Upstream{&exceptionFixtureUpstream{}}, custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Shutdown(context.Background())
+	cases := []struct {
+		name string
+		want int
+	}{
+		{"local.list.invalid.", dns.RcodeSuccess},
+		{"local-alias.invalid.", dns.RcodeSuccess},
+		{"device.list.invalid.", dns.RcodeSuccess},
+		{"profile-alias.invalid.", dns.RcodeSuccess},
+		{"other.list.invalid.", dns.RcodeNameError},
+		{"blocked-alias.invalid.", dns.RcodeNameError},
+	}
+	for i := 0; i < 2; i++ {
+		for _, tc := range cases {
+			for _, transport := range []string{"udp", "tcp"} {
+				q := new(dns.Msg).SetQuestion(tc.name, dns.TypeA)
+				res, _, err := (&dns.Client{Net: transport, Timeout: 2*time.Second}).Exchange(q, addr)
+				if err != nil || res == nil || res.Rcode != tc.want {
+					t.Errorf("%s %s: response=%v err=%v want RCODE=%d", tc.name, transport, res, err, tc.want)
+				}
+			}
+		}
 	}
 }
