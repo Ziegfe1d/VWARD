@@ -110,7 +110,7 @@ func TestDurableLayoutCheckpointRestart(t *testing.T) {
 }
 
 func TestDurableLayoutCheckpointFaults(t *testing.T) {
-	for _, variant := range []string{"initial-short", "initial-file-sync", "initial-dir-sync", "advance-short", "advance-file-sync", "advance-rename", "advance-dir-sync", "recover-file-sync", "recover-dir-sync"} {
+	for _, variant := range []string{"initial-short", "initial-write-error", "initial-file-sync", "initial-dir-sync", "advance-short", "advance-write-error", "advance-file-sync", "advance-rename", "advance-dir-sync", "recover-file-sync", "recover-dir-sync"} {
 		t.Run(variant, func(t *testing.T) {
 			f := makeDurableCheckpointFixture(t)
 			injected := errors.New("injected fixture I/O error")
@@ -121,6 +121,15 @@ func TestDurableLayoutCheckpointFaults(t *testing.T) {
 				ops.Write = func(fd *os.File, b []byte) (int, error) {
 					calls++
 					return fd.Write(b[:len(b)/2]) // real partial write, no reported error
+				}
+			case "initial-write-error", "advance-write-error":
+				ops.Write = func(fd *os.File, b []byte) (int, error) {
+					calls++
+					n, err := fd.Write(b[:len(b)/2])
+					if err != nil {
+						return n, err
+					}
+					return n, injected
 				}
 			case "initial-file-sync", "advance-file-sync", "recover-file-sync":
 				ops.SyncFile = func(*os.File) error { calls++; return injected }
@@ -170,7 +179,7 @@ func TestDurableLayoutCheckpointFaults(t *testing.T) {
 }
 
 func TestDurableLayoutCheckpointUncertainty(t *testing.T) {
-	for _, variant := range []string{"no-proof", "proof-tamper", "proof-pin", "journal-torn", "journal-duplicate", "journal-overlimit", "foreign-temp", "native-drift", "guard-drift", "mixed-state", "skip-phase"} {
+	for _, variant := range []string{"no-proof", "proof-tamper", "proof-pin", "proof-overlimit", "proof-symlink", "journal-torn", "journal-duplicate", "journal-overlimit", "journal-symlink", "journal-hardlink", "journal-mode", "foreign-temp", "native-drift", "guard-drift", "mixed-state", "skip-phase"} {
 		t.Run(variant, func(t *testing.T) {
 			f := makeDurableCheckpointFixture(t)
 			if err := beginLayoutCheckpoint(f.ctx, layoutCheckpointIO{}); err != nil {
@@ -185,6 +194,24 @@ func TestDurableLayoutCheckpointUncertainty(t *testing.T) {
 				err = os.WriteFile(proof, []byte("{}"), 0600)
 			case "proof-pin":
 				err = os.WriteFile(f.anchor, []byte(strings.Repeat("c", 64)), 0600)
+			case "proof-overlimit":
+				err = os.Truncate(proof, 32769)
+			case "proof-symlink":
+				target := filepath.Join(filepath.Dir(f.root), "proof-target")
+				err = os.Rename(proof, target)
+				if err == nil {
+					err = os.Symlink(target, proof)
+				}
+			case "journal-symlink":
+				target := filepath.Join(filepath.Dir(f.root), "journal-target")
+				err = os.Rename(journal, target)
+				if err == nil {
+					err = os.Symlink(target, journal)
+				}
+			case "journal-hardlink":
+				err = os.Link(journal, filepath.Join(filepath.Dir(f.root), "journal-alias"))
+			case "journal-mode":
+				err = os.Chmod(journal, 0644)
 			case "journal-torn":
 				err = os.WriteFile(journal, []byte("{"), 0600)
 			case "journal-duplicate":
@@ -222,30 +249,40 @@ func TestDurableLayoutCheckpointUncertainty(t *testing.T) {
 	}
 }
 
-type layoutCheckpointProof struct {
-	Operation           string
-	Schema              int
-	ArtifactPin, Native string
-	States              []string
-}
-type layoutCheckpointContext struct {
-	Root, Journal, Proof, ProofSHA string
-	Guard                          func() (layoutAuthorityGuard, error)
-	Observe                        func() (string, string, error)
-}
-type layoutCheckpointIO struct {
-	Write             func(*os.File, []byte) (int, error)
-	SyncFile, SyncDir func(*os.File) error
-	Rename            func(*os.Root, string, string) error
-}
-
-// RED only.
-func beginLayoutCheckpoint(layoutCheckpointContext, layoutCheckpointIO) error {
-	return errors.New("durable checkpoint not implemented")
-}
-func advanceLayoutCheckpoint(layoutCheckpointContext, int, layoutCheckpointIO) error {
-	return errors.New("durable checkpoint not implemented")
-}
-func recoverLayoutCheckpoint(layoutCheckpointContext, layoutCheckpointIO) (int, error) {
-	return -1, errors.New("durable checkpoint not implemented")
+func TestDurableCheckpointTempDrift(t *testing.T) {
+	f := makeDurableCheckpointFixture(t)
+	if err := beginLayoutCheckpoint(f.ctx, layoutCheckpointIO{}); err != nil {
+		t.Fatal(err)
+	}
+	f.setState(t, "reserve")
+	c := f.restarted(t)
+	count := 0
+	observe := c.Observe
+	c.Observe = func() (string, string, error) {
+		count++
+		if count == 2 {
+			// Fixture simulates replacement of the just-written candidate
+			// by identical bytes on a different inode before rename.
+			tmp := filepath.Join(f.root, c.Journal+".next")
+			b, err := os.ReadFile(tmp)
+			if err != nil {
+				return "", "", err
+			}
+			if err := os.Rename(tmp, filepath.Join(filepath.Dir(f.root), "old-temp")); err != nil {
+				return "", "", err
+			}
+			if err := os.WriteFile(tmp, b, 0600); err != nil {
+				return "", "", err
+			}
+		}
+		return observe()
+	}
+	if err := advanceLayoutCheckpoint(c, 0, layoutCheckpointIO{}); err == nil {
+		t.Fatal("replaced temp candidate accepted")
+	}
+	before := layoutFixtureSnapshot(t, filepath.Dir(f.root))
+	if _, err := recoverLayoutCheckpoint(f.restarted(t), layoutCheckpointIO{}); err == nil {
+		t.Fatal("pending temp accepted")
+	}
+	assertLayoutUnchanged(t, filepath.Dir(f.root), before)
 }
