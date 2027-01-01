@@ -163,7 +163,7 @@ func TestLayoutPlanLegacyAndCanonical(t *testing.T) {
 }
 
 func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
-	for _, variant := range []string{"both", "partial-target", "foreign", "symlink", "hardlink", "bad-mode", "bad-digest", "custom-path", "pending", "wrong-native", "fingerprint-error", "wrong-layout", "missing-probe"} {
+	for _, variant := range []string{"both", "partial-target", "foreign", "symlink", "hardlink", "bad-mode", "bad-digest", "custom-path", "pending", "wrong-native", "fingerprint-error", "wrong-layout", "unknown-layout", "missing-probe", "duplicate-runtime", "duplicate-case-runtime", "noncanonical-runtime", "duplicate-user-field", "legacy-pending", "new-schema-pending"} {
 		t.Run(variant, func(t *testing.T) {
 			f := makeLayoutFixture(t, "legacy")
 			fp := func() (string, error) { return fixtureNativeFingerprint, nil }
@@ -200,6 +200,39 @@ func TestLayoutPlanHoldsWithoutWrites(t *testing.T) {
 				fp = func() (string, error) { return strings.Repeat("b", 64), nil }
 			case "fingerprint-error":
 				fp = func() (string, error) { return "", os.ErrPermission }
+			case "duplicate-runtime", "duplicate-case-runtime", "noncanonical-runtime", "duplicate-user-field":
+				p := filepath.Join(f.paths.Legacy.Home, "config.json")
+				raw, er := json.Marshal(f.paths.LegacyRuntime)
+				if er != nil {
+					t.Fatal(er)
+				}
+				var body string
+				switch variant {
+				case "duplicate-runtime":
+					body = `{"runtime":` + string(raw) + `,"runtime":` + string(raw) + `}`
+				case "duplicate-case-runtime":
+					body = `{"Runtime":` + string(raw) + `,"runtime":` + string(raw) + `}`
+				case "noncanonical-runtime":
+					body = `{"Runtime":` + string(raw) + `}`
+				case "duplicate-user-field":
+					body = `{"user_field":"first","user_field":"second"}`
+				}
+				err = os.WriteFile(p, []byte(body), 0600)
+				if err == nil {
+					d, er := fileDigest(p)
+					err = er
+					f.proof.Files["home/config.json"] = layoutFileEvidence{SHA: d, Mode: 0600}
+				}
+			case "legacy-pending":
+				body, er := json.Marshal(reinstallJournal{Archive: filepath.Join(filepath.Dir(f.paths.Legacy.Home), ".vward-reserve-fixture", "previous"), Native: fixtureNativeFingerprint})
+				if er != nil {
+					t.Fatal(er)
+				}
+				err = os.WriteFile(f.paths.Legacy.Journal, body, 0600)
+			case "new-schema-pending":
+				err = os.WriteFile(f.paths.Legacy.Journal, []byte(`{"operation":"layout-migration","layout_schema":99,"migration":{}}`), 0600)
+			case "unknown-layout":
+				f.proof.Layout = "future-unknown"
 			case "wrong-layout":
 				f.proof.Layout = "canonical"
 			case "missing-probe":
