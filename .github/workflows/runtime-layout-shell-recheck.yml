@@ -1,0 +1,51 @@
+name: Legacy installer compatibility in synthetic temp directories
+on:
+  push:
+    branches: [lab/runtime-layout-shell-recheck]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            install.sh
+            S95vward1
+            VERSION
+            tests/component_reinstall.py
+            tests/component_install.py
+            tests/upgrade_rollback.py
+            tests/upgrade_pending.py
+            tests/upgrade_interrupt.py
+            tests/upgrade_regression.py
+            tests/retired_install_guard.py
+            tests/fresh_install_receipt_resume.py
+            tests/lifecycle_symlinks.py
+            tests/runtime_layout_legacy_compat_lab.py
+          sparse-checkout-cone-mode: false
+      - name: Confirm baseline version
+        run: test "$(cat VERSION)" = 1.0.27
+      - name: Existing install and reinstall fixtures
+        run: |
+          set -eu
+          python3 tests/component_install.py
+          python3 tests/component_reinstall.py
+          python3 tests/retired_install_guard.py . 
+          python3 tests/fresh_install_receipt_resume.py
+          python3 tests/lifecycle_symlinks.py
+      - name: Existing upgrade, rollback and interruption fixtures
+        if: ${{ !cancelled() }}
+        run: |
+          set -eu
+          python3 tests/upgrade_regression.py
+          python3 tests/upgrade_rollback.py
+          python3 tests/upgrade_pending.py
+          python3 tests/upgrade_interrupt.py . fixed
+      - name: Canonical-only and interrupted path conflict characterization
+        if: ${{ !cancelled() }}
+        run: python3 tests/runtime_layout_legacy_compat_lab.py
