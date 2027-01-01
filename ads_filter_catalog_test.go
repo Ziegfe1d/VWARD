@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -76,4 +78,83 @@ func TestADSFilterTransition(t *testing.T) {
 			if tc.ok&&selected!=next||!tc.ok&&selected!=old{t.Fatalf("selected %+v",selected)}
 		})
 	}
+}
+
+func TestADSFilterPinnedSnapshots(t *testing.T) {
+	home:=os.Getenv("VWARD_ADS_CATALOG_FIXTURE")
+	if home==""{t.Skip("pinned catalogue fixture only in lab CI")}
+	for _,tc:=range []struct{name string;count int}{
+		{"pro",241597},{"normal",196097},{"oisd-small",70760},
+	}{
+		t.Run(tc.name,func(t *testing.T){
+			l,ok:=adsListByName(tc.name);if !ok{t.Fatal(tc.name)}
+			base,n,e:=adsLoadPinned(adsFilterPath(home,l),l)
+			if e!=nil||n!=tc.count{t.Fatalf("count=%d error=%v want=%d",n,e,tc.count)}
+			base.ExcludeZone("hihonor.com","honor.com")
+			for _,p:=range adsProfiles{
+				extra,e:=adsExtraAt(p,base,home);if e!=nil{t.Fatal(e)}
+				for _,x:=range []struct{name string;block bool}{
+					{"googleads.g.doubleclick.net.",true},
+					{"www.youtube.com.",false},
+					{"yandex.ru.",false},
+				}{
+					if got:=adsBlockedWithCustom(base,extra,nil,x.name,nil);got!=x.block{
+						t.Fatalf("profile=%s name=%s got=%t want=%t",p.label,x.name,got,x.block)
+					}
+				}
+			}
+			t.Logf("FILTER_SOURCE %s verified_entries=%d",l.Name,n)
+		})
+	}
+}
+
+func TestADSFilterRejectWrongDigest(t *testing.T) {
+	home:=t.TempDir()
+	path:=adsFilterPath(home,adsBase)
+	var text strings.Builder
+	for i:=0;i<10000;i++{fmt.Fprintf(&text,"entry-%05d.invalid\n",i)}
+	if e:=os.WriteFile(path,[]byte(text.String()),0600);e!=nil{t.Fatal(e)}
+	if _,_,e:=adsLoadPinned(path,adsBase);e==nil||!strings.Contains(e.Error(),"контрольная сумма"){t.Fatalf("wrong digest accepted or wrong rejection: %v",e)}
+	foreign:=filepath.Join(home,"foreign.txt")
+	if e:=os.WriteFile(foreign,[]byte("ignored.invalid\n"),0600);e!=nil{t.Fatal(e)}
+	os.Remove(path)
+	if e:=os.Symlink(foreign,path);e!=nil{t.Fatal(e)}
+	if _,_,e:=adsLoadPinned(path,adsBase);e==nil{t.Fatal("symlink accepted")}
+}
+
+func TestADSFilterHealthIdentity(t *testing.T) {
+	for _,p:=range adsProfiles {
+		for _,l:=range adsCatalog(){
+			msg:=adsHealthTierFor(p,l)+" queries=0 blocked=0"
+			if !adsHealthMatchesFor(p,msg,true,l){t.Fatalf("health identity rejected %s/%s",l.Name,p.label)}
+			for _,other:=range adsCatalog(){if other!=l&&adsHealthMatchesFor(p,msg,true,other){t.Fatalf("wrong filter accepted: %s as %s",l.Name,other.Name)}}
+		}
+	}
+}
+
+func TestADSFilterReadOnlyLegacyConfig(t *testing.T) {
+	dir:=t.TempDir()
+	t.Setenv("VWARD_CONFIG",filepath.Join(dir,"config.json"))
+	home:=filepath.Join(dir,"ads")
+	for _,args:=range [][]string{{"list"},{"status"}} {
+		if e:=adsFilterReadCLI(args);e!=nil{t.Fatal(e)}
+	}
+	if _,e:=os.Lstat(home);!os.IsNotExist(e){t.Fatalf("read-only command created data directory: %v",e)}
+	if e:=adsFilterReadCLI([]string{"check","normal"});e==nil{t.Fatal("unavailable cache reported valid")}
+	if _,e:=os.Lstat(home);!os.IsNotExist(e){t.Fatalf("check created data directory: %v",e)}
+}
+
+func TestADSFilterRollbackFailureReported(t *testing.T) {
+	old,_:=adsListByName("pro")
+	next,_:=adsListByName("normal")
+	commits,stops:=0,0
+	ops:=adsFilterOps{
+		validate:func(adsList)error{return nil},
+		ready:func(adsList)bool{return true},
+		stop:func()error{stops++;if stops==2{return errors.New("unknown runtime")};return nil},
+		launch:func(adsList)error{return errors.New("fixture launch")},
+		commit:func(adsList)error{commits++;return nil},
+	}
+	e:=adsFilterTransition(old,next,ops)
+	if e==nil||!strings.Contains(e.Error(),"откат не подтверждён")||commits!=0{t.Fatalf("err=%v commits=%d",e,commits)}
 }
