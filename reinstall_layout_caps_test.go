@@ -107,3 +107,133 @@ func TestLayoutPlanRejectsUnboundedEvidence(t *testing.T) {
 		})
 	}
 }
+
+func layoutBudgetProof() layoutPlanEvidence {
+	return layoutPlanEvidence{
+		Schema: layoutEvidenceSchema,
+		Files: map[string]layoutFileEvidence{
+			"home/config.json":        {SHA: fixtureNativeFingerprint, Mode: 0600},
+			"share/hardware-probe.sh": {SHA: fixtureNativeFingerprint, Mode: 0755},
+		},
+	}
+}
+
+func budgetFile(size int64) layoutFileEvidence {
+	return layoutFileEvidence{SHA: fixtureNativeFingerprint, Mode: 0600, Size: size}
+}
+
+func TestLayoutEvidenceCaps(t *testing.T) {
+	accept := func(t *testing.T, p layoutPlanEvidence) {
+		t.Helper()
+		if _, err := validateLayoutEvidence(p); err != nil {
+			t.Fatal("exact metadata budget was rejected")
+		}
+	}
+	reject := func(t *testing.T, p layoutPlanEvidence) {
+		t.Helper()
+		if _, err := validateLayoutEvidence(p); err == nil {
+			t.Fatal("over-budget metadata accepted")
+		}
+	}
+	t.Run("per-file", func(t *testing.T) {
+		p := layoutBudgetProof()
+		p.Files["home/data"] = budgetFile(layoutInspectMaxFileBytes)
+		accept(t, p)
+		p.Files["home/data"] = budgetFile(layoutInspectMaxFileBytes + 1)
+		reject(t, p)
+		p.Files["home/data"] = budgetFile(1<<63 - 1)
+		reject(t, p)
+		p.Files["home/data"] = budgetFile(-1)
+		reject(t, p)
+	})
+	t.Run("config", func(t *testing.T) {
+		p := layoutBudgetProof()
+		p.Files["home/config.json"] = budgetFile(layoutInspectConfigMax)
+		accept(t, p)
+		p.Files["home/config.json"] = budgetFile(layoutInspectConfigMax + 1)
+		reject(t, p)
+	})
+	t.Run("aggregate", func(t *testing.T) {
+		p := layoutBudgetProof()
+		for i := 0; i < 4; i++ {
+			p.Files[fmt.Sprintf("home/data%d", i)] = budgetFile(layoutInspectMaxFileBytes)
+		}
+		accept(t, p)
+		p.Files["home/config.json"] = budgetFile(1)
+		reject(t, p)
+	})
+	t.Run("file-count", func(t *testing.T) {
+		p := layoutBudgetProof()
+		for i := len(p.Files); i < layoutInspectMaxFiles; i++ {
+			p.Files[fmt.Sprintf("home/data%d", i)] = budgetFile(0)
+		}
+		accept(t, p)
+		p.Files["home/extra"] = budgetFile(0)
+		reject(t, p)
+	})
+	t.Run("depth", func(t *testing.T) {
+		p := layoutBudgetProof()
+		p.Files["home/a/b/c/file"] = budgetFile(0)
+		accept(t, p)
+		delete(p.Files, "home/a/b/c/file")
+		p.Files["home/a/b/c/d/file"] = budgetFile(0)
+		reject(t, p)
+	})
+	t.Run("entry-count", func(t *testing.T) {
+		p := layoutBudgetProof()
+		// 2 roots + 2 initial files + 31 chains of 3 directories and 1
+		// file = exactly 128 entries, without creating any files.
+		for i := 0; i < 31; i++ {
+			p.Files[fmt.Sprintf("home/branch%d/a/b/file", i)] = budgetFile(0)
+		}
+		accept(t, p)
+		p.Files["home/extra"] = budgetFile(0)
+		reject(t, p)
+	})
+	t.Run("file-directory-overlap", func(t *testing.T) {
+		p := layoutBudgetProof()
+		p.Files["home/a"] = budgetFile(0)
+		p.Files["home/a/file"] = budgetFile(0)
+		reject(t, p)
+	})
+}
+
+func TestLayoutPreflightDoesNotHash(t *testing.T) {
+	f := makeLayoutFixture(t, "legacy")
+	before := layoutFixtureSnapshot(t, f.root)
+	// Incorrect digest with matching metadata: metadata pass MUST NOT hash.
+	e := f.proof.Files["home/config.json"]
+	e.SHA = fixtureNativeFingerprint
+	f.proof.Files["home/config.json"] = e
+	dirs, err := validateLayoutEvidence(f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Lstat(f.paths.Legacy.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := map[string]bool{}
+	entries := 0
+	home, err := preflightLayoutArea("home", f.paths.Legacy.Home, st, f.proof.Files, dirs, checked, &entries)
+	if err != nil {
+		t.Fatal("metadata unexpectedly read the content digest")
+	}
+	defer home.root.Close()
+	st, err = os.Lstat(f.paths.LegacyShare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	share, err := preflightLayoutArea("share", f.paths.LegacyShare, st, f.proof.Files, dirs, checked, &entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer share.root.Close()
+	if len(checked) != len(f.proof.Files) || entries != len(f.proof.Files)+len(dirs) {
+		t.Fatal("metadata count mismatch")
+	}
+	if _, err := readLayoutArea(home); err == nil {
+		t.Fatal("content pass accepted wrong digest")
+	}
+	assertLayoutUnchanged(t, f.root, before)
+}

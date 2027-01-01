@@ -18,7 +18,7 @@ type layoutFixture struct {
 	proof layoutPlanEvidence
 }
 
-func makeLayoutFixture(t *testing.T, active string) layoutFixture {
+func makeLayoutFixture(t testing.TB, active string) layoutFixture {
 	t.Helper()
 	root := t.TempDir()
 	homeParent := filepath.Join(root, "etc")

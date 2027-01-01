@@ -1,4 +1,4 @@
-name: Runtime layout reusable read-only inspection verification
+name: Runtime layout bounded read-only preflight verification
 
 on:
   push:
@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -84,8 +85,31 @@ jobs:
           set -eu
           test "$(cat VERSION)" = 1.0.27
           sha256sum -c SHA256SUMS
-          test -z "$(gofmt -l reinstall_layout_plan_test.go reinstall_layout_plan.go)"
-          go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape)$' -count=10 -v
+          test -z "$(gofmt -l reinstall_layout_plan_test.go reinstall_layout_plan.go reinstall_layout_caps_test.go reinstall_layout_bench_test.go)"
+          go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -count=10 -v
+      - name: Compare one-time synthetic inspection cost on isolated host
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          set -eu
+          cp reinstall_layout_plan.go "$RUNNER_TEMP/layout.candidate.go"
+          git show cbcafbdbe6bdf105a9357ba360a67e0daf9734a8:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.baseline.go"
+          cp reinstall_layout_caps_test.go "$RUNNER_TEMP/layout.caps.go"
+          trap 'cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go; cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go' EXIT
+          # Benchmark-only source selection in this isolated runner. New cap
+          # tests reference new private constants and are not compiled in
+          # the old-source benchmark.
+          for i in 1 2 3 4 5; do
+            if [ $((i % 2)) -eq 1 ]; then order="baseline candidate"; else order="candidate baseline"; fi
+            for variant in $order; do
+              cp "$RUNNER_TEMP/layout.$variant.go" reinstall_layout_plan.go
+              if [ "$variant" = baseline ]; then rm -f reinstall_layout_caps_test.go; else cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; fi
+              echo "BENCH_VARIANT $variant iteration $i"
+              go test . -run '^$' -bench '^BenchmarkLayoutInspection$' -benchmem -count=1 -benchtime=100ms
+            done
+          done
+          cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go
+          cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go
+          git diff --exit-code -- reinstall_layout_plan.go reinstall_layout_caps_test.go
       - name: Independent source binary identities (read-only helper not wired)
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         env:

@@ -60,6 +60,12 @@
 
 Следующим отдельным подтверждаемым этапом после review — файловая транзакция только на временном fixture: добиваться idempotence; имитировать crash/error на каждой journal/backup/copy/rename/sync/finish/recover границе, native fake fingerprint drift, disk-full, same-version old installer/fresh refusal, foreign sentinel остаётся byte-identical. Process/ADS stop/restart и shell installer — позже, с искусственным owned process fixture либо изолированным стендом; настоящий роутер не использовать в агентском тестировании.
 
+## 5a. Числовые пределы read-only preflight (эксперимент)
+
+Перед обработкой содержимого: ≤64 файлов, ≤128 суммарных записей (включая оба корня), глубина ≤4 от корня каждого home/share, ≤16 MiB на обычный файл, config ≤1 MiB, сумма подтверждённых размеров ≤64 MiB (проверка без переполнения). Это консервативная политика нового preflight, а не физически измеренный предел. Основание: существующий dnsfilter.MaxRuleBytes=16 MiB; IoT правила 64 KiB, ads-owned 32 KiB, auto-seen 4 MiB, IP ownership 8 KiB, catalog pending 4 KiB, VPN receipt 256 B, reinstall journal 32 KiB. Штатный набор состоит из немногих файлов и каталогов. Логи вне home/share — отдельная политика сохранения, не молча исключаемые данные.
+
+Сначала целиком проверить бюджет receipt, затем метаданные обоих деревьев небольшими ограниченными ReadDir batches (без чтения списка огромного каталога целиком); ни одного content hash до завершения обеих metadata проверок. После — потоково проверять файлы с точным размером/identity/digest; в памяти только ограниченный config. Любой большой, неизвестный, неожиданный или неоднозначный файл — HOLD, без усечения, удаления или ухудшения ADS списков. Синтетические проверки sparse metadata и валидных точных границ, отсутствие записи, изолированное сравнение одноразового preflight CPU/allocs. Реальные размеры, IO и время на малой памяти должны быть проверены отдельно до подключения к установщику.
+
 ## 6. Ограничения выпуска и acceptance
 
 - Рабочий immutable 1.0.27 package/bootstrap/manifest SHA не меняются. Текущий `install-owned` receipt в 1.0.27 подтверждает главным образом Xray hash, а не произвольный VWARD binary одной строки версии. До будущей миграции проверять точный исходный VWARD hash для architecture по опубликованному artifact provenance; same-version неизвестный/custom binary — HOLD.

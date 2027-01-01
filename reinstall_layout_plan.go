@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +18,15 @@ import (
 )
 
 const layoutEvidenceSchema = 1
-const layoutInspectConfigMax = 1 << 20
+const (
+	layoutInspectMaxFiles      = 64
+	layoutInspectMaxEntries    = 128
+	layoutInspectMaxDepth      = 4
+	layoutInspectMaxFileBytes  = 16 << 20
+	layoutInspectConfigMax     = 1 << 20
+	layoutInspectMaxTotalBytes = 64 << 20
+	layoutInspectDirBatch      = 16
+)
 
 type reinstallLayoutPaths struct {
 	Legacy, Canonical               reinstallPaths
@@ -61,6 +68,11 @@ func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fi
 			return hold()
 		}
 		seen[path] = true
+	}
+	// Validate the full proof budget before filesystem metadata or content.
+	allowedDirs, err := validateLayoutEvidence(proof)
+	if err != nil {
+		return hold()
 	}
 	if p.Legacy.Journal != p.Canonical.Journal ||
 		filepath.Dir(p.Legacy.Home) != filepath.Dir(p.Canonical.Home) ||
@@ -115,32 +127,28 @@ func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fi
 		!hexDigest(proof.Native) || fingerprint == nil {
 		return hold()
 	}
-	if _, ok := proof.Files["home/config.json"]; !ok {
-		return hold()
-	}
-	if _, ok := proof.Files["share/hardware-probe.sh"]; !ok {
-		return hold()
-	}
-	// Evidence enumerates recognized file paths. Unknown files or directories
-	// are held, not followed, adopted, copied or omitted.
-	allowedDirs := map[string]bool{"home": true, "share": true}
-	for key, e := range proof.Files {
-		if filepath.IsAbs(key) || filepath.Clean(key) != key || !hexDigest(e.SHA) ||
-			e.Mode&^os.ModePerm != 0 || e.Size < 0 || e.Size == 1<<63-1 ||
-			!(strings.HasPrefix(key, "home/") || strings.HasPrefix(key, "share/")) {
-			return hold()
-		}
-		for d := filepath.Dir(key); d != "."; d = filepath.Dir(d) {
-			allowedDirs[d] = true
-		}
-	}
+	// Both areas must complete a bounded metadata pass before any content
+	// hashing. A bad later area cannot cause reads of earlier valid files.
 	checked := map[string]bool{}
-	config, err := inspectLayoutArea("home", home, homeInfo, proof.Files, allowedDirs, checked)
+	entries := 0
+	homeArea, err := preflightLayoutArea("home", home, homeInfo, proof.Files, allowedDirs, checked, &entries)
 	if err != nil {
 		return hold()
 	}
-	if _, err := inspectLayoutArea("share", share, shareInfo, proof.Files, allowedDirs, checked); err != nil ||
-		len(checked) != len(proof.Files) {
+	defer homeArea.root.Close()
+	shareArea, err := preflightLayoutArea("share", share, shareInfo, proof.Files, allowedDirs, checked, &entries)
+	if err != nil {
+		return hold()
+	}
+	defer shareArea.root.Close()
+	if len(checked) != len(proof.Files) || entries != len(proof.Files)+len(allowedDirs) {
+		return hold()
+	}
+	config, err := readLayoutArea(homeArea)
+	if err != nil {
+		return hold()
+	}
+	if _, err := readLayoutArea(shareArea); err != nil {
 		return hold()
 	}
 	fields, err := layoutConfigFields(config, rt, log, active == "legacy")
@@ -160,6 +168,52 @@ func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fi
 	}, nil
 }
 
+// validateLayoutEvidence is metadata-only. The ceilings are conservative
+// experiment policy, not measured router capacity. Oversized evidence HOLDs
+// in full; it is never truncated or silently omitted.
+func validateLayoutEvidence(proof layoutPlanEvidence) (map[string]bool, error) {
+	bad := errors.New("layout evidence exceeds supported bounds or is incomplete")
+	if proof.Schema != layoutEvidenceSchema || len(proof.Files) < 2 || len(proof.Files) > layoutInspectMaxFiles {
+		return nil, bad
+	}
+	if _, ok := proof.Files["home/config.json"]; !ok {
+		return nil, bad
+	}
+	if _, ok := proof.Files["share/hardware-probe.sh"]; !ok {
+		return nil, bad
+	}
+	dirs := map[string]bool{"home": true, "share": true}
+	var total int64
+	for key, e := range proof.Files {
+		if filepath.IsAbs(key) || filepath.Clean(key) != key || !hexDigest(e.SHA) ||
+			e.Mode&^os.ModePerm != 0 || e.Size < 0 || e.Size > layoutInspectMaxFileBytes ||
+			!(strings.HasPrefix(key, "home/") || strings.HasPrefix(key, "share/")) ||
+			strings.Count(key, string(os.PathSeparator)) > layoutInspectMaxDepth ||
+			(key == "home/config.json" && e.Size > layoutInspectConfigMax) {
+			return nil, bad
+		}
+		// Subtraction before addition prevents overflow even for maliciously
+		// large receipt values; a rejected proof does not open any file.
+		if total > layoutInspectMaxTotalBytes-e.Size {
+			return nil, bad
+		}
+		total += e.Size
+		for d := filepath.Dir(key); d != "."; d = filepath.Dir(d) {
+			dirs[d] = true
+			if len(proof.Files)+len(dirs) > layoutInspectMaxEntries {
+				return nil, bad
+			}
+		}
+	}
+	// A receipt path cannot be both a file and an expected directory.
+	for key := range proof.Files {
+		if dirs[key] {
+			return nil, bad
+		}
+	}
+	return dirs, nil
+}
+
 func layoutPrivateDir(st os.FileInfo) bool {
 	return st != nil && st.IsDir() && runtimeOwner(st) && st.Mode().Perm() == 0700
 }
@@ -170,62 +224,140 @@ func layoutSameDevice(a, b os.FileInfo) bool {
 	return aok && bok && as.Dev == bs.Dev
 }
 
-// Root confines traversal to the inspected area even if an intermediate
-// path changes. We also check the original root identity/mode, reject links,
-// unexpected types/devices and compare descriptor/path identity before and
-// after hashing. This is read-only inspection, not authorization against
-// concurrent privileged changes during a future transaction.
-func inspectLayoutArea(area, path string, start os.FileInfo, evidence map[string]layoutFileEvidence, allowedDirs, checked map[string]bool) ([]byte, error) {
+type layoutPendingFile struct {
+	rel    string
+	info   os.FileInfo
+	e      layoutFileEvidence
+	config bool
+}
+
+type layoutAreaInspection struct {
+	root  *os.Root
+	path  string
+	start os.FileInfo
+	files []layoutPendingFile
+}
+
+// Open a rooted read-only view and verify only metadata first. ReadDir uses
+// small batches rather than loading an arbitrary directory into memory.
+// Neither area hashes file contents until both metadata passes succeed.
+func preflightLayoutArea(area, path string, start os.FileInfo, evidence map[string]layoutFileEvidence, allowedDirs, checked map[string]bool, entries *int) (*layoutAreaInspection, error) {
 	bad := errors.New("unconfirmed layout area")
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	ok := false
+	defer func() {
+		if !ok {
+			root.Close()
+		}
+	}()
 	st, err := root.Stat(".")
-	if err != nil || !layoutPrivateDir(st) || !os.SameFile(start, st) {
+	if err != nil || !layoutPrivateDir(st) || !os.SameFile(start, st) || *entries >= layoutInspectMaxEntries {
 		return nil, bad
 	}
-	var config []byte
-	err = fs.WalkDir(root.FS(), ".", func(rel string, _ fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		key := filepath.Join(area, rel)
-		info, err := root.Lstat(rel)
-		if err != nil || !runtimeOwner(info) || !layoutSameDevice(st, info) {
-			return bad
-		}
-		if info.IsDir() {
-			if !allowedDirs[key] || !layoutPrivateDir(info) {
-				return bad
-			}
-			return nil
-		}
-		e, ok := evidence[key]
-		if !ok || !layoutFileMatches(info, e) ||
-			(area == "home" && !privateRuntimeOwner(info)) || (area == "share" && info.Mode().Perm()&0022 != 0) {
-			return bad
-		}
-		wantConfig := key == "home/config.json"
-		if wantConfig && e.Size > layoutInspectConfigMax {
-			return bad
-		}
-		data, err := inspectLayoutFile(root, rel, info, e, wantConfig)
+	a := &layoutAreaInspection{root: root, path: path, start: start}
+	(*entries)++ // count the area root itself
+	var scan func(string, os.FileInfo, int) error
+	scan = func(rel string, info os.FileInfo, depth int) error {
+		fd, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
 		if err != nil {
 			return err
 		}
-		if wantConfig {
-			config = data
+		defer fd.Close()
+		opened, err := fd.Stat()
+		if err != nil || !layoutPrivateDir(opened) || !layoutSameDevice(st, opened) || !os.SameFile(info, opened) ||
+			!info.ModTime().Equal(opened.ModTime()) {
+			return bad
 		}
-		checked[key] = true
+		for {
+			n := min(layoutInspectDirBatch, layoutInspectMaxEntries-*entries+1)
+			dirEntries, readErr := fd.ReadDir(n)
+			if readErr != nil && readErr != io.EOF {
+				return readErr
+			}
+			for _, entry := range dirEntries {
+				if *entries >= layoutInspectMaxEntries || depth+1 > layoutInspectMaxDepth {
+					return bad
+				}
+				(*entries)++
+				child := filepath.Join(rel, entry.Name())
+				key := filepath.Join(area, child)
+				ci, err := root.Lstat(child)
+				if err != nil || !runtimeOwner(ci) || !layoutSameDevice(st, ci) {
+					return bad
+				}
+				if ci.IsDir() {
+					if !allowedDirs[key] || !layoutPrivateDir(ci) {
+						return bad
+					}
+					if err := scan(child, ci, depth+1); err != nil {
+						return err
+					}
+					continue
+				}
+				e, known := evidence[key]
+				if !known || checked[key] || !layoutFileMatches(ci, e) ||
+					(area == "home" && !privateRuntimeOwner(ci)) || (area == "share" && ci.Mode().Perm()&0022 != 0) {
+					return bad
+				}
+				// Only bounded metadata is kept. No open file descriptor or
+				// content buffer is accumulated here.
+				a.files = append(a.files, layoutPendingFile{child, ci, e, key == "home/config.json"})
+				checked[key] = true
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if len(dirEntries) == 0 {
+				return bad
+			}
+		}
+		end, err := fd.Stat()
+		if err != nil || !layoutPrivateDir(end) || !os.SameFile(opened, end) || !opened.ModTime().Equal(end.ModTime()) {
+			return bad
+		}
+		atPath, err := root.Lstat(rel)
+		if err != nil || !layoutPrivateDir(atPath) || !os.SameFile(end, atPath) || !end.ModTime().Equal(atPath.ModTime()) {
+			return bad
+		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := scan(".", st, 0); err != nil {
 		return nil, err
 	}
-	end, err := os.Lstat(path)
-	if err != nil || !layoutPrivateDir(end) || !os.SameFile(start, end) {
+	if !layoutAreaStillMatches(a) {
+		return nil, bad
+	}
+	ok = true
+	return a, nil
+}
+
+func layoutAreaStillMatches(a *layoutAreaInspection) bool {
+	end, err := os.Lstat(a.path)
+	return err == nil && layoutPrivateDir(end) && os.SameFile(a.start, end) && a.start.ModTime().Equal(end.ModTime())
+}
+
+// The bounded evidence and both metadata passes have succeeded. Each read is
+// still streamed and checked against descriptor identity, expected size and
+// digest. Only the single bounded config value is buffered.
+func readLayoutArea(a *layoutAreaInspection) ([]byte, error) {
+	bad := errors.New("unconfirmed layout content")
+	if !layoutAreaStillMatches(a) {
+		return nil, bad
+	}
+	var config []byte
+	for _, f := range a.files {
+		data, err := inspectLayoutFile(a.root, f.rel, f.info, f.e, f.config)
+		if err != nil {
+			return nil, err
+		}
+		if f.config {
+			config = data
+		}
+	}
+	if !layoutAreaStillMatches(a) {
 		return nil, bad
 	}
 	return config, nil
