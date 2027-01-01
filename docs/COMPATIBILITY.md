@@ -1,5 +1,7 @@
 # Совместимость VWARD 1.0.27
 
+[← VWARD](../README.md) · [Первая установка](BEGINNER.md) · [Обновление](INSTALL-CURRENT.md)
+
 Сравните **точный индекс модели (KN-/NC-)**, версию ОС и объём памяти. Название модели может различаться в разных странах. Найти индекс и прошивку можно в [веб-интерфейсе](http://192.168.1.1) → «Статус → Системный монитор».
 
 ## Версия KeeneticOS / NDMS
@@ -12,25 +14,37 @@
 
 Ниже — модели с документированной поддержкой Entware и архитектурами доступных сборок VWARD. Версии Основного канала сверены по официальным страницам на 01.01.2027. По отдельным регионам и ревизиям доступность прошивок может различаться. Физически VWARD проверена на KN-1913; для остальных заявлена архитектурная совместимость, не гарантия эксплуатации.
 
-| Модель | ОЗУ | Entware / пакет VWARD | Основной канал ОС |
-| --- | ---: | --- | --- |
-| [Viva KN-1913 / Skipper](https://keenetic.com/en/keenetic-skipper) | 256 МБ | mipsel / mipsle-softfloat | 5.2.2 (проверена разработчиком) |
-| [Viva KN-1912](https://support.keenetic.com/skipper/kn-1912/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mipsel / mipsle-softfloat | [5.2.2](https://support.keenetic.com/skipper/kn-1912/en/24965-latest-main-release.html) |
-| [Viva NC-1913](https://support.netcraze.ru/viva/nc-1913/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | — | mipsel / mipsle-softfloat | [5.2.2](https://support.netcraze.ru/viva/nc-1913/ru/46907-latest-main-release.html) |
-| [Hopper KN-3810](https://support.keenetic.com/hopper/kn-3810/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mipsel / mipsle-softfloat | [5.2.2](https://support.keenetic.com/hopper/kn-3810/en/12887-latest-main-release.html) |
-| [Ultra KN-1810 / Titan](https://support.keenetic.com/titan/kn-1810/en/20980-1--installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mipsel / mipsle-softfloat | [5.2.2](https://support.keenetic.com/titan/kn-1810/en/6463-latest-main-release.html) |
-| [Giga KN-1011 / Hero](https://support.keenetic.com/hero/kn-1011/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | mipsel / mipsle-softfloat | [5.2.2](https://support.keenetic.com/hero/kn-1011/en/9109-latest-main-release.html) |
-| [Giga SE KN-2410 / Hero DSL](https://support.keenetic.com/hero-dsl/kn-2410/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | mips / mips-softfloat | [5.2.2](https://support.keenetic.com/hero-dsl/kn-2410/en/9694-latest-main-release.html) |
-| [Ultra KN-1811 / Titan](https://support.keenetic.com/titan/kn-1811/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | [5.2.2](https://support.keenetic.com/titan/kn-1811/en/24965-latest-main-release.html) |
-| [Peak KN-2710](https://support.keenetic.com/peak/kn-2710/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | [5.2.2](https://support.keenetic.com/peak/kn-2710/en/9109-latest-main-release.html) |
-| [Hopper KN-3811](https://support.keenetic.com/hopper/kn-3811/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | [5.2.2](https://support.keenetic.com/hopper/kn-3811/en/35770-latest-main-release.html) |
-| [Hopper SE KN-3812](https://support.keenetic.com/hopper-se/kn-3812/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | [5.2.2](https://support.keenetic.com/hopper-se/kn-3812/en/35770-latest-main-release.html) |
-| [Giga KN-1012 / Hero](https://support.keenetic.com/hero/kn-1012/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | aarch64 / arm64 | [5.2.2](https://support.keenetic.com/hero/kn-1012/en/35770-latest-main-release.html) |
-| [Giga NC-1013 / KN-1013](https://support.netcraze.ru/giga/nc-1013/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ (KN-1013) | aarch64 / arm64 | [5.2.2 NC](https://support.netcraze.ru/giga/nc-1013/ru/103118-latest-main-release.html) / [5.2.2 KN](https://destek.keenetic.com.tr/hero/kn-1013/en/103118-latest-main-release.html) |
-| [Ultra NC-1812 / Titan KN-1812](https://support.netcraze.ru/ultra/nc-1812/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | 1 ГБ (KN-1812) | aarch64 / arm64 | [5.2.2 NC](https://support.netcraze.ru/ultra/nc-1812/ru/46907-latest-main-release.html) / [5.2.2 KN](https://support.keenetic.com/titan/kn-1812/en/41380-latest-main-release.html) |
-| [Viva KN-1910](https://support.keenetic.com/skipper/kn-1910/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | mipsel / mipsle-softfloat | [5.2.2](https://support.keenetic.com/skipper/kn-1910/en/6463-latest-main-release.html) |
-| [Extra KN-1711 / Carrier](https://support.keenetic.com/carrier/kn-1711/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | mipsel / mipsle-softfloat | [4.3.8 LTS](https://support.keenetic.com/carrier/kn-1711/en/51623-os-4-3.html) · полный комплект не поддерживается |
-| [Extra KN-1713 / Carrier](https://support.keenetic.com/carrier/kn-1713/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | mipsel / mipsle-softfloat | [5.2.2](https://support.keenetic.com/carrier/kn-1713/en/24965-latest-main-release.html) |
+### mipsel / mipsle-softfloat
+
+| Модель | ОЗУ | ОС |
+| --- | ---: | --- |
+| [Viva KN-1913 / Skipper](https://keenetic.com/en/keenetic-skipper) | 256 МБ | 5.2.2 (проверена разработчиком) |
+| [Viva KN-1912](https://support.keenetic.com/skipper/kn-1912/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | [5.2.2](https://support.keenetic.com/skipper/kn-1912/en/24965-latest-main-release.html) |
+| [Viva NC-1913](https://support.netcraze.ru/viva/nc-1913/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | — | [5.2.2](https://support.netcraze.ru/viva/nc-1913/ru/46907-latest-main-release.html) |
+| [Hopper KN-3810](https://support.keenetic.com/hopper/kn-3810/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | [5.2.2](https://support.keenetic.com/hopper/kn-3810/en/12887-latest-main-release.html) |
+| [Ultra KN-1810 / Titan](https://support.keenetic.com/titan/kn-1810/en/20980-1--installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | [5.2.2](https://support.keenetic.com/titan/kn-1810/en/6463-latest-main-release.html) |
+| [Giga KN-1011 / Hero](https://support.keenetic.com/hero/kn-1011/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | [5.2.2](https://support.keenetic.com/hero/kn-1011/en/9109-latest-main-release.html) |
+| [Viva KN-1910](https://support.keenetic.com/skipper/kn-1910/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | [5.2.2](https://support.keenetic.com/skipper/kn-1910/en/6463-latest-main-release.html) |
+| [Extra KN-1711 / Carrier](https://support.keenetic.com/carrier/kn-1711/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | [4.3.8 LTS](https://support.keenetic.com/carrier/kn-1711/en/51623-os-4-3.html) · полный комплект не поддерживается |
+| [Extra KN-1713 / Carrier](https://support.keenetic.com/carrier/kn-1713/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 128 МБ | [5.2.2](https://support.keenetic.com/carrier/kn-1713/en/24965-latest-main-release.html) |
+
+### mips / mips-softfloat
+
+| Модель | ОЗУ | ОС |
+| --- | ---: | --- |
+| [Giga SE KN-2410 / Hero DSL](https://support.keenetic.com/hero-dsl/kn-2410/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 256 МБ | [5.2.2](https://support.keenetic.com/hero-dsl/kn-2410/en/9694-latest-main-release.html) |
+
+### aarch64 / arm64
+
+| Модель | ОЗУ | ОС |
+| --- | ---: | --- |
+| [Ultra KN-1811 / Titan](https://support.keenetic.com/titan/kn-1811/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | [5.2.2](https://support.keenetic.com/titan/kn-1811/en/24965-latest-main-release.html) |
+| [Peak KN-2710](https://support.keenetic.com/peak/kn-2710/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | [5.2.2](https://support.keenetic.com/peak/kn-2710/en/9109-latest-main-release.html) |
+| [Hopper KN-3811](https://support.keenetic.com/hopper/kn-3811/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | [5.2.2](https://support.keenetic.com/hopper/kn-3811/en/35770-latest-main-release.html) |
+| [Hopper SE KN-3812](https://support.keenetic.com/hopper-se/kn-3812/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | [5.2.2](https://support.keenetic.com/hopper-se/kn-3812/en/35770-latest-main-release.html) |
+| [Giga KN-1012 / Hero](https://support.keenetic.com/hero/kn-1012/en/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ | [5.2.2](https://support.keenetic.com/hero/kn-1012/en/35770-latest-main-release.html) |
+| [Giga NC-1013 / KN-1013](https://support.netcraze.ru/giga/nc-1013/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | 512 МБ (KN-1013) | [5.2.2 NC](https://support.netcraze.ru/giga/nc-1013/ru/103118-latest-main-release.html) / [5.2.2 KN](https://destek.keenetic.com.tr/hero/kn-1013/en/103118-latest-main-release.html) |
+| [Ultra NC-1812 / Titan KN-1812](https://support.netcraze.ru/ultra/nc-1812/ru/20980-installing-the-entware-repository-on-a-usb-drive.html) | 1 ГБ (KN-1812) | [5.2.2 NC](https://support.netcraze.ru/ultra/nc-1812/ru/46907-latest-main-release.html) / [5.2.2 KN](https://support.keenetic.com/titan/kn-1812/en/41380-latest-main-release.html) |
 
 Характеристики ОЗУ: [Viva 1912/1913](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-skipper%2Ckeenetic-skipper-kn-1912), [Hopper 3810/3811](https://keenetic.com/en/compare/routers?products=keenetic-hopper%2Ckeenetic-hopper-kn-3810), [Hopper SE](https://keenetic.com/en/keenetic-hopper-se), [Giga 1011/1013](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-hero%2Ckeenetic-hero-kn-1011), [Giga 1012](https://keenetic.com/en/keenetic-hero-kn-1012), [Giga SE 2410](https://files.docs.keenetic.net/Download/KN-2410/KN-2410-Hero_DSL-Datasheet-En.pdf), [Ultra 1810/1812](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-titan%2Ckeenetic-titan-kn-1810), [Ultra 1811/1812](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-titan%2Ckeenetic-titan-kn-1811), [Peak](https://blog.keenetic.ru/peak-kn-2710/), [Extra 1711/1713](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-carrier-kn-1713%2Ckeenetic-carrier-kn-1711), [Viva 1910/1913](https://keenetic.com/en/compare/routers?diff=1&products=keenetic-skipper%2Ckeenetic-skipper-kn-1910).
 
