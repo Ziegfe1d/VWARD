@@ -20,11 +20,11 @@ jobs:
           GOTOOLCHAIN: local
           GOFLAGS: -mod=readonly
         run: go test -count=1 -v -run 'TestADSExceptionConsistency|TestADSOptimizedCustomPrecedence|TestADSPostAnswerLiveCacheParity|TestADSPostAnswerFastPathParity' .
-      - name: Post-answer benchmark
+      - name: Focused race checks
         env:
           GOTOOLCHAIN: local
           GOFLAGS: -mod=readonly
-        run: go test -run '^$' -bench '^BenchmarkADSFinalPostAnswer$' -benchmem -count=5 .
+        run: go test -race -count=1 -run 'TestADSExceptionConsistency|TestADSOptimizedCustomPrecedence|TestADSPostAnswerLiveCacheParity|TestADSPostAnswerFastPathParity' .
   full:
     runs-on: ubuntu-latest
     steps:
@@ -40,3 +40,24 @@ jobs:
           GOTOOLCHAIN: local
           GOFLAGS: -mod=readonly
         run: go test ./...
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Candidate and baseline DNS benchmark on the same runner
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          echo 'CANDIDATE'
+          go test -run '^$' -bench '^BenchmarkADSFinalPostAnswer$' -benchmem -benchtime=100ms -count=7 -cpu=1 .
+          git restore --source=b9117c3f3a86770145addd222c4e492ed60692ce -- ads_engine.go internal/dnsfilter/rules.go
+          echo 'PINNED BASELINE SOURCE'
+          go test -run '^$' -bench '^BenchmarkADSFinalPostAnswer$' -benchmem -benchtime=100ms -count=7 -cpu=1 .

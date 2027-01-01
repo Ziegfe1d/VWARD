@@ -42,6 +42,10 @@ func adsKnownTelemetry(name string) bool {
 	return false
 }
 func adsBlocked(base, extra *dnsfilter.Policy, name string, answer *dns.Msg) bool {
+	return adsBlockedWithCustom(base, extra, nil, name, answer)
+}
+
+func adsQueryBlocked(base, extra *dnsfilter.Policy, name string) bool {
 	if extra.AllowsQuery(name) {
 		return false
 	}
@@ -56,10 +60,7 @@ func adsBlocked(base, extra *dnsfilter.Policy, name string, answer *dns.Msg) boo
 		}
 		return false
 	}
-	if base.BlocksQuery(name) || extra.BlocksQuery(name) {
-		return true
-	}
-	return answer != nil && (base.BlocksAnswer(name, answer) || extra.BlocksAnswer(name, answer))
+	return base.BlocksQuery(name) || extra.BlocksQuery(name)
 }
 
 // Exact user exceptions take priority across the shared base and device rules.
@@ -70,10 +71,32 @@ func adsBlockedWithCustom(base, extra, local *dnsfilter.Policy, name string, ans
 	if local.BlocksQuery(name) {
 		return true
 	}
-	if answer != nil && !adsProtected(name) && local.BlocksAnswer(name, answer) {
+	if adsQueryBlocked(base, extra, name) {
 		return true
 	}
-	return adsBlocked(base, extra, name, answer)
+	if answer == nil || adsProtected(name) {
+		return false
+	}
+	// Keep exceptions on the original query scoped as before. Evaluate
+	// each reachable answer name against the same ordered policy layers,
+	// rather than allowing a lower-priority list to overturn an exception
+	// for that same name. An exception on one name does not exempt others.
+	profileAllowsQuery := extra.AllowsQuery(name)
+	baseAllowsQuery := base.AllowsQuery(name)
+	return dnsfilter.MatchAnswerAliases(name, answer, func(target string) bool {
+		allowed, blocked := local.QueryDecision(target)
+		if allowed || blocked {
+			return blocked
+		}
+		if profileAllowsQuery {
+			return false
+		}
+		allowed, blocked = extra.QueryDecision(target)
+		if allowed || blocked {
+			return blocked
+		}
+		return !baseAllowsQuery && base.BlocksQuery(target)
+	})
 }
 
 // After a query has passed the immutable local policies, only an alias can
