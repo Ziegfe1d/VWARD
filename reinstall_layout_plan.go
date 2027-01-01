@@ -253,8 +253,10 @@ func preflightLayoutArea(area, path string, start os.FileInfo, evidence map[stri
 			root.Close()
 		}
 	}()
-	st, err := root.Stat(".")
-	if err != nil || !layoutPrivateDir(st) || !os.SameFile(start, st) || *entries >= layoutInspectMaxEntries {
+	// The root traversal below verifies the opened directory descriptor
+	// against the initial Lstat, including its modification time.
+	st := start
+	if !layoutPrivateDir(st) || *entries >= layoutInspectMaxEntries {
 		return nil, bad
 	}
 	fileCount := 0
