@@ -1,0 +1,47 @@
+name: ADS loopback performance audit
+on:
+  push:
+    branches: [lab/ads-perf-audit]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: edb589c702ba645bcc1b7962debee60353ed61f6
+          path: baseline
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: candidate/go.mod
+          cache: false
+      - name: Build identical test fixture on both source revisions
+        run: |
+          set -eu
+          go version
+          uname -m
+          grep -m1 'model name' /proc/cpuinfo
+          git -C baseline rev-parse HEAD
+          git -C candidate rev-parse HEAD
+          cp candidate/ads_perf_audit_test.go baseline/
+          for d in baseline candidate; do
+            (cd "$d"; go mod download; go mod verify; go test -c -o "$RUNNER_TEMP/$d.test" .)
+          done
+      - name: ABBA same-host tests, separate processes
+        run: |
+          set -eu
+          for variant in baseline candidate candidate baseline; do
+            echo "VARIANT=$variant"
+            PERF_VARIANT=$variant /usr/bin/time -v "$RUNNER_TEMP/$variant.test" -test.run '^TestADSPerfAudit$' -test.v -test.timeout=5m
+          done
