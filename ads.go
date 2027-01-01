@@ -199,7 +199,14 @@ func adsLoad(path string, max, min int) (*dnsfilter.Policy, int, error) {
 
 // Verify the cached snapshot too, not only newly downloaded data.
 func adsLoadPinned(path string, l adsList) (*dnsfilter.Policy, int, error) {
-	f, e := os.Open(path)
+	expected, ok := adsListDigest(l)
+	if !ok {
+		return nil, 0, errors.New("список отсутствует в закреплённом каталоге")
+	}
+	if e := adsCachePathSafe(path); e != nil {
+		return nil, 0, e
+	}
+	f, e := runtimeFile(path, os.O_RDONLY)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -209,14 +216,27 @@ func adsLoadPinned(path string, l adsList) (*dnsfilter.Policy, int, error) {
 	if e != nil {
 		return nil, 0, e
 	}
-	if fmt.Sprintf("%x", h.Sum(nil)) != adsBaseSHA256 {
+	if fmt.Sprintf("%x", h.Sum(nil)) != expected {
 		return nil, 0, errors.New("контрольная сумма списка не совпадает")
 	}
 	return p, n, nil
 }
 func adsDownload(c configuration, path string, l adsList) error {
-	if _, _, e := adsLoadPinned(path, l); e == nil {
-		return nil
+	return adsDownloadWith(c, path, l, false)
+}
+func adsDownloadWith(c configuration, path string, l adsList, force bool) error {
+	expected, ok := adsListDigest(l)
+	if !ok {
+		return errors.New("список отсутствует в закреплённом каталоге")
+	}
+	if e := adsCachePathSafe(path); e != nil {
+		return e
+	}
+	if !force {
+		if _, _, e := adsLoadPinned(path, l); e == nil {
+			return nil
+		}
+		debug.FreeOSMemory()
 	}
 	f, e := os.CreateTemp(filepath.Dir(path), ".list-")
 	if e != nil {
@@ -236,7 +256,7 @@ func adsDownload(c configuration, path string, l adsList) error {
 	client := httpClient(wan, "", 45*time.Second)
 	// Public list URLs are HTTPS; reject non-HTTPS redirections.
 	client.CheckRedirect = func(r *http.Request, prev []*http.Request) error {
-		if r.URL.Scheme != "https" || len(prev) > 4 {
+		if r.URL.Scheme != "https" || r.URL.Host != req.URL.Host || len(prev) > 4 {
 			return http.ErrUseLastResponse
 		}
 		return nil
@@ -254,8 +274,11 @@ func adsDownload(c configuration, path string, l adsList) error {
 	if e != nil || n > dnsfilter.MaxRuleBytes {
 		return errors.New("некорректный размер списка")
 	}
-	if fmt.Sprintf("%x", digest.Sum(nil)) != adsBaseSHA256 {
+	if fmt.Sprintf("%x", digest.Sum(nil)) != expected {
 		return errors.New("контрольная сумма списка не совпадает")
+	}
+	if e = f.Sync(); e != nil {
+		return e
 	}
 	if e = f.Close(); e != nil {
 		return e
@@ -265,6 +288,9 @@ func adsDownload(c configuration, path string, l adsList) error {
 	} else {
 		fmt.Printf("VWARD ADS: %s, %d доменов\n", l.Name, n)
 	}
+	if e = adsCachePathSafe(path); e != nil {
+		return e
+	}
 	return os.Rename(f.Name(), path)
 }
 func adsLists(c configuration) error { return adsListsAt(c, adsHome) }
@@ -272,11 +298,21 @@ func adsListsAt(c configuration, home string) error {
 	if e := os.MkdirAll(home, 0700); e != nil {
 		return e
 	}
-	tier := adsBase
+	tier, e := adsSelectedListAt(home)
+	if e != nil {
+		return e
+	}
 	fmt.Println("VWARD ADS: основной список", tier.Name)
-	return adsDownload(c, filepath.Join(home, tier.Name+".txt"), tier)
+	return adsDownload(c, adsFilterPath(home, tier), tier)
 }
 func adsRun(c configuration, profiles []adsProfile) error {
+	tier, e := adsSelectedListAt(adsHome)
+	if e != nil {
+		return e
+	}
+	return adsRunFor(c, profiles, tier)
+}
+func adsRunFor(c configuration, profiles []adsProfile, tier adsList) error {
 	if e := privateRuntime(adsRuntime, true); e != nil {
 		return e
 	}
@@ -291,8 +327,7 @@ func adsRun(c configuration, profiles []adsProfile) error {
 	if e = retirementGuard(); e != nil {
 		return e
 	}
-	tier := adsBase
-	base, num, e := adsLoadPinned(filepath.Join(adsHome, tier.Name+".txt"), tier)
+	base, num, e := adsLoadPinned(adsFilterPath(adsHome, tier), tier)
 	if e != nil {
 		return e
 	}
@@ -336,7 +371,7 @@ func adsRun(c configuration, profiles []adsProfile) error {
 		if pr.label == "BASE" {
 			gate = policyGroup.blocked
 		}
-		srv, e := newADSProxyWithPolicyGate(lan, pr.port, adsHealthTier(pr), base, extra, &adsCounters{}, up, gate, local)
+		srv, e := newADSProxyWithPolicyGate(lan, pr.port, adsHealthTierFor(pr, tier), base, extra, &adsCounters{}, up, gate, local)
 		if e != nil {
 			for _, u := range up {
 				_ = u.Close()
@@ -361,11 +396,15 @@ func adsRun(c configuration, profiles []adsProfile) error {
 	<-ctx.Done()
 	return nil
 }
-func adsHealthTier(p adsProfile) string {
-	return adsBase.Name + "/" + p.label + "/profile-v2/v" + version
+func adsHealthTier(p adsProfile) string { return adsHealthTierFor(p, adsBase) }
+func adsHealthTierFor(p adsProfile, tier adsList) string {
+	return tier.Name + "/" + p.label + "/profile-v2/v" + version
 }
 func adsHealthMatches(p adsProfile, s string, current bool) bool {
-	if strings.HasPrefix(s, adsHealthTier(p)+" ") {
+	return adsHealthMatchesFor(p, s, current, adsBase)
+}
+func adsHealthMatchesFor(p adsProfile, s string, current bool, tier adsList) bool {
+	if strings.HasPrefix(s, adsHealthTierFor(p, tier)+" ") {
 		return true
 	}
 	if current {
@@ -376,8 +415,8 @@ func adsHealthMatches(p adsProfile, s string, current bool) bool {
 	if !adsNewType(p) {
 		return true
 	}
-	for _, tier := range []string{"pro"} {
-		prefix := tier + "/" + p.label + "/profile-v2"
+	for _, listed := range adsCatalog() {
+		prefix := listed.Name + "/" + p.label + "/profile-v2"
 		if strings.HasPrefix(s, prefix+" ") || strings.HasPrefix(s, prefix+"/v") {
 			return true
 		}
@@ -385,9 +424,13 @@ func adsHealthMatches(p adsProfile, s string, current bool) bool {
 	return false
 }
 func adsReady(c configuration, profiles []adsProfile, current bool) bool {
+	tier, e := adsSelectedListAt(adsHome)
+	return e == nil && adsReadyFor(c, profiles, current, tier)
+}
+func adsReadyFor(c configuration, profiles []adsProfile, current bool, tier adsList) bool {
 	for _, p := range profiles {
 		s, e := adsCheckAt(c.RouterDNS, p.port)
-		if e != nil || !adsHealthMatches(p, s, current) {
+		if e != nil || !adsHealthMatchesFor(p, s, current, tier) {
 			return false
 		}
 	}
@@ -418,6 +461,16 @@ func adsWaitStopped() error {
 	return errors.New("ADS не остановлен")
 }
 func adsLaunch(c configuration, profiles []adsProfile) error {
+	tier, e := adsSelectedListAt(adsHome)
+	if e != nil {
+		return e
+	}
+	return adsLaunchFor(c, profiles, tier)
+}
+func adsLaunchFor(c configuration, profiles []adsProfile, tier adsList) error {
+	if _, ok := adsListDigest(tier); !ok {
+		return errors.New("неизвестный закреплённый фильтр")
+	}
 	self, e := os.Executable()
 	if e != nil {
 		return e
@@ -427,7 +480,7 @@ func adsLaunch(c configuration, profiles []adsProfile) error {
 		return e
 	}
 	defer f.Close()
-	args := []string{"ads", "run"}
+	args := []string{"ads", "run", "--filter", tier.Name}
 	for _, p := range profiles {
 		args = append(args, p.label)
 	}
@@ -440,7 +493,7 @@ func adsLaunch(c configuration, profiles []adsProfile) error {
 	}
 	_ = proc.Process.Release()
 	for n := 0; n < 15; n++ {
-		if adsReady(c, profiles, true) {
+		if adsReadyFor(c, profiles, true, tier) {
 			return nil
 		}
 		time.Sleep(time.Second)
@@ -456,6 +509,10 @@ func adsSameExecutable(pid int) bool {
 	return e == nil && os.SameFile(a, b)
 }
 func adsRuntimeSelected(profiles []adsProfile) bool {
+	tier, e := adsSelectedListAt(adsHome)
+	return e == nil && adsRuntimeSelectedFor(profiles, tier)
+}
+func adsRuntimeSelectedFor(profiles []adsProfile, tier adsList) bool {
 	b, e := readRuntimePID(adsRuntime)
 	if e != nil {
 		return false
@@ -469,7 +526,20 @@ func adsRuntimeSelected(profiles []adsProfile) bool {
 		return false
 	}
 	args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
-	if len(args) != 3+len(profiles) || filepath.Base(args[0]) != "vward" || args[1] != "ads" || args[2] != "run" {
+	if len(args) < 3 || filepath.Base(args[0]) != "vward" || args[1] != "ads" || args[2] != "run" {
+		return false
+	}
+	loaded := adsBase
+	labels := args[3:]
+	if len(labels) >= 2 && labels[0] == "--filter" {
+		var ok bool
+		loaded, ok = adsListByName(labels[1])
+		if !ok {
+			return false
+		}
+		labels = labels[2:]
+	}
+	if loaded != tier || len(labels) != len(profiles) {
 		return false
 	}
 	// An atomic replacement can leave the old executable live at the same
@@ -480,7 +550,7 @@ func adsRuntimeSelected(profiles []adsProfile) bool {
 	}
 	for _, p := range profiles {
 		found := false
-		for _, arg := range args[3:] {
+		for _, arg := range labels {
 			if arg == p.label {
 				found = true
 			}
@@ -508,7 +578,11 @@ func adsCheckPort(lan netip.Addr, p adsProfile) error {
 	return nil
 }
 func adsStartWith(c configuration, profiles []adsProfile, force ...bool) error {
-	if (len(force) == 0 || !force[0]) && adsRuntimeSelected(profiles) && adsReady(c, profiles, true) {
+	tier, e := adsSelectedListAt(adsHome)
+	if e != nil {
+		return e
+	}
+	if (len(force) == 0 || !force[0]) && adsRuntimeSelectedFor(profiles, tier) && adsReadyFor(c, profiles, true, tier) {
 		return nil
 	}
 	lan, e := netip.ParseAddr(c.RouterDNS)
@@ -517,12 +591,12 @@ func adsStartWith(c configuration, profiles []adsProfile, force ...bool) error {
 	}
 	// Parse the cached base once. A missing/invalid list is downloaded and
 	// verified before disrupting the old process.
-	base, _, e := adsLoadPinned(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase)
+	base, _, e := adsLoadPinned(adsFilterPath(adsHome, tier), tier)
 	if e != nil {
 		if e = adsLists(c); e != nil {
 			return e
 		}
-		base, _, e = adsLoadPinned(filepath.Join(adsHome, adsBase.Name+".txt"), adsBase)
+		base, _, e = adsLoadPinned(adsFilterPath(adsHome, tier), tier)
 		if e != nil {
 			return e
 		}
@@ -555,12 +629,12 @@ func adsStartWith(c configuration, profiles []adsProfile, force ...bool) error {
 	if e = adsWaitStopped(); e != nil {
 		return e
 	}
-	if e = adsLaunch(c, profiles); e == nil {
+	if e = adsLaunchFor(c, profiles, tier); e == nil {
 		return nil
 	}
 	if len(old) > 0 {
 		if se := adsStop(); se == nil && adsWaitStopped() == nil {
-			if re := adsLaunch(c, old); re != nil {
+			if re := adsLaunchFor(c, old, tier); re != nil {
 				return fmt.Errorf("%w; восстановление ADS: %v", e, re)
 			}
 		}
@@ -1330,6 +1404,15 @@ func adsListProfiles(c configuration) error {
 	return nil
 }
 func adsCLI(c configuration, args []string) error {
+	if len(args) > 0 && args[0] == "filter" {
+		if len(args) < 2 {
+			return adsFilterUsage()
+		}
+		switch args[1] {
+		case "list", "status", "check":
+			return adsFilterReadCLI(args[1:])
+		}
+	}
 	if len(args) > 0 && args[0] == "iot-rules" {
 		if len(args) != 2 || args[1] != "check" {
 			return errors.New("vward ads iot-rules check")
@@ -1383,7 +1466,17 @@ func adsCLI(c configuration, args []string) error {
 	}
 	if args[0] == "run" {
 		ps := []adsProfile{}
-		for _, kind := range args[1:] {
+		labels := args[1:]
+		var tier adsList
+		if len(labels) >= 2 && labels[0] == "--filter" {
+			var ok bool
+			tier, ok = adsListByName(labels[1])
+			if !ok {
+				return adsFilterUsage()
+			}
+			labels = labels[2:]
+		}
+		for _, kind := range labels {
 			p, ok := adsProfileByKind(kind)
 			if !ok || adsContains(ps, p) {
 				return errors.New("неверный список профилей ADS")
@@ -1400,6 +1493,9 @@ func adsCLI(c configuration, args []string) error {
 		if !adsContains(ps, adsProfiles[0]) {
 			return errors.New("профиль BASE обязателен")
 		}
+		if tier.Name != "" {
+			return adsRunFor(c, ps, tier)
+		}
 		return adsRun(c, ps)
 	}
 	lock, e := adsCLILock()
@@ -1412,6 +1508,8 @@ func adsCLI(c configuration, args []string) error {
 	}
 	enabled := filepath.Join(adsHome, "enabled")
 	switch args[0] {
+	case "filter":
+		return adsFilterMutation(c, args[1:])
 	case "pending", "release":
 		if len(args) != 1 {
 			return errors.New("vward ads pending | release")
@@ -1562,7 +1660,7 @@ func adsCLI(c configuration, args []string) error {
 		}
 		return adsDevice(c, args[1], args[2])
 	default:
-		return errors.New("vward ads on|off|prepare|reload|test|status|iot-rules check|migrate --check|--apply|--legacy-check LABEL...|--legacy-apply TOKEN LABEL...|profile list|KIND|device MAC " + adsProfileKinds)
+		return errors.New("vward ads on|off|prepare|reload|test|status|filter|iot-rules check|migrate --check|--apply|--legacy-check LABEL...|--legacy-apply TOKEN LABEL...|profile list|KIND|device MAC " + adsProfileKinds)
 	}
 }
 
