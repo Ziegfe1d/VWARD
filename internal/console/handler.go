@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"vward/internal/configtransfer"
 	"vward/internal/diagnostic"
 )
 
@@ -170,12 +171,15 @@ func buildPanel(report,events []byte) (panelView,error) {
 
 type syntheticHandler struct {
 	allow func(context.Context)bool
-	page,css,js,report,events []byte
+	page,css,js,report,events,export []byte
+	current configtransfer.Transfer
 }
 
 // NewSyntheticHandler takes already-built synthetic fixtures and a trusted
 // injected access decision. It does not establish authentication: nil denies.
-func NewSyntheticHandler(report diagnostic.Report,events diagnostic.EventSummary,allow func(context.Context)bool)(http.Handler,error) {
+func NewSyntheticHandler(report diagnostic.Report,events diagnostic.EventSummary,current configtransfer.Transfer,allow func(context.Context)bool)(http.Handler,error) {
+	c,err:=current.JSON()
+	if err!=nil || len(c)>maxTransferBytes {return nil,ErrHold}
 	r,err:=report.JSON()
 	if err!=nil {return nil,ErrHold}
 	e,err:=events.JSON()
@@ -190,7 +194,7 @@ func NewSyntheticHandler(report diagnostic.Report,events diagnostic.EventSummary
 	if err!=nil || len(css)>16384 {return nil,ErrHold}
 	js,err:=assets.ReadFile("assets/panel.js")
 	if err!=nil || len(js)>4096 {return nil,ErrHold}
-	return &syntheticHandler{allow:allow,page:buf.Bytes(),css:css,js:js,report:r,events:e},nil
+	return &syntheticHandler{allow:allow,page:buf.Bytes(),css:css,js:js,report:r,events:e,current:current,export:c},nil
 }
 
 func fixedHeaders(w http.ResponseWriter) {
@@ -211,11 +215,20 @@ func (h *syntheticHandler) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	fixedHeaders(w)
 	if r.Context().Err()!=nil {hold(w,http.StatusRequestTimeout);return}
 	if h.allow==nil || !h.allow(r.Context()) {hold(w,http.StatusForbidden);return}
-	if r.Method!=http.MethodGet {
-		w.Header().Set("Allow","GET")
+	method:=http.MethodGet
+	if r.URL!=nil && r.URL.Path==previewPath {method=http.MethodPost}
+	if r.Method!=method {
+		w.Header().Set("Allow",method)
 		hold(w,http.StatusMethodNotAllowed);return
 	}
-	if r.URL==nil || r.URL.RawQuery!="" || r.URL.ForceQuery || r.URL.RawPath!="" || r.URL.Opaque!="" || r.URL.Fragment!="" || r.ContentLength!=0 || (r.Body!=nil && r.Body!=http.NoBody) {
+	if r.URL==nil || r.URL.RawQuery!="" || r.URL.ForceQuery || r.URL.RawPath!="" || r.URL.Opaque!="" || r.URL.Fragment!="" {
+		hold(w,http.StatusBadRequest);return
+	}
+	if r.URL.Path==previewPath {
+		h.serveTransferPreview(w,r)
+		return
+	}
+	if r.ContentLength!=0 || (r.Body!=nil && r.Body!=http.NoBody) {
 		hold(w,http.StatusBadRequest);return
 	}
 	var content []byte
@@ -226,6 +239,7 @@ func (h *syntheticHandler) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	case "/assets/panel.js": content,ctype=h.js,"text/javascript; charset=utf-8"
 	case "/api/v1/report": content,ctype=h.report,"application/json"
 	case "/api/v1/events": content,ctype=h.events,"application/json"
+	case exportPath: content,ctype=h.export,"application/json"
 	default: hold(w,http.StatusNotFound);return
 	}
 	if r.Context().Err()!=nil {hold(w,http.StatusRequestTimeout);return}
