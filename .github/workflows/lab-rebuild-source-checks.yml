@@ -1,0 +1,50 @@
+name: Rebuild lab source checks
+
+on:
+  push:
+    branches:
+      - lab/fix40-rebuild-on-1.0.27
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: github.ref == 'refs/heads/lab/fix40-rebuild-on-1.0.27'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify modules
+        id: modules
+        run: |
+          go version
+          go mod download
+          go mod verify
+      - name: Ordinary tests
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test ./...
+      - name: Race tests
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go test -race ./...
+      - name: Vet
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: go vet ./...
+      - name: Compile targets
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          GOARCH=mipsle GOMIPS=softfloat go build -trimpath -o /tmp/vward-mipsle .
+          GOARCH=mips GOMIPS=softfloat go build -trimpath -o /tmp/vward-mips .
+          GOARCH=arm64 GOARM64=v8.0 go build -trimpath -o /tmp/vward-arm64 .
