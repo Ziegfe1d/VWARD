@@ -24,3 +24,5 @@ jobs:
           cache: false
       - name: Synthetic read-only layout fixtures
         run: go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -count=1 -v
+      - name: Encoded receipt reader boundary contract
+        run: go test . -run '^TestLayoutReceiptReaderBoundaries$' -count=1 -v
