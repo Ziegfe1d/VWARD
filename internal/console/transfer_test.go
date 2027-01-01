@@ -133,6 +133,19 @@ type failedRead struct{}
 
 func (failedRead) Read([]byte) (int, error) { return 0, errors.New("synthetic read failure marker") }
 
+type zeroProgressReader struct{}
+
+func (zeroProgressReader) Read([]byte) (int, error) { return 0, nil }
+
+type invalidCountReader int
+
+func (r invalidCountReader) Read(p []byte) (int, error) {
+	if r < 0 {
+		return -1, nil
+	}
+	return len(p) + 1, nil
+}
+
 func TestPreviewMalformedOversize(t *testing.T) {
 	h := transferHandler(t, transferFixture(t, fullTransferFixture), allowed)
 	for _, input := range []string{
@@ -145,6 +158,22 @@ func TestPreviewMalformedOversize(t *testing.T) {
 		requireHold(t, postTransfer(h, "/api/v1/config/preview", "application/json", strings.NewReader(input), true), 400)
 	}
 	requireHold(t, postTransfer(h, "/api/v1/config/preview", "application/json", failedRead{}, true), 400)
+	for _, reader := range []io.Reader{zeroProgressReader{}, invalidCountReader(-1), invalidCountReader(1)} {
+		requireHold(t, postTransfer(h, "/api/v1/config/preview", "application/json", reader, true), 400)
+	}
+	for _, size := range []int64{-2, 0, int64(len(componentCandidate)-1), int64(len(componentCandidate)+1)} {
+		reader := &readCounter{reader: strings.NewReader(componentCandidate)}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/config/preview", reader)
+		r.ContentLength = size
+		r.Header.Set("Content-Type", "application/json")
+		r = r.WithContext(context.WithValue(r.Context(), accessKey{}, true))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		requireHold(t, w, 400)
+		if size <= 0 && reader.calls != 0 {
+			t.Fatal("invalid declared body length was read")
+		}
+	}
 	exact := componentCandidate + strings.Repeat(" ", 4096-len(componentCandidate))
 	w := postTransfer(h, "/api/v1/config/preview", "application/json", strings.NewReader(exact), true)
 	if w.Code != 200 {
@@ -208,13 +237,30 @@ func TestPreviewAuthMethodAndContentType(t *testing.T) {
 			t.Fatal("unsupported content-type body read")
 		}
 	}
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/config/preview", strings.NewReader(componentCandidate))
+	reader := &readCounter{reader: strings.NewReader(componentCandidate)}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/config/preview", reader)
 	r.Header.Add("Content-Type", "application/json")
 	r.Header.Add("Content-Type", "application/json")
 	r = r.WithContext(context.WithValue(r.Context(), accessKey{}, true))
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w,r)
-	requireHold(t,w,415)
+	h.ServeHTTP(w, r)
+	requireHold(t, w, 415)
+	if reader.calls != 0 {
+		t.Fatal("duplicate content-type body read")
+	}
+	for _, encoding := range []string{"gzip", "identity", ""} {
+		reader := &readCounter{reader: strings.NewReader(componentCandidate)}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/config/preview", reader)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Content-Encoding", encoding)
+		r = r.WithContext(context.WithValue(r.Context(), accessKey{}, true))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		requireHold(t, w, 415)
+		if reader.calls != 0 {
+			t.Fatal("encoded body was read")
+		}
+	}
 
 	for _, tc := range []struct{ method, path, allow string }{
 		{"GET", "/api/v1/config/preview", "POST"},
