@@ -129,7 +129,7 @@ func inspectReinstallLayout(p reinstallLayoutPaths, proof layoutPlanEvidence, fi
 	}
 	// Both areas must complete a bounded metadata pass before any content
 	// hashing. A bad later area cannot cause reads of earlier valid files.
-	checked := map[string]bool{}
+	checked := make(map[string]bool, len(proof.Files))
 	entries := 0
 	homeArea, err := preflightLayoutArea("home", home, homeInfo, proof.Files, allowedDirs, checked, &entries)
 	if err != nil {
@@ -257,7 +257,14 @@ func preflightLayoutArea(area, path string, start os.FileInfo, evidence map[stri
 	if err != nil || !layoutPrivateDir(st) || !os.SameFile(start, st) || *entries >= layoutInspectMaxEntries {
 		return nil, bad
 	}
-	a := &layoutAreaInspection{root: root, path: path, start: start}
+	fileCount := 0
+	prefix := area + string(os.PathSeparator)
+	for key := range evidence {
+		if strings.HasPrefix(key, prefix) {
+			fileCount++
+		}
+	}
+	a := &layoutAreaInspection{root: root, path: path, start: start, files: make([]layoutPendingFile, 0, fileCount)}
 	(*entries)++ // count the area root itself
 	var scan func(string, os.FileInfo, int) error
 	scan = func(rel string, info os.FileInfo, depth int) error {
