@@ -14,6 +14,8 @@ VWARD — модульное решение на Go для управления 
 
 [Требования](docs/COMPATIBILITY.md) · [Установка — 7 шагов](docs/BEGINNER.md) · [Функционал](docs/FUNCTIONALITY.md) · [Команды](docs/commands/README.md) · [Диагностика](docs/DIAGNOSTICS.md)
 
+💬 **[Сообщество VWARD в Telegram](https://t.me/vward_community)**
+
 ## Требования
 
 - **Минимальная ОС:** KeeneticOS / NDMS **5.0** для полного комплекта VWARD.
