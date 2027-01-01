@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">VWARD</title>
+  <desc id="desc">VPN, маршрутизация и DNS-фильтрация для Keenetic</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#081423"/>
+      <stop offset="1" stop-color="#152a42"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a8f4e3"/>
+      <stop offset="0.55" stop-color="#5fcaca"/>
+      <stop offset="1" stop-color="#74a9f5"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop offset="0" stop-color="#58bfc2" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#58bfc2" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame"><rect x="1" y="1" width="1198" height="318" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="320" fill="url(#background)"/>
+    <ellipse cx="995" cy="145" rx="310" ry="180" fill="url(#halo)"/>
+    <g fill="none" stroke="#90cbd5" opacity=".14" stroke-width="1">
+      <circle cx="969" cy="162" r="118"/>
+      <circle cx="969" cy="162" r="142" stroke-dasharray="3 8"/>
+      <circle cx="969" cy="162" r="170"/>
+      <path d="M969 0V320M810 162H1200"/>
+    </g>
+    <g stroke="url(#accent)" stroke-width="2.5" fill="#102337">
+      <circle cx="826" cy="162" r="5"/>
+      <circle cx="1052" cy="47" r="5"/>
+      <circle cx="1104" cy="211" r="5"/>
+      <circle cx="969" cy="303" r="4"/>
+    </g>
+    <path d="M969 55 1053 88v75c0 49-33 80-84 105-51-25-84-56-84-105V88Z" fill="#132a3c" stroke="url(#accent)" stroke-width="3.7" stroke-linejoin="round"/>
+    <path d="M969 70 1038 98v64c0 40-25 66-69 89-44-23-69-49-69-89V98Z" fill="none" stroke="#91d9df" stroke-opacity=".23" stroke-width="1.5"/>
+    <path d="m928 119 41 80 43-80" stroke="url(#accent)" stroke-width="14" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M1012 119h29M928 119h-28M969 199v22" stroke="#6de0d6" stroke-width="2.5" stroke-linecap="round" opacity=".8"/>
+    <circle cx="1041" cy="119" r="4" fill="#a8f4e3"/><circle cx="900" cy="119" r="4" fill="#a8f4e3"/><circle cx="969" cy="221" r="4" fill="#a8f4e3"/>
+    <rect x="64" y="53" width="54" height="4" rx="2" fill="#8ce5db"/>
+    <text x="64" y="87" fill="#91d8db" font-family="DejaVu Sans, Arial, sans-serif" font-size="17" font-weight="600" letter-spacing="3.0">NETWORK CONTROL</text>
+    <text x="58" y="179" fill="#f3f8ff" font-family="DejaVu Sans, Arial, sans-serif" font-size="96" font-weight="700" letter-spacing="2">VWARD</text>
+    <text x="65" y="224" fill="#d2e0ed" font-family="DejaVu Sans, Arial, sans-serif" font-size="27" font-weight="400">VPN · Маршрутизация · DNS-фильтрация</text>
+    <path d="M65 247H728" stroke="#63849b" stroke-opacity=".42"/>
+    <text x="65" y="276" fill="#a9c2d6" font-family="DejaVu Sans, Arial, sans-serif" font-size="17" font-weight="500" letter-spacing="2.3">KEENETIC / ENTWARE</text>
+  </g>
+  <rect x="1" y="1" width="1198" height="318" rx="22" fill="none" stroke="#3b566c" stroke-width="2"/>
+</svg>

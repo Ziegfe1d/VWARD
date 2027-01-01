@@ -1,10 +1,10 @@
-# VWARD
+![VWARD — VPN, маршрутизация и DNS-фильтрация для Keenetic](docs/assets/vward-banner.svg)
 
 ![Stable 1.0.27](https://img.shields.io/badge/Stable-1.0.27-2D8A62?style=flat-square) ![Keenetic](https://img.shields.io/badge/Platform-Keenetic-1677B9?style=flat-square) ![Go](https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white) [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-46637A?style=flat-square)](LICENSE)
 
 **VPN и блокировка рекламы прямо на роутере.**
 
-VWARD — приложение для роутеров Keenetic с Entware. Оно объединяет выбор VPN-серверов, управление маршрутизацией и DNS-блокировку рекламы в одном инструменте. Работает на роутере: правила применяются к устройствам домашней сети, для которых настроены соответствующие маршруты и DNS-профили.
+VWARD объединяет VPN, управление маршрутами и DNS-фильтрацию в одном приложении для Keenetic с Entware. Правила работают на роутере и применяются к устройствам с настроенными маршрутами и DNS-профилями.
 
 [Установка](docs/BEGINNER.md) · [Обновление](docs/INSTALL-CURRENT.md) · [Основные команды](#основные-команды) · [Диагностика](docs/DIAGNOSTICS.md)
 
