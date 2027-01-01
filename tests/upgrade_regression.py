@@ -20,7 +20,10 @@ with tempfile.TemporaryDirectory() as td:
  calls=p/'ads-calls';calls.write_text(''); env=dict(os.environ,ADS_CALLS=str(calls))
  adsdir=opt/'etc/vward-v1/ads';adsdir.mkdir();(adsdir/'enabled').write_text('1\n')
  iot=adsdir/'iot.rules';iot.write_text('block exact telemetry.device.invalid\n');iot.chmod(0o600);iot_before=(iot.read_bytes(),iot.stat().st_ino,iot.stat().st_mode)
- def iot_preserved():return (iot.read_bytes(),iot.stat().st_ino,iot.stat().st_mode)==iot_before
+ selected=adsdir/'selected-filter';selected.write_text('normal\n');selected.chmod(0o600)
+ selected_cache=adsdir/'normal.txt';selected_cache.write_text('synthetic-staged-list\n');selected_cache.chmod(0o600)
+ snapshots={x:(x.read_bytes(),x.stat().st_ino,x.stat().st_mode) for x in (iot,selected,selected_cache)}
+ def iot_preserved():return all((x.read_bytes(),x.stat().st_ino,x.stat().st_mode)==before for x,before in snapshots.items())
  prior=v.read_bytes();oldinit=init.read_bytes()
  out=subprocess.run(['sh',str(pkg/'install.sh')],capture_output=True,text=True,env=dict(env,FAIL_PREFETCH='yes'))
  assert out.returncode!=0 and v.read_bytes()==prior and init.read_bytes()==oldinit and cfg.read_bytes()==old and x.stat().st_ino==ino and not calls.read_text() and iot_preserved(),(out.stdout,out.stderr)
