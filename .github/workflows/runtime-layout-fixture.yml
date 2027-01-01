@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 8
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -87,24 +87,35 @@ jobs:
           sha256sum -c SHA256SUMS
           test -z "$(gofmt -l reinstall_layout_plan_test.go reinstall_layout_plan.go reinstall_layout_caps_test.go reinstall_layout_bench_test.go)"
           go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -count=10 -v
-      - name: Compare one-time synthetic inspection cost on isolated host
+      - name: Compare four one-time synthetic inspection variants on isolated host
         if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
         run: |
           set -eu
           cp reinstall_layout_plan.go "$RUNNER_TEMP/layout.candidate.go"
-          git show cbcafbdbe6bdf105a9357ba360a67e0daf9734a8:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.baseline.go"
           cp reinstall_layout_caps_test.go "$RUNNER_TEMP/layout.caps.go"
           trap 'cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go; cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go' EXIT
-          # Benchmark-only source selection in this isolated runner. New cap
-          # tests reference new private constants and are not compiled in
-          # the old-source benchmark.
-          for i in 1 2 3 4 5; do
-            if [ $((i % 2)) -eq 1 ]; then order="baseline candidate"; else order="candidate baseline"; fi
+          git show cbcafbdbe6bdf105a9357ba360a67e0daf9734a8:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.baseline.go"
+          git show a2b620e8835199eb84926418d064e11f37ee68bf:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.capped.go"
+          git show 0b1180215f44b509d0a4fe65fba627102f39375d:reinstall_layout_plan.go >"$RUNNER_TEMP/layout.alloc.go"
+          # Build once per exact source variant, execution order alternates.
+          for variant in baseline capped alloc candidate; do
+            cp "$RUNNER_TEMP/layout.$variant.go" reinstall_layout_plan.go
+            if [ "$variant" = baseline ]; then rm -f reinstall_layout_caps_test.go; else cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; fi
+            go test -c -o "$RUNNER_TEMP/layout.$variant.test" .
+            if [ "$variant" != baseline ]; then
+              "$RUNNER_TEMP/layout.$variant.test" -test.run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence|TestLayoutEvidenceCaps|TestLayoutPreflightDoesNotHash)$' -test.count=10
+            fi
+          done
+          for i in $(seq 1 10); do
+            case $((i % 4)) in
+              0) order="baseline capped alloc candidate" ;;
+              1) order="capped alloc candidate baseline" ;;
+              2) order="alloc candidate baseline capped" ;;
+              3) order="candidate baseline capped alloc" ;;
+            esac
             for variant in $order; do
-              cp "$RUNNER_TEMP/layout.$variant.go" reinstall_layout_plan.go
-              if [ "$variant" = baseline ]; then rm -f reinstall_layout_caps_test.go; else cp "$RUNNER_TEMP/layout.caps.go" reinstall_layout_caps_test.go; fi
               echo "BENCH_VARIANT $variant iteration $i"
-              go test . -run '^$' -bench '^BenchmarkLayoutInspection$' -benchmem -count=1 -benchtime=100ms
+              "$RUNNER_TEMP/layout.$variant.test" -test.run '^$' -test.bench '^BenchmarkLayoutInspection(ManyFiles)?$' -test.benchmem -test.count=1 -test.benchtime=100ms
             done
           done
           cp "$RUNNER_TEMP/layout.candidate.go" reinstall_layout_plan.go
