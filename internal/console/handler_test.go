@@ -39,7 +39,7 @@ func allowed(ctx context.Context) bool {
 func handler(t testing.TB, mode diagnostic.Mode, complete bool, decision func(context.Context) bool) http.Handler {
     t.Helper()
     r,e := fixture(t,mode,complete)
-    h,err := NewSyntheticHandler(r,e,decision)
+    h,err := NewSyntheticHandler(r,e,transferFixture(t,fullTransferFixture),decision)
     if err != nil { t.Fatal(err) }
     return h
 }
@@ -71,7 +71,7 @@ func TestConsoleDefaultDeny(t *testing.T) {
 
 func TestConsoleAllowedRead(t *testing.T) {
     r,e := fixture(t,diagnostic.ModeAll,true)
-    h,err := NewSyntheticHandler(r,e,allowed)
+    h,err := NewSyntheticHandler(r,e,transferFixture(t,fullTransferFixture),allowed)
     if err != nil { t.Fatal(err) }
     wantReport,err:=r.JSON(); if err!=nil {t.Fatal(err)}
     wantEvents,err:=e.JSON(); if err!=nil {t.Fatal(err)}
@@ -89,8 +89,8 @@ func TestConsoleAllowedRead(t *testing.T) {
     }
     if !strings.Contains(w.Body.String(),"Профили</dt><dd>0</dd>") {t.Fatal("known zero not preserved")}
     if !strings.Contains(w.Body.String(),"Запуск VPN</dt><dd>0</dd>") {t.Fatal("complete empty not preserved")}
-    if _,err=NewSyntheticHandler(diagnostic.Report{},e,allowed);!errors.Is(err,ErrHold){t.Fatal("zero report must HOLD")}
-    if _,err=NewSyntheticHandler(r,diagnostic.EventSummary{},allowed);!errors.Is(err,ErrHold){t.Fatal("zero events must HOLD")}
+    if _,err=NewSyntheticHandler(diagnostic.Report{},e,transferFixture(t,fullTransferFixture),allowed);!errors.Is(err,ErrHold){t.Fatal("zero report must HOLD")}
+    if _,err=NewSyntheticHandler(r,diagnostic.EventSummary{},transferFixture(t,fullTransferFixture),allowed);!errors.Is(err,ErrHold){t.Fatal("zero events must HOLD")}
 }
 
 func TestConsoleUnknownRouteAndMethod(t *testing.T) {
@@ -100,7 +100,7 @@ func TestConsoleUnknownRouteAndMethod(t *testing.T) {
         {"GET","/api/v1/report/",404},{"GET","/api/v1/%72eport",400},
         {"GET","/api/v1/report?ignored=1",400},{"GET","/?",400},
         {"POST","/",405},{"HEAD","/assets/panel.css",405},{"PUT","/api/v1/events",405},
-        {"GET","/api/v1/config/export",404},{"POST","/api/v1/config/apply",405},
+        {"GET","/api/v1/config/unknown",404},{"POST","/api/v1/config/apply",405},
     } {
         w:=request(h,tc.method,tc.path,true)
         if w.Code!=tc.code || w.Body.String()!="HOLD\n" || w.Header().Get("Location")!="" {t.Errorf("%s %s => %d %q",tc.method,tc.path,w.Code,w.Body)}
