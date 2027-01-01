@@ -232,7 +232,7 @@ func TestCLIRejectsUnknown(t *testing.T) {
 
 func acceptedCommands() [][]string {
 	return [][]string{nil, {"help"}, {"--help"}, {"version"}, {"--version"}, {"info"}, {"diagnostic"},
-		{"logs", "summary"}, {"tunnel", "inventory"}, {"config", "preview"}}
+		{"logs", "summary"}, {"tunnel", "inventory"}, {"config", "preview"}, {"panel", "preview"}}
 }
 
 func TestCLIOutputBoundedDeterministic(t *testing.T) {
@@ -246,6 +246,8 @@ func TestCLIOutputBoundedDeterministic(t *testing.T) {
 				!json.Valid([]byte(want)) {
 				t.Fatal("unexpected synthetic JSON envelope")
 			}
+		} else if len(args)==2 && args[0]=="panel" && args[1]=="preview" {
+			if !strings.HasPrefix(want,"<!doctype html>") || !strings.Contains(want,"Синтетические данные") || !strings.Contains(want,"LAB") { t.Fatal("missing offline LAB marker") }
 		} else if !strings.HasPrefix(want, expectedVersion) {
 			t.Fatal("missing LAB header")
 		}

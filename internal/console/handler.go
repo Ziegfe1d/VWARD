@@ -76,6 +76,7 @@ type row struct { Label, Value string }
 type panelView struct {
 	Overview, VPN, Routes, ADS, System, Events []row
 	EventKnown bool
+	OfflineCSS template.CSS
 }
 
 func stateLabel(state string) string {
@@ -169,6 +170,33 @@ func buildPanel(report,events []byte) (panelView,error) {
 	return p,nil
 }
 
+func renderPanel(view panelView) ([]byte,error) {
+	tmpl,err:=template.ParseFS(assets,"assets/index.html")
+	if err!=nil {return nil,ErrHold}
+	var buf bytes.Buffer
+	if err=tmpl.Execute(&buf,view);err!=nil || buf.Len()>32768 {return nil,ErrHold}
+	return buf.Bytes(),nil
+}
+
+// RenderSyntheticPreview renders the existing read-only panel to an offline
+// document. CSS is fixed compile-time embedded content; there are no scripts,
+// external resources, requests, auth shortcuts, or filesystem operations.
+func RenderSyntheticPreview(report diagnostic.Report,events diagnostic.EventSummary) ([]byte,error) {
+	r,err:=report.JSON()
+	if err!=nil {return nil,ErrHold}
+	e,err:=events.JSON()
+	if err!=nil {return nil,ErrHold}
+	view,err:=buildPanel(r,e)
+	if err!=nil {return nil,ErrHold}
+	css,err:=assets.ReadFile("assets/panel.css")
+	if err!=nil || len(css)==0 || len(css)>16384 {return nil,ErrHold}
+	// Only trusted fixed embedded stylesheet is marked CSS, never report/input.
+	view.OfflineCSS=template.CSS(css)
+	page,err:=renderPanel(view)
+	if err!=nil || len(page)==0 || len(page)>16384 {return nil,ErrHold}
+	return page,nil
+}
+
 type syntheticHandler struct {
 	allow func(context.Context)bool
 	page,css,js,report,events,export []byte
@@ -186,15 +214,13 @@ func NewSyntheticHandler(report diagnostic.Report,events diagnostic.EventSummary
 	if err!=nil {return nil,ErrHold}
 	view,err:=buildPanel(r,e)
 	if err!=nil {return nil,ErrHold}
-	tmpl,err:=template.ParseFS(assets,"assets/index.html")
+	page,err:=renderPanel(view)
 	if err!=nil {return nil,ErrHold}
-	var buf bytes.Buffer
-	if err=tmpl.Execute(&buf,view);err!=nil || buf.Len()>32768 {return nil,ErrHold}
 	css,err:=assets.ReadFile("assets/panel.css")
 	if err!=nil || len(css)>16384 {return nil,ErrHold}
 	js,err:=assets.ReadFile("assets/panel.js")
 	if err!=nil || len(js)>4096 {return nil,ErrHold}
-	return &syntheticHandler{allow:allow,page:buf.Bytes(),css:css,js:js,report:r,events:e,current:current,export:c},nil
+	return &syntheticHandler{allow:allow,page:page,css:css,js:js,report:r,events:e,current:current,export:c},nil
 }
 
 func fixedHeaders(w http.ResponseWriter) {

@@ -1,4 +1,4 @@
-package labcli
+package labreport
 
 import (
 	"vward/internal/diagnostic"

@@ -6,7 +6,8 @@ import (
 	"io"
 
 	"vward/internal/configtransfer"
-	"vward/internal/diagnostic"
+	"vward/internal/console"
+	"vward/internal/labreport"
 	"vward/internal/labidentity"
 	"vward/internal/tunnelinventory"
 )
@@ -22,6 +23,7 @@ const (
 		"  logs summary\n" +
 		"  tunnel inventory\n" +
 		"  config preview\n" +
+		"  panel preview\n" +
 		"No actual router state is read or changed.\n"
 	invalidUsage = "VWARD LAB | synthetic-only: invalid usage\n"
 	failureText = "VWARD LAB | synthetic-only: HOLD\n"
@@ -49,6 +51,8 @@ func Run(args []string, out, errOut io.Writer) int {
 		response, err = jsonResponse(inventoryData())
 	case len(args) == 2 && args[0] == "config" && args[1] == "preview":
 		response, err = jsonResponse(previewData())
+	case len(args) == 2 && args[0] == "panel" && args[1] == "preview":
+		response, err = panelData()
 	default:
 		return writeError(errOut, invalidUsage, 2)
 	}
@@ -120,15 +124,7 @@ func infoData() ([]byte, error) {
 }
 
 func diagnosticData() ([]byte, error) {
-	r, err := diagnostic.Build(diagnostic.Snapshot{
-		AsOf: 1000, Version: diagnostic.Version{Known: true, Major: 2},
-		Mode: diagnostic.ModeVPN, Model: diagnostic.ModelUnknown, Arch: diagnostic.ArchUnknown,
-		VPNBackend: diagnostic.Observation{Value: diagnostic.Unknown, Reason: diagnostic.Unavailable},
-		TunnelIPv4ConflictFree: fixtureTunnelObservation(nativeFixtureRaw, true, 1000, 699),
-		DomainPending: diagnostic.Observation{Value: diagnostic.Disabled, Reason: diagnostic.DisabledReason, At: 1000},
-		IPPending: diagnostic.Observation{Value: diagnostic.Unknown, Reason: diagnostic.Timeout},
-		DomainGroupCount: diagnostic.Metric{Known: true, At: 1000, Count: 0},
-	})
+	r, err := labreport.Diagnostic()
 	if err != nil {
 		return nil, err
 	}
@@ -136,14 +132,23 @@ func diagnosticData() ([]byte, error) {
 }
 
 func eventData() ([]byte, error) {
-	// Incomplete supplied observations are unknown, not an empty real log.
-	r, err := diagnostic.SummarizeEvents(diagnostic.EventSnapshot{
-		Complete: false, AsOf: 1000, WindowSeconds: 60,
-	})
+	e, err := labreport.Events()
 	if err != nil {
 		return nil, err
 	}
-	return r.JSON()
+	return e.JSON()
+}
+
+func panelData() ([]byte, error) {
+	r, err := labreport.Diagnostic()
+	if err != nil {
+		return nil, err
+	}
+	e, err := labreport.Events()
+	if err != nil {
+		return nil, err
+	}
+	return console.RenderSyntheticPreview(r, e)
 }
 
 type inventoryEntry struct {

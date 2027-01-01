@@ -1,4 +1,4 @@
-package labcli
+package labreport
 
 import (
 	"bytes"
@@ -56,7 +56,11 @@ func TestDiagnosticDerivedFromNativeFixture(t *testing.T) {
 	if stale.Value != diagnostic.Positive || stale.At != 699 || stale.Reason != diagnostic.Observed {
 		t.Fatal("existing logical stale fixture changed")
 	}
-	b, err := diagnosticData()
+	r, err := Diagnostic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.JSON()
 	if err != nil || !bytes.Contains(b, []byte(`"tunnel_ipv4_conflict_free":{"state":"unknown","reason":"stale"`)) {
 		t.Fatal("existing diagnostic byte semantics changed")
 	}

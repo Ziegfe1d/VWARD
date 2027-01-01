@@ -4,13 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VWARD · LAB</title>
-  <link rel="stylesheet" href="/assets/panel.css">
-  <script src="/assets/panel.js" defer></script>
+  {{if .OfflineCSS}}<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <style>{{.OfflineCSS}}</style>{{else}}<link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/panel.js" defer></script>{{end}}
 </head>
 <body>
   <header class="titlebar">
     <div><strong>VWARD</strong> <span class="badge">LAB</span></div>
-    <button id="theme" type="button" aria-label="Переключить тему" hidden>Тема</button>
+    {{if not .OfflineCSS}}<button id="theme" type="button" aria-label="Переключить тему" hidden>Тема</button>{{end}}
     <div class="scope">Синтетические данные · Только чтение</div>
   </header>
   <nav aria-label="Разделы панели">
