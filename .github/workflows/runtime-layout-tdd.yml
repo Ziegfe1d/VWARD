@@ -23,4 +23,4 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Synthetic read-only layout fixtures
-        run: go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape)$' -count=1 -v
+        run: go test . -run '^(TestLayoutPlanLegacyAndCanonical|TestLayoutPlanHoldsWithoutWrites|TestLegacyRecoverRefusesNewJournalShape|TestLayoutPlanRejectsUnboundedEvidence)$' -count=1 -v
