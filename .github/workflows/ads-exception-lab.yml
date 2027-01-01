@@ -1,0 +1,42 @@
+name: ADS exception lab
+on:
+  push:
+    branches: [lab/ads-exception-consistency]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Synthetic ADS policy tests
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: go test -count=1 -v -run 'TestADSExceptionConsistency|TestADSOptimizedCustomPrecedence|TestADSPostAnswerLiveCacheParity|TestADSPostAnswerFastPathParity' .
+      - name: Post-answer benchmark
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: go test -run '^$' -bench '^BenchmarkADSFinalPostAnswer$' -benchmem -count=5 .
+  full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Source suite
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: go test ./...
