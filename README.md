@@ -1,6 +1,6 @@
 ![VWARD — VPN, маршрутизация и DNS-фильтрация для Keenetic](docs/assets/vward-banner.svg)
 
-![Stable 1.0.27](https://img.shields.io/badge/Stable-1.0.27-2D8A62?style=flat-square) ![Keenetic](https://img.shields.io/badge/Platform-Keenetic-1677B9?style=flat-square) ![Go](https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white) [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-46637A?style=flat-square)](LICENSE)
+[![Stable 1.0.27](https://img.shields.io/badge/Stable-1.0.27-2D8A62?style=flat-square)](docs/INSTALL-CURRENT.md) [![Keenetic](https://img.shields.io/badge/Platform-Keenetic-1677B9?style=flat-square)](docs/COMPATIBILITY.md) [![Go](https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod) [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-46637A?style=flat-square)](LICENSE)
 
 **Ваша сеть. Ваши правила.**
 
