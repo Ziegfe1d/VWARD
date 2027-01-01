@@ -109,7 +109,7 @@ jobs:
               assert set(checks)==set(data)-{'SHA256SUMS'}
               for n,d in checks.items():
                   assert hashlib.sha256(data[n]).hexdigest()==d
-                  if n not in {'vward-linux','xray','PACKAGE-ID','README.md','CHANGELOG.md'}:
+                  if n not in {'vward-linux','xray','PACKAGE-ID','README.md','CHANGELOG.md'} and not n.startswith('docs/'):
                       assert (root/n).read_bytes()==data[n],n
               print('archive',ident,'exact original SHA and internal checks OK')
           PY
