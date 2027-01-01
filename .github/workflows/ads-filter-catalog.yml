@@ -72,7 +72,7 @@ jobs:
           VWARD_ADS_CATALOG_FIXTURE="$dir" go test -race . -run '^TestADSFilter' -count=1 -v
           go build -o "$dir/vward" .
           mkdir -p "$dir/local"
-          printf '{"components":"ads","router_dns":"192.0.2.1"}\n' > "$dir/local/config.json"
+          printf '{"components":"ads","lan":"fixture-lan","router_dns":"192.0.2.1"}\n' > "$dir/local/config.json"
           VWARD_CONFIG="$dir/local/config.json" "$dir/vward" ads filter list | tee "$dir/list"
           grep -F 'pro | HaGeZi Pro (241597) [выбран]' "$dir/list"
           test ! -e "$dir/local/ads"
