@@ -4,7 +4,7 @@ import hashlib, os,pathlib,subprocess,tempfile
 D=pathlib.Path(__file__).resolve().parents[1]
 SHELL=[os.environ['VWARD_TEST_BUSYBOX'],'ash'] if os.environ.get('VWARD_TEST_BUSYBOX') else ['sh']
 for mode,fault in [('vpn','start'),('ads','ads'),('all','ads')]:
- for receipt_state in ('symlink-home','symlink-share','symlink-ads','symlink-pro','symlink-iot','symlink-enabled','foreign-pro','foreign-iot','directory-pro'):
+ for receipt_state in ('symlink-home','symlink-share','symlink-ads','symlink-pro','symlink-iot','symlink-enabled','foreign-pro','foreign-iot','directory-pro','symlink-selected','symlink-normal','symlink-oisd','foreign-selected','foreign-normal','foreign-oisd','directory-selected','directory-normal','directory-oisd'):
   with tempfile.TemporaryDirectory() as td:
    p=pathlib.Path(td); opt=p/'opt'; pkg=p/'pkg'; rt=p/'runtime';pkg.mkdir();rt.mkdir()
    for d in ('bin','etc/init.d','etc/vward-v1','share/vward-v1'):(opt/d).mkdir(parents=True,exist_ok=True)
@@ -28,13 +28,13 @@ esac
    (pkg/'install.sh').write_text(script)
    def run(fail=''):
     return subprocess.run(SHELL+[str(pkg/'install.sh'),'--components',mode],capture_output=True,text=True,env=dict(os.environ,FAULT=fail,CALLS=str(calls),CFG=str(c),SOCK=str(sock)),stdin=subprocess.DEVNULL)
-   if mode=='vpn' and receipt_state in ('symlink-ads','symlink-pro','symlink-iot','symlink-enabled','foreign-pro','foreign-iot','directory-pro'):continue
+   if mode=='vpn' and receipt_state in ('symlink-ads','symlink-pro','symlink-iot','symlink-enabled','foreign-pro','foreign-iot','directory-pro','symlink-selected','symlink-normal','symlink-oisd','foreign-selected','foreign-normal','foreign-oisd','directory-selected','directory-normal','directory-oisd'):continue
    foreign=p/'foreign';foreign.mkdir();(foreign/'keep').write_text('external-data')
    if receipt_state=='symlink-home':target=c.parent
    elif receipt_state=='symlink-share':target=opt/'share/vward-v1'
    elif receipt_state=='symlink-ads':target=c.parent/'ads'
    else:
-    leaf={'symlink-pro':'pro.txt','symlink-iot':'iot.rules','symlink-enabled':'enabled','foreign-pro':'pro.txt','foreign-iot':'iot.rules','directory-pro':'pro.txt'}[receipt_state]
+    leaf={'symlink-pro':'pro.txt','symlink-iot':'iot.rules','symlink-enabled':'enabled','foreign-pro':'pro.txt','foreign-iot':'iot.rules','directory-pro':'pro.txt','symlink-selected':'selected-filter','symlink-normal':'normal.txt','symlink-oisd':'oisd-small.txt','foreign-selected':'selected-filter','foreign-normal':'normal.txt','foreign-oisd':'oisd-small.txt','directory-selected':'selected-filter','directory-normal':'normal.txt','directory-oisd':'oisd-small.txt'}[receipt_state]
     target=c.parent/'ads'/leaf;target.parent.mkdir();foreign=foreign/'keep'
    if target.is_dir():target.rmdir()
    if receipt_state.startswith('symlink-'):target.symlink_to(foreign, target_is_directory=receipt_state in ('symlink-home','symlink-share','symlink-ads'))
@@ -51,4 +51,4 @@ esac
    elif receipt_state.startswith('foreign-'):assert target.read_text()=='external-rule'
    else:assert target.is_dir()
    print('LIFECYCLE',mode,receipt_state,'PASS',flush=True)
-print('LIFECYCLE_SYMLINKS 20/20')
+print('LIFECYCLE_SYMLINKS 38/38')
