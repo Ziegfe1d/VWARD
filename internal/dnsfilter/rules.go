@@ -24,6 +24,8 @@ const (
 type Policy struct {
 	exact  map[string]int
 	suffix map[string]int
+	// Plain block-only domain lists use a separate set, with no value per key.
+	domains map[string]struct{}
 }
 
 func NormalizeName(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
@@ -120,6 +122,18 @@ func (p *Policy) decision(q string) int {
 		return noRule
 	}
 	name := NormalizeName(q)
+	if p.domains != nil {
+		for tail := name; ; {
+			if _, present := p.domains[tail]; present {
+				return block
+			}
+			_, next, found := strings.Cut(tail, ".")
+			if !found {
+				return noRule
+			}
+			tail = next
+		}
+	}
 	result := p.exact[name]
 	for tail := name; ; {
 		a := p.suffix[tail]
@@ -226,7 +240,7 @@ func (p *Policy) AllowsQuery(name string) bool { return p.decision(name) == allo
 // ParseDomains loads a trusted plain domain list into VWARD's suffix policy.
 // Do not silently truncate lists: a failed refresh keeps the previous file.
 func ParseDomains(r io.Reader, max, min int) (*Policy, int, error) {
-	p := &Policy{exact: make(map[string]int), suffix: make(map[string]int)}
+	p := &Policy{domains: make(map[string]struct{})}
 	limit := &io.LimitedReader{R: r, N: MaxRuleBytes + 1}
 	// Keep the original 1 KiB maximum token size while amortizing source
 	// reads over a bounded 32 KiB buffer, inside the original byte limit.
@@ -249,13 +263,13 @@ func ParseDomains(r io.Reader, max, min int) (*Policy, int, error) {
 			if !ValidName(name) && !ValidName(strings.ReplaceAll(name, "_", "a")) {
 				return errors.New("invalid domain list line")
 			}
-			if _, present := p.suffix[name]; present {
+			if _, present := p.domains[name]; present {
 				continue
 			}
-			p.suffix[name] = block
+			p.domains[name] = struct{}{}
 			accepted = append(accepted, name)
 			retainedBytes += len(name)
-			if len(p.suffix) > max {
+			if len(p.domains) > max {
 				return errors.New("domain list exceeds device capacity")
 			}
 		}
@@ -264,8 +278,8 @@ func ParseDomains(r io.Reader, max, min int) (*Policy, int, error) {
 		// Delete before reinsertion so no old key storage can be retained.
 		if retainedBytes < len(batch)/2 {
 			for _, name := range accepted {
-				delete(p.suffix, name)
-				p.suffix[strings.Clone(name)] = block
+				delete(p.domains, name)
+				p.domains[strings.Clone(name)] = struct{}{}
 			}
 		}
 		clear(accepted)
@@ -294,10 +308,10 @@ func ParseDomains(r io.Reader, max, min int) (*Policy, int, error) {
 	if err := scan.Err(); err != nil {
 		return nil, 0, err
 	}
-	if limit.N == 0 || len(p.suffix) < min {
+	if limit.N == 0 || len(p.domains) < min {
 		return nil, 0, errors.New("incomplete domain list")
 	}
-	return p, len(p.suffix), nil
+	return p, len(p.domains), nil
 }
 
 // ExcludeZone removes vendor rules that belong in a device-specific profile.
@@ -308,6 +322,15 @@ func (p *Policy) ExcludeZone(zones ...string) int {
 		for _, z := range zones {
 			if d == z || strings.HasSuffix(d, "."+z) {
 				delete(p.suffix, d)
+				n++
+				break
+			}
+		}
+	}
+	for d := range p.domains {
+		for _, z := range zones {
+			if d == z || strings.HasSuffix(d, "."+z) {
+				delete(p.domains, d)
 				n++
 				break
 			}
@@ -334,7 +357,7 @@ func (p *Policy) PruneCovered(base *Policy) int {
 			continue
 		}
 		for tail := d; ; {
-			if base.suffix[tail] == block {
+			if base.suffixBlock(tail) {
 				delete(p.suffix, d)
 				n++
 				break
@@ -346,5 +369,27 @@ func (p *Policy) PruneCovered(base *Policy) int {
 			tail = next
 		}
 	}
+	for d := range p.domains {
+		for tail := d; ; {
+			if base.suffixBlock(tail) {
+				delete(p.domains, d)
+				n++
+				break
+			}
+			_, next, ok := strings.Cut(tail, ".")
+			if !ok {
+				break
+			}
+			tail = next
+		}
+	}
 	return n
+}
+
+func (p *Policy) suffixBlock(name string) bool {
+	if p.domains != nil {
+		_, present := p.domains[name]
+		return present
+	}
+	return p.suffix[name] == block
 }
