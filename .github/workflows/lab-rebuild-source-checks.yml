@@ -204,3 +204,34 @@ jobs:
               fi
             done
           done
+      - name: Lab stage packaging and lifecycle targeted host checks
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        run: |
+          go test . -run '^TestLab(Stage|Lifecycle|Retirement|Reinstall)' -count=10 -v
+          go test -race . -run '^TestLab(Stage|Lifecycle|Retirement|Reinstall)' -count=1 -v
+          go vet .
+      - name: Cross-compile lab root test binaries (no execution)
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        env:
+          GOOS: linux
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dir"' EXIT
+          GOARCH=mipsle GOMIPS=softfloat go test -c -trimpath -o "$dir/lab-root-mipsle.test" .
+          GOARCH=mips GOMIPS=softfloat go test -c -trimpath -o "$dir/lab-root-mipsbe.test" .
+          GOARCH=arm64 GOARM64=v8.0 go test -c -trimpath -o "$dir/lab-root-arm64.test" .
+          for target in mipsle mipsbe arm64; do
+            bin="$dir/lab-root-$target.test"
+            test -s "$bin"
+            (cd "$dir" && sha256sum "lab-root-$target.test")
+            if command -v readelf >/dev/null 2>&1; then
+              echo "ELF evidence: lab root $target"
+              readelf -h "$bin"
+              case "$target" in mipsle|mipsbe) readelf -A "$bin" ;; esac
+            else
+              echo "ELF evidence unavailable: readelf not installed"
+            fi
+          done
