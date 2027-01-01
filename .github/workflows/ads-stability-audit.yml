@@ -1,0 +1,61 @@
+name: ADS stability audit
+on:
+  push:
+    branches: [lab/ads-stability-audit]
+permissions:
+  contents: read
+jobs:
+  endurance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      ADS_STABILITY_SECONDS: "90"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Bounded local-only DNS endurance
+        run: go test -count=1 -timeout=5m -v -run '^TestADSExceptionStabilityEndurance$' .
+  race-endurance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      ADS_STABILITY_SECONDS: "12"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Three race-instrumented mixed DNS repetitions
+        run: go test -race -count=3 -timeout=5m -v -run '^TestADSExceptionStabilityEndurance$' .
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Existing loopback and transport regression repeat
+        run: go test -count=5 -timeout=5m -v -run '^(TestADSExceptionConsistency|TestADSPostAnswerFastPathParity|TestADSPostAnswerLiveCacheParity|TestADSOptimizedCustomPrecedence|TestADSProxyLocal|TestADSRequestedVendorLocalDNS|TestADSDoHSingleAttempt|TestADSDoHStalledPairResponsiveness|TestADSDoHWireBodyBound|TestADSDoHNoRedirectWhenSingleAttempt)' .
+      - name: Existing loopback and transport regression race repeat
+        run: go test -race -count=3 -timeout=5m -v -run '^(TestADSExceptionConsistency|TestADSPostAnswerFastPathParity|TestADSPostAnswerLiveCacheParity|TestADSOptimizedCustomPrecedence|TestADSProxyLocal|TestADSRequestedVendorLocalDNS|TestADSDoHSingleAttempt|TestADSDoHStalledPairResponsiveness|TestADSDoHWireBodyBound|TestADSDoHNoRedirectWhenSingleAttempt)' .
+      - name: Vet test and production source
+        run: go vet ./...
