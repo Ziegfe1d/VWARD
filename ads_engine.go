@@ -46,7 +46,8 @@ func adsBlocked(base, extra *dnsfilter.Policy, name string, answer *dns.Msg) boo
 }
 
 func adsQueryBlocked(base, extra *dnsfilter.Policy, name string) bool {
-	if extra.AllowsQuery(name) {
+	extraAllows, extraBlocks := extra.QueryDecision(name)
+	if extraAllows {
 		return false
 	}
 	if adsProtected(name) {
@@ -56,20 +57,18 @@ func adsQueryBlocked(base, extra *dnsfilter.Policy, name string) bool {
 		// Only explicit HONOR telemetry rules override the vendor-wide allow.
 		n := dnsfilter.NormalizeName(name)
 		if covers(n, "hihonor.com") || covers(n, "honor.com") {
-			return extra.BlocksQuery(name)
+			return extraBlocks
 		}
 		return false
 	}
-	return base.BlocksQuery(name) || extra.BlocksQuery(name)
+	return extraBlocks || base.BlocksQuery(name)
 }
 
 // Exact user exceptions take priority across the shared base and device rules.
 func adsBlockedWithCustom(base, extra, local *dnsfilter.Policy, name string, answer *dns.Msg) bool {
-	if local.AllowsQuery(name) {
-		return false
-	}
-	if local.BlocksQuery(name) {
-		return true
+	localAllows, localBlocks := local.QueryDecision(name)
+	if localAllows || localBlocks {
+		return localBlocks
 	}
 	if adsQueryBlocked(base, extra, name) {
 		return true
