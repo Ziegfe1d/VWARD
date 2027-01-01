@@ -78,10 +78,3 @@ func TestLayoutReceiptReaderBoundaries(t *testing.T) {
 		})
 	}
 }
-
-var errLayoutReceiptTooLarge = errors.New("receipt too large")
-
-// RED only. Removed before implementing the actual parser.
-func parseLayoutReceipt(io.Reader) (layoutPlanEvidence, error) {
-	return layoutPlanEvidence{}, errors.New("receipt parser not implemented")
-}

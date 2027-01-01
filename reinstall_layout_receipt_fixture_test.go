@@ -5,8 +5,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -53,78 +51,14 @@ func TestLayoutLegacyDecoderCharacterization(t *testing.T) {
 	}
 }
 
-func strictLayoutFixtureObject(data []byte, keys []string, limit int) (map[string]json.RawMessage, error) {
-	bad := errors.New("invalid synthetic receipt shape")
-	d := json.NewDecoder(bytes.NewReader(data))
-	tok, err := d.Token()
-	if err != nil || tok != json.Delim('{') {
-		return nil, bad
-	}
-	out := make(map[string]json.RawMessage)
-	for d.More() {
-		tok, err := d.Token()
-		key, ok := tok.(string)
-		if err != nil || !ok || len(out) >= limit {
-			return nil, bad
-		}
-		if _, duplicate := out[key]; duplicate {
-			return nil, bad
-		}
-		if keys != nil {
-			found := false
-			for _, expected := range keys {
-				found = found || key == expected
-			}
-			if !found {
-				return nil, bad
-			}
-		}
-		var raw json.RawMessage
-		if err := d.Decode(&raw); err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return nil, bad
-		}
-		out[key] = raw
-	}
-	tok, err = d.Token()
-	if err != nil || tok != json.Delim('}') || keys != nil && len(out) != len(keys) {
-		return nil, bad
-	}
-	var extra json.RawMessage
-	if err := d.Decode(&extra); err != io.EOF {
-		return nil, bad
-	}
-	return out, nil
-}
-
 func decodeLayoutReceiptFixture(path string) (layoutPlanEvidence, error) {
-	var proof layoutPlanEvidence
 	var raw json.RawMessage
 	// Existing source checks size/mode before ReadFile. Fixture has no
 	// competing writers; this is not an atomic production read guarantee.
 	if err := readReinstallJSON(path, &raw); err != nil {
-		return proof, err
+		return layoutPlanEvidence{}, err
 	}
-	obj, err := strictLayoutFixtureObject(raw, []string{"Schema", "Layout", "Native", "Files"}, 4)
-	if err != nil {
-		return proof, err
-	}
-	files, err := strictLayoutFixtureObject(obj["Files"], nil, 64)
-	if err != nil {
-		return proof, err
-	}
-	for _, file := range files {
-		if _, err := strictLayoutFixtureObject(file, []string{"SHA", "Mode", "Size"}, 3); err != nil {
-			return proof, err
-		}
-	}
-	if err := json.Unmarshal(raw, &proof); err != nil {
-		return proof, err
-	}
-	_, err = validateLayoutEvidence(proof)
-	if err == nil && (proof.Layout != "legacy" && proof.Layout != "canonical" || !hexDigest(proof.Native)) {
-		err = errors.New("unknown synthetic layout evidence")
-	}
-	return proof, err
+	return parseLayoutReceipt(bytes.NewReader(raw))
 }
 
 func TestLayoutEncodedReceiptFixture(t *testing.T) {
