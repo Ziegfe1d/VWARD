@@ -1,0 +1,24 @@
+name: ADS policy data test-first
+on:
+  push:
+    branches: [refactor/1.x-ads-policy]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: internal/adspolicy
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify pinned rule bytes
+        run: go test ./internal/adspolicy -run '^TestPinnedRuleBytes$' -count=1 -v
